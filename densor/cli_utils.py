@@ -35,7 +35,7 @@ def run_typer_cli(
     """
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        app(args=raw_argv, prog_name=prog_name, standalone_mode=False)
+        result = app(args=raw_argv, prog_name=prog_name, standalone_mode=False)
     except typer.Exit as exc:
         return int(exc.exit_code)
     except typer.Abort:
@@ -50,4 +50,6 @@ def run_typer_cli(
 
     if exit_on_help and any(arg in ("-h", "--help") for arg in raw_argv):
         raise SystemExit(0)
+    if isinstance(result, int) and not isinstance(result, bool):
+        return result
     return 0

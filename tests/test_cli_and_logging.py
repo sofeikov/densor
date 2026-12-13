@@ -16,9 +16,10 @@ from unittest import mock
 
 import pytest
 import torch
+import typer
 
 import densor
-from densor import device_module, logging_utils, smi
+from densor import cli_utils, device_module, logging_utils, smi
 from densor.dashboard import app as dashboard_app
 from densor.judge import cli as judge_cli
 from densor.worker import DensorWorker, main as worker_main
@@ -285,3 +286,16 @@ def test_dashboard_enable_probe_tristate_and_judge_json_normalization() -> None:
     assert judge_cli._normalize_judge_argv(["--json=-"]) == ["--json"]
     assert judge_cli._normalize_judge_argv(["--json=out.json"]) == ["--json-out=out.json"]
     assert judge_cli._normalize_judge_argv(["--json-out", "out.json"]) == ["--json-out", "out.json"]
+
+
+def test_run_typer_cli_propagates_exit_codes() -> None:
+    """Verify ``run_typer_cli`` and ``judge_cli.main`` preserve non-zero ``typer.Exit`` codes."""
+    exit_app = typer.Typer(add_completion=False, rich_markup_mode=None)
+
+    @exit_app.command()
+    def _fail() -> None:
+        """Exit with status 1."""
+        raise typer.Exit(code=1)
+
+    assert cli_utils.run_typer_cli(exit_app, argv=[], prog_name="exit-test") == 1
+    assert judge_cli.main(["--suite", "invalid-suite"]) == judge_cli.EXIT_ERROR
