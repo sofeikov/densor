@@ -1011,7 +1011,7 @@ class DensorWorker:
         self.reaped_sessions: int = 0
         self.reaped_shards: int = 0
         self.reaped_bytes: int = 0
-        self.lock: threading.Lock = threading.Lock()
+        self.lock: threading.RLock = threading.RLock()
         self._conn_tls: threading.local = threading.local()
         self._stop_event: threading.Event = threading.Event()
         self._reaper_wakeup: threading.Event = threading.Event()
@@ -3044,6 +3044,48 @@ class DensorWorker:
             return self._info(), b""
 
         with self.lock:
+            if cmd == "BATCH":
+                commands = req.get("commands")
+                if not isinstance(commands, list):
+                    raise ValueError("BATCH requires a list of command dicts")
+                completed = 0
+                stat_keys = ("evicted", "evictions_delta", "promotions_delta", "dma_to_tier1_bytes", "dma_to_tier0_bytes")
+                agg_stats: dict[str, int] = {}
+                for idx, sub_req in enumerate(commands):
+                    if not isinstance(sub_req, dict) or "cmd" not in sub_req:
+                        raise ValueError(f"BATCH entry {idx} must be a dict with 'cmd'")
+                    try:
+                        sub_resp, _ = self.handle(sub_req, b"")
+                    except Exception as exc:
+                        err_resp: dict[str, Any] = {
+                            "ok": False,
+                            "batch_error": True,
+                            "failed_index": idx,
+                            "completed": completed,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "traceback": traceback.format_exc(),
+                            **agg_stats,
+                        }
+                        return err_resp, b""
+                    for skey in stat_keys:
+                        sval = sub_resp.get(skey, 0)
+                        if isinstance(sval, int) and not isinstance(sval, bool) and sval > 0:
+                            agg_stats[skey] = agg_stats.get(skey, 0) + sval
+                    if not sub_resp.get("ok", True):
+                        err_resp = {
+                            "ok": False,
+                            "batch_error": True,
+                            "failed_index": idx,
+                            "completed": completed,
+                            "error": str(sub_resp.get("error", "unknown error")),
+                            "traceback": str(sub_resp.get("traceback", "")),
+                            **agg_stats,
+                        }
+                        return err_resp, b""
+                    completed += 1
+                batch_resp: dict[str, Any] = {"ok": True, "batch": True, "count": completed, **agg_stats}
+                return batch_resp, b""
+
             if cmd == "REGISTER_SESSION":
                 session_id = str(req.get("session_id") or "").strip()
                 if not session_id:
@@ -3208,7 +3250,6 @@ class DensorWorker:
                         )
                         stats = stats + oom_stats
                         stats = stats + self._store_shard_locked(sid, tensor, req, protect={sid})
-                        self._sync_device()
                     except Exception as exc:
                         if self.store.tier1_enabled and _is_oom_error(exc):
                             self.store.put_tier1(sid, cpu_t, count_direct=True)
@@ -3361,8 +3402,6 @@ class DensorWorker:
                     t.uniform_(float(req.get("a", 0.0)), float(req.get("b", 1.0)))
                 else:
                     raise ValueError(f"Unknown INPLACE_INIT op: {op}")
-                if t.device.type in ("cuda", "mps"):
-                    self._sync_device()
                 resp = {"ok": True, **stats.to_rpc_fields()}
                 return resp, b""
 
@@ -3700,11 +3739,17 @@ class DensorWorker:
             if cmd == "MM":
                 a_id = int(req["a_id"])
                 b_id = req.get("b_id")
+                bias_id = req.get("bias_id")
                 out_id = int(req["out_id"])
                 op = req.get("op", "mm")
                 a_view = req.get("a_view")
                 b_view = req.get("b_view")
-                protect = {a_id} | ({int(b_id)} if b_id is not None else set())
+                bias_view = req.get("bias_view")
+                protect = (
+                    {a_id}
+                    | ({int(b_id)} if b_id is not None else set())
+                    | ({int(bias_id)} if bias_id is not None else set())
+                )
                 stats = self._ensure_many_locked(sorted(protect), protect)
                 any_tier1 = any(sid in self.store.tier1 for sid in protect)
 
@@ -3719,12 +3764,24 @@ class DensorWorker:
                 est_out_bytes = int(a_mat.shape[0]) * b_cols * a_mat.element_size()
                 est_need = est_out_bytes + (len(payload) if b_id is None else 0)
 
+                def _resolve_bias(target_dev: torch.device, target_dtype: torch.dtype) -> torch.Tensor:
+                    if bias_id is not None:
+                        raw_bias = self.shards[int(bias_id)]
+                        bias_t = self._materialize_view(
+                            raw_bias if raw_bias.device.type == target_dev.type else raw_bias.detach().to(target_dev),
+                            bias_view,
+                        )
+                        if bias_t.device != target_dev or bias_t.dtype != target_dtype:
+                            bias_t = bias_t.to(device=target_dev, dtype=target_dtype)
+                        return bias_t
+                    bias_raw = payload[b_nbytes:]
+                    return unpack_tensor(bias_raw, req["bias_shape"], req["bias_dtype"]).to(device=target_dev)
+
                 def _run_mm_on(a_cur: torch.Tensor, b_cur: torch.Tensor, target_dev: torch.device) -> torch.Tensor:
                     if op == "mm":
                         return torch.mm(a_cur, b_cur)
                     if op == "addmm":
-                        bias_raw = payload[b_nbytes:]
-                        bias = unpack_tensor(bias_raw, req["bias_shape"], req["bias_dtype"]).to(device=target_dev)
+                        bias = _resolve_bias(target_dev, a_cur.dtype)
                         beta = req.get("beta", 1)
                         alpha = req.get("alpha", 1)
                         return torch.addmm(bias, a_cur, b_cur, beta=beta, alpha=alpha)
@@ -3832,6 +3889,7 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         while True:
             req, payload = recv_frame(conn)
+            seq = req.get("seq")
             try:
                 resp, resp_payload = worker.handle(req, payload)
             except Exception as exc:
@@ -3841,6 +3899,8 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
                     "traceback": traceback.format_exc(),
                 }
                 resp_payload = b""
+            if seq is not None and "seq" not in resp:
+                resp["seq"] = seq
             send_frame(conn, resp, resp_payload)
     except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
         pass

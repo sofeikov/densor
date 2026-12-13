@@ -192,9 +192,12 @@ def send_frame_counted(sock: socket.socket, header: dict[str, Any], payload: byt
     """
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     prefix = _FRAME_STRUCT.pack(len(header_bytes), len(payload))
-    sock.sendall(prefix)
-    sock.sendall(header_bytes)
-    if payload:
+    if not payload:
+        sock.sendall(prefix + header_bytes)
+    elif len(payload) <= 65536:
+        sock.sendall(prefix + header_bytes + payload)
+    else:
+        sock.sendall(prefix + header_bytes)
         sock.sendall(payload)
     return _FRAME_STRUCT.size + len(header_bytes) + len(payload)
 

@@ -70,10 +70,10 @@ cd densor
 uv venv --python 3.12 .venv
 
 # On macOS (MPS):
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer setuptools ninja
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer shaperules setuptools ninja
 
 # On Ubuntu Linux (CUDA):
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn typer setuptools ninja
+uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn typer shaperules setuptools ninja
 
 # Compile densor._C once (single-arch on macOS) and install editable on both machines:
 .venv/bin/python setup.py build_ext --inplace
@@ -240,7 +240,7 @@ with densor.profile() as prof:
     vals, _ = torch.sort(y, dim=-1)  # flags fallback time &amp; gather/scatter bytes
 
 # 4. Capture originating Python lines across async or remote worker failures:
-#    DENSOR_ASYNC=1 DENSOR_DEBUG=1 python train.py
+#    DENSOR_DEBUG=1 python train.py
 #    -&gt; WorkerError on mac-mps during aten::mm (enqueued at train.py:42 -&gt; "y = x @ w")</code></pre>
 
         <h2 id="api">Python API reference</h2>
@@ -262,8 +262,9 @@ with densor.profile() as prof:
               <tr><td class="mono">densor.strict(mode="error") / densor.get_strict_mode()</td><td>Setter and context manager (<code>"off"</code>, <code>"warn"</code>, or <code>"error"</code>) logging or raising <code>StrictFallbackError</code> whenever an op hits <code>_cpu_fallback</code>.</td></tr>
               <tr><td class="mono">densor.StrictFallbackError / DENSOR_STRICT</td><td>Exception raised in <code>strict("error")</code> mode carrying <code>op_name</code>, <code>overload_name</code>, and <code>full_op</code>; set default mode via <code>DENSOR_STRICT</code>.</td></tr>
               <tr><td class="mono">print(tensor) / repr(tensor)</td><td>Corner-only <code>GET_SLICE</code> summarization for <code>numel &gt; 1024</code> with shard &amp; tier placement summary.</td></tr>
-              <tr><td class="mono">DENSOR_DEBUG=1</td><td>Captures originating <code>(file, lineno, line)</code> on RPCs so <code>WorkerError</code> reports exact call sites.</td></tr>
-              <tr><td class="mono">DENSOR_ASYNC=1</td><td>Enables per-worker FIFO fire-and-forget RPC pipelining flushed at sync barriers.</td></tr>
+              <tr><td class="mono">DENSOR_DEBUG=1</td><td>Captures originating <code>(file, lineno, line)</code> on RPCs so <code>WorkerError</code> reports exact call sites (including mid-<code>BATCH</code> failures).</td></tr>
+              <tr><td class="mono">DENSOR_ASYNC=1 / 0</td><td>Per-worker full-duplex async RPC pipelining (enabled by default; set <code>0</code> for synchronous round-trips) flushed at explicit and <code>shaperules</code> data-dependent sync barriers.</td></tr>
+              <tr><td class="mono">DENSOR_BATCH_MAX_SIZE / DENSOR_BATCH_LINGER_US / DENSOR_ASYNC_MAX_INFLIGHT</td><td>Tune TCP <code>BATCH</code> coalescing size (default <code>64</code>), flush-aware micro-linger window in &micro;s (default <code>200</code>), and per-worker in-flight backpressure cap (default <code>4096</code>).</td></tr>
               <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and async queues, then synchronizes CUDA + MPS.</td></tr>
               <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached driver memory back to CUDA and Metal.</td></tr>
               <tr><td class="mono">densor.serve_dashboard(port=7700)</td><td>Starts the embedded HTTP debug dashboard (Web UI + JSON API) in a background thread.</td></tr>

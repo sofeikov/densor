@@ -137,6 +137,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
          ▼
   Python Runtime & Shard Table (densor/runtime.py)
   ├─ Dim-0 shard splitter + 50 ms C++ deleter GC sweeper
+  ├─ Full-duplex async pipelining, TCP BATCH coalescing & shaperules sync barriers
   ├─ 3s session-lease HEARTBEAT + crash-safe worker reaper
   └─ Native distributed kernels + schema-aware CPU fallback
          │
@@ -158,7 +159,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 ```bash
 # On Mac (PyTorch + MPS) and on Ubuntu (PyTorch + CUDA)
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer setuptools ninja
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer shaperules setuptools ninja
 .venv/bin/python setup.py build_ext --inplace
 DENSOR_SKIP_EXT_BUILD=1 uv pip install --python .venv/bin/python --no-deps --no-build-isolation --config-settings editable_mode=compat -e .
 
@@ -235,8 +236,13 @@ with densor.strict("error"), densor.profile() as prof:
     loss.backward()
 # densor.strict("warn") logs the exact op_name.overload instead of raising
 
+# Async pipelining + TCP BATCH coalescing are enabled by default (set DENSOR_ASYNC=0 to force sync).
+# Tuning knobs: DENSOR_BATCH_MAX_SIZE (64), DENSOR_BATCH_LINGER_US (200), DENSOR_ASYNC_MAX_INFLIGHT (4096).
+# Sync barriers flush automatically on .cpu(), .item(), torch.equal(), print(), cluster_info(),
+# densor.synchronize(), and data-dependent-shape ops flagged via shaperules.library("torch").
+#
 # Capture originating Python call sites for async or remote worker errors
-# DENSOR_ASYNC=1 DENSOR_DEBUG=1 python train.py
+# DENSOR_DEBUG=1 python train.py
 # -> WorkerError on mac-mps during aten::mm (enqueued at train.py:42 -> "y = x @ w")
 ```
 

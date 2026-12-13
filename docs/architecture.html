@@ -116,22 +116,32 @@
         </p>
         <pre class="code"><code>[ 8B uint64 header_len ][ 8B uint64 payload_len ][ JSON header ][ raw uint8 tensor bytes ]</code></pre>
         <p>
-          Tensors serialize via <code>t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()</code>, which works identically for 0-D scalars, <code>bfloat16</code>, <code>float16</code>, and <code>bool</code> across little-endian <code>arm64</code> (PyTorch 2.8) and <code>x86_64</code> (PyTorch 2.9.1+cu128).
+          Tensors serialize via <code>t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()</code>, which works identically for 0-D scalars, <code>bfloat16</code>, <code>float16</code>, and <code>bool</code> across little-endian <code>arm64</code> (PyTorch 2.8) and <code>x86_64</code> (PyTorch 2.9.1+cu128). Header prefixes and small payloads (&le; 64 KiB) are coalesced into a single <code>sendall()</code> call.
         </p>
 
-        <h2 id="dx">5. Safe <code>print()</code>, profiling &amp; async debug tracebacks</h2>
+        <h2 id="async-batching">5. Async fire-and-forget pipelining, <code>BATCH</code> coalescing &amp; sync barriers</h2>
+        <p>
+          Because PyTorch already knows output shapes, dtypes, and shard IDs on the controller, <code>DensorRuntime</code> pipelines tensor ops asynchronously by default (opt out with <code>DENSOR_ASYNC=0</code>) without waiting for per-op TCP round-trips:
+        </p>
         <ul>
-          <li><strong>Corner-only <code>print()</code> (<code>densor/formatting.py</code>):</strong> Hooks <code>torch._tensor_str._str</code> for <code>densor</code> tensors with <code>numel &gt; 1024</code>, sending targeted <code>GET_SLICE</code> RPCs (per-dim <code>ranges</code> for base views or <code>flat_offsets</code> for strided views) only to shards overlapping the printed corners and appending a <code>placement=</code> shard/tier summary.</li>
-          <li><strong>Execution profiler (<code>densor/profiler.py</code>):</strong> <code>with densor.profile():</code> tracks native GPU vs <code>_cpu_fallback</code> op counts, per-op fallback latency and gather/scatter bytes, Tier-1 ↔ Tier-0 DMA spill deltas, and wire payload totals.</li>
-          <li><strong>Call-site attribution (<code>DENSOR_DEBUG=1</code>):</strong> Captures the originating non-framework Python frame <code>(file, lineno, line)</code> on the caller thread before enqueuing sync or <code>DENSOR_ASYNC=1</code> FIFO worker RPCs, so <code>WorkerError</code> reports the exact Python line that launched a failing op.</li>
+          <li><strong>Full-duplex per-worker writer/reader loops (<code>densor/client.py</code>):</strong> On first async dispatch, each <code>WorkerClient</code> lazily starts dedicated <code>_writer_loop</code> and <code>_reader_loop</code> daemon threads with monotonic sequence IDs and configurable in-flight backpressure (<code>DENSOR_ASYNC_MAX_INFLIGHT=4096</code>, <code>DENSOR_ASYNC_MAX_INFLIGHT_BYTES=64MiB</code>). Out-of-band <code>HEARTBEAT</code> frames interleave safely without disturbing FIFO completion tracking.</li>
+          <li><strong>Flush-aware TCP <code>BATCH</code> micro-batching (<code>densor/worker.py</code>):</strong> Consecutive zero-payload commands (<code>ALLOC_EMPTY</code>, <code>INPLACE_INIT</code>, <code>UNARY</code>, <code>BINARY</code>, <code>COPY_SHARD</code>, <code>FREE</code>, co-located <code>MM</code>/<code>addmm</code>) coalesce up to <code>DENSOR_BATCH_MAX_SIZE=64</code> (with a <code>DENSOR_BATCH_LINGER_US=200</code> &micro;s window that cancels immediately on flush) into a single <code>BATCH</code> RPC frame. Workers execute batches under an <code>RLock</code> with stop-on-error <code>failed_index</code> attribution and fall back cleanly on legacy workers.</li>
+          <li><strong>Explicit &amp; <code>shaperules</code>-driven sync barriers (<code>densor/sync_barriers.py</code>):</strong> Worker queues drain in parallel via <code>ClusterClient.flush()</code> only on host synchronization points — <code>densor.synchronize()</code>, <code>.cpu()</code> (<code>aten::_copy_from</code> / non-densor <code>_to_copy</code>), <code>.item()</code> (<code>aten::_local_scalar_dense</code>), <code>aten::equal</code>, <code>densor.cluster_info()</code>, <code>print()</code>, and data-dependent-shape ops (<code>nonzero</code>, <code>argwhere</code>, <code>masked_select</code>, boolean-mask <code>index</code>, <code>unique</code>, <code>bincount</code>) classified via <code>shaperules.library("torch")</code>. Any deferred worker exception surfaces deterministically on the next barrier.</li>
         </ul>
 
-        <h2 id="telemetry">6. Runtime instrumentation &amp; embedded dashboard</h2>
+        <h2 id="dx">6. Safe <code>print()</code>, profiling &amp; async debug tracebacks</h2>
+        <ul>
+          <li><strong>Corner-only <code>print()</code> (<code>densor/formatting.py</code>):</strong> Hooks <code>torch._tensor_str._str</code> for <code>densor</code> tensors with <code>numel &gt; 1024</code>, flushing async queues and sending targeted <code>GET_SLICE</code> RPCs (per-dim <code>ranges</code> for base views or <code>flat_offsets</code> for strided views) only to shards overlapping the printed corners and appending a <code>placement=</code> shard/tier summary.</li>
+          <li><strong>Execution profiler (<code>densor/profiler.py</code>):</strong> <code>with densor.profile():</code> tracks native GPU vs <code>_cpu_fallback</code> op counts, per-op fallback latency and gather/scatter bytes, Tier-1 ↔ Tier-0 DMA spill deltas, and wire payload totals (synchronizing pipelined batches before detaching).</li>
+          <li><strong>Call-site attribution (<code>DENSOR_DEBUG=1</code>):</strong> Captures the originating non-framework Python frame <code>(file, lineno, line)</code> on the caller thread before enqueuing sync or async worker RPCs, so <code>WorkerError</code> reports the exact Python line that launched a failing op — including mid-<code>BATCH</code> failures via <code>failed_index</code>.</li>
+        </ul>
+
+        <h2 id="telemetry">7. Runtime instrumentation &amp; embedded dashboard</h2>
         <p>
           <code>DensorRuntime</code> and <code>WorkerClient</code> track per-op dispatch path (<code>native</code> vs. <code>cpu_fallback</code>), round-trip latency, and framed wire bytes in a bounded 500-op ring buffer alongside active <code>StorageEntry</code> shard placements. Calling <code>densor.serve_dashboard(port=7700)</code> or running <code>python -m densor.dashboard</code> exposes those live structures via the modular <code>densor/dashboard/</code> FastAPI + Uvicorn package (<code>APIRouter</code>, <code>lifespan</code>, Pydantic v2 schemas, pre-compiled React + TypeScript + Vite + Tailwind v4 frontend from <code>frontend/</code> bundled into <code>densor/dashboard/static/</code>, SSE <code>/api/events</code>, OpenAPI <code>/docs</code>, and JSON endpoints). See <a href="quickstart.html#dashboard">Embedded debug dashboard</a>.
         </p>
 
-        <h2 id="session-leases">7. Session-lease heartbeat GC (crash recovery)</h2>
+        <h2 id="session-leases">8. Session-lease heartbeat GC (crash recovery)</h2>
         <p>
           While the C++ deleter frees tensors during normal execution, a hard controller crash (<code>kill -9</code> / <code>SIGKILL</code>, SSH drop, or laptop sleep) would leave remote GPU shards stranded without a lease boundary. Densor pairs every controller with an automatic worker-side lease:
         </p>
@@ -168,6 +178,7 @@
         <li><a href="#sharding">Dim-0 sharding &amp; VRAM pool</a></li>
         <li><a href="#fallback">Native kernels + CPU fallback</a></li>
         <li><a href="#wire">Pickle-free wire protocol</a></li>
+        <li><a href="#async-batching">Async pipelining &amp; BATCH</a></li>
         <li><a href="#dx">Safe print, profiling &amp; debug</a></li>
         <li><a href="#telemetry">Runtime instrumentation</a></li>
         <li><a href="#session-leases">Session-lease heartbeat GC</a></li>

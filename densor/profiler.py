@@ -271,14 +271,15 @@ class DensorProfiler:
         Returns:
             Always ``False`` so any raised exception propagates normally.
         """
-        self._runtime.unregister_profiler(self)
-
-        if self._sync and self._runtime._cluster is not None:
-            try:
-                self._runtime.synchronize()
-            except Exception:
-                if exc_type is None:
-                    raise
+        try:
+            if self._sync and self._runtime._cluster is not None:
+                try:
+                    self._runtime.synchronize()
+                except Exception:
+                    if exc_type is None:
+                        raise
+        finally:
+            self._runtime.unregister_profiler(self)
 
         self.result.elapsed_ms = (time.perf_counter() - self._t0) * 1000.0
 

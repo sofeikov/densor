@@ -164,6 +164,7 @@ class CornerPrintTests(_ClusterTestBase):
         """Verify base, transposed, and strided views match CPU PyTorch corner output."""
         cpu_t = torch.arange(100 * 100, dtype=torch.float32).reshape(100, 100)
         d_t = cpu_t.to("densor:0")
+        densor.synchronize()
 
         for w in self._workers:
             w.clear_recorded()
@@ -213,6 +214,7 @@ class CornerPrintTests(_ClusterTestBase):
 
         # Empty tensor makes zero worker RPCs during repr()
         empty_d = torch.empty((0, 4), device="densor:0")
+        densor.synchronize()
         for w in self._workers:
             w.clear_recorded()
         empty_repr = repr(empty_d)
@@ -222,6 +224,7 @@ class CornerPrintTests(_ClusterTestBase):
 
         # Parameter wrapper + Tier-1 placement annotation + edgeitems=0
         large = torch.zeros((40, 40), device="densor:0")
+        densor.synchronize()
         entry = densor.RUNTIME._get_entry(large)
         self._workers[0].tier1_shards.add(entry.shards[0].shard_id)
         param = torch.nn.Parameter(large)

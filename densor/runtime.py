@@ -22,6 +22,7 @@ from .client import CallSite, ClusterClient, capture_call_site, is_debug_enabled
 from .formatting import compute_corner_plan
 from .logging_utils import ensure_logging, get_logger
 from .protocol import dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor, unpack_tensor
+from .sync_barriers import is_data_dependent_op
 
 logger = get_logger(__name__)
 
@@ -114,13 +115,21 @@ class _StrictModeGuard:
 
 
 def _is_async_enabled() -> bool:
-    """Return ``True`` when ``DENSOR_ASYNC`` enables FIFO RPC pipelining.
+    """Return ``True`` when async FIFO RPC pipelining is enabled (on by default).
+
+    Set ``DENSOR_ASYNC=0`` (or ``false``, ``no``, ``off``) to force synchronous
+    per-RPC round-trips.
 
     Returns:
-        ``True`` if ``DENSOR_ASYNC`` is set to a truthy string.
+        ``True`` unless ``DENSOR_ASYNC`` is explicitly disabled.
     """
     val = os.environ.get("DENSOR_ASYNC", "").strip().lower()
-    return val in ("1", "true", "yes", "on")
+    if val in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+is_async_enabled = _is_async_enabled
 
 
 def _resolve_lease_ttl_s(explicit: float | None = None) -> float:
@@ -574,6 +583,12 @@ class DensorRuntime:
             cluster.enqueue_rpc(items, op_name=resolved_op, call_site=resolved_site)
             return []
         return cluster.call_rpc(items, op_name=resolved_op, call_site=resolved_site)
+
+    def _flush_cluster(self) -> None:
+        """Drain all queued async worker RPCs and propagate any deferred errors."""
+        cluster = self._cluster
+        if cluster is not None:
+            cluster.flush()
 
     def connect(
         self,
@@ -1070,6 +1085,7 @@ class DensorRuntime:
         Returns:
             Tuple of ``(corner_cpu_tensor_or_none, corner_plan, entry, fetched_tiers)``.
         """
+        self._flush_cluster()
         entry = self._get_entry(t)
         plan = compute_corner_plan(tuple(t.shape), edgeitems)
         if plan.summary_only:
@@ -1201,6 +1217,7 @@ class DensorRuntime:
         Returns:
             CPU tensor matching ``t``'s shape, strides, and dtype.
         """
+        self._flush_cluster()
         entry = self._get_entry(t)
         base_cpu = self._gather_base_cpu(entry)
         if self._is_base_view(t, entry):
@@ -1241,7 +1258,7 @@ class DensorRuntime:
                         raw,
                     )
                 ],
-                fire_and_forget=False,
+                fire_and_forget=True,
             )
             return
 
@@ -1266,7 +1283,7 @@ class DensorRuntime:
                     raw,
                 )
             )
-        self._dispatch_rpc(items, fire_and_forget=False)
+        self._dispatch_rpc(items, fire_and_forget=True)
 
     def _wrap_shards(self, shape: tuple[int, ...], dtype: torch.dtype, shards: list[ShardSpec]) -> torch.Tensor:
         """Create a Python densor tensor bound to existing worker ``shards``.
@@ -1637,6 +1654,7 @@ class DensorRuntime:
         dst_is_d = _is_densor(dst)
 
         if src_is_d and not dst_is_d:
+            self._flush_cluster()
             cpu_val = self._gather_cpu_tensor(src)
             dst.copy_(cpu_val)
             return dst
@@ -1731,6 +1749,7 @@ class DensorRuntime:
         target_dt = normalize_dtype(dtype) if dtype is not None else self_t.dtype
 
         if target_dev.type != "densor":
+            self._flush_cluster()
             cpu_val = self._gather_cpu_tensor(self_t)
             return cpu_val.to(dtype=target_dt, device=target_dev)
 
@@ -1777,6 +1796,7 @@ class DensorRuntime:
         Returns:
             Modified tensor ``t``, or ``None`` if ``t`` is a non-base view.
         """
+        self._flush_cluster()
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
@@ -2527,14 +2547,21 @@ class DensorRuntime:
             out_shards = self._make_shards_from_views(a_views)
 
         b_views = self._resolve_shard_views(b) if _is_densor(b) else None
-        colocated = (
-            bias is None
-            and b_views is not None
+        bias_views = self._resolve_shard_views(bias) if (bias is not None and _is_densor(bias)) else None
+        colocated_b = (
+            b_views is not None
             and len(a_views) == 1
             and len(b_views) == 1
             and a_views[0]["shard"].worker_idx == b_views[0]["shard"].worker_idx
             and b.dtype == a.dtype
         )
+        colocated_bias = bias is None or (
+            bias_views is not None
+            and len(bias_views) == 1
+            and bias_views[0]["shard"].worker_idx == a_views[0]["shard"].worker_idx
+            and not (bias.ndim == 2 and int(bias.shape[0]) > 1)
+        )
+        colocated = colocated_b and colocated_bias
 
         owner_pid = os.getpid()
         if colocated:
@@ -2542,26 +2569,29 @@ class DensorRuntime:
             va = a_views[0]
             vb = b_views[0]
             out_sh = out_shards[0]
-            items = [
-                (
-                    va["shard"].worker_idx,
-                    {
-                        "cmd": "MM",
-                        "op": "mm",
-                        "a_id": va["shard"].shard_id,
-                        "b_id": vb["shard"].shard_id,
-                        "a_view": va["view"],
-                        "b_view": vb["view"],
-                        "out_id": out_sh.shard_id,
-                        "b_nbytes": 0,
-                        "session_id": self.session_id,
-                        "owner_pid": owner_pid,
-                        "start": out_sh.start,
-                        "end": out_sh.end,
-                    },
-                    b"",
-                )
-            ]
+            mm_req: dict[str, Any] = {
+                "cmd": "MM",
+                "op": "addmm" if bias is not None else "mm",
+                "a_id": va["shard"].shard_id,
+                "b_id": vb["shard"].shard_id,
+                "a_view": va["view"],
+                "b_view": vb["view"],
+                "out_id": out_sh.shard_id,
+                "b_nbytes": 0,
+                "session_id": self.session_id,
+                "owner_pid": owner_pid,
+                "start": out_sh.start,
+                "end": out_sh.end,
+            }
+            if bias is not None:
+                assert bias_views is not None
+                vbias = bias_views[0]
+                mm_req["bias_id"] = vbias["shard"].shard_id
+                mm_req["bias_view"] = vbias["view"]
+                mm_req["bias_nbytes"] = 0
+                mm_req["beta"] = beta
+                mm_req["alpha"] = alpha
+            items = [(va["shard"].worker_idx, mm_req, b"")]
             self._dispatch_rpc(items, fire_and_forget=True)
             if out is not None:
                 return out
@@ -4385,6 +4415,8 @@ class DensorRuntime:
 
         try:
             self.sweep_freed()
+            if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
+                self._flush_cluster()
             handled, res = fn()
             if handled:
                 out = res
@@ -4476,6 +4508,8 @@ class DensorRuntime:
 
         try:
             self.sweep_freed()
+            if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
+                self._flush_cluster()
             handled, res = self._dispatch_native(op_name, overload_name, args)
             if handled:
                 out = res
@@ -4570,10 +4604,12 @@ class DensorRuntime:
                 return True, res
 
         if op_name == "aten::_local_scalar_dense":
+            self._flush_cluster()
             cpu_val = self._gather_cpu_tensor(args[0])
             return True, cpu_val.item()
 
         if op_name == "aten::equal":
+            self._flush_cluster()
             a_cpu = self._gather_cpu_tensor(args[0]) if _is_densor(args[0]) else args[0]
             b_cpu = self._gather_cpu_tensor(args[1]) if _is_densor(args[1]) else args[1]
             return True, bool(torch.equal(a_cpu, b_cpu))
