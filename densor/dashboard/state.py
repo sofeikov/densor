@@ -1,0 +1,628 @@
+"""Thread-safe coordinator state powering the Densor debug dashboard."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import torch
+
+from ..client import WorkerClient, WorkerError
+from ..runtime import DensorRuntime, RUNTIME, discover_endpoints
+from ..smi import ClusterPoller, collect_snapshot
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback(host: str) -> bool:
+    return host.strip().lower() in _LOOPBACK_HOSTS
+
+
+def _telemetry_source(backend: str, status: str) -> str:
+    if status == "offline":
+        return "offline"
+    b = backend.lower()
+    if b == "cuda":
+        return "nvidia-smi"
+    if b == "mps":
+        return "ioreg+mps"
+    return "cpu"
+
+
+class DashboardState:
+    """Thread-safe coordinator state powering the dashboard Web UI, JSON API, and SSE stream."""
+
+    def __init__(
+        self,
+        *,
+        runtime: DensorRuntime | None = None,
+        endpoints: list[dict[str, Any]] | None = None,
+        state_file: str | Path | None = None,
+        timeout: float = 2.0,
+        enable_probe: bool = True,
+    ) -> None:
+        self.runtime = runtime if runtime is not None else RUNTIME
+        self.explicit_endpoints = endpoints
+        self.state_file = Path(state_file) if state_file is not None else None
+        self.timeout = float(timeout)
+        self.enable_probe = bool(enable_probe)
+        self.started_at = time.time()
+
+        self._lock = threading.Lock()
+        self._shutdown_event = threading.Event()
+        self._poller: ClusterPoller | None = None
+        self._poller_key: str | None = None
+        self._probe_tensors: list[torch.Tensor] = []
+
+    def request_shutdown(self) -> None:
+        self._shutdown_event.set()
+
+    def is_closing(self) -> bool:
+        return self._shutdown_event.is_set()
+
+    def _effective_endpoints(self) -> list[dict[str, Any]]:
+        if self.explicit_endpoints is not None:
+            return list(self.explicit_endpoints)
+        if self.runtime._endpoints:
+            return list(self.runtime._endpoints)
+        return discover_endpoints()
+
+    def _get_poller(self) -> ClusterPoller | None:
+        if self.state_file is not None:
+            return None
+        endpoints = self._effective_endpoints()
+        key = json.dumps(endpoints, sort_keys=True)
+        with self._lock:
+            if self._poller is None or self._poller_key != key:
+                if self._poller is not None:
+                    self._poller.close()
+                self._poller = ClusterPoller(endpoints, timeout=self.timeout)
+                self._poller_key = key
+            return self._poller
+
+    def close(self) -> None:
+        self._shutdown_event.set()
+        with self._lock:
+            self._probe_tensors.clear()
+            if self._poller is not None:
+                self._poller.close()
+                self._poller = None
+                self._poller_key = None
+
+    def get_health(self, *, host: str = "127.0.0.1", port: int = 7700) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "framework": "fastapi",
+            "host": host,
+            "port": port,
+            "enable_probe": self.enable_probe,
+            "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
+            "session_id": self.runtime.session_id,
+        }
+
+    def get_cluster(self) -> dict[str, Any]:
+        poller = self._get_poller()
+        snapshot = collect_snapshot(
+            poller=poller,
+            state_file=self.state_file,
+            include_local_probe=True,
+        )
+
+        rt_stats: dict[str, dict[str, Any]] = {}
+        tx_total = 0
+        rx_total = 0
+        if self.runtime._cluster is not None:
+            rt_stats = self.runtime._cluster.worker_stats_by_endpoint()
+            tx_total, rx_total = self.runtime._cluster.wire_bytes_total()
+
+        poller_stats: dict[str, dict[str, Any]] = {}
+        if poller is not None:
+            for client in poller.clients:
+                poller_stats[f"{client.host}:{client.port}"] = client.wire_stats()
+
+        rtts: list[float] = []
+        for w in snapshot.get("workers", []):
+            ep = str(w.get("endpoint") or "")
+            rs = rt_stats.get(ep, {})
+            ps = poller_stats.get(ep, {})
+
+            rtt = w.get("rtt_ms")
+            if rtt is None:
+                rtt = rs.get("rtt_ms") if rs.get("rtt_ms") is not None else ps.get("rtt_ms")
+            w["rtt_ms"] = rtt
+            if isinstance(rtt, (int, float)) and w.get("status") in ("online", "local"):
+                rtts.append(float(rtt))
+
+            bw = rs.get("bandwidth_mb_s")
+            if bw is None:
+                bw = ps.get("bandwidth_mb_s")
+            w["bandwidth_mb_s"] = bw
+            w["tx_bytes_total"] = int(rs.get("tx_bytes_total", 0)) + int(ps.get("tx_bytes_total", 0))
+            w["rx_bytes_total"] = int(rs.get("rx_bytes_total", 0)) + int(ps.get("rx_bytes_total", 0))
+            w["telemetry_source"] = _telemetry_source(str(w.get("backend") or ""), str(w.get("status") or ""))
+
+        unified = snapshot.setdefault("unified", {})
+        unified["avg_rtt_ms"] = round(sum(rtts) / len(rtts), 2) if rtts else None
+        unified["wire_bytes_total"] = tx_total + rx_total
+        unified["tx_bytes_total"] = tx_total
+        unified["rx_bytes_total"] = rx_total
+        snapshot["topology"] = self.build_topology(snapshot.get("workers", []))
+        return snapshot
+
+    def build_topology(self, workers: list[dict[str, Any]]) -> dict[str, Any]:
+        """Build an extensible hub-and-spoke (Controller -> parallel Workers) topology graph."""
+        sess = self.runtime.session_info()
+        ctrl_id = f"controller:{self.runtime.session_id}"
+        ctrl_node = {
+            "id": ctrl_id,
+            "kind": "controller",
+            "label": f"Controller ({self.runtime._hostname})",
+            "subtitle": f"densor:0 · PID {os.getpid()}",
+            "backend": "controller",
+            "status": "online",
+            "endpoint": None,
+            "metrics": {
+                "session_id": self.runtime.session_id,
+                "num_storages": sess.get("num_storages", 0),
+                "allocated_bytes": sess.get("allocated_bytes", 0),
+                "op_count": sess.get("op_count", 0),
+            },
+        }
+        nodes: list[dict[str, Any]] = [ctrl_node]
+        edges: list[dict[str, Any]] = []
+
+        for idx, w in enumerate(workers):
+            w_name = str(w.get("name") or f"worker-{idx}")
+            w_id = f"worker:{idx}:{w_name}"
+            w_status = str(w.get("status") or "offline")
+            host = str(w.get("host") or "")
+            endpoint = str(w.get("endpoint") or "")
+            transport = "loopback" if (_is_loopback(host) or endpoint == "local") else "tcp"
+
+            nodes.append(
+                {
+                    "id": w_id,
+                    "kind": "worker",
+                    "label": w_name,
+                    "subtitle": str(w.get("device_name") or w.get("backend") or "Unknown"),
+                    "backend": str(w.get("backend") or "unknown").lower(),
+                    "status": w_status,
+                    "endpoint": endpoint or None,
+                    "metrics": {
+                        "num_shards": int(w.get("num_shards") or 0),
+                        "tier0_used_bytes": int(w.get("tier0_used_bytes") or 0),
+                        "tier0_total_bytes": int(w.get("tier0_total_bytes") or 0),
+                        "tier1_used_bytes": int(w.get("tier1_used_bytes") or 0),
+                        "tier1_total_bytes": int(w.get("tier1_total_bytes") or 0),
+                        "util_gpu": int(w.get("util_gpu") or 0),
+                        "evictions": int(w.get("evictions") or 0),
+                    },
+                }
+            )
+            edges.append(
+                {
+                    "id": f"ctrl->{w_id}",
+                    "source": ctrl_id,
+                    "target": w_id,
+                    "kind": "control",
+                    "bidirectional": True,
+                    "status": "offline" if w_status == "offline" else "online",
+                    "rtt_ms": w.get("rtt_ms"),
+                    "bandwidth_mb_s": w.get("bandwidth_mb_s"),
+                    "transport": transport,
+                }
+            )
+
+        return {
+            "layout": "hub-and-spoke",
+            "nodes": nodes,
+            "edges": edges,
+        }
+
+    def _poll_worker_shards(self) -> list[dict[str, Any]]:
+        poller = self._get_poller()
+        if poller is None or not poller.clients:
+            return []
+
+        def _fetch_one(idx: int) -> dict[str, Any] | None:
+            client: WorkerClient = poller.clients[idx]
+            ep_meta = poller.endpoints[idx]
+            try:
+                resp, _ = client.call({"cmd": "LIST_SHARDS"})
+                resp.setdefault("worker", ep_meta["name"])
+                resp["endpoint"] = f"{client.host}:{client.port}"
+                return resp
+            except (WorkerError, OSError, ConnectionError, TimeoutError):
+                return None
+
+        if len(poller.clients) == 1:
+            one = _fetch_one(0)
+            return [one] if one is not None else []
+
+        with ThreadPoolExecutor(max_workers=len(poller.clients), thread_name_prefix="densor-dash-sh") as pool:
+            res = [f.result() for f in [pool.submit(_fetch_one, i) for i in range(len(poller.clients))]]
+        return [r for r in res if r is not None]
+
+    def get_shards(
+        self,
+        *,
+        worker: str | None = None,
+        tier: str | None = None,
+        dtype: str | None = None,
+        session: str | None = None,
+    ) -> dict[str, Any]:
+        runtime_entries = self.runtime.snapshot_shards()
+        poller = self._get_poller()
+        poller_workers = poller.poll() if poller is not None else []
+        worker_reports = self._poll_worker_shards()
+
+        by_name_sid: dict[tuple[str, int], dict[str, Any]] = {}
+        by_ep_sid: dict[tuple[str, int], dict[str, Any]] = {}
+        backend_by_name: dict[str, str] = {}
+        backend_by_ep: dict[str, str] = {}
+        for pw in poller_workers:
+            if pw.get("status") == "online":
+                pw_name = str(pw.get("name") or "")
+                pw_ep = str(pw.get("endpoint") or "")
+                pw_backend = str(pw.get("backend") or "")
+                if pw_name and pw_backend:
+                    backend_by_name[pw_name] = pw_backend
+                if pw_ep and pw_backend:
+                    backend_by_ep[pw_ep] = pw_backend
+        for rep in worker_reports:
+            w_name = str(rep.get("worker") or "")
+            ep = str(rep.get("endpoint") or "")
+            backend = str(rep.get("backend") or "")
+            if w_name:
+                backend_by_name[w_name] = backend
+            if ep:
+                backend_by_ep[ep] = backend
+            for sh in rep.get("shards", []):
+                sid = int(sh["shard_id"])
+                enriched = {**sh, "worker_name": w_name, "endpoint": ep, "backend": backend}
+                if w_name:
+                    by_name_sid[(w_name, sid)] = enriched
+                if ep:
+                    by_ep_sid[(ep, sid)] = enriched
+
+        known_worker_sids: set[tuple[str, int]] = set()
+        merged_entries: list[dict[str, Any]] = []
+
+        for entry in runtime_entries:
+            tiers: set[str] = set()
+            for sh in entry["shards"]:
+                w_name = str(sh.get("worker_name") or "")
+                ep = str(sh.get("endpoint") or "")
+                sid = int(sh["shard_id"])
+                known_worker_sids.add((ep or w_name, sid))
+                if w_name:
+                    known_worker_sids.add((w_name, sid))
+
+                w_sh = by_ep_sid.get((ep, sid)) or by_name_sid.get((w_name, sid))
+                if w_sh is not None:
+                    sh["tier"] = str(w_sh.get("tier") or sh.get("tier") or "tier0")
+                    sh["backend"] = w_sh.get("backend")
+                    if w_sh.get("nbytes") is not None:
+                        sh["nbytes"] = int(w_sh["nbytes"])
+                else:
+                    sh["backend"] = backend_by_ep.get(ep) or backend_by_name.get(w_name)
+                tiers.add(str(sh.get("tier") or "tier0"))
+
+            if tiers:
+                entry["tiers"] = sorted(tiers)
+                entry["tier"] = next(iter(tiers)) if len(tiers) == 1 else "mixed"
+            merged_entries.append(entry)
+
+        remote_groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for rep in worker_reports:
+            w_name = str(rep.get("worker") or "")
+            ep = str(rep.get("endpoint") or "")
+            backend = str(rep.get("backend") or "")
+            for sh in rep.get("shards", []):
+                sid = int(sh["shard_id"])
+                if (ep, sid) in known_worker_sids or (w_name, sid) in known_worker_sids:
+                    continue
+                raw_storage_id = sh.get("storage_id")
+                sess = str(sh.get("session_id") or "external")
+                group_key = (
+                    (sess, f"sid:{raw_storage_id}")
+                    if raw_storage_id is not None
+                    else (sess, f"worker:{w_name}:{sid}")
+                )
+                grp = remote_groups.get(group_key)
+                sh_shape = [int(d) for d in sh.get("shape", [])]
+                start = sh.get("start")
+                end = sh.get("end")
+                rows = (int(end) - int(start)) if start is not None and end is not None else (sh_shape[0] if sh_shape else 0)
+                sh_row = {
+                    "worker_idx": None,
+                    "worker_name": w_name,
+                    "endpoint": ep,
+                    "backend": backend,
+                    "shard_id": sid,
+                    "start": start,
+                    "end": end,
+                    "rows": rows,
+                    "shape": sh_shape,
+                    "nbytes": int(sh.get("nbytes") or 0),
+                    "tier": str(sh.get("tier") or "tier0"),
+                }
+                if grp is None:
+                    grp = {
+                        "storage_id": raw_storage_id if raw_storage_id is not None else f"shard:{sid}",
+                        "shape": sh_shape,
+                        "dtype": str(sh.get("dtype") or "unknown"),
+                        "nbytes": int(sh.get("nbytes") or 0),
+                        "placement": "Remote",
+                        "tier": sh_row["tier"],
+                        "tiers": [sh_row["tier"]],
+                        "session_id": sess,
+                        "owner_pid": sh.get("owner_pid") or rep.get("pid"),
+                        "created_at": sh.get("created_at") or 0.0,
+                        "source": "worker",
+                        "shards": [sh_row],
+                    }
+                    remote_groups[group_key] = grp
+                else:
+                    grp["shards"].append(sh_row)
+                    grp["nbytes"] += int(sh.get("nbytes") or 0)
+                    if len(grp["shards"]) > 1:
+                        grp["placement"] = "Shard(dim=0)"
+                    tiers_set = {s["tier"] for s in grp["shards"]}
+                    grp["tiers"] = sorted(tiers_set)
+                    grp["tier"] = next(iter(tiers_set)) if len(tiers_set) == 1 else "mixed"
+
+        all_entries = merged_entries + list(remote_groups.values())
+
+        if worker:
+            w_q = worker.strip().lower()
+            all_entries = [
+                e
+                for e in all_entries
+                if any(
+                    w_q in str(s.get("worker_name") or "").lower() or w_q in str(s.get("endpoint") or "").lower()
+                    for s in e.get("shards", [])
+                )
+            ]
+        if tier and tier != "all":
+            t_q = tier.strip().lower()
+            all_entries = [e for e in all_entries if str(e.get("tier") or "").lower() == t_q]
+        if dtype:
+            d_q = dtype.strip().lower()
+            all_entries = [e for e in all_entries if d_q in str(e.get("dtype") or "").lower()]
+        if session:
+            s_q = session.strip().lower()
+            all_entries = [e for e in all_entries if s_q in str(e.get("session_id") or "").lower()]
+
+        tier0_bytes = 0
+        tier0_shards = 0
+        tier1_bytes = 0
+        tier1_shards = 0
+        for e in all_entries:
+            for sh in e.get("shards", []):
+                if sh.get("tier") == "tier1":
+                    tier1_bytes += int(sh.get("nbytes") or 0)
+                    tier1_shards += 1
+                else:
+                    tier0_bytes += int(sh.get("nbytes") or 0)
+                    tier0_shards += 1
+
+        evictions_total = sum(
+            int(w.get("evictions") or 0)
+            for w in poller_workers
+            if w.get("status") == "online"
+        )
+
+        return {
+            "timestamp": time.time(),
+            "count": len(all_entries),
+            "tier_summary": {
+                "tier0_bytes": tier0_bytes,
+                "tier0_shards": tier0_shards,
+                "tier1_bytes": tier1_bytes,
+                "tier1_shards": tier1_shards,
+            },
+            "evictions_total": evictions_total,
+            "shards": all_entries,
+        }
+
+    def get_ops_recent(
+        self,
+        *,
+        limit: int = 100,
+        path: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        return self.runtime.recent_ops(limit=limit, path=path, query=query)
+
+    def get_sessions(self) -> dict[str, Any]:
+        local = self.runtime.session_info()
+        sessions: dict[str, dict[str, Any]] = {local["session_id"]: local}
+
+        for rep in self._poll_worker_shards():
+            w_name = str(rep.get("worker") or "")
+            for ws in rep.get("sessions", []):
+                sid = str(ws.get("session_id") or "untracked")
+                existing = sessions.get(sid)
+                if existing is None:
+                    sessions[sid] = {
+                        "session_id": sid,
+                        "pid": ws.get("owner_pid"),
+                        "hostname": w_name or "remote",
+                        "status": "active",
+                        "is_local": False,
+                        "num_storages": None,
+                        "num_shards": int(ws.get("num_shards") or 0),
+                        "allocated_bytes": int(ws.get("bytes") or 0),
+                        "lease_ttl_s": None,
+                        "workers": [w_name] if w_name else [],
+                    }
+                else:
+                    existing.setdefault("workers", [])
+                    if w_name and w_name not in existing["workers"]:
+                        existing["workers"].append(w_name)
+                    if not existing.get("is_local"):
+                        existing["num_shards"] += int(ws.get("num_shards") or 0)
+                        existing["allocated_bytes"] += int(ws.get("bytes") or 0)
+
+        return {
+            "timestamp": time.time(),
+            "count": len(sessions),
+            "sessions": list(sessions.values()),
+        }
+
+    def snapshot_all(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 7700,
+        ops_limit: int = 150,
+    ) -> dict[str, Any]:
+        """Collect a complete dashboard snapshot for SSE streaming."""
+        return {
+            "health": self.get_health(host=host, port=port),
+            "cluster": self.get_cluster(),
+            "shards": self.get_shards(),
+            "ops": self.get_ops_recent(limit=ops_limit),
+            "sessions": self.get_sessions(),
+        }
+
+    def run_gc(
+        self,
+        *,
+        empty_cache: bool = True,
+        release_demo: bool = True,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        released_probe = 0
+        if release_demo:
+            with self._lock:
+                released_probe = len(self._probe_tensors)
+                self._probe_tensors.clear()
+
+        rt_res = self.runtime.trigger_gc(empty_cache=empty_cache)
+        poller = self._get_poller()
+        worker_results: list[dict[str, Any]] = []
+        worker_freed_shards = 0
+        worker_freed_bytes = 0
+
+        if poller is not None:
+            req: dict[str, Any] = {"cmd": "GC", "empty_cache": bool(empty_cache)}
+            if session_id is not None:
+                req["session_id"] = session_id
+
+            def _gc_one(idx: int) -> dict[str, Any]:
+                client = poller.clients[idx]
+                ep_name = poller.endpoints[idx]["name"]
+                try:
+                    resp, _ = client.call(req)
+                    return {
+                        "worker": ep_name,
+                        "ok": True,
+                        "freed": int(resp.get("freed", 0)),
+                        "freed_bytes": int(resp.get("freed_bytes", 0)),
+                    }
+                except WorkerError:
+                    try:
+                        resp, _ = client.call({"cmd": "FREE", "shard_ids": []})
+                        return {
+                            "worker": ep_name,
+                            "ok": True,
+                            "freed": int(resp.get("freed", 0)),
+                            "freed_bytes": 0,
+                        }
+                    except Exception as exc:
+                        return {"worker": ep_name, "ok": False, "error": str(exc)}
+                except Exception as exc:
+                    return {"worker": ep_name, "ok": False, "error": str(exc)}
+
+            if len(poller.clients) == 1:
+                worker_results = [_gc_one(0)]
+            elif len(poller.clients) > 1:
+                with ThreadPoolExecutor(max_workers=len(poller.clients), thread_name_prefix="densor-gc") as pool:
+                    worker_results = [f.result() for f in [pool.submit(_gc_one, i) for i in range(len(poller.clients))]]
+
+            for wr in worker_results:
+                worker_freed_shards += int(wr.get("freed", 0))
+                worker_freed_bytes += int(wr.get("freed_bytes", 0))
+
+        return {
+            "ok": True,
+            "released_probe_tensors": released_probe,
+            "freed_shards": int(rt_res["freed_shards"]),
+            "worker_freed_shards": worker_freed_shards,
+            "worker_freed_bytes": worker_freed_bytes,
+            "remaining_storages": int(rt_res["remaining_storages"]),
+            "allocated_bytes": int(rt_res["allocated_bytes"]),
+            "workers": worker_results,
+            "timestamp": time.time(),
+        }
+
+    def run_probe(self, action: str, size_mb: int = 16) -> dict[str, Any]:
+        if not self.enable_probe:
+            raise PermissionError("Probe endpoint is disabled on non-loopback binds (pass --enable-probe to allow).")
+
+        if self.runtime._cluster is None:
+            self.runtime.connect(self._effective_endpoints())
+
+        if action == "clear_probe":
+            gc_res = self.run_gc(empty_cache=True, release_demo=True)
+            return {**gc_res, "action": action, "message": "Cleared probe tensors and ran GC"}
+
+        if action == "alloc":
+            clamped_mb = max(1, min(int(size_mb), 512))
+            cols = 1024
+            rows = max(2, (clamped_mb * 1024 * 1024) // (4 * cols))
+            if rows % 2 != 0:
+                rows += 1
+            t = torch.randn(rows, cols, device="densor:0")
+            self.runtime.synchronize()
+            with self._lock:
+                self._probe_tensors.append(t)
+                if len(self._probe_tensors) > 16:
+                    self._probe_tensors.pop(0)
+            actual_mb = round((t.numel() * t.element_size()) / (1024 * 1024), 1)
+            return {
+                "ok": True,
+                "action": action,
+                "shape": list(t.shape),
+                "nbytes": int(t.numel() * t.element_size()),
+                "message": f"Allocated {actual_mb} MiB [{rows}x{cols}] on densor:0",
+            }
+
+        if action == "native_op":
+            a = torch.randn(256, 128, device="densor:0")
+            b = torch.randn(128, 64, device="densor:0")
+            out = (a @ b).relu().sum()
+            val = float(out.item())
+            self.runtime.synchronize()
+            del a, b, out
+            self.runtime.sweep_freed()
+            return {
+                "ok": True,
+                "action": action,
+                "result": val,
+                "message": f"Native GPU matmul + relu + sum = {val:.2f}",
+            }
+
+        if action == "fallback_op":
+            x = torch.randn(32, 64, device="densor:0")
+            sorted_vals, _ = torch.sort(x, dim=-1)
+            normed = torch.nn.functional.layer_norm(sorted_vals, (64,))
+            val = float(normed.abs().sum().item())
+            self.runtime.synchronize()
+            del x, sorted_vals, normed
+            self.runtime.sweep_freed()
+            return {
+                "ok": True,
+                "action": action,
+                "result": val,
+                "message": f"CPU fallback sort + layer_norm completed (sum={val:.2f})",
+            }
+
+        raise ValueError(f"Unknown probe action: {action!r}")

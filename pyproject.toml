@@ -9,10 +9,16 @@ description = "Transparent heterogeneous distributed tensor PrivateUse1 PyTorch 
 requires-python = ">=3.11"
 dependencies = [
     "numpy",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
 ]
 
 [project.scripts]
 densor-smi = "densor.smi:main"
+densor-dashboard = "densor.dashboard:main"
 
 [tool.setuptools.packages.find]
 include = ["densor*"]
+
+[tool.setuptools.package-data]
+"densor.dashboard" = ["static/*"]

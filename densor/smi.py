@@ -216,11 +216,17 @@ class ClusterPoller:
     def _poll_one(self, idx: int) -> dict[str, Any]:
         ep = self.endpoints[idx]
         client = self.clients[idx]
+        t0 = time.perf_counter()
         try:
             raw = client.info()
-            return _normalize_worker_info(ep, raw)
+            rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            row = _normalize_worker_info(ep, raw)
+            row["rtt_ms"] = rtt_ms
+            return row
         except Exception as exc:
-            return _offline_worker_info(ep, str(exc))
+            row = _offline_worker_info(ep, str(exc))
+            row["rtt_ms"] = None
+            return row
 
     def poll(self) -> list[dict[str, Any]]:
         if not self.clients:
