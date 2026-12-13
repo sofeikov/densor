@@ -601,6 +601,51 @@ class TestOutOverloadsAndMaskOps(_ClusterTestBase):
         self.assertIsNone(compare_tensors(cs_big_out, cs_big_cpu.cumsum(dim=0)))
         self.assertIsNone(compare_tensors(cs_bool, (x_cpu != 0).cumsum(dim=0)))
 
+    def test_trailing_broadcast_binary_out_zero_fallbacks(self) -> None:
+        """Verify trailing-axis expansion (e.g. Qwen2.5 RoPE [B, S, 1] * [D]) runs with 0 fallbacks."""
+        a1_cpu = torch.randn((1, 6, 1), dtype=torch.float32)
+        b_cpu = torch.randn((32,), dtype=torch.float32)
+        a2_cpu = torch.randn((2, 6, 1), dtype=torch.float32)
+
+        a1_d = a1_cpu.to("densor:0")
+        b_d = b_cpu.to("densor:0")
+        a2_d = a2_cpu.to("densor:0")
+
+        with densor.strict(StrictMode.ERROR), densor.profile(print_summary=False) as prof:
+            r1 = a1_d * b_d
+            r1_out = torch.empty((1, 6, 32), dtype=torch.float32, device="densor:0")
+            torch.mul(a1_d, b_d, out=r1_out)
+            r_rev = b_d * a1_d
+            r_rev_out = torch.empty((1, 6, 32), dtype=torch.float32, device="densor:0")
+            torch.mul(b_d, a1_d, out=r_rev_out)
+            r2 = a2_d * b_d
+            r2_out = torch.empty((2, 6, 32), dtype=torch.float32, device="densor:0")
+            torch.mul(a2_d, b_d, out=r2_out)
+            densor.synchronize()
+
+        self.assertEqual(prof.result.fallback_ops, 0, f"Fallbacks: {prof.result.fallback_ops_map}")
+        self.assertIsNone(compare_tensors(r1, a1_cpu * b_cpu))
+        self.assertIsNone(compare_tensors(r1_out, a1_cpu * b_cpu))
+        self.assertIsNone(compare_tensors(r_rev, b_cpu * a1_cpu))
+        self.assertIsNone(compare_tensors(r_rev_out, b_cpu * a1_cpu))
+        self.assertIsNone(compare_tensors(r2, a2_cpu * b_cpu))
+        self.assertIsNone(compare_tensors(r2_out, a2_cpu * b_cpu))
+
+    def test_histc_integer_dtypes_match_cuda_semantics(self) -> None:
+        """Verify integer torch.histc (default and out=) succeeds without histogram_cpu NotImplementedError."""
+        for dt in (torch.int32, torch.int64):
+            ids_cpu = torch.tensor([0, 1, 1, 3, 2, 1], dtype=dt)
+            ids_d = ids_cpu.to("densor:0")
+            with densor.strict(StrictMode.WARN):
+                h_d = torch.histc(ids_d, bins=4, min=0, max=3)
+                h_out = torch.empty((4,), dtype=dt, device="densor:0")
+                torch.histc(ids_d, bins=4, min=0, max=3, out=h_out)
+                densor.synchronize()
+            expected = torch.tensor([1, 3, 1, 1], dtype=dt)
+            self.assertEqual(h_d.dtype, dt)
+            self.assertIsNone(compare_tensors(h_d, expected))
+            self.assertIsNone(compare_tensors(h_out, expected))
+
     def test_simulated_qwen25_decode_block_strict_zero_leaks(self) -> None:
         """Simulate Qwen2.5 prefill/decode step (mask + RoPE + SDPA + MLP + argmax) with 0 fallbacks."""
         bsz, seq, n_heads, head_dim, hidden, vocab = 1, 6, 4, 16, 64, 128

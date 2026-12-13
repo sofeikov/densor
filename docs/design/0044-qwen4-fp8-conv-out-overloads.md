@@ -76,9 +76,11 @@ During Milestone v0.2 real-model bring-up (`scripts/diagnose_qwen.py`, documente
   - `_is_non_overlapping_strided(out)` verifies all dimensions with `size > 1` have strictly positive, non-overlapping strides (`next_stride >= prev_stride * prev_size` when sorted ascending).
   - `_resolve_out_views` returns `[{"shard", "view": None, ...}]` for contiguous base views (rebinding/resizing if needed) and falls back to `_resolve_shard_views(out)` when `out` is a non-overlapping strided view matching `ref_views`'s split and expected shape/dtype.
   - Worker `_write_result_to_out_locked` writes `res` into `self._materialize_view(self.shards[out_id], out_view).copy_(...)` when `out_view` is present, protecting `out_id` from eviction during computation so aliased `out=x` works safely.
-- **Same-`dim=0` Trailing & 0-Stride Broadcast (`_handle_binary`):**
+- **Same-`dim=0` Trailing, Rank-Expanded & 0-Stride Broadcast (`_handle_binary`):**
   - Case 1 allows `len(a_shape) == len(b_shape) >= 1 and a_shape[0] == b_shape[0]` with broadcastable trailing dimensions (`out_shape[0] == a_shape[0]`) and `_views_match_split(a_views, b_views)`, covering RoPE `q * cos` and `rotate_half(q) * sin` for arbitrary batch sizes `B >= 1`.
-  - `_can_broadcast_small` and Cases 2/3 also handle 0-stride dim-0 expanded operands (such as `SumBackward0` scalar expansions during `.backward()`), slicing `[:1]` before packing.
+  - `_can_broadcast_small` adds `allow_expand_trailing: bool = False` so Cases 2/3 can expand size-1 trailing dimensions of a sharded tensor against a small operand (such as Qwen2.5 RoPE `position_ids[:, :, None] * inv_freq` `[1, S, 1] * [D] -> [1, S, D]` and Qwen4 `[3, 1, 4, 1] * [8]`), while never expanding `dim=0`. Cases 2/3 also slice `[:1]` on 0-stride `dim=0` expanded operands (such as `SumBackward0` scalar expansions during `.backward()`).
+- **Integer `aten::histc` Fallback Shim (`_cpu_fallback`):**
+  - HuggingFace `transformers`'s MoE router (`grouped_mm_experts_forward`) passes `int32` expert IDs to `torch.histc` for any non-CPU/non-MPS device (`device.type == "densor"`). Because PyTorch's CPU `histogram_cpu` kernel rejects integer tensors (unlike CUDA `histc`), `_cpu_fallback` evaluates integer `aten::histc` / `aten::histc.out` in `float64` on CPU and casts back to the input integer dtype (or `out.dtype`), preserving exact counts and CUDA dtype semantics.
 - **Scalar & Tensor Comparisons (`eq`, `ne`, `lt`, `le`, `gt`, `ge`):**
   - `UnaryOp.{EQ,NE,LT,LE,GT,GE}_SCALAR` and `BinaryOp.{EQ,NE,LT,LE,GT,GE}` producing `torch.bool` outputs, wired for `.Scalar`, `.Scalar_out`, `.Tensor`, and `.Tensor_out` overloads.
 - **`.out` Overload Coverage in `_dispatch_native`:**
@@ -115,4 +117,7 @@ During Milestone v0.2 real-model bring-up (`scripts/diagnose_qwen.py`, documente
      - `Float8_e4m3fn` & `Float8_e5m2` alloc, bit-exact roundtrip, corner `repr()`, casts, block-FP8 dequant linear, `torch._scaled_mm` / `_scaled_mm.out` (CPU + conditional MPS) under `densor.strict(StrictMode.ERROR)`.
      - `F.conv1d` (depthwise causal `groups=C`), `nn.Conv1d`, `nn.Conv2d`, `nn.Conv3d`, `nn.ConvTranspose1d`, unbatched 2-D input, and partial `output_mask` backward under `densor.strict(StrictMode.ERROR)`.
      - Qwen2.5 RoPE (`qkv.transpose(1, 2)` + `rotate_half`), strided/aliased `out=`, zero-`GET` `argmax` (`_SpyWorker`), `ne`/`eq`/`lt`/`le`/`gt`/`ge`, `arange`, `cumsum`, `all.all_out`, `any`, `sum.out`, `mean.dtype_out`, `.Scalar_out`, and an end-to-end Qwen2.5 decode block under `densor.strict(StrictMode.ERROR)` with `0` fallbacks and `0` leaked shards.
-  3. Full GitHub Actions CI (`lint`, `linux-unit`, `linux-judge`, `macos-unit`, `macos-judge`) compiling `densor._C` on both Linux and macOS.
+  3. Real HuggingFace diagnostics on a 2-worker RTX 5070 Ti CUDA cluster (`scripts/diagnose_qwen.py`, PyTorch `2.9.1+cu128`, `transformers 5.27.1`):
+     - `Qwen/Qwen2.5-0.5B`: **965 / 965** prefill ops and **4,840 / 4,840** decode ops executed natively (**100.0% native**, **0 fallbacks**, `0` leaked shards) with 100% greedy token match against native `cuda:0`.
+     - `Qwen/Qwen4-35B-A3B-FP8` (4-layer synthetic `Qwen4MoeForCausalLM` tiny config): `fp8_probe.densor_alloc_ok == true` and `tiny_config_probe.forward_ok == true` (**771 / 893 = 86.34%** native ops; remaining 122 non-fatal GatedDeltaNet/PLE/MoE fallback ops tracked in [#48](https://github.com/sofeikov/densor/issues/48)).
+  4. Full GitHub Actions CI (`lint`, `linux-unit`, `linux-judge`, `macos-unit`, `macos-judge`) compiling `densor._C` on both Linux and macOS.

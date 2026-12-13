@@ -1628,12 +1628,19 @@ class DensorRuntime:
         return self._resolve_shard_views(t.transpose(0, 1))
 
     @staticmethod
-    def _can_broadcast_small(target_shape: tuple[int, ...], small: torch.Tensor) -> bool:
+    def _can_broadcast_small(
+        target_shape: tuple[int, ...],
+        small: torch.Tensor,
+        *,
+        allow_expand_trailing: bool = False,
+    ) -> bool:
         """Return whether ``small`` broadcasts cleanly across every dim-0 shard of ``target_shape``.
 
         Args:
             target_shape: Full logical shape of the sharded operand.
             small: Candidate scalar or trailing-axis broadcast tensor.
+            allow_expand_trailing: When ``True``, allow ``small`` to expand size-1 trailing
+                dimensions of ``target_shape`` (while still never expanding dim 0).
 
         Returns:
             ``True`` when ``small`` has a single value along dim 0 (or lower rank) and
@@ -1647,6 +1654,11 @@ class DensorRuntime:
         if len(s_shape) == len(target_shape) and len(s_shape) > 0 and s_shape[0] != 1:
             if small.stride()[0] != 0:
                 return False
+        if allow_expand_trailing:
+            return all(
+                sd == 1 or td == 1 or sd == td
+                for td, sd in zip(reversed(target_shape), reversed(s_shape), strict=False)
+            )
         return all(sd == 1 or sd == td for td, sd in zip(reversed(target_shape), reversed(s_shape), strict=False))
 
     def _rebind_if_resized(self, t: torch.Tensor, entry: StorageEntry) -> StorageEntry:
@@ -2209,123 +2221,133 @@ class DensorRuntime:
         # Case 2: `a` is sharded and `b` is a CPU tensor or small broadcastable tensor
         if (
             a_views is not None
-            and self._can_broadcast_small(a_shape, b)
+            and self._can_broadcast_small(a_shape, b, allow_expand_trailing=not inplace)
             and (res_dtype == a_dtype or op in _BOOL_OUT_BINARY_OPS or (op == BinaryOp.DIV and a.is_floating_point()))
         ):
-            a_entry = self._get_entry(a)
-            out_dt = res_dtype if op in _BOOL_OUT_BINARY_OPS else a_dtype
-            if inplace:
-                if not self._is_base_view(a, a_entry):
-                    return None
-                out_views = self._shards_to_views(a_entry.shards)
-            elif out is not None:
-                sids = {a_entry.storage_id} | ({self._get_entry(b).storage_id} if b_is_d else set())
-                out_views_opt = self._resolve_out_views(a_views, out, a_shape, out_dt, input_sids=sids)
-                if out_views_opt is None:
-                    return None
-                out_views = out_views_opt
-            else:
-                out_shards = self._make_shards_from_views(a_views)
-                out_views = self._shards_to_views(out_shards)
+            try:
+                out_shape = tuple(int(d) for d in torch.broadcast_shapes(a_shape, b_shape))
+            except RuntimeError:
+                out_shape = ()
+            if out_shape and len(out_shape) == len(a_shape) and out_shape[0] == a_shape[0] and (not inplace or out_shape == a_shape):
+                a_entry = self._get_entry(a)
+                out_dt = res_dtype if op in _BOOL_OUT_BINARY_OPS else a_dtype
+                if inplace:
+                    if not self._is_base_view(a, a_entry):
+                        return None
+                    out_views = self._shards_to_views(a_entry.shards)
+                elif out is not None:
+                    sids = {a_entry.storage_id} | ({self._get_entry(b).storage_id} if b_is_d else set())
+                    out_views_opt = self._resolve_out_views(a_views, out, out_shape, out_dt, input_sids=sids)
+                    if out_views_opt is None:
+                        return None
+                    out_views = out_views_opt
+                else:
+                    out_shards = self._make_shards_from_views(a_views)
+                    out_views = self._shards_to_views(out_shards)
 
-            b_cpu = self._gather_cpu_tensor(b) if b_is_d else b.detach().to(Backend.CPU)
-            if len(b_shape) == len(a_shape) > 0 and b_shape[0] != 1 and b.stride()[0] == 0:
-                b_cpu = b_cpu[:1].contiguous()
-            if b_cpu.dtype != a_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
-                if b_cpu.numel() == 1 or b_cpu.dtype == a_dtype or torch.result_type(a, b_cpu) == a_dtype:
-                    b_cpu = b_cpu.to(dtype=a_dtype)
-            b_raw = pack_tensor(b_cpu)
-            items = [
-                (
-                    va["shard"].worker_idx,
-                    {
-                        "cmd": RpcCommand.BINARY,
-                        "a_id": va["shard"].shard_id,
-                        "b_id": None,
-                        "a_view": va["view"],
-                        "out_id": vo["shard"].shard_id,
-                        "out_view": vo["view"],
-                        "op": op,
-                        "inplace": inplace,
-                        "alpha": alpha,
-                        "threshold": threshold,
-                        "weight": weight,
-                        "approximate": approximate,
-                        "b_shape": list(b_cpu.shape),
-                        "b_dtype": dtype_to_name(b_cpu.dtype),
-                        "session_id": self.session_id,
-                        "owner_pid": owner_pid,
-                        "start": vo["start"],
-                        "end": vo["end"],
-                    },
-                    b_raw,
-                )
-                for va, vo in zip(a_views, out_views, strict=True)
-            ]
-            self._dispatch_rpc(items, fire_and_forget=True)
-            if inplace:
-                return a
-            if out is not None:
-                return out
-            return self._wrap_shards(a_shape, out_dt, [vo["shard"] for vo in out_views])
+                b_cpu = self._gather_cpu_tensor(b) if b_is_d else b.detach().to(Backend.CPU)
+                if len(b_shape) == len(a_shape) > 0 and b_shape[0] != 1 and b.stride()[0] == 0:
+                    b_cpu = b_cpu[:1].contiguous()
+                if b_cpu.dtype != a_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
+                    if b_cpu.numel() == 1 or b_cpu.dtype == a_dtype or torch.result_type(a, b_cpu) == a_dtype:
+                        b_cpu = b_cpu.to(dtype=a_dtype)
+                b_raw = pack_tensor(b_cpu)
+                items = [
+                    (
+                        va["shard"].worker_idx,
+                        {
+                            "cmd": RpcCommand.BINARY,
+                            "a_id": va["shard"].shard_id,
+                            "b_id": None,
+                            "a_view": va["view"],
+                            "out_id": vo["shard"].shard_id,
+                            "out_view": vo["view"],
+                            "op": op,
+                            "inplace": inplace,
+                            "alpha": alpha,
+                            "threshold": threshold,
+                            "weight": weight,
+                            "approximate": approximate,
+                            "b_shape": list(b_cpu.shape),
+                            "b_dtype": dtype_to_name(b_cpu.dtype),
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": vo["start"],
+                            "end": vo["end"],
+                        },
+                        b_raw,
+                    )
+                    for va, vo in zip(a_views, out_views, strict=True)
+                ]
+                self._dispatch_rpc(items, fire_and_forget=True)
+                if inplace:
+                    return a
+                if out is not None:
+                    return out
+                return self._wrap_shards(out_shape, out_dt, [vo["shard"] for vo in out_views])
 
         # Case 3: `b` is sharded and `a` is a CPU tensor or small broadcastable tensor
         if (
             not inplace
             and b_views is not None
-            and self._can_broadcast_small(b_shape, a)
+            and self._can_broadcast_small(b_shape, a, allow_expand_trailing=True)
             and (res_dtype == b_dtype or op in _BOOL_OUT_BINARY_OPS or (op == BinaryOp.DIV and b.is_floating_point()))
         ):
-            b_entry = self._get_entry(b)
-            out_dt = res_dtype if op in _BOOL_OUT_BINARY_OPS else b_dtype
-            if out is not None:
-                sids = {b_entry.storage_id} | ({self._get_entry(a).storage_id} if a_is_d else set())
-                out_views_opt = self._resolve_out_views(b_views, out, b_shape, out_dt, input_sids=sids)
-                if out_views_opt is None:
-                    return None
-                out_views = out_views_opt
-            else:
-                out_shards = self._make_shards_from_views(b_views)
-                out_views = self._shards_to_views(out_shards)
+            try:
+                out_shape = tuple(int(d) for d in torch.broadcast_shapes(a_shape, b_shape))
+            except RuntimeError:
+                out_shape = ()
+            if out_shape and len(out_shape) == len(b_shape) and out_shape[0] == b_shape[0]:
+                b_entry = self._get_entry(b)
+                out_dt = res_dtype if op in _BOOL_OUT_BINARY_OPS else b_dtype
+                if out is not None:
+                    sids = {b_entry.storage_id} | ({self._get_entry(a).storage_id} if a_is_d else set())
+                    out_views_opt = self._resolve_out_views(b_views, out, out_shape, out_dt, input_sids=sids)
+                    if out_views_opt is None:
+                        return None
+                    out_views = out_views_opt
+                else:
+                    out_shards = self._make_shards_from_views(b_views)
+                    out_views = self._shards_to_views(out_shards)
 
-            a_cpu = self._gather_cpu_tensor(a) if a_is_d else a.detach().to(Backend.CPU)
-            if len(a_shape) == len(b_shape) > 0 and a_shape[0] != 1 and a.stride()[0] == 0:
-                a_cpu = a_cpu[:1].contiguous()
-            if a_cpu.dtype != b_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
-                if a_cpu.numel() == 1 or torch.result_type(a_cpu, b) == b_dtype:
-                    a_cpu = a_cpu.to(dtype=b_dtype)
-            a_raw = pack_tensor(a_cpu)
-            items = [
-                (
-                    vb["shard"].worker_idx,
-                    {
-                        "cmd": RpcCommand.BINARY,
-                        "a_id": None,
-                        "b_id": vb["shard"].shard_id,
-                        "b_view": vb["view"],
-                        "out_id": vo["shard"].shard_id,
-                        "out_view": vo["view"],
-                        "op": op,
-                        "inplace": False,
-                        "alpha": alpha,
-                        "threshold": threshold,
-                        "weight": weight,
-                        "approximate": approximate,
-                        "a_shape": list(a_cpu.shape),
-                        "a_dtype": dtype_to_name(a_cpu.dtype),
-                        "session_id": self.session_id,
-                        "owner_pid": owner_pid,
-                        "start": vo["start"],
-                        "end": vo["end"],
-                    },
-                    a_raw,
-                )
-                for vb, vo in zip(b_views, out_views, strict=True)
-            ]
-            self._dispatch_rpc(items, fire_and_forget=True)
-            if out is not None:
-                return out
-            return self._wrap_shards(b_shape, out_dt, [vo["shard"] for vo in out_views])
+                a_cpu = self._gather_cpu_tensor(a) if a_is_d else a.detach().to(Backend.CPU)
+                if len(a_shape) == len(b_shape) > 0 and a_shape[0] != 1 and a.stride()[0] == 0:
+                    a_cpu = a_cpu[:1].contiguous()
+                if a_cpu.dtype != b_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
+                    if a_cpu.numel() == 1 or torch.result_type(a_cpu, b) == b_dtype:
+                        a_cpu = a_cpu.to(dtype=b_dtype)
+                a_raw = pack_tensor(a_cpu)
+                items = [
+                    (
+                        vb["shard"].worker_idx,
+                        {
+                            "cmd": RpcCommand.BINARY,
+                            "a_id": None,
+                            "b_id": vb["shard"].shard_id,
+                            "b_view": vb["view"],
+                            "out_id": vo["shard"].shard_id,
+                            "out_view": vo["view"],
+                            "op": op,
+                            "inplace": False,
+                            "alpha": alpha,
+                            "threshold": threshold,
+                            "weight": weight,
+                            "approximate": approximate,
+                            "a_shape": list(a_cpu.shape),
+                            "a_dtype": dtype_to_name(a_cpu.dtype),
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": vo["start"],
+                            "end": vo["end"],
+                        },
+                        a_raw,
+                    )
+                    for vb, vo in zip(b_views, out_views, strict=True)
+                ]
+                self._dispatch_rpc(items, fire_and_forget=True)
+                if out is not None:
+                    return out
+                return self._wrap_shards(out_shape, out_dt, [vo["shard"] for vo in out_views])
 
         return None
 
@@ -6443,7 +6465,23 @@ class DensorRuntime:
             if is_write:
                 _collect_written_pairs(orig_val, cpu_val, written_pairs)
 
-        out = cpu_fn(*pos_args, **kw_args)
+        if (
+            op_name == "aten::histc"
+            and pos_args
+            and isinstance(pos_args[0], torch.Tensor)
+            and not pos_args[0].is_floating_point()
+        ):
+            # PyTorch CPU `histc` rejects integer inputs (whereas CUDA supports them);
+            # evaluate in float64 to preserve exact integer counts and match CUDA output dtype.
+            hist_f64 = torch.ops.aten.histc.default(pos_args[0].to(torch.float64), *pos_args[1:])
+            out_kw = kw_args.get("out")
+            if isinstance(out_kw, torch.Tensor):
+                out_kw.copy_(hist_f64.to(dtype=out_kw.dtype))
+                out = out_kw
+            else:
+                out = hist_f64.to(dtype=pos_args[0].dtype)
+        else:
+            out = cpu_fn(*pos_args, **kw_args)
 
         written_by_cpu_id: dict[int, torch.Tensor] = {}
         seen_written_orig_ids: set[int] = set()
