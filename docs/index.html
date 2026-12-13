@@ -65,30 +65,36 @@
         Most distributed tensor libraries assume homogeneous Linux + NCCL + <code>torchrun</code> SPMD scripts. Densor optimizes purely for <strong>single-process UX across heterogeneous hardware</strong>:
       </p>
 
-      <div class="grid-2">
-        <div class="card">
-          <h3><span class="badge densor">PyTorch</span> Transparent Code</h3>
-          <pre><code>import torch, densor
+      <div class="card" style="margin-bottom: 18px;">
+        <h3><span class="badge densor">PyTorch</span> 1. Write normal PyTorch (on Mac OR Linux)</h3>
+        <pre><code>import torch, densor  # registers PrivateUse1 as "densor"
 
-# Allocates 512 MiB on CUDA + 512 MiB on Apple MPS
+# 1 GiB allocation -&gt; 512 MiB RTX 5070 Ti + 512 MiB Apple MPS
 x = torch.randn(16384, 16384, device="densor:0")
 
 with densor.default():
-    t = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    t = torch.tensor([1.0, 2.0, 3.0, 4.0])  # densor:0
 
 lin = torch.nn.Linear(64, 32).to("densor:0")
 loss = (lin(a).relu() * 1.5).sum()
 loss.backward()</code></pre>
-        </div>
-        <div class="card">
-          <h3><span class="badge cuda">NVML</span> Real <code>/usr/bin/nvidia-smi</code></h3>
-          <pre><code>| GPU  Name              |         Memory-Usage | Util |
-|========================+======================+======|
-|   0  NVIDIA RTX 5070Ti |  2094MiB / 16303MiB  |   0% |
-|   1  Densor Unified    |  2607MiB / 41863MiB  |  57% |
-+------------------------+----------------------+------+</code></pre>
-          <p>Runs the completely unmodified <code>/usr/bin/nvidia-smi</code> binary via a userspace <code>libnvidia-ml.so.1</code> proxy.</p>
-        </div>
+      </div>
+
+      <div class="card" style="margin-bottom: 24px;">
+        <h3><span class="badge cuda">NVML</span> 2. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</h3>
+        <pre><code>+-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0 Off |                  N/A |
+|  0%   32C    P1             40W /  300W |    2094MiB /  16303MiB |      0%      Default |
++-----------------------------------------+------------------------+----------------------+
+|   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
+| N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
++-----------------------------------------+------------------------+----------------------+</code></pre>
+        <p style="margin-bottom:0;">Runs the completely unmodified <code>/usr/bin/nvidia-smi</code> binary via a standalone <code>libnvidia-ml.so.1</code> proxy.</p>
       </div>
 
       <h2>Explore the Docs</h2>

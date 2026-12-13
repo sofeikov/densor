@@ -17,13 +17,7 @@ No `torchrun`. No SPMD boilerplate. No rewriting your model. Just allocate a ten
 
 ## What It Feels Like
 
-<table>
-<tr>
-<th width="50%">1. Write normal PyTorch (on Mac OR Linux)</th>
-<th width="50%">2. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</th>
-</tr>
-<tr>
-<td>
+### 1. Write normal PyTorch (on Mac OR Linux)
 
 ```python
 import torch
@@ -42,24 +36,22 @@ loss = (lin(a).relu() * 1.5).sum()
 loss.backward()
 ```
 
-</td>
-<td>
+### 2. Watch real `/usr/bin/nvidia-smi` on Ubuntu
 
 ```text
-+-------------------------------------------------------+
-| NVIDIA-SMI 595.112.07    Driver: 595.112.07  CUDA 13.2|
-|===============================+=======================|
-| 0  NVIDIA GeForce RTX 5070 Ti |  2094MiB / 16303MiB   |
-|    Bus-Id: 00000000:01:00.0   |    0%   Default       |
-+-------------------------------+-----------------------+
-| 1  Densor Unified (CUDA+MPS)  |  2607MiB / 41863MiB   |
-|    Bus-Id: 00000000:DE:00.0   |   57%   Default       |
-+-------------------------------+-----------------------+
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0 Off |                  N/A |
+|  0%   32C    P1             40W /  300W |    2094MiB /  16303MiB |      0%      Default |
++-----------------------------------------+------------------------+----------------------+
+|   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
+| N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
++-----------------------------------------+------------------------+----------------------+
 ```
-
-</td>
-</tr>
-</table>
 
 ---
 
