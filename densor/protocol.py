@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-_HEADER_STRUCT = struct.Struct("!QI")  # header_len (uint64), payload_len (uint32? wait -> !II? No, payload can be >4GiB!)
+_HEADER_STRUCT = struct.Struct("!QI")
 # Use !QQ (uint64 header_len, uint64 payload_len) so tensors >4 GiB work too.
 _FRAME_STRUCT = struct.Struct("!QQ")
 
@@ -61,6 +61,17 @@ DTYPE_BY_SCALAR_TYPE_ID: dict[int, torch.dtype] = {
 
 
 def normalize_dtype(dtype: torch.dtype | str | int) -> torch.dtype:
+    """Normalize a PyTorch dtype, name string, or c10 ``ScalarType`` integer ID.
+
+    Args:
+        dtype: Dtype object, string alias (such as ``"float32"``), or ``ScalarType`` ID.
+
+    Returns:
+        Canonical :class:`torch.dtype` instance.
+
+    Raises:
+        ValueError: If ``dtype`` is a ``bool`` or unsupported dtype/scalar ID.
+    """
     if isinstance(dtype, bool):
         raise ValueError(f"Unsupported densor dtype: {dtype}")
     if isinstance(dtype, int):
@@ -75,10 +86,29 @@ def normalize_dtype(dtype: torch.dtype | str | int) -> torch.dtype:
 
 
 def dtype_to_name(dtype: torch.dtype | str | int) -> str:
+    """Convert a PyTorch dtype specification into its canonical wire name.
+
+    Args:
+        dtype: Dtype object, string alias, or ``ScalarType`` integer ID.
+
+    Returns:
+        Canonical dtype name string (for example ``"float32"``).
+    """
     return NAME_BY_DTYPE[normalize_dtype(dtype)]
 
 
 def name_to_dtype(name: str) -> torch.dtype:
+    """Resolve a wire dtype name string into a :class:`torch.dtype`.
+
+    Args:
+        name: Dtype name (optionally prefixed with ``"torch."``).
+
+    Returns:
+        Corresponding :class:`torch.dtype`.
+
+    Raises:
+        ValueError: If ``name`` is not a supported dtype string.
+    """
     key = name.replace("torch.", "").lower()
     if key not in DTYPE_BY_NAME:
         raise ValueError(f"Unsupported densor dtype name: {name}")
@@ -86,7 +116,14 @@ def name_to_dtype(name: str) -> torch.dtype:
 
 
 def pack_tensor(tensor: torch.Tensor) -> bytes:
-    """Serialize any tensor to raw little-endian bytes without pickle."""
+    """Serialize any tensor to raw little-endian bytes without pickle.
+
+    Args:
+        tensor: Source tensor on any device or stride layout.
+
+    Returns:
+        Raw contiguous byte representation of ``tensor``.
+    """
     if tensor.numel() == 0:
         return b""
     cpu_contig = tensor.detach().to(device="cpu").contiguous().reshape(-1)
@@ -94,7 +131,16 @@ def pack_tensor(tensor: torch.Tensor) -> bytes:
 
 
 def unpack_tensor(raw: bytes | memoryview, shape: list[int] | tuple[int, ...], dtype_name: str) -> torch.Tensor:
-    """Deserialize raw little-endian bytes into a CPU tensor."""
+    """Deserialize raw little-endian bytes into a contiguous CPU tensor.
+
+    Args:
+        raw: Raw byte buffer representing tensor elements.
+        shape: Target tensor shape dimensions.
+        dtype_name: Wire dtype name string.
+
+    Returns:
+        CPU :class:`torch.Tensor` with the requested shape and dtype.
+    """
     dtype = name_to_dtype(dtype_name)
     shape_tuple = tuple(int(d) for d in shape)
     numel = 1
@@ -108,7 +154,18 @@ def unpack_tensor(raw: bytes | memoryview, shape: list[int] | tuple[int, ...], d
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
-    """Read exactly n bytes from socket or raise EOFError."""
+    """Read exactly ``n`` bytes from ``sock`` or raise ``EOFError``.
+
+    Args:
+        sock: Connected TCP socket to read from.
+        n: Exact number of bytes to read.
+
+    Returns:
+        Byte string of length ``n``.
+
+    Raises:
+        EOFError: If the peer closes the connection before ``n`` bytes arrive.
+    """
     if n == 0:
         return b""
     buf = bytearray(n)
@@ -123,7 +180,16 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 def send_frame_counted(sock: socket.socket, header: dict[str, Any], payload: bytes = b"") -> int:
-    """Send a framed JSON header + binary payload and return total wire bytes sent."""
+    """Send a framed JSON header + binary payload and return total wire bytes sent.
+
+    Args:
+        sock: Connected TCP socket.
+        header: JSON-serializable command/response metadata dictionary.
+        payload: Optional binary tensor payload bytes.
+
+    Returns:
+        Total number of bytes written to the socket, including frame prefix.
+    """
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     prefix = _FRAME_STRUCT.pack(len(header_bytes), len(payload))
     sock.sendall(prefix)
@@ -134,12 +200,25 @@ def send_frame_counted(sock: socket.socket, header: dict[str, Any], payload: byt
 
 
 def send_frame(sock: socket.socket, header: dict[str, Any], payload: bytes = b"") -> None:
-    """Send a framed JSON header + binary payload."""
+    """Send a framed JSON header and optional binary payload over ``sock``.
+
+    Args:
+        sock: Connected TCP socket.
+        header: JSON-serializable metadata dictionary.
+        payload: Optional binary tensor payload bytes.
+    """
     send_frame_counted(sock, header, payload)
 
 
 def recv_frame_counted(sock: socket.socket) -> tuple[dict[str, Any], bytes, int]:
-    """Receive a framed JSON header + binary payload and return total wire bytes read."""
+    """Receive a framed JSON header + binary payload and return total wire bytes read.
+
+    Args:
+        sock: Connected TCP socket.
+
+    Returns:
+        Tuple of ``(header_dict, payload_bytes, total_wire_bytes)``.
+    """
     prefix = recv_exact(sock, _FRAME_STRUCT.size)
     header_len, payload_len = _FRAME_STRUCT.unpack(prefix)
     header_bytes = recv_exact(sock, header_len)
@@ -150,6 +229,13 @@ def recv_frame_counted(sock: socket.socket) -> tuple[dict[str, Any], bytes, int]
 
 
 def recv_frame(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
-    """Receive a framed JSON header + binary payload."""
+    """Receive a framed JSON header and binary payload from ``sock``.
+
+    Args:
+        sock: Connected TCP socket.
+
+    Returns:
+        Tuple of ``(header_dict, payload_bytes)``.
+    """
     header, payload, _ = recv_frame_counted(sock)
     return header, payload

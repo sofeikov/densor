@@ -28,7 +28,8 @@ def _start_worker(
     *,
     default_lease_ttl_s: float = 15.0,
     reap_interval_s: float = 0.05,
-) -> tuple[DensorWorker, socket.socket, int, threading.Thread]:
+) -> tuple[DensorWorker, socket.socket, int, threading.Thread, threading.Event]:
+    """Start an in-process worker with custom lease reaper settings."""
     worker = DensorWorker(
         name=name,
         device=device,
@@ -55,18 +56,24 @@ def _start_worker(
 
     thread = threading.Thread(target=_accept_loop, daemon=True)
     thread.start()
-    worker._test_stop_evt = stop_evt  # type: ignore[attr-defined]
-    return worker, srv, port, thread
+    return worker, srv, port, thread, stop_evt
 
 
-def _stop_worker(worker: DensorWorker, srv: socket.socket, thread: threading.Thread) -> None:
-    worker._test_stop_evt.set()  # type: ignore[attr-defined]
+def _stop_worker(
+    worker: DensorWorker,
+    srv: socket.socket,
+    thread: threading.Thread,
+    stop_evt: threading.Event,
+) -> None:
+    """Stop an in-process worker thread and close its server socket."""
+    stop_evt.set()
     worker.close()
     srv.close()
     thread.join(timeout=1.0)
 
 
 def _reset_runtime_cluster() -> None:
+    """Tear down any active global ``densor.RUNTIME`` cluster connection."""
     gc.collect()
     densor.RUNTIME.sweep_freed()
     if densor.RUNTIME._cluster is not None:
@@ -78,6 +85,7 @@ def _reset_runtime_cluster() -> None:
 
 
 def _cleanup_proc(proc: subprocess.Popen[str]) -> None:
+    """Terminate and close pipes on a test controller subprocess."""
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=2.0)
@@ -94,6 +102,7 @@ def _spawn_controller(
     lease_ttl_s: float,
     ephemeral: bool = False,
 ) -> tuple[subprocess.Popen[str], dict[str, Any]]:
+    """Launch an isolated controller subprocess and wait for its ready JSON line."""
     env = os.environ.copy()
     env["DENSOR_WORKERS"] = json.dumps(endpoints)
     env["DENSOR_LEASE_TTL_S"] = str(lease_ttl_s)
@@ -116,19 +125,26 @@ def _spawn_controller(
 
 
 class SessionLeaseTests(unittest.TestCase):
+    """Tests for session registration, heartbeats, crash reaping, and unregister."""
+
     def setUp(self) -> None:
+        """Initialize per-test lists for dynamically spawned workers and clients."""
         self._workers: list[DensorWorker] = []
         self._servers: list[socket.socket] = []
         self._threads: list[threading.Thread] = []
+        self._stop_evts: list[threading.Event] = []
         self._clients: list[WorkerClient] = []
         self.endpoints: list[dict[str, Any]] = []
 
     def tearDown(self) -> None:
+        """Close runtime clusters, test clients, and all local test workers."""
         _reset_runtime_cluster()
         for c in self._clients:
             c.close()
-        for w, srv, thr in zip(self._workers, self._servers, self._threads):
-            _stop_worker(w, srv, thr)
+        for w, srv, thr, stop_evt in zip(
+            self._workers, self._servers, self._threads, self._stop_evts, strict=True
+        ):
+            _stop_worker(w, srv, thr, stop_evt)
 
     def _add_worker(
         self,
@@ -138,7 +154,8 @@ class SessionLeaseTests(unittest.TestCase):
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.05,
     ) -> tuple[DensorWorker, dict[str, Any]]:
-        w, srv, port, thr = _start_worker(
+        """Spawn a worker listening on loopback and register it with the test case."""
+        w, srv, port, thr, stop_evt = _start_worker(
             name,
             torch.device(device_str),
             default_lease_ttl_s=default_lease_ttl_s,
@@ -148,15 +165,18 @@ class SessionLeaseTests(unittest.TestCase):
         self._workers.append(w)
         self._servers.append(srv)
         self._threads.append(thr)
+        self._stop_evts.append(stop_evt)
         self.endpoints.append(ep)
         return w, ep
 
     def _poll_client(self, ep: dict[str, Any]) -> WorkerClient:
+        """Open and track a polling ``WorkerClient`` for assertions."""
         c = WorkerClient(ep["host"], ep["port"], name=ep["name"], timeout=5.0)
         self._clients.append(c)
         return c
 
     def test_sigkill_controller_reaps_orphaned_shards_within_lease_ttl(self) -> None:
+        """Verify SIGKILL'd controller shards are reaped once the lease expires."""
         _, ep0 = self._add_worker("cpu-0", default_lease_ttl_s=0.6, reap_interval_s=0.03)
         _, ep1 = self._add_worker("cpu-1", default_lease_ttl_s=0.6, reap_interval_s=0.03)
         c0 = self._poll_client(ep0)
@@ -216,6 +236,7 @@ time.sleep(60)
             _cleanup_proc(proc)
 
     def test_active_controller_heartbeat_keeps_shards_alive_past_ttl(self) -> None:
+        """Verify active heartbeats keep controller shards alive beyond the lease TTL."""
         w0, ep0 = self._add_worker("cpu-0", reap_interval_s=0.03)
         w1, ep1 = self._add_worker("cpu-1", reap_interval_s=0.03)
         c0 = self._poll_client(ep0)
@@ -238,6 +259,7 @@ time.sleep(60)
         torch.testing.assert_close(x.cpu(), torch.arange(64, dtype=torch.float32).reshape(16, 4))
 
     def test_ephemeral_session_reaps_immediately_on_sigkill(self) -> None:
+        """Verify ephemeral sessions reap immediately when their TCP connection drops."""
         _, ep0 = self._add_worker("cpu-0", default_lease_ttl_s=60.0, reap_interval_s=0.5)
         _, ep1 = self._add_worker("cpu-1", default_lease_ttl_s=60.0, reap_interval_s=0.5)
         c0 = self._poll_client(ep0)
@@ -275,6 +297,7 @@ time.sleep(60)
             _cleanup_proc(proc)
 
     def test_multi_session_isolation_preserves_live_controller_shards(self) -> None:
+        """Verify reaping one dead session preserves shards belonging to live sessions."""
         _, ep0 = self._add_worker("cpu-0", reap_interval_s=0.03)
         _, ep1 = self._add_worker("cpu-1", reap_interval_s=0.03)
         c0 = self._poll_client(ep0)
@@ -320,6 +343,7 @@ time.sleep(60)
             _cleanup_proc(proc)
 
     def test_all_shard_creating_ops_tagged_with_session_id(self) -> None:
+        """Verify all shard-creating ops attach controller ``session_id`` and ``owner_pid`` metadata."""
         w0, _ = self._add_worker("cpu-0", reap_interval_s=0.5)
         w1, _ = self._add_worker("cpu-1", reap_interval_s=0.5)
         densor.connect(self.endpoints, lease_ttl_s=5.0)
@@ -351,6 +375,7 @@ time.sleep(60)
         del a, b, u, u_cast, bin_t, scalar, bin_s, wt, mm_out, cp
 
     def test_graceful_unregister_legacy_worker_and_dashboard_sessions(self) -> None:
+        """Verify graceful unregister, dashboard session listing, and legacy-worker fallback."""
         _, ep0 = self._add_worker("cpu-0", reap_interval_s=0.5)
         c0 = self._poll_client(ep0)
 
@@ -423,6 +448,7 @@ time.sleep(60)
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "MPS backend required")
     def test_mps_1gib_sigkill_releases_vram_within_lease_ttl(self) -> None:
+        """Verify MPS worker frees 1 GiB VRAM allocation within lease TTL after controller SIGKILL."""
         _, ep_mps = self._add_worker("mps-0", device_str="mps", default_lease_ttl_s=0.6, reap_interval_s=0.03)
         c_mps = self._poll_client(ep_mps)
 

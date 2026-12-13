@@ -5,14 +5,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import ModuleType
 from typing import Annotated, Any
 
-from pydantic import BaseModel
-from pydantic.json_schema import models_json_schema
 import typer
+from pydantic import BaseModel
+from pydantic.json_schema import JsonSchemaMode, models_json_schema
 
 LOGGER = logging.getLogger(__name__)
 
@@ -90,9 +90,9 @@ def build_openapi_document(schemas_path: Path = DEFAULT_SCHEMAS_PATH) -> dict[st
     if not models:
         raise RuntimeError(f"No public BaseModel classes found in {schemas_path}")
 
-    model_inputs: list[tuple[type[BaseModel], str]] = [(m, "serialization") for m in models]
+    model_inputs: list[tuple[type[BaseModel], JsonSchemaMode]] = [(m, "serialization") for m in models]
     schemas_by_model, top_level = models_json_schema(
-        model_inputs,  # type: ignore[arg-type]
+        model_inputs,
         ref_template="#/components/schemas/{model}",
     )
 

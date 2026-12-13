@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 import fnmatch
 import math
 import os
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from contextlib import nullcontext
+from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -21,7 +22,6 @@ from .tolerances import (
     EVICTION_NOT_TRIGGERED,
     EXCEPTION,
     WRONG_GRAD,
-    WRONG_RESULT,
     CaseResult,
     Failure,
     compare_tensors,
@@ -31,6 +31,11 @@ DEFAULT_EVICTION_BUDGET = "2MiB"
 
 
 def _snapshot_eviction_counters() -> dict[str, int]:
+    """Aggregate eviction and promotion DMA counters across all cluster workers.
+
+    Returns:
+        Dictionary of cumulative ``evictions``, ``promotions``, ``t0_to_t1``, and ``t1_to_t0``.
+    """
     infos = densor.cluster_info()
     return {
         "evictions": sum(int(w.get("evictions", 0)) for w in infos),
@@ -41,7 +46,15 @@ def _snapshot_eviction_counters() -> dict[str, int]:
 
 
 def _choose_mlp_dims(min_budget_bytes: int, n_workers: int) -> tuple[int, int]:
-    """Size MLP hidden width & odd batch so working set > 3x worker Tier-0 budget."""
+    """Size MLP hidden width & odd batch so working set exceeds 3x worker Tier-0 budget.
+
+    Args:
+        min_budget_bytes: Tightest worker Tier-0 VRAM cap in bytes.
+        n_workers: Number of active cluster workers.
+
+    Returns:
+        Tuple of ``(batch_size, hidden_width)``.
+    """
     # Target each (H, H) float32 weight matrix shard to ~0.22 * budget per worker
     target_shard_bytes = max(65536.0, min_budget_bytes * 0.22)
     target_tensor_bytes = target_shard_bytes * max(1, n_workers)
@@ -54,6 +67,16 @@ def _choose_mlp_dims(min_budget_bytes: int, n_workers: int) -> tuple[int, int]:
 
 
 def _case_mlp_adamw_eviction(min_budget: int, n_workers: int, *, quick: bool) -> Failure | None:
+    """Train a 6-layer MLP with AdamW under VRAM pressure and verify eviction parity.
+
+    Args:
+        min_budget: Tightest worker Tier-0 VRAM cap in bytes.
+        n_workers: Number of cluster workers.
+        quick: Run 1 step instead of 2 when ``True``.
+
+    Returns:
+        :class:`Failure` on mismatch or missing eviction/promotion, else ``None``.
+    """
     batch, hidden = _choose_mlp_dims(min_budget, n_workers)
     num_layers = 6
     steps = 1 if quick else 2
@@ -81,7 +104,7 @@ def _case_mlp_adamw_eviction(min_budget: int, n_workers: int, *, quick: bool) ->
 
         opt_cpu.zero_grad()
         hc = x_cpu
-        for idx, (wc, bc) in enumerate(zip(w_cpus, b_cpus)):
+        for idx, (wc, bc) in enumerate(zip(w_cpus, b_cpus, strict=True)):
             hc = torch.addmm(bc, hc, wc)
             if idx < num_layers - 1:
                 hc = torch.relu(hc)
@@ -90,7 +113,7 @@ def _case_mlp_adamw_eviction(min_budget: int, n_workers: int, *, quick: bool) ->
 
         opt_d.zero_grad()
         hd = x_d
-        for idx, (wd, bd) in enumerate(zip(w_ds, b_ds)):
+        for idx, (wd, bd) in enumerate(zip(w_ds, b_ds, strict=True)):
             hd = torch.addmm(bd, hd, wd)
             if idx < num_layers - 1:
                 hd = torch.relu(hd)
@@ -101,7 +124,7 @@ def _case_mlp_adamw_eviction(min_budget: int, n_workers: int, *, quick: bool) ->
         if err:
             return err
 
-        for idx, (wc, wd) in enumerate(zip(w_cpus, w_ds)):
+        for idx, (wc, wd) in enumerate(zip(w_cpus, w_ds, strict=True)):
             assert wc.grad is not None
             if wd.grad is None:
                 return Failure(WRONG_GRAD, f"w[{idx}].grad is None after eviction backward")
@@ -112,11 +135,11 @@ def _case_mlp_adamw_eviction(min_budget: int, n_workers: int, *, quick: bool) ->
         opt_cpu.step()
         opt_d.step()
 
-    for idx, (wc, wd) in enumerate(zip(w_cpus, w_ds)):
+    for idx, (wc, wd) in enumerate(zip(w_cpus, w_ds, strict=True)):
         err = compare_tensors(wd, wc, scale=2.0, label=f"updated_w{idx}")
         if err:
             return err
-    for idx, (bc, bd) in enumerate(zip(b_cpus, b_ds)):
+    for idx, (bc, bd) in enumerate(zip(b_cpus, b_ds, strict=True)):
         err = compare_tensors(bd, bc, scale=2.0, label=f"updated_b{idx}")
         if err:
             return err
@@ -142,7 +165,15 @@ def _case_mlp_adamw_eviction(min_budget: int, n_workers: int, *, quick: bool) ->
 
 
 def _case_view_and_inplace_boundary(min_budget: int, n_workers: int) -> Failure | None:
-    """Force early tensors to Tier-1, then run in-place, .out=, and view ops on them."""
+    """Force early tensors to Tier-1, then run in-place, ``.out=``, and view ops on them.
+
+    Args:
+        min_budget: Tightest worker Tier-0 VRAM cap in bytes.
+        n_workers: Number of cluster workers.
+
+    Returns:
+        :class:`Failure` on mismatch or missing eviction/promotion, else ``None``.
+    """
     # Allocate enough tensors (~0.45 * budget per worker each) so tensor #0 is guaranteed evicted
     shard_target = max(32768, int(min_budget * 0.45))
     total_elems = (shard_target // 4) * max(1, n_workers)
@@ -196,6 +227,15 @@ def _case_view_and_inplace_boundary(min_budget: int, n_workers: int) -> Failure 
 
 
 def _case_async_pipeline_eviction(min_budget: int, n_workers: int) -> Failure | None:
+    """Verify Tier-0/Tier-1 eviction and promotion under ``DENSOR_ASYNC=1`` pipelining.
+
+    Args:
+        min_budget: Tightest worker Tier-0 VRAM cap in bytes.
+        n_workers: Number of cluster workers.
+
+    Returns:
+        :class:`Failure` on mismatch or missing eviction, else ``None``.
+    """
     shard_target = max(32768, int(min_budget * 0.45))
     total_elems = (shard_target // 4) * max(1, n_workers)
     cols = 128
@@ -233,7 +273,20 @@ def run_eviction_suite(
     device: str = "auto",
     on_case_done: Callable[[CaseResult], None] | None = None,
 ) -> list[CaseResult]:
-    """Run forced Tier-0 -> Tier-1 eviction stress tests and assert zero leaks."""
+    """Run forced Tier-0 -> Tier-1 eviction stress tests and assert zero leaks.
+
+    Args:
+        budget_spec: Simulated Tier-0 VRAM cap string (for example ``"2MiB"``).
+        quick: Run reduced iterations when ``True``.
+        case_filter: Optional case substring or glob pattern.
+        fail_fast: Stop after the first failure when ``True``.
+        num_workers: Number of local workers if spinning up a :class:`LocalCluster`.
+        device: Device selector for local workers.
+        on_case_done: Optional callback invoked after each test case finishes.
+
+    Returns:
+        List of :class:`CaseResult` outcomes for executed eviction cases.
+    """
     budget_bytes = parse_byte_size(budget_spec)
     flush_and_sync()
     existing_infos = densor.cluster_info() if densor.RUNTIME._cluster is not None else []

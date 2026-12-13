@@ -8,13 +8,14 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import re
 import socket
 import subprocess
 import threading
 import time
 import unittest
+from pathlib import Path
+from typing import Any
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -26,7 +27,8 @@ from densor import dashboard
 from densor.worker import DensorWorker, _serve_client
 
 
-def _start_cpu_worker(name: str) -> tuple[DensorWorker, socket.socket, int, threading.Thread]:
+def _start_cpu_worker(name: str) -> tuple[DensorWorker, socket.socket, int, threading.Thread, threading.Event]:
+    """Start an in-process CPU worker thread and return it alongside server handles."""
     worker = DensorWorker(name=name, device=torch.device("cpu"))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -48,17 +50,18 @@ def _start_cpu_worker(name: str) -> tuple[DensorWorker, socket.socket, int, thre
 
     thread = threading.Thread(target=_accept_loop, daemon=True)
     thread.start()
-    worker._stop_evt = stop_evt  # type: ignore[attr-defined]
-    return worker, srv, port, thread
+    return worker, srv, port, thread, stop_evt
 
 
-def _stop_cpu_worker(worker: DensorWorker, srv: socket.socket, thread: threading.Thread) -> None:
-    worker._stop_evt.set()  # type: ignore[attr-defined]
+def _stop_cpu_worker(stop_evt: threading.Event, srv: socket.socket, thread: threading.Thread) -> None:
+    """Signal a test CPU worker loop to stop and close its listening socket."""
+    stop_evt.set()
     srv.close()
     thread.join(timeout=1.0)
 
 
-def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
+def _http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    """Perform an HTTP request returning ``(status_code, decoded_json)``."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if body is not None else {}
     req = Request(url, data=data, method=method, headers=headers)
@@ -70,23 +73,29 @@ def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple
 
 
 def _http_text(url: str) -> tuple[int, str, str]:
+    """Perform an HTTP GET returning ``(status_code, content_type, body_text)``."""
     with urlopen(url, timeout=5.0) as resp:
         return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode("utf-8")
 
 
 class DashboardIntegrationTests(unittest.TestCase):
+    """End-to-end tests for the FastAPI dashboard UI, REST endpoints, and SSE stream."""
+
     w0: DensorWorker
     w1: DensorWorker
     srv0: socket.socket
     srv1: socket.socket
     t0: threading.Thread
     t1: threading.Thread
-    endpoints: list[dict]
+    stop0: threading.Event
+    stop1: threading.Event
+    endpoints: list[dict[str, Any]]
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.w0, cls.srv0, p0, cls.t0 = _start_cpu_worker("cpu-node-0")
-        cls.w1, cls.srv1, p1, cls.t1 = _start_cpu_worker("cpu-node-1")
+        """Start two local CPU workers and connect the Densor cluster."""
+        cls.w0, cls.srv0, p0, cls.t0, cls.stop0 = _start_cpu_worker("cpu-node-0")
+        cls.w1, cls.srv1, p1, cls.t1, cls.stop1 = _start_cpu_worker("cpu-node-1")
         cls.endpoints = [
             {"name": "cpu-node-0", "host": "127.0.0.1", "port": p0},
             {"name": "cpu-node-1", "host": "127.0.0.1", "port": p1},
@@ -95,20 +104,23 @@ class DashboardIntegrationTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        """Tear down cluster connections and stop worker threads."""
         if densor.RUNTIME._cluster is not None:
             densor.RUNTIME._cluster.close()
             densor.RUNTIME._cluster = None
         densor.RUNTIME._endpoints = None
-        _stop_cpu_worker(cls.w0, cls.srv0, cls.t0)
-        _stop_cpu_worker(cls.w1, cls.srv1, cls.t1)
+        _stop_cpu_worker(cls.stop0, cls.srv0, cls.t0)
+        _stop_cpu_worker(cls.stop1, cls.srv1, cls.t1)
 
     def tearDown(self) -> None:
+        """Sweep freed tensors and reset simulated eviction counters."""
         gc.collect()
         densor.RUNTIME.sweep_freed()
         self.w0.evictions = 0
         self.w1.evictions = 0
 
     def test_html_ui_and_json_endpoints_live_lifecycle(self) -> None:
+        """Verify HTML/static UI assets, OpenAPI schemas, live telemetry endpoints, GC, and SSE."""
         with mock.patch("densor.smi.probe_local_macos_gpu", return_value=None):
             with densor.serve_dashboard(
                 host="127.0.0.1",
@@ -274,6 +286,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                     self.assertEqual(snap["health"]["framework"], "fastapi")
 
     def test_probe_actions_and_non_loopback_disable_guard(self) -> None:
+        """Verify `/api/probe` mutations work when enabled and return HTTP 403 when disabled."""
         with mock.patch("densor.smi.probe_local_macos_gpu", return_value=None):
             with densor.serve_dashboard(
                 host="127.0.0.1",
@@ -322,10 +335,11 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertIn("detail", err)
 
     def test_legacy_worker_without_list_shards_or_gc_degrades_gracefully(self) -> None:
+        """Verify dashboard endpoints tolerate workers lacking ``LIST_SHARDS`` or ``GC``."""
         legacy_worker = DensorWorker(name="legacy-cpu", device=torch.device("cpu"))
         orig_handle = legacy_worker.handle
 
-        def _legacy_handle(req: dict, payload: bytes):
+        def _legacy_handle(req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
             if req["cmd"] in ("LIST_SHARDS", "GC"):
                 raise ValueError(f"Unknown RPC command: {req['cmd']}")
             return orig_handle(req, payload)
@@ -376,6 +390,7 @@ class DashboardIntegrationTests(unittest.TestCase):
             thr.join(timeout=1.0)
 
     def test_create_app_factory_and_sse_shutdown_fast(self) -> None:
+        """Verify ``create_app`` routes and prompt server shutdown while an SSE client is connected."""
         app = dashboard.create_app()
         self.assertEqual(app.title, "Densor Cluster Debug Dashboard")
         openapi_paths = set(app.openapi()["paths"].keys())
@@ -409,6 +424,7 @@ class DashboardIntegrationTests(unittest.TestCase):
             reader.join(timeout=2.0)
 
     def test_cli_help_and_probe_default_policy(self) -> None:
+        """Verify dashboard ``--help`` output and loopback detection policy."""
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             with self.assertRaises(SystemExit) as cm:
@@ -419,6 +435,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertFalse(dashboard._is_loopback("0.0.0.0"))
 
     def test_export_dashboard_schema_openapi(self) -> None:
+        """Verify ``scripts/export_dashboard_schema.py`` emits OpenAPI 3.1.0 with core schemas."""
         script_path = Path(__file__).resolve().parent.parent / "scripts" / "export_dashboard_schema.py"
         if importlib.util.find_spec("typer") is not None:
             spec = importlib.util.spec_from_file_location("export_dashboard_schema", script_path)

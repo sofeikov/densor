@@ -5,11 +5,10 @@ from __future__ import annotations
 import fnmatch
 import random
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import torch
-
-import densor
 
 from .leaks import assert_no_leaks
 from .tolerances import ALIAS_VIOLATION, EXCEPTION, WRONG_RESULT, CaseResult, Failure, compare_tensors
@@ -54,6 +53,15 @@ SHAPES_QUICK: tuple[tuple[int, ...], ...] = (
 
 
 def _shapes_for_dtype(dt: torch.dtype, *, quick: bool) -> tuple[tuple[int, ...], ...]:
+    """Select test shapes for ``dt`` based on ``quick`` mode.
+
+    Args:
+        dt: Target PyTorch dtype.
+        quick: Return minimal smoke-test shapes when ``True``.
+
+    Returns:
+        Tuple of tensor shape tuples.
+    """
     if quick:
         return SHAPES_QUICK
     if dt in (torch.float32, torch.int64):
@@ -62,10 +70,26 @@ def _shapes_for_dtype(dt: torch.dtype, *, quick: bool) -> tuple[tuple[int, ...],
 
 
 def _dtype_label(dt: torch.dtype) -> str:
+    """Return a concise display name for a :class:`torch.dtype`.
+
+    Args:
+        dt: PyTorch dtype object.
+
+    Returns:
+        Dtype name without the ``"torch."`` prefix.
+    """
     return str(dt).replace("torch.", "")
 
 
 def _shape_label(shape: tuple[int, ...]) -> str:
+    """Format a tensor shape tuple as a compact diagnostic label.
+
+    Args:
+        shape: Tensor shape tuple.
+
+    Returns:
+        ``"scalar"`` for 0-D shapes, or ``"AxBxC"`` dimensions.
+    """
     return "x".join(str(d) for d in shape) if shape else "scalar"
 
 
@@ -75,6 +99,17 @@ def _make_cpu_tensor(
     dtype: torch.dtype,
     mode: str = "general",
 ) -> torch.Tensor:
+    """Generate a deterministic CPU tensor tailored to operator domain constraints.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+        shape: Desired tensor shape.
+        dtype: Desired PyTorch scalar dtype.
+        mode: Value domain preset (``"general"``, ``"positive"``, ``"bounded"``, ``"nonzero"``).
+
+    Returns:
+        Generated CPU tensor.
+    """
     gen = torch.Generator(device="cpu").manual_seed(rng.randrange(0, 2**31 - 1))
     if dtype == torch.bool:
         if mode == "nonzero":
@@ -103,6 +138,18 @@ def _make_cpu_tensor(
 
 
 def _apply_view(t: torch.Tensor, view_kind: str) -> torch.Tensor:
+    """Apply a view transform (``base``, ``transpose``, ``slice``, ``as_strided``) to ``t``.
+
+    Args:
+        t: Input tensor.
+        view_kind: View transformation preset name.
+
+    Returns:
+        View tensor sharing storage with ``t``.
+
+    Raises:
+        ValueError: If ``view_kind`` is unrecognized.
+    """
     if view_kind == "base" or t.ndim == 0:
         return t
     if view_kind == "transpose":
@@ -140,6 +187,18 @@ def _to_densor_and_view(
     mode: str = "general",
     view_kind: str = "base",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Create paired CPU and densor base tensors along with corresponding views.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+        shape: Base tensor shape.
+        dtype: Tensor dtype.
+        mode: Value generation domain preset.
+        view_kind: View transformation preset name.
+
+    Returns:
+        Tuple of ``(cpu_base, densor_base, cpu_view, densor_view)``.
+    """
     cpu_base = _make_cpu_tensor(rng, shape, dtype, mode=mode)
     d_base = cpu_base.to("densor:0")
     cpu_view = _apply_view(cpu_base, view_kind)
@@ -152,6 +211,16 @@ def _run_isolated(
     fn: Callable[[], Failure | None],
     baseline: dict[str, dict[str, int]],
 ) -> CaseResult:
+    """Execute one ops test case and verify zero shard leaks afterward.
+
+    Args:
+        name: Case identifier string.
+        fn: Zero-argument test callable returning ``Failure`` or ``None``.
+        baseline: Baseline allocation metrics for leak verification.
+
+    Returns:
+        Recorded :class:`CaseResult`.
+    """
     t0 = time.perf_counter()
     failure: Failure | None = None
     try:
@@ -178,9 +247,22 @@ def _run_isolated(
 
 
 def _case_copy_cast_and_inits(rng: random.Random) -> list[tuple[str, Callable[[], Failure | None]]]:
+    """Build deterministic test cases for tensor copy, cast, item, equal, and in-place inits.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+
+    Returns:
+        List of ``(case_name, case_callable)`` pairs.
+    """
     cases: list[tuple[str, Callable[[], Failure | None]]] = []
 
     def _copy_and_casts() -> Failure | None:
+        """Verify host/device transfers, dtype casts, ``item()``, and ``torch.equal``.
+
+        Returns:
+            :class:`Failure` on mismatch, else ``None``.
+        """
         for dt in ALL_DTYPES:
             for shape in ((7, 5), ()):
                 c = _make_cpu_tensor(rng, shape, dt)
@@ -231,6 +313,11 @@ def _case_copy_cast_and_inits(rng: random.Random) -> list[tuple[str, Callable[[]
     cases.append(("ops/copy_cast_equal_item", _copy_and_casts))
 
     def _inplace_inits() -> Failure | None:
+        """Verify ``zero_``, ``fill_``, ``normal_``, and ``uniform_`` on bases and views.
+
+        Returns:
+            :class:`Failure` on mismatch or out-of-range values, else ``None``.
+        """
         for dt in ALL_DTYPES:
             c = torch.empty((7, 5), dtype=dt)
             d = torch.empty((7, 5), dtype=dt, device="densor:0")
@@ -274,7 +361,11 @@ def _case_copy_cast_and_inits(rng: random.Random) -> list[tuple[str, Callable[[]
 
 
 def _unary_specs() -> list[tuple[str, str, bool, Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], Any] | None, Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None]]:
-    """Return (name, mode, float_only, fn, inplace_fn, out_fn)."""
+    """Return ``(name, mode, float_only, fn, inplace_fn, out_fn)`` specs for unary ops.
+
+    Returns:
+        List of unary operator specification tuples.
+    """
     return [
         ("relu", "general", False, torch.relu, lambda t: t.relu_(), lambda t, o: torch.ops.aten.relu.out(t, out=o)),
         ("neg", "general", False, torch.neg, lambda t: t.neg_(), lambda t, o: torch.neg(t, out=o)),
@@ -301,6 +392,16 @@ def _unary_specs() -> list[tuple[str, str, bool, Callable[[torch.Tensor], torch.
 
 
 def _unary_compatible_dtypes(op_name: str, float_only: bool, all_dtypes: tuple[torch.dtype, ...]) -> list[torch.dtype]:
+    """Filter compatible dtypes for a given unary operator.
+
+    Args:
+        op_name: Unary operator name.
+        float_only: Whether only floating-point dtypes are supported.
+        all_dtypes: Candidate dtypes to filter.
+
+    Returns:
+        List of compatible :class:`torch.dtype` objects.
+    """
     if float_only:
         return [dt for dt in all_dtypes if dt in FLOAT_DTYPES]
     out: list[torch.dtype] = []
@@ -312,6 +413,15 @@ def _unary_compatible_dtypes(op_name: str, float_only: bool, all_dtypes: tuple[t
 
 
 def _case_unary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, Callable[[], Failure | None]]]:
+    """Build unary operator parity tests across dtypes, shapes, views, and overloads.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+        quick: Limit shapes and dtypes for smoke execution when ``True``.
+
+    Returns:
+        List of ``(case_name, case_callable)`` pairs.
+    """
     cases: list[tuple[str, Callable[[], Failure | None]]] = []
     dtypes = (torch.float32, torch.float16, torch.bfloat16, torch.float64, torch.int64, torch.bool)
     views = ("base", "transpose", "slice", "as_strided")
@@ -327,6 +437,19 @@ def _case_unary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, Ca
             _out_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = out_fn,
             _dtypes: list[torch.dtype] = compat_dtypes,
         ) -> Failure | None:
+            """Run parity checks for a single unary operator across dtypes and views.
+
+            Args:
+                _op: Operator name.
+                _mode: Value domain preset.
+                _fn: Out-of-place operator callable.
+                _inplace_fn: Optional in-place operator callable.
+                _out_fn: Optional ``.out=`` operator callable.
+                _dtypes: Compatible dtypes to test.
+
+            Returns:
+                :class:`Failure` on mismatch, else ``None``.
+            """
             for dt_idx, dt in enumerate(_dtypes):
                 # 1. Core shapes on base view (normal + inplace + out)
                 op_shapes = ((7, 5),) if (quick and dt_idx > 0) else _shapes_for_dtype(dt, quick=quick)
@@ -387,6 +510,15 @@ def _case_unary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, Ca
 
 
 def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, Callable[[], Failure | None]]]:
+    """Build binary operator parity tests across dtypes, broadcasts, and views.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+        quick: Limit shapes and dtypes for smoke execution when ``True``.
+
+    Returns:
+        List of ``(case_name, case_callable)`` pairs.
+    """
     cases: list[tuple[str, Callable[[], Failure | None]]] = []
 
     bin_ops: list[tuple[str, str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor], Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None, Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]]] = [
@@ -416,6 +548,19 @@ def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, C
             _out_fn: Any = out_fn,
             _dts: tuple[torch.dtype, ...] = dts,
         ) -> Failure | None:
+            """Run parity checks for a single binary operator across dtypes and broadcasts.
+
+            Args:
+                _op: Operator name.
+                _b_mode: Value domain preset for the second operand.
+                _fn: Out-of-place operator callable.
+                _inplace_fn: Optional in-place operator callable.
+                _out_fn: Optional ``.out=`` operator callable.
+                _dts: Compatible dtypes to test.
+
+            Returns:
+                :class:`Failure` on mismatch, else ``None``.
+            """
             for dt_idx, dt in enumerate(_dts):
                 op_shapes = ((7, 5),) if (quick and dt_idx > 0) else _shapes_for_dtype(dt, quick=quick)
                 for shape in op_shapes:
@@ -493,9 +638,22 @@ def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, C
 
 
 def _case_reductions_and_matmul(rng: random.Random) -> list[tuple[str, Callable[[], Failure | None]]]:
+    """Build parity test cases for reductions and matrix multiplications.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+
+    Returns:
+        List of ``(case_name, case_callable)`` pairs.
+    """
     cases: list[tuple[str, Callable[[], Failure | None]]] = []
 
     def _reductions() -> Failure | None:
+        """Verify ``sum``, ``mean``, ``amax``, and ``amin`` across dims, dtypes, and views.
+
+        Returns:
+            :class:`Failure` on mismatch, else ``None``.
+        """
         for dt in ALL_DTYPES:
             c = _make_cpu_tensor(rng, (7, 4, 5), dt, mode="general")
             d = c.to("densor:0")
@@ -563,6 +721,11 @@ def _case_reductions_and_matmul(rng: random.Random) -> list[tuple[str, Callable[
     cases.append(("ops/reductions", _reductions))
 
     def _matmul_and_addmm() -> Failure | None:
+        """Verify ``mm`` and ``addmm`` across dtypes, bias shapes, and transposed views.
+
+        Returns:
+            :class:`Failure` on mismatch, else ``None``.
+        """
         for dt in FLOAT_DTYPES:
             ca = _make_cpu_tensor(rng, (7, 5), dt)
             cb = _make_cpu_tensor(rng, (5, 4), dt)
@@ -624,9 +787,22 @@ def _case_reductions_and_matmul(rng: random.Random) -> list[tuple[str, Callable[
 
 
 def _case_cpu_fallback_ops(rng: random.Random) -> list[tuple[str, Callable[[], Failure | None]]]:
+    """Build parity test cases exercising ``_cpu_fallback`` operators and aliasing.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+
+    Returns:
+        List of ``(case_name, case_callable)`` pairs.
+    """
     cases: list[tuple[str, Callable[[], Failure | None]]] = []
 
     def _fallback_suite() -> Failure | None:
+        """Verify multi-output, normalization, indexing, foreach, and boolean fallback ops.
+
+        Returns:
+            :class:`Failure` on mismatch, else ``None``.
+        """
         # sort + multi-output sort(out=(v, i)) aliasing
         cx = _make_cpu_tensor(rng, (7, 6), torch.float32)
         dx = cx.to("densor:0")
@@ -724,6 +900,15 @@ def _case_cpu_fallback_ops(rng: random.Random) -> list[tuple[str, Callable[[], F
 
 
 def _case_random_fuzz(rng: random.Random, count: int) -> list[tuple[str, Callable[[], Failure | None]]]:
+    """Generate deterministic randomized differential fuzz cases across ATen ops.
+
+    Args:
+        rng: Seeded Python PRNG instance.
+        count: Number of fuzz cases to generate.
+
+    Returns:
+        List of ``(case_name, case_callable)`` pairs.
+    """
     cases: list[tuple[str, Callable[[], Failure | None]]] = []
     unary_specs = _unary_specs()
     fuzz_shapes = ((1,), (5,), (7, 5), (6, 4), (5, 3, 4), (3, 2, 3, 2))
@@ -743,6 +928,17 @@ def _case_random_fuzz(rng: random.Random, count: int) -> list[tuple[str, Callabl
             _shape: tuple[int, ...] = shape,
             _vk: str = view_kind,
         ) -> Failure | None:
+            """Execute one reproducible differential fuzz case against CPU PyTorch.
+
+            Args:
+                _seed: Per-case PRNG seed.
+                _kind: Operator family tag.
+                _shape: Tensor shape tuple.
+                _vk: View transformation preset name.
+
+            Returns:
+                :class:`Failure` on mismatch, else ``None``.
+            """
             r = random.Random(_seed)
             # Re-consume the two draws used at generation time so rng stays deterministic
             _ = r.choice(["unary", "binary", "reduce", "mm", "fallback"])
@@ -860,7 +1056,20 @@ def run_ops_suite(
     baseline: dict[str, dict[str, int]] | None = None,
     on_case_done: Callable[[CaseResult], None] | None = None,
 ) -> list[CaseResult]:
-    """Run deterministic and fuzzed op parity checks against CPU ground truth."""
+    """Run deterministic and fuzzed op parity checks against CPU ground truth.
+
+    Args:
+        seed: Deterministic PRNG seed for test generation.
+        fuzz_cases: Number of randomized differential fuzz cases to generate.
+        quick: Run a reduced smoke subset when ``True``.
+        case_filter: Optional case substring or glob pattern.
+        fail_fast: Stop immediately on the first failed case when ``True``.
+        baseline: Baseline allocation metrics for leak detection.
+        on_case_done: Optional callback invoked after each case finishes.
+
+    Returns:
+        List of :class:`CaseResult` outcomes for executed op cases.
+    """
     rng = random.Random(seed)
     all_cases: list[tuple[str, Callable[[], Failure | None]]] = []
     all_cases.extend(_case_copy_cast_and_inits(rng))

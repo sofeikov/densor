@@ -7,7 +7,10 @@ export type paths = Record<string, never>;
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        /** ClusterResponse */
+        /**
+         * ClusterResponse
+         * @description Full ``/api/cluster`` snapshot payload.
+         */
         ClusterResponse: {
             /**
              * Local Host
@@ -67,7 +70,10 @@ export interface components {
              */
             session_id: string | null;
         };
-        /** GcResponse */
+        /**
+         * GcResponse
+         * @description Response payload for ``POST /api/gc``.
+         */
         GcResponse: {
             /** Allocated Bytes */
             allocated_bytes: number;
@@ -88,7 +94,10 @@ export interface components {
             /** Workers */
             workers: components["schemas"]["WorkerGcResult"][];
         };
-        /** HealthResponse */
+        /**
+         * HealthResponse
+         * @description Server health, uptime, and probe configuration summary.
+         */
         HealthResponse: {
             /** Enable Probe */
             enable_probe: boolean;
@@ -109,7 +118,10 @@ export interface components {
             /** Uptime S */
             uptime_s: number;
         };
-        /** OpRecord */
+        /**
+         * OpRecord
+         * @description Single ATen dispatch entry from the runtime ring buffer.
+         */
         OpRecord: {
             /**
              * Dtype
@@ -155,7 +167,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** OpStats */
+        /**
+         * OpStats
+         * @description Aggregate native-vs-fallback dispatch counts and latency percentiles.
+         */
         OpStats: {
             /** Buffer Capacity */
             buffer_capacity: number;
@@ -180,7 +195,10 @@ export interface components {
             /** Wire Bytes Total */
             wire_bytes_total: number;
         };
-        /** OpsRecentResponse */
+        /**
+         * OpsRecentResponse
+         * @description Response payload for ``GET /api/ops/recent``.
+         */
         OpsRecentResponse: {
             /** Ops */
             ops: components["schemas"]["OpRecord"][];
@@ -204,7 +222,10 @@ export interface components {
              */
             size_mb: number;
         };
-        /** ProbeResponse */
+        /**
+         * ProbeResponse
+         * @description Response payload for ``POST /api/probe``.
+         */
         ProbeResponse: {
             /** Action */
             action: string;
@@ -218,7 +239,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** SessionInfo */
+        /**
+         * SessionInfo
+         * @description Controller or worker-tracked session lease and allocation summary.
+         */
         SessionInfo: {
             /**
              * Allocated Bytes
@@ -302,7 +326,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** SessionsResponse */
+        /**
+         * SessionsResponse
+         * @description Response payload for ``GET /api/sessions``.
+         */
         SessionsResponse: {
             /** Count */
             count: number;
@@ -311,7 +338,10 @@ export interface components {
             /** Timestamp */
             timestamp: number;
         };
-        /** ShardPlacement */
+        /**
+         * ShardPlacement
+         * @description Per-worker slice placement metadata for a single tensor shard.
+         */
         ShardPlacement: {
             /**
              * Backend
@@ -362,7 +392,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** ShardsResponse */
+        /**
+         * ShardsResponse
+         * @description Response payload for ``GET /api/shards``.
+         */
         ShardsResponse: {
             /** Count */
             count: number;
@@ -374,7 +407,10 @@ export interface components {
             /** Timestamp */
             timestamp: number;
         };
-        /** StorageShardEntry */
+        /**
+         * StorageShardEntry
+         * @description Logical tensor storage record and its constituent worker shards.
+         */
         StorageShardEntry: {
             /**
              * Created At
@@ -412,7 +448,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** TierSummary */
+        /**
+         * TierSummary
+         * @description Aggregate byte and shard counts split by Tier-0 VRAM vs Tier-1 RAM.
+         */
         TierSummary: {
             /**
              * Tier0 Bytes
@@ -435,7 +474,10 @@ export interface components {
              */
             tier1_shards: number;
         };
-        /** TopologyEdge */
+        /**
+         * TopologyEdge
+         * @description Control or transport link connecting topology graph nodes.
+         */
         TopologyEdge: {
             /**
              * Bandwidth Mb S
@@ -477,7 +519,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** TopologyGraph */
+        /**
+         * TopologyGraph
+         * @description Cluster topology graph layout, nodes, and edges.
+         */
         TopologyGraph: {
             /** Edges */
             edges?: components["schemas"]["TopologyEdge"][];
@@ -492,7 +537,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** TopologyNode */
+        /**
+         * TopologyNode
+         * @description Controller or worker node rendered in the cluster topology graph.
+         */
         TopologyNode: {
             /**
              * Backend
@@ -530,7 +578,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** UnifiedPoolInfo */
+        /**
+         * UnifiedPoolInfo
+         * @description Aggregated unified ``densor:0`` memory pool and wire telemetry.
+         */
         UnifiedPoolInfo: {
             /**
              * Active Nodes
@@ -630,7 +681,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** WorkerGcResult */
+        /**
+         * WorkerGcResult
+         * @description Per-worker garbage-collection execution result.
+         */
         WorkerGcResult: {
             /**
              * Error
@@ -652,7 +706,10 @@ export interface components {
             /** Worker */
             worker: string;
         };
-        /** WorkerInfo */
+        /**
+         * WorkerInfo
+         * @description Per-worker GPU/CPU memory, tiering, and network link telemetry.
+         */
         WorkerInfo: {
             /** Backend */
             backend: string;

@@ -3,15 +3,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import gc
 import json
-import os
-from pathlib import Path
 import platform
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Annotated, Any
 
 import torch
@@ -143,7 +142,8 @@ def run_proof(
 
     host_label = f"{platform.node()} ({sys.platform}, torch {torch.__version__})"
     logger.info("Running proof from controller: %s", host_label)
-    logger.info("Registered device: %s | available=%s", torch.device("densor:0"), torch.densor.is_available())
+    torch_mod: Any = torch
+    logger.info("Registered device: %s | available=%s", torch.device("densor:0"), torch_mod.densor.is_available())
 
     before = _snapshot("BEFORE")
 
@@ -163,7 +163,7 @@ def run_proof(
     during = _snapshot("DURING")
 
     deltas = []
-    for _b, d in zip(before["workers"], during["workers"]):
+    for _b, d in zip(before["workers"], during["workers"], strict=True):
         d_torch = _mib(d["torch_allocated"] - _b["torch_allocated"])
         d_used = _mib(d["used_vram"] - _b["used_vram"])
         deltas.append(
@@ -210,6 +210,9 @@ def run_proof(
     out_d = (lin_d(a_d).relu() * 1.5).sum()
     out_d.backward()
 
+    assert a_d.grad is not None and a_cpu.grad is not None
+    assert lin_d.weight.grad is not None and lin_cpu.weight.grad is not None
+    assert lin_d.bias.grad is not None and lin_cpu.bias.grad is not None
     assert torch.allclose(out_d.cpu(), out_cpu, atol=1e-3, rtol=1e-3), (
         f"Forward mismatch: {out_d.item()} vs {out_cpu.item()}"
     )

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TextIO
 
 from .logging_utils import ensure_logging, get_logger
@@ -16,7 +16,14 @@ logger = get_logger(__name__)
 
 
 def format_bytes(nbytes: int) -> str:
-    """Format a byte count into a concise binary-unit string."""
+    """Format a byte count into a concise binary-unit string.
+
+    Args:
+        nbytes: Byte count to format.
+
+    Returns:
+        Formatted string using ``B``, ``KiB``, ``MiB``, ``GiB``, or ``TiB``.
+    """
     val = float(nbytes)
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
         if abs(val) < 1024.0 or unit == "TiB":
@@ -29,7 +36,7 @@ def format_bytes(nbytes: int) -> str:
 
 @dataclass
 class FallbackOpStat:
-    """Per-op statistics for ATen ops routed through _cpu_fallback."""
+    """Per-op statistics for ATen ops routed through ``_cpu_fallback``."""
 
     op_name: str
     calls: int = 0
@@ -39,12 +46,17 @@ class FallbackOpStat:
 
     @property
     def total_bytes(self) -> int:
+        """Return combined gather and scatter payload bytes for this op.
+
+        Returns:
+            Total fallback transfer volume in bytes.
+        """
         return self.gather_bytes + self.scatter_bytes
 
 
 @dataclass
 class ProfileResult:
-    """Aggregated telemetry collected during a `with densor.profile():` block."""
+    """Aggregated telemetry collected during a ``with densor.profile():`` block."""
 
     elapsed_ms: float = 0.0
     native_ops: int = 0
@@ -63,34 +75,69 @@ class ProfileResult:
 
     @property
     def total_ops(self) -> int:
+        """Return total native plus CPU-fallback ATen operations recorded.
+
+        Returns:
+            Combined operation count.
+        """
         return self.native_ops + self.fallback_ops
 
     @property
     def native_op_pct(self) -> float:
+        """Return the percentage of operations executed natively on workers.
+
+        Returns:
+            Percentage in ``[0.0, 100.0]``.
+        """
         total = self.total_ops
         return (self.native_ops / total) * 100.0 if total > 0 else 0.0
 
     @property
     def fallback_op_pct(self) -> float:
+        """Return the percentage of operations routed through ``_cpu_fallback``.
+
+        Returns:
+            Percentage in ``[0.0, 100.0]``.
+        """
         total = self.total_ops
         return (self.fallback_ops / total) * 100.0 if total > 0 else 0.0
 
     @property
     def tier1_dma_bytes(self) -> int:
+        """Return total Tier-0 <-> Tier-1 DMA volume observed during profiling.
+
+        Returns:
+            Combined eviction and promotion transfer volume in bytes.
+        """
         return self.tier0_to_tier1_bytes + self.tier1_to_tier0_bytes
 
     @property
     def network_payload_bytes(self) -> int:
+        """Return total wire payload bytes transmitted and received over RPCs.
+
+        Returns:
+            Sum of ``network_tx_bytes`` and ``network_rx_bytes``.
+        """
         return self.network_tx_bytes + self.network_rx_bytes
 
     @property
     def fallback_breakdown(self) -> list[FallbackOpStat]:
+        """Return CPU-fallback op statistics sorted by descending time and bytes.
+
+        Returns:
+            Sorted list of :class:`FallbackOpStat` records.
+        """
         return sorted(
             self.fallback_ops_map.values(),
             key=lambda s: (-s.total_ms, -s.total_bytes, s.op_name),
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize profiling metrics and fallback breakdown into a dictionary.
+
+        Returns:
+            JSON-serializable summary dictionary.
+        """
         return {
             "elapsed_ms": round(self.elapsed_ms, 3),
             "total_ops": self.total_ops,
@@ -123,6 +170,14 @@ class ProfileResult:
         }
 
     def summary(self, top_k: int = 10) -> str:
+        """Render a human-readable multi-line profiling summary.
+
+        Args:
+            top_k: Maximum number of fallback operations to list.
+
+        Returns:
+            Formatted summary string.
+        """
         lines = [
             f"[densor.profile] elapsed={self.elapsed_ms:.2f} ms",
             (
@@ -170,21 +225,35 @@ class DensorProfiler:
         stream: TextIO | None = None,
         sync: bool = True,
     ) -> None:
-        self._runtime = runtime
-        self._print_summary = print_summary
-        self._top_k = top_k
-        self._stream = stream
-        self._sync = sync
-        self._lock = threading.Lock()
+        """Initialize a profiler scope bound to ``runtime``.
+
+        Args:
+            runtime: Target :class:`DensorRuntime` instance to instrument.
+            print_summary: Log or write a summary report upon clean exit.
+            top_k: Maximum number of top fallback ops included in the summary.
+            stream: Optional explicit text stream for summary output instead of logging.
+            sync: Synchronize the cluster before finalizing elapsed timings.
+        """
+        self._runtime: DensorRuntime = runtime
+        self._print_summary: bool = print_summary
+        self._top_k: int = top_k
+        self._stream: TextIO | None = stream
+        self._sync: bool = sync
+        self._lock: threading.Lock = threading.Lock()
         self._t0: float = 0.0
         self._start_tier: dict[str, dict[str, int]] = {}
         self._inline_t0_to_t1: int = 0
         self._inline_t1_to_t0: int = 0
         self._inline_evictions: int = 0
         self._inline_promotions: int = 0
-        self.result = ProfileResult()
+        self.result: ProfileResult = ProfileResult()
 
     def __enter__(self) -> DensorProfiler:
+        """Start collecting profiling events from the bound runtime.
+
+        Returns:
+            Active :class:`DensorProfiler` instance.
+        """
         if self._runtime._cluster is not None:
             self._start_tier = self._runtime._snapshot_tier_stats()
         self._t0 = time.perf_counter()
@@ -192,6 +261,16 @@ class DensorProfiler:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        """Stop profiling, aggregate Tier-1/network deltas, and emit the summary.
+
+        Args:
+            exc_type: Exception class if the block exited with an error.
+            exc_val: Exception instance if raised.
+            exc_tb: Traceback object if raised.
+
+        Returns:
+            Always ``False`` so any raised exception propagates normally.
+        """
         self._runtime.unregister_profiler(self)
 
         if self._sync and self._runtime._cluster is not None:
@@ -242,6 +321,12 @@ class DensorProfiler:
         return False
 
     def record_native_op(self, op_name: str, elapsed_ms: float) -> None:
+        """Record a native worker-executed ATen operation.
+
+        Args:
+            op_name: Fully qualified ATen operator name.
+            elapsed_ms: Wall-clock duration in milliseconds.
+        """
         del op_name
         with self._lock:
             self.result.native_ops += 1
@@ -254,6 +339,14 @@ class DensorProfiler:
         gather_bytes: int,
         scatter_bytes: int,
     ) -> None:
+        """Record an ATen operation executed via ``_cpu_fallback``.
+
+        Args:
+            op_name: Fully qualified ATen operator name.
+            elapsed_ms: Wall-clock duration in milliseconds.
+            gather_bytes: Bytes fetched from workers to controller CPU.
+            scatter_bytes: Bytes uploaded back from controller CPU to workers.
+        """
         with self._lock:
             self.result.fallback_ops += 1
             self.result.fallback_time_ms += elapsed_ms
@@ -274,6 +367,15 @@ class DensorProfiler:
         rx_bytes: int,
         resp: dict[str, Any],
     ) -> None:
+        """Record wire byte counts and inline DMA counters for a single RPC.
+
+        Args:
+            worker_name: Target worker display name.
+            cmd: RPC command name.
+            tx_bytes: Request frame bytes transmitted.
+            rx_bytes: Response frame bytes received.
+            resp: Parsed JSON response header dictionary.
+        """
         del worker_name
         if cmd in ("REGISTER_SESSION", "HEARTBEAT", "UNREGISTER_SESSION"):
             return
@@ -288,84 +390,192 @@ class DensorProfiler:
 
     @property
     def elapsed_ms(self) -> float:
+        """Return total wall-clock milliseconds for the profiled scope.
+
+        Returns:
+            Elapsed time in milliseconds.
+        """
         return self.result.elapsed_ms
 
     @property
     def native_ops(self) -> int:
+        """Return count of natively executed worker operations.
+
+        Returns:
+            Number of native operations.
+        """
         return self.result.native_ops
 
     @property
     def fallback_ops(self) -> int:
+        """Return count of operations routed through ``_cpu_fallback``.
+
+        Returns:
+            Number of fallback operations.
+        """
         return self.result.fallback_ops
 
     @property
     def total_ops(self) -> int:
+        """Return combined native and fallback operation count.
+
+        Returns:
+            Total operation count.
+        """
         return self.result.total_ops
 
     @property
     def native_op_pct(self) -> float:
+        """Return percentage of operations executed natively.
+
+        Returns:
+            Native execution percentage.
+        """
         return self.result.native_op_pct
 
     @property
     def fallback_op_pct(self) -> float:
+        """Return percentage of operations routed through ``_cpu_fallback``.
+
+        Returns:
+            Fallback execution percentage.
+        """
         return self.result.fallback_op_pct
 
     @property
     def native_time_ms(self) -> float:
+        """Return cumulative native operation latency in milliseconds.
+
+        Returns:
+            Native latency in milliseconds.
+        """
         return self.result.native_time_ms
 
     @property
     def fallback_time_ms(self) -> float:
+        """Return cumulative fallback operation latency in milliseconds.
+
+        Returns:
+            Fallback latency in milliseconds.
+        """
         return self.result.fallback_time_ms
 
     @property
     def fallback_breakdown(self) -> list[FallbackOpStat]:
+        """Return sorted per-op fallback statistics.
+
+        Returns:
+            List of :class:`FallbackOpStat` instances.
+        """
         return self.result.fallback_breakdown
 
     @property
     def tier0_to_tier1_bytes(self) -> int:
+        """Return bytes evicted from Tier-0 VRAM to Tier-1 CPU RAM.
+
+        Returns:
+            Evicted byte volume.
+        """
         return self.result.tier0_to_tier1_bytes
 
     @property
     def tier1_to_tier0_bytes(self) -> int:
+        """Return bytes promoted from Tier-1 CPU RAM back to Tier-0 VRAM.
+
+        Returns:
+            Promoted byte volume.
+        """
         return self.result.tier1_to_tier0_bytes
 
     @property
     def tier1_dma_bytes(self) -> int:
+        """Return total Tier-1 DMA volume (evictions plus promotions).
+
+        Returns:
+            Combined Tier-1 DMA volume in bytes.
+        """
         return self.result.tier1_dma_bytes
 
     @property
     def tier1_evictions(self) -> int:
+        """Return number of Tier-0 to Tier-1 shard evictions.
+
+        Returns:
+            Eviction count.
+        """
         return self.result.tier1_evictions
 
     @property
     def tier1_promotions(self) -> int:
+        """Return number of Tier-1 to Tier-0 shard promotions.
+
+        Returns:
+            Promotion count.
+        """
         return self.result.tier1_promotions
 
     @property
     def tier1_used_bytes(self) -> int:
+        """Return Tier-1 RAM bytes occupied at profiler exit.
+
+        Returns:
+            Tier-1 occupied bytes.
+        """
         return self.result.tier1_used_bytes
 
     @property
     def network_tx_bytes(self) -> int:
+        """Return total RPC bytes transmitted to workers.
+
+        Returns:
+            Transmitted payload bytes.
+        """
         return self.result.network_tx_bytes
 
     @property
     def network_rx_bytes(self) -> int:
+        """Return total RPC bytes received from workers.
+
+        Returns:
+            Received payload bytes.
+        """
         return self.result.network_rx_bytes
 
     @property
     def network_payload_bytes(self) -> int:
+        """Return total RPC payload bytes transmitted and received.
+
+        Returns:
+            Combined network payload bytes.
+        """
         return self.result.network_payload_bytes
 
     @property
     def rpc_count(self) -> int:
+        """Return total profiled worker RPC calls.
+
+        Returns:
+            RPC count.
+        """
         return self.result.rpc_count
 
     def summary(self, top_k: int | None = None) -> str:
+        """Render the profiler summary string.
+
+        Args:
+            top_k: Optional override for maximum fallback entries displayed.
+
+        Returns:
+            Formatted summary report.
+        """
         return self.result.summary(top_k=self._top_k if top_k is None else top_k)
 
     def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary of collected profiler metrics.
+
+        Returns:
+            Profiler metrics dictionary.
+        """
         return self.result.to_dict()
 
 
@@ -375,7 +585,17 @@ def profile(
     stream: TextIO | None = None,
     sync: bool = True,
 ) -> DensorProfiler:
-    """Profile native GPU vs _cpu_fallback ops, Tier-1 DMA spills, and network I/O."""
+    """Profile native GPU vs ``_cpu_fallback`` ops, Tier-1 DMA spills, and network I/O.
+
+    Args:
+        print_summary: Emit the formatted summary on context exit.
+        top_k: Maximum number of top fallback ops shown in the summary.
+        stream: Optional explicit text stream for summary output instead of logging.
+        sync: Synchronize workers before computing elapsed timings.
+
+    Returns:
+        Configured :class:`DensorProfiler` context manager.
+    """
     from .runtime import RUNTIME
 
     return DensorProfiler(

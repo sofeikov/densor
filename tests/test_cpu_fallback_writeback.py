@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import socket
 import threading
-from types import SimpleNamespace
 import unittest
+from collections.abc import Callable, Iterable
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -16,6 +17,7 @@ from densor.worker import DensorWorker, _serve_client
 
 
 def _start_cpu_worker(name: str) -> tuple[socket.socket, int]:
+    """Start an in-process CPU worker listening on an ephemeral localhost port."""
     worker = DensorWorker(name=name, device=torch.device("cpu"))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -36,10 +38,13 @@ def _start_cpu_worker(name: str) -> tuple[socket.socket, int]:
 
 
 class CpuFallbackWritebackTests(unittest.TestCase):
+    """Tests verifying list/tuple in-place writeback and optimizer parity in CPU fallback."""
+
     _servers: list[socket.socket] = []
 
     @classmethod
     def setUpClass(cls) -> None:
+        """Start two local CPU workers and connect the Densor cluster."""
         srv0, p0 = _start_cpu_worker("test-cpu-0")
         srv1, p1 = _start_cpu_worker("test-cpu-1")
         cls._servers = [srv0, srv1]
@@ -50,6 +55,7 @@ class CpuFallbackWritebackTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        """Close the Densor cluster and worker sockets."""
         if densor.RUNTIME._cluster is not None:
             densor.RUNTIME._cluster.close()
             densor.RUNTIME._cluster = None
@@ -58,6 +64,7 @@ class CpuFallbackWritebackTests(unittest.TestCase):
         cls._servers.clear()
 
     def test_direct_cpu_fallback_foreach_ops_write_back_lists_and_tuples(self) -> None:
+        """Verify direct ``_cpu_fallback`` foreach ops write back modified tensor lists/tuples."""
         torch.manual_seed(11)
         c1 = torch.randn(10, 4)
         c2 = torch.randn(7)
@@ -104,6 +111,7 @@ class CpuFallbackWritebackTests(unittest.TestCase):
         self.assertTrue(torch.equal(d2.cpu(), c2))
 
     def test_direct_cpu_fallback_duplicate_and_overlapping_views(self) -> None:
+        """Verify duplicate tensors, overlapping slices, and transposed views write back properly."""
         # Duplicate tensor in writable list accumulates both updates
         a_c = torch.tensor([1.0, 2.0, 3.0, 4.0])
         a_d = a_c.to("densor:0")
@@ -126,6 +134,7 @@ class CpuFallbackWritebackTests(unittest.TestCase):
         self.assertTrue(torch.allclose(t_d.cpu(), t_c))
 
     def test_aliased_multi_output_and_list_return_identity(self) -> None:
+        """Verify multi-output ``*_out`` and aliased ``list[Tensor]`` returns preserve identity."""
         # Multi-output *_out returns tuple aliasing the original densor out tensors
         x_c = torch.tensor([[3.0, 1.0, 2.0], [9.0, 4.0, 7.0], [5.0, 8.0, 6.0]])
         x_d = x_c.to("densor:0")
@@ -180,9 +189,10 @@ class CpuFallbackWritebackTests(unittest.TestCase):
 
     def _run_optimizer_parity(
         self,
-        opt_factory: object,
+        opt_factory: Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer],
         steps: int = 3,
     ) -> None:
+        """Run ``steps`` training iterations comparing CPU reference and Densor optimizer parity."""
         torch.manual_seed(42)
         model_cpu = torch.nn.Sequential(
             torch.nn.Linear(8, 12),
@@ -198,8 +208,8 @@ class CpuFallbackWritebackTests(unittest.TestCase):
         model_d = model_d.to("densor:0")
 
         init_weights = [p.detach().cpu().clone() for p in model_d.parameters()]
-        opt_cpu = opt_factory(model_cpu.parameters())  # type: ignore[operator]
-        opt_d = opt_factory(model_d.parameters())  # type: ignore[operator]
+        opt_cpu = opt_factory(model_cpu.parameters())
+        opt_d = opt_factory(model_d.parameters())
 
         for _ in range(steps):
             x = torch.randn(10, 8)
@@ -211,21 +221,24 @@ class CpuFallbackWritebackTests(unittest.TestCase):
             (model_d(x.to("densor:0")) ** 2).sum().backward()
             opt_d.step()
 
-        for p_init, p_cpu, p_d in zip(init_weights, model_cpu.parameters(), model_d.parameters()):
+        for p_init, p_cpu, p_d in zip(init_weights, model_cpu.parameters(), model_d.parameters(), strict=True):
             self.assertFalse(torch.equal(p_d.cpu(), p_init))
             self.assertTrue(torch.allclose(p_d.cpu(), p_cpu, atol=1e-5, rtol=1e-4))
 
     def test_adamw_default_foreach_and_fused_parity(self) -> None:
+        """Verify AdamW parity across default, ``foreach=True``, and ``fused=True`` modes."""
         self._run_optimizer_parity(lambda params: torch.optim.AdamW(params, lr=1e-3))
         self._run_optimizer_parity(lambda params: torch.optim.AdamW(params, lr=1e-3, foreach=True))
         self._run_optimizer_parity(lambda params: torch.optim.AdamW(params, lr=1e-3, fused=True))
 
     def test_sgd_default_foreach_and_fused_parity(self) -> None:
+        """Verify SGD parity across default, ``foreach=True``, and ``fused=True`` modes."""
         self._run_optimizer_parity(lambda params: torch.optim.SGD(params, lr=1e-2, momentum=0.9))
         self._run_optimizer_parity(lambda params: torch.optim.SGD(params, lr=1e-2, momentum=0.9, foreach=True))
         self._run_optimizer_parity(lambda params: torch.optim.SGD(params, lr=1e-2, momentum=0.9, fused=True))
 
     def test_clip_grad_norm_parity(self) -> None:
+        """Verify ``clip_grad_norm_`` matches CPU behavior for L2 and infinity norms."""
         for foreach_opt, norm_type in [(None, 2.0), (True, 2.0), (True, float("inf"))]:
             with self.subTest(foreach=foreach_opt, norm_type=norm_type):
                 torch.manual_seed(7)
@@ -246,7 +259,10 @@ class CpuFallbackWritebackTests(unittest.TestCase):
                 (m_cpu(x) ** 2).sum().backward()
                 (m_d(x.to("densor:0")) ** 2).sum().backward()
 
-                grads_before = [p.grad.detach().cpu().clone() for p in m_d.parameters()]
+                grads_before: list[torch.Tensor] = []
+                for p in m_d.parameters():
+                    assert p.grad is not None
+                    grads_before.append(p.grad.detach().cpu().clone())
                 norm_cpu = torch.nn.utils.clip_grad_norm_(
                     m_cpu.parameters(), 1.0, norm_type=norm_type, foreach=foreach_opt
                 )
@@ -255,7 +271,8 @@ class CpuFallbackWritebackTests(unittest.TestCase):
                 )
 
                 self.assertTrue(torch.allclose(norm_d.cpu(), norm_cpu, atol=1e-5, rtol=1e-4))
-                for g_before, p_cpu, p_d in zip(grads_before, m_cpu.parameters(), m_d.parameters()):
+                for g_before, p_cpu, p_d in zip(grads_before, m_cpu.parameters(), m_d.parameters(), strict=True):
+                    assert p_d.grad is not None and p_cpu.grad is not None
                     self.assertFalse(torch.equal(p_d.grad.cpu(), g_before))
                     self.assertTrue(torch.allclose(p_d.grad.cpu(), p_cpu.grad, atol=1e-5, rtol=1e-4))
 

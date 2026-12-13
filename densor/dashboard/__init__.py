@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from . import schemas
 from .app import DashboardServer, create_app, main, serve_dashboard
-from .state import DashboardState, _is_loopback
+from .state import DashboardState
+from .state import _is_loopback as _is_loopback
 
 __all__ = [
     "DashboardServer",

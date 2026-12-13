@@ -7,12 +7,13 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import socket
 import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 import torch
@@ -26,7 +27,8 @@ _MIB = 1024 * 1024
 _TIB = 1024 * 1024 * 1024 * 1024
 
 
-def _load_state_updater():
+def _load_state_updater() -> ModuleType:
+    """Dynamically load ``nvml_shim/state_updater.py`` for payload tests."""
     path = Path(__file__).resolve().parent.parent / "nvml_shim" / "state_updater.py"
     spec = importlib.util.spec_from_file_location("densor_state_updater", path)
     assert spec is not None and spec.loader is not None
@@ -36,7 +38,10 @@ def _load_state_updater():
 
 
 class RenderTableTests(unittest.TestCase):
+    """Tests for 91-column ``densor-smi`` table rendering and snapshot collection."""
+
     def _assert_91_cols(self, text: str) -> list[str]:
+        """Assert rendered output has at least 10 lines, each exactly 91 characters wide."""
         lines = text.splitlines()
         self.assertGreaterEqual(len(lines), 10)
         for idx, line in enumerate(lines):
@@ -44,6 +49,7 @@ class RenderTableTests(unittest.TestCase):
         return lines
 
     def test_cuda_and_mps_with_tier1_ram_and_evictions(self) -> None:
+        """Verify table formatting with heterogeneous CUDA + MPS workers and Tier-1 RAM."""
         snapshot = {
             "timestamp": 1797166035.0,
             "platform": "darwin",
@@ -118,6 +124,7 @@ class RenderTableTests(unittest.TestCase):
         self.assertIn("12288MiB / 49152MiB", rendered)
 
     def test_offline_long_names_and_multitib_invariants(self) -> None:
+        """Verify column-width invariants hold for offline nodes, long hostnames, and TiB units."""
         snapshot = {
             "timestamp": 1797166035.0,
             "platform": "darwin",
@@ -172,6 +179,7 @@ class RenderTableTests(unittest.TestCase):
         self.assertIn("TiB", rendered)
 
     def test_local_standalone_macos_mode(self) -> None:
+        """Verify standalone local MPS fallback renders when no cluster config is active."""
         fake_local = {
             "platform": "darwin",
             "hostname": "macbook.local",
@@ -197,7 +205,10 @@ class RenderTableTests(unittest.TestCase):
 
 
 class LiveWorkerAndCliTests(unittest.TestCase):
-    def _start_cpu_worker(self) -> tuple[DensorWorker, socket.socket, int, threading.Thread]:
+    """Integration tests querying a live CPU worker via ``densor-smi`` CLI modes."""
+
+    def _start_cpu_worker(self) -> tuple[DensorWorker, socket.socket, int, threading.Thread, threading.Event]:
+        """Start an in-process CPU worker and return handles plus stop event."""
         worker = DensorWorker(name="test-cpu-worker", device=torch.device("cpu"))
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -220,16 +231,17 @@ class LiveWorkerAndCliTests(unittest.TestCase):
 
         thread = threading.Thread(target=_accept_loop, daemon=True)
         thread.start()
-        worker._stop_evt = stop_evt  # type: ignore[attr-defined]
-        return worker, srv, port, thread
+        return worker, srv, port, thread, stop_evt
 
-    def _stop_cpu_worker(self, worker: DensorWorker, srv: socket.socket, thread: threading.Thread) -> None:
-        worker._stop_evt.set()  # type: ignore[attr-defined]
+    def _stop_cpu_worker(self, stop_evt: threading.Event, srv: socket.socket, thread: threading.Thread) -> None:
+        """Signal the CPU worker loop to stop and join its accept thread."""
+        stop_evt.set()
         srv.close()
         thread.join(timeout=1.0)
 
     def test_live_worker_alloc_and_free_updates_json_and_loop(self) -> None:
-        worker, srv, port, thread = self._start_cpu_worker()
+        """Verify live allocations and frees reflect in JSON snapshots and streaming loops."""
+        _worker, srv, port, thread, stop_evt = self._start_cpu_worker()
         try:
             workers_arg = f"cpu-node=127.0.0.1:{port}"
             client = WorkerClient("127.0.0.1", port, name="cpu-node", timeout=2.0)
@@ -275,10 +287,11 @@ class LiveWorkerAndCliTests(unittest.TestCase):
 
             client.close()
         finally:
-            self._stop_cpu_worker(worker, srv, thread)
+            self._stop_cpu_worker(stop_evt, srv, thread)
 
     def test_watch_subcommand_variants(self) -> None:
-        worker, srv, port, thread = self._start_cpu_worker()
+        """Verify ``densor-smi watch`` interval and count flag combinations."""
+        _worker, srv, port, thread, stop_evt = self._start_cpu_worker()
         try:
             workers_arg = f"cpu-node=127.0.0.1:{port}"
             for argv in [
@@ -301,11 +314,14 @@ class LiveWorkerAndCliTests(unittest.TestCase):
                 else:
                     self.assertIn("Densor Unified (densor:0)", out)
         finally:
-            self._stop_cpu_worker(worker, srv, thread)
+            self._stop_cpu_worker(stop_evt, srv, thread)
 
 
 class LinuxDelegationAndStateFileTests(unittest.TestCase):
+    """Tests for Linux NVML shim delegation and state-file payload serialization."""
+
     def test_linux_shim_detection_and_delegation(self) -> None:
+        """Verify Linux NVML shim discovery, subprocess delegation, and ``--json`` bypass."""
         with tempfile.TemporaryDirectory() as tmp:
             shim_dir = Path(tmp) / "nvml_shim"
             shim_dir.mkdir()
@@ -333,7 +349,7 @@ class LinuxDelegationAndStateFileTests(unittest.TestCase):
             (shim_dir / "libnvidia-ml.so.1").write_bytes(b"\x7fELF")
             calls: list[tuple[list[str], dict[str, str]]] = []
 
-            def _fake_run(cmd: list[str], env: dict[str, str] | None = None, **_kw: object):
+            def _fake_run(cmd: list[str], env: dict[str, str] | None = None, **_kw: object) -> mock.Mock:
                 calls.append((cmd, env or {}))
                 return mock.Mock(returncode=0)
 
@@ -370,6 +386,7 @@ class LinuxDelegationAndStateFileTests(unittest.TestCase):
                 os.unlink(st_path)
 
     def test_state_updater_payload_and_state_file_loading(self) -> None:
+        """Verify ``build_cluster_state_payload`` field ordering and ``--state-file`` rendering."""
         mod = _load_state_updater()
         infos = [
             {

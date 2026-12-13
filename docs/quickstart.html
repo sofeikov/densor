@@ -79,8 +79,10 @@ uv pip install --python .venv/bin/python torch --index-url https://download.pyto
 .venv/bin/python setup.py build_ext --inplace
 DENSOR_SKIP_EXT_BUILD=1 uv pip install --python .venv/bin/python --no-deps --no-build-isolation --config-settings editable_mode=compat -e .
 
-# Optional: run tests in parallel:
+# Optional: run lint, type checks, and tests in parallel:
 uv pip install --python .venv/bin/python pytest pytest-xdist
+uvx ruff check densor nvml_shim scripts tests
+uvx ty check --python .venv/bin/python densor nvml_shim scripts tests
 .venv/bin/pytest -n auto tests</code></pre>
 
         <h2 id="nvml">2. Build the <code>nvidia-smi</code> shim (Ubuntu)</h2>

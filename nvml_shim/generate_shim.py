@@ -5,13 +5,18 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 
 def _find_real_nvml() -> str:
+    """Locate the real system ``libnvidia-ml.so.1`` shared library path.
+
+    Returns:
+        Filesystem path to the real NVIDIA NVML library.
+    """
     env_path = os.environ.get("REAL_NVML")
     if env_path:
         return env_path
@@ -68,6 +73,7 @@ OVERRIDDEN = {
 
 
 def main() -> None:
+    """Generate ``sym_init.c`` and ``trampolines.S`` from symbols exported by ``REAL_NVML``."""
     out = subprocess.check_output(["nm", "-D", "--defined-only", REAL_NVML], text=True)
     symbols: list[str] = []
     seen: set[str] = set()

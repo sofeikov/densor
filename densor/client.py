@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 import linecache
 import os
 import socket
 import sys
 import threading
 import time
-from typing import Any, Callable, TypeVar
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 import torch
 
@@ -23,7 +24,11 @@ _TORCH_DIR = os.path.realpath(os.path.dirname(torch.__file__))
 
 
 def is_debug_enabled() -> bool:
-    """Return True when DENSOR_DEBUG is enabled for call-site traceback capture."""
+    """Return ``True`` when ``DENSOR_DEBUG`` is enabled for call-site capture.
+
+    Returns:
+        ``True`` if ``DENSOR_DEBUG`` is set to a truthy value.
+    """
     val = os.environ.get("DENSOR_DEBUG", "").strip().lower()
     return val in ("1", "true", "yes", "on")
 
@@ -38,6 +43,11 @@ class CallSite:
     func_name: str = ""
 
     def format_short(self) -> str:
+        """Format this call site as ``basename:lineno -> "source"``.
+
+        Returns:
+            Compact human-readable call-site string.
+        """
         base = os.path.basename(self.filename) or self.filename
         if self.line:
             return f'{base}:{self.lineno} -> "{self.line}"'
@@ -45,11 +55,24 @@ class CallSite:
 
 
 def _is_under_dir(path: str, directory: str) -> bool:
+    """Return whether ``path`` resides within ``directory``.
+
+    Args:
+        path: Resolved file path.
+        directory: Candidate parent directory path.
+
+    Returns:
+        ``True`` if ``path`` equals or is inside ``directory``.
+    """
     return path == directory or path.startswith(directory + os.sep)
 
 
 def capture_call_site() -> CallSite | None:
-    """Capture the originating user Python frame when DENSOR_DEBUG=1."""
+    """Capture the originating user Python frame when ``DENSOR_DEBUG=1``.
+
+    Returns:
+        Captured :class:`CallSite` or ``None`` if debug mode is off or no frame exists.
+    """
     if not is_debug_enabled():
         return None
 
@@ -97,6 +120,18 @@ def _format_worker_error(
     op_name: str | None,
     call_site: CallSite | None,
 ) -> str:
+    """Format a remote worker failure with optional ATen op and call-site context.
+
+    Args:
+        worker_name: Name of the worker that reported the error.
+        remote_error: Concise exception message returned by the worker.
+        remote_traceback: Full remote traceback string.
+        op_name: Optional ATen operation name being executed.
+        call_site: Optional originating Python call site.
+
+    Returns:
+        Formatted multi-line error string.
+    """
     if not remote_error and not remote_traceback and op_name is None and call_site is None:
         return worker_name
 
@@ -125,11 +160,20 @@ class WorkerError(RuntimeError):
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> None:
-        self.worker_name = worker_name
-        self.remote_error = remote_error
-        self.remote_traceback = remote_traceback
-        self.op_name = op_name
-        self.call_site = call_site
+        """Initialize a :class:`WorkerError` with remote failure metadata.
+
+        Args:
+            worker_name: Name of the failing worker.
+            remote_error: Remote exception summary string.
+            remote_traceback: Full remote traceback text.
+            op_name: Optional ATen operator name.
+            call_site: Optional originating controller Python call site.
+        """
+        self.worker_name: str = worker_name
+        self.remote_error: str = remote_error
+        self.remote_traceback: str = remote_traceback
+        self.op_name: str | None = op_name
+        self.call_site: CallSite | None = call_site
         super().__init__(
             _format_worker_error(
                 worker_name=worker_name,
@@ -161,21 +205,35 @@ class WorkerClient:
         owner_pid: int | None = None,
         hostname: str | None = None,
     ) -> None:
-        self.host = host
-        self.port = int(port)
-        self.name = name or f"{host}:{port}"
-        self.timeout = timeout
-        self.rpc_observer = rpc_observer
-        self.session_id = session_id
-        self.lease_ttl_s = max(0.05, float(lease_ttl_s))
-        self.ephemeral = bool(ephemeral)
-        self.owner_pid = owner_pid
-        self.hostname = hostname
-        self._session_supported = True
-        self._session_registered = False
-        self._lock = threading.Lock()
+        """Initialize a TCP client targeting a single :class:`DensorWorker`.
+
+        Args:
+            host: Worker hostname or IP address.
+            port: Worker TCP port.
+            name: Optional worker display name (defaults to ``host:port``).
+            timeout: Socket timeout in seconds.
+            rpc_observer: Optional callback invoked after each completed RPC.
+            session_id: Optional controller session lease identifier.
+            lease_ttl_s: Session lease TTL in seconds.
+            ephemeral: Whether to request immediate reaping on socket disconnect.
+            owner_pid: Optional controller OS process ID.
+            hostname: Optional controller host name.
+        """
+        self.host: str = host
+        self.port: int = int(port)
+        self.name: str = name or f"{host}:{port}"
+        self.timeout: float = timeout
+        self.rpc_observer: RpcObserver | None = rpc_observer
+        self.session_id: str | None = session_id
+        self.lease_ttl_s: float = max(0.05, float(lease_ttl_s))
+        self.ephemeral: bool = bool(ephemeral)
+        self.owner_pid: int | None = owner_pid
+        self.hostname: str | None = hostname
+        self._session_supported: bool = True
+        self._session_registered: bool = False
+        self._lock: threading.Lock = threading.Lock()
         self._sock: socket.socket | None = None
-        self._pending_lock = threading.Lock()
+        self._pending_lock: threading.Lock = threading.Lock()
         self._pending: list[Future[tuple[dict[str, Any], bytes]]] = []
         self._async_pool: ThreadPoolExecutor | None = None
         self.last_rtt_ms: float | None = None
@@ -186,11 +244,17 @@ class WorkerClient:
         self.evictions_observed: int = 0
 
     def _connect(self) -> socket.socket:
+        """Open a ``TCP_NODELAY`` socket connection to the worker.
+
+        Returns:
+            Connected :class:`socket.socket` instance.
+        """
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return sock
 
     def close(self) -> None:
+        """Flush pending async RPCs and close the worker socket and thread pool."""
         try:
             self.flush()
         except Exception:
@@ -209,7 +273,11 @@ class WorkerClient:
                 self._async_pool = None
 
     def _register_session_on_sock_locked(self) -> None:
-        """Register the active controller session lease on a newly opened socket."""
+        """Register the active controller session lease on a newly opened socket.
+
+        Raises:
+            WorkerError: If the worker rejects the session registration RPC.
+        """
         assert self._sock is not None
         if self.session_id is None or not self._session_supported:
             return
@@ -253,6 +321,21 @@ class WorkerClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> tuple[dict[str, Any], bytes]:
+        """Send an RPC request with one reconnect retry and return the response.
+
+        Args:
+            req: Command header dictionary.
+            payload: Optional binary payload bytes.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional Python call site for error attribution.
+
+        Returns:
+            Tuple of ``(response_header_dict, response_payload_bytes)``.
+
+        Raises:
+            WorkerError: If the worker executes the RPC and returns an error.
+            ConnectionError: If the worker cannot be reached after retry.
+        """
         with self._lock:
             last_exc: Exception | None = None
             for attempt in range(2):
@@ -321,6 +404,20 @@ class WorkerClient:
         lease_ttl_s: float | None = None,
         ephemeral: bool | None = None,
     ) -> dict[str, Any] | None:
+        """Register or update this client's session lease on the worker.
+
+        Args:
+            session_id: Optional session identifier override.
+            lease_ttl_s: Optional lease TTL override in seconds.
+            ephemeral: Optional ephemeral disconnect-reaping flag override.
+
+        Returns:
+            Worker response header dictionary, or ``None`` if unsupported/unset.
+
+        Raises:
+            WorkerError: If the worker fails registration for reasons other than
+                an unsupported legacy command.
+        """
         if session_id is not None:
             self.session_id = session_id
         if lease_ttl_s is not None:
@@ -350,7 +447,15 @@ class WorkerClient:
             raise
 
     def heartbeat(self) -> dict[str, Any] | None:
-        """Send a lightweight lease heartbeat without draining pending async RPCs."""
+        """Send a lightweight lease heartbeat without draining pending async RPCs.
+
+        Returns:
+            Worker response header dictionary, or ``None`` if unsupported/unset.
+
+        Raises:
+            WorkerError: If the worker rejects the heartbeat for reasons other than
+                an unsupported legacy command.
+        """
         if self.session_id is None or not self._session_supported:
             return None
         req: dict[str, Any] = {
@@ -373,7 +478,11 @@ class WorkerClient:
             raise
 
     def unregister_session(self) -> dict[str, Any] | None:
-        """Best-effort unregister the current session lease on graceful shutdown."""
+        """Best-effort unregister the current session lease on graceful shutdown.
+
+        Returns:
+            Worker response dictionary, or ``None`` when disconnected or unsupported.
+        """
         if self.session_id is None or not self._session_supported:
             return None
         with self._lock:
@@ -391,11 +500,21 @@ class WorkerClient:
             return None
 
     def ping(self) -> float:
+        """Measure round-trip RPC latency to this worker in milliseconds.
+
+        Returns:
+            Round-trip duration in milliseconds.
+        """
         t0 = time.perf_counter()
         self.call({"cmd": "PING"})
         return round((time.perf_counter() - t0) * 1000.0, 2)
 
     def wire_stats(self) -> dict[str, Any]:
+        """Return cumulative RPC, RTT, bandwidth, and eviction statistics.
+
+        Returns:
+            Dictionary of client-observed network telemetry.
+        """
         with self._lock:
             return {
                 "name": self.name,
@@ -416,7 +535,17 @@ class WorkerClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> Future[tuple[dict[str, Any], bytes]]:
-        """Enqueue an RPC onto this worker's FIFO background executor."""
+        """Enqueue an RPC onto this worker's FIFO background executor.
+
+        Args:
+            req: Command header dictionary.
+            payload: Optional binary payload bytes.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional originating Python call site.
+
+        Returns:
+            :class:`concurrent.futures.Future` resolving to ``(resp, payload)``.
+        """
         resolved_site = call_site if call_site is not None else capture_call_site()
         with self._pending_lock:
             if self._async_pool is None:
@@ -435,7 +564,11 @@ class WorkerClient:
             return fut
 
     def flush(self) -> None:
-        """Drain all queued async RPCs for this worker and surface any error."""
+        """Drain all queued async RPCs for this worker and surface any error.
+
+        Raises:
+            Exception: Re-raises the first exception observed among pending RPCs.
+        """
         first_exc: Exception | None = None
         while True:
             with self._pending_lock:
@@ -460,11 +593,27 @@ class WorkerClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> tuple[dict[str, Any], bytes]:
+        """Flush queued async RPCs and execute a synchronous RPC.
+
+        Args:
+            req: Command header dictionary.
+            payload: Optional binary payload bytes.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional originating Python call site.
+
+        Returns:
+            Tuple of ``(response_header_dict, response_payload_bytes)``.
+        """
         resolved_site = call_site if call_site is not None else capture_call_site()
         self.flush()
         return self._send_and_recv(req, payload, op_name=op_name, call_site=resolved_site)
 
     def info(self) -> dict[str, Any]:
+        """Query live memory, tiering, and session telemetry via an ``INFO`` RPC.
+
+        Returns:
+            Worker telemetry dictionary augmented with ``"endpoint"``.
+        """
         resp, _ = self.call({"cmd": "INFO"})
         resp["endpoint"] = f"{self.host}:{self.port}"
         return resp
@@ -485,19 +634,34 @@ class ClusterClient:
         hostname: str | None = None,
         auto_register: bool = True,
     ) -> None:
+        """Initialize a cluster fan-out client across all worker endpoints.
+
+        Args:
+            endpoints: Non-empty list of ``{"name", "host", "port"}`` dicts.
+            rpc_observer: Optional callback forwarded to each :class:`WorkerClient`.
+            session_id: Optional controller session identifier.
+            lease_ttl_s: Session lease TTL in seconds.
+            ephemeral: Whether disconnect reaping is enabled for this session.
+            owner_pid: Optional controller process ID.
+            hostname: Optional controller host name.
+            auto_register: Immediately register the session on construction when ``True``.
+
+        Raises:
+            ValueError: If ``endpoints`` is empty.
+        """
         if not endpoints:
             raise ValueError("ClusterClient requires at least one worker endpoint")
-        self._rpc_observer = rpc_observer
-        self.session_id = session_id
-        self.lease_ttl_s = max(0.05, float(lease_ttl_s))
-        self.ephemeral = bool(ephemeral)
-        self.owner_pid = owner_pid
-        self.hostname = hostname
-        self.workers = [
+        self._rpc_observer: RpcObserver | None = rpc_observer
+        self.session_id: str | None = session_id
+        self.lease_ttl_s: float = max(0.05, float(lease_ttl_s))
+        self.ephemeral: bool = bool(ephemeral)
+        self.owner_pid: int | None = owner_pid
+        self.hostname: str | None = hostname
+        self.workers: list[WorkerClient] = [
             WorkerClient(
-                ep["host"],
-                ep["port"],
-                name=ep.get("name"),
+                str(ep["host"]),
+                int(ep["port"]),
+                name=str(ep["name"]) if ep.get("name") is not None else None,
                 rpc_observer=rpc_observer,
                 session_id=session_id,
                 lease_ttl_s=self.lease_ttl_s,
@@ -507,7 +671,7 @@ class ClusterClient:
             )
             for ep in endpoints
         ]
-        self._pool = ThreadPoolExecutor(
+        self._pool: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=max(2, len(self.workers) * 2),
             thread_name_prefix="densor-rpc",
         )
@@ -515,7 +679,24 @@ class ClusterClient:
             self.register_session(best_effort=True)
 
     def register_session(self, *, best_effort: bool = False) -> list[dict[str, Any] | None]:
+        """Register the controller session across all workers in parallel.
+
+        Args:
+            best_effort: Ignore connection failures when ``True``.
+
+        Returns:
+            List of per-worker registration responses (or ``None`` entries).
+        """
         def _reg(_idx: int, w: WorkerClient) -> dict[str, Any] | None:
+            """Register session on one worker.
+
+            Args:
+                _idx: Worker index.
+                w: Target worker client.
+
+            Returns:
+                Registration response dictionary or ``None``.
+            """
             try:
                 return w.register_session()
             except (ConnectionError, OSError):
@@ -526,7 +707,21 @@ class ClusterClient:
         return self.map_workers(_reg)
 
     def heartbeat(self) -> int:
+        """Send lease heartbeats to all workers and count acknowledgements.
+
+        Returns:
+            Number of workers that acknowledged the heartbeat.
+        """
         def _hb(_idx: int, w: WorkerClient) -> int:
+            """Send a heartbeat to one worker.
+
+            Args:
+                _idx: Worker index.
+                w: Target worker client.
+
+            Returns:
+                ``1`` if acknowledged, otherwise ``0``.
+            """
             try:
                 resp = w.heartbeat()
                 return 1 if resp is not None else 0
@@ -536,7 +731,14 @@ class ClusterClient:
         return sum(self.map_workers(_hb))
 
     def unregister_session(self) -> None:
+        """Best-effort unregister the active session across all workers."""
         def _unreg(_idx: int, w: WorkerClient) -> None:
+            """Unregister session on one worker.
+
+            Args:
+                _idx: Worker index.
+                w: Target worker client.
+            """
             w.unregister_session()
 
         try:
@@ -545,25 +747,56 @@ class ClusterClient:
             pass
 
     def set_rpc_observer(self, observer: RpcObserver | None) -> None:
+        """Update the RPC telemetry observer attached to all worker clients.
+
+        Args:
+            observer: Callback invoked after each completed RPC, or ``None``.
+        """
         self._rpc_observer = observer
         for w in self.workers:
             w.rpc_observer = observer
 
     def wire_bytes_total(self) -> tuple[int, int]:
+        """Return total ``(tx_bytes, rx_bytes)`` across all worker clients.
+
+        Returns:
+            Tuple of cumulative transmitted and received wire bytes.
+        """
         tx = sum(w.tx_bytes_total for w in self.workers)
         rx = sum(w.rx_bytes_total for w in self.workers)
         return tx, rx
 
     def worker_stats_by_endpoint(self) -> dict[str, dict[str, Any]]:
+        """Return per-endpoint wire telemetry keyed by ``host:port``.
+
+        Returns:
+            Mapping from endpoint string to ``wire_stats()`` dictionary.
+        """
         return {f"{w.host}:{w.port}": w.wire_stats() for w in self.workers}
 
     def map_workers(self, fn: Callable[[int, WorkerClient], T]) -> list[T]:
+        """Execute ``fn(idx, client)`` across all workers and gather results.
+
+        Args:
+            fn: Callable accepting ``(worker_index, worker_client)``.
+
+        Returns:
+            Ordered list of per-worker return values.
+        """
         if len(self.workers) == 1:
             return [fn(0, self.workers[0])]
         futures = [self._pool.submit(fn, idx, w) for idx, w in enumerate(self.workers)]
         return _await_all_futures(futures)
 
     def map_subset(self, tasks: list[tuple[int, Callable[[WorkerClient], T]]]) -> list[T]:
+        """Execute targeted callables on a subset of worker indices.
+
+        Args:
+            tasks: List of ``(worker_idx, fn)`` pairs.
+
+        Returns:
+            Ordered list of task return values.
+        """
         if len(tasks) == 1:
             idx, fn = tasks[0]
             return [fn(self.workers[idx])]
@@ -577,6 +810,13 @@ class ClusterClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> None:
+        """Enqueue asynchronous RPCs onto specific workers' FIFO queues.
+
+        Args:
+            items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional originating Python call site.
+        """
         resolved_site = call_site if call_site is not None else capture_call_site()
         for w_idx, req, payload in items:
             self.workers[w_idx].enqueue(
@@ -593,6 +833,16 @@ class ClusterClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> list[tuple[dict[str, Any], bytes]]:
+        """Execute synchronous RPCs across targeted workers in parallel.
+
+        Args:
+            items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional originating Python call site.
+
+        Returns:
+            Ordered list of ``(resp_header, resp_payload)`` tuples.
+        """
         resolved_site = call_site if call_site is not None else capture_call_site()
         if len(items) == 1:
             w_idx, req, payload = items[0]
@@ -617,6 +867,11 @@ class ClusterClient:
         return _await_all_futures(futures)
 
     def flush(self) -> None:
+        """Drain pending async queues on all workers and raise the first failure.
+
+        Raises:
+            Exception: First exception raised by any queued RPC.
+        """
         first_exc: Exception | None = None
         for w in self.workers:
             try:
@@ -628,19 +883,37 @@ class ClusterClient:
             raise first_exc
 
     def info(self) -> list[dict[str, Any]]:
+        """Fetch live ``INFO`` telemetry from all workers in parallel.
+
+        Returns:
+            List of per-worker telemetry dictionaries.
+        """
         return self.map_workers(lambda _idx, w: w.info())
 
     def synchronize(self) -> None:
+        """Flush async queues and issue ``SYNC`` barriers on all workers."""
         self.flush()
         self.map_workers(lambda _idx, w: w.call({"cmd": "SYNC"}))
 
     def close(self) -> None:
+        """Close all worker clients and shut down the cluster thread pool."""
         for w in self.workers:
             w.close()
         self._pool.shutdown(wait=False)
 
 
 def _await_all_futures(futures: list[Future[T]]) -> list[T]:
+    """Wait for all futures to settle and return results or raise the first error.
+
+    Args:
+        futures: List of concurrent futures to await.
+
+    Returns:
+        Ordered list of future results.
+
+    Raises:
+        Exception: First exception raised by any future in ``futures``.
+    """
     results: list[T] = []
     first_exc: Exception | None = None
     for fut in futures:

@@ -30,9 +30,11 @@ class _SpyWorker(DensorWorker):
         self.tier1_shards: set[int] = set()
 
     def clear_recorded(self) -> None:
+        """Clear recorded RPC call history on this spy worker."""
         self.recorded_rpcs.clear()
 
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+        """Handle an RPC request while supporting fault injection and recording."""
         cmd = req["cmd"]
         if self.fail_cmd is not None and cmd == self.fail_cmd:
             raise RuntimeError(self.fail_message)
@@ -42,6 +44,7 @@ class _SpyWorker(DensorWorker):
 
 
 def _start_spy_worker(name: str) -> tuple[_SpyWorker, socket.socket, int]:
+    """Start an in-process spy CPU worker listening on an ephemeral loopback port."""
     worker = _SpyWorker(name=name, device=torch.device("cpu"))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -62,11 +65,14 @@ def _start_spy_worker(name: str) -> tuple[_SpyWorker, socket.socket, int]:
 
 
 class _ClusterTestBase(unittest.TestCase):
+    """Base test case managing shared in-process spy workers across a test class."""
+
     _workers: list[_SpyWorker] = []
     _servers: list[socket.socket] = []
 
     @classmethod
     def _setup_workers(cls, names: list[str]) -> None:
+        """Start named spy workers and connect the global Densor runtime."""
         cls._workers = []
         cls._servers = []
         endpoints = []
@@ -79,6 +85,7 @@ class _ClusterTestBase(unittest.TestCase):
 
     @classmethod
     def _teardown_workers(cls) -> None:
+        """Close the Densor runtime cluster and worker server sockets."""
         if densor.RUNTIME._cluster is not None:
             densor.RUNTIME._cluster.close()
             densor.RUNTIME._cluster = None
@@ -89,21 +96,27 @@ class _ClusterTestBase(unittest.TestCase):
 
 
 class CornerPrintTests(_ClusterTestBase):
+    """Tests for O(1) corner-sliced ``repr(tensor)`` rendering without full gathers."""
+
     @classmethod
     def setUpClass(cls) -> None:
+        """Start three heterogeneous-named test workers."""
         cls._setup_workers(["cuda-0", "cpu-1", "mps-2"])
 
     @classmethod
     def tearDownClass(cls) -> None:
+        """Tear down test workers after the class completes."""
         cls._teardown_workers()
 
     def setUp(self) -> None:
+        """Reset recorded RPCs and fault injections before each test."""
         for w in self._workers:
             w.clear_recorded()
             w.fail_cmd = None
             w.tier1_shards.clear()
 
     def test_20_gib_tensor_print_under_50ms_without_full_gather(self) -> None:
+        """Verify formatting a 20 GiB virtual tensor uses only edge ``GET_SLICE`` RPCs."""
         # 65536 * 81920 * 4 bytes = 20.0 GiB virtual tensor across 3 workers
         shape = (65536, 81920)
         shards = [
@@ -148,6 +161,7 @@ class CornerPrintTests(_ClusterTestBase):
         self.assertIn("mps-2[43691:65536]@tier0", rendered)
 
     def test_large_materialized_tensor_corner_values_and_strided_views(self) -> None:
+        """Verify base, transposed, and strided views match CPU PyTorch corner output."""
         cpu_t = torch.arange(100 * 100, dtype=torch.float32).reshape(100, 100)
         d_t = cpu_t.to("densor:0")
 
@@ -186,6 +200,7 @@ class CornerPrintTests(_ClusterTestBase):
         self.assertIn("size=(50, 34)", d_slice_repr)
 
     def test_small_empty_parameter_edgeitems_zero_and_tier1_annotation(self) -> None:
+        """Verify small/empty tensors, ``Parameter`` formatting, Tier-1 tags, and ``edgeitems=0``."""
         # Small tensor (<= 1024 elements) renders full elements without _cpu_fallback ops
         small_cpu = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
         small_d = small_cpu.to("densor:0")
@@ -227,22 +242,27 @@ class CornerPrintTests(_ClusterTestBase):
 
 
 class ProfilerTests(_ClusterTestBase):
+    """Tests for ``densor.profile`` counters, fallback breakdown, and Tier-1 DMA stats."""
+
     @classmethod
     def setUpClass(cls) -> None:
+        """Start two test workers for profiler tests."""
         cls._setup_workers(["cuda-0", "mps-1"])
 
     @classmethod
     def tearDownClass(cls) -> None:
+        """Tear down profiler test workers."""
         cls._teardown_workers()
 
     def test_profile_reports_native_vs_fallback_ops_and_network_bytes(self) -> None:
+        """Verify ``densor.profile`` records native vs fallback counts, network bytes, and ``to_dict``."""
         x = torch.randn(16, 8, device="densor:0")
         w = torch.randn(8, 6, device="densor:0")
 
         with densor.profile(print_summary=False) as prof:
             h = torch.relu(x)
             y = h @ w
-            s = y.sum()
+            _ = y.sum()
             sorted_vals, _ = torch.sort(y, dim=-1)
             normed = torch.nn.functional.layer_norm(sorted_vals, (6,))
             _ = normed.relu()
@@ -279,6 +299,7 @@ class ProfilerTests(_ClusterTestBase):
         self.assertGreater(len(d["fallback_breakdown"]), 0)
 
     def test_profile_captures_tier1_dma_spill_volume_and_prints_summary(self) -> None:
+        """Verify ``densor.profile`` summarizes Tier-1 DMA byte and eviction deltas."""
         x = torch.ones((8, 8), device="densor:0")
         buf = io.StringIO()
 
@@ -305,20 +326,26 @@ class ProfilerTests(_ClusterTestBase):
 
 
 class DebugTracebackTests(_ClusterTestBase):
+    """Tests for ``DENSOR_DEBUG=1`` originating call-site capture across sync/async errors."""
+
     @classmethod
     def setUpClass(cls) -> None:
+        """Start two test workers for error traceback tests."""
         cls._setup_workers(["cuda-0", "mac-mps"])
 
     @classmethod
     def tearDownClass(cls) -> None:
+        """Tear down error traceback test workers."""
         cls._teardown_workers()
 
     def setUp(self) -> None:
+        """Clear fault injection and recorded RPCs before each test."""
         for w in self._workers:
             w.fail_cmd = None
             w.clear_recorded()
 
     def test_async_worker_error_reports_originating_python_line(self) -> None:
+        """Verify async worker errors surface the Python enqueue line at sync barriers."""
         x = torch.randn(4, 4, device="densor:0")
         w = torch.randn(4, 4, device="densor:0")
         densor.synchronize()
@@ -334,6 +361,7 @@ class DebugTracebackTests(_ClusterTestBase):
             # Fire-and-forget dispatch returns without raising until a sync barrier
             unrelated = 1 + 1
             self.assertEqual(unrelated, 2)
+            self.assertIsNotNone(y)
 
             with self.assertRaises(densor.WorkerError) as ctx:
                 densor.synchronize()
@@ -360,6 +388,7 @@ class DebugTracebackTests(_ClusterTestBase):
             )
 
     def test_sync_worker_error_reports_caller_frame_and_respects_debug_off(self) -> None:
+        """Verify sync errors report caller frames when enabled and suppress them when disabled."""
         x = torch.randn(4, 4, device="densor:0")
         w = torch.randn(4, 4, device="densor:0")
         self._workers[1].fail_cmd = "MM"
