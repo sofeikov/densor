@@ -1,0 +1,267 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --bg: #faf7f1;
+  --bg-raised: #ffffff;
+  --panel: #f2ede3;
+  --ink: #1e1b17;
+  --ink-soft: #3d3831;
+  --muted: #6f685d;
+  --rule: #e3dccd;
+  --rule-strong: #c9c0ad;
+  --hot: #d9480f;
+  --hot-soft: #fbe3d6;
+  --np: #3f6fa8;
+  --np-soft: #dfe9f5;
+  --cc: #6d7f78;
+  --cc-soft: #e3e9e6;
+  --good: #2c7a4b;
+  --good-soft: #dcefe2;
+  --warn: #b45309;
+  --warn-soft: #fef3c7;
+  --bad: #b3261e;
+  --bad-soft: #f8dedb;
+  --code-bg: #f4efe6;
+  --shadow: 0 1px 2px rgba(40, 30, 10, 0.06), 0 8px 24px rgba(40, 30, 10, 0.05);
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Segoe UI", Inter, Arial, sans-serif;
+  --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14120f;
+  --bg-raised: #1c1915;
+  --panel: #211e19;
+  --ink: #ece6d9;
+  --ink-soft: #d2cabb;
+  --muted: #a0988a;
+  --rule: #2f2b24;
+  --rule-strong: #4a4439;
+  --hot: #ff8a4c;
+  --hot-soft: #40210f;
+  --np: #86aee4;
+  --np-soft: #1b2a3f;
+  --cc: #9db0a8;
+  --cc-soft: #232b28;
+  --good: #6cc58c;
+  --good-soft: #17301f;
+  --warn: #fbbf24;
+  --warn-soft: #3a2a0b;
+  --bad: #f08a80;
+  --bad-soft: #3d1a17;
+  --code-bg: #1d1a16;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-bg-raised: var(--bg-raised);
+  --color-panel: var(--panel);
+  --color-ink: var(--ink);
+  --color-ink-soft: var(--ink-soft);
+  --color-muted: var(--muted);
+  --color-rule: var(--rule);
+  --color-rule-strong: var(--rule-strong);
+  --color-hot: var(--hot);
+  --color-hot-soft: var(--hot-soft);
+  --color-np: var(--np);
+  --color-np-soft: var(--np-soft);
+  --color-cc: var(--cc);
+  --color-cc-soft: var(--cc-soft);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-code-bg: var(--code-bg);
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
+  --shadow-card: var(--shadow);
+}
+
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a {
+    color: var(--hot);
+    text-decoration: none;
+  }
+  a:hover {
+    text-decoration: underline;
+  }
+  code, pre {
+    font-family: var(--mono);
+  }
+}
+
+@keyframes densor-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 50%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.live-pulse {
+  background: var(--good);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 45%, transparent);
+  animation: densor-pulse 2s infinite;
+}
+
+/* Declarative SVG topology styling */
+.topo-edge {
+  fill: none;
+  stroke-width: 2;
+}
+.topo-edge.online {
+  stroke: color-mix(in srgb, var(--ink-soft) 55%, transparent);
+}
+.topo-edge.offline {
+  stroke: var(--bad);
+  stroke-dasharray: 5 4;
+  opacity: 0.85;
+}
+.topo-edge.p2p {
+  stroke: #8b5cf6;
+  stroke-dasharray: 4 3;
+}
+
+.topo-arrow-fill.online {
+  fill: color-mix(in srgb, var(--ink-soft) 75%, transparent);
+}
+.topo-arrow-fill.offline {
+  fill: var(--bad);
+}
+.topo-arrow-fill.p2p {
+  fill: #8b5cf6;
+}
+
+.topo-edge-pill {
+  fill: var(--bg-raised);
+  stroke: var(--rule-strong);
+  stroke-width: 1;
+}
+.topo-edge-pill.offline {
+  fill: var(--bad-soft);
+  stroke: var(--bad);
+}
+.topo-edge-pill.p2p {
+  stroke: #8b5cf6;
+}
+
+.topo-edge-text {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  fill: var(--ink-soft);
+}
+.topo-edge-text.offline {
+  fill: var(--bad);
+}
+.topo-edge-text.p2p {
+  fill: #8b5cf6;
+}
+
+.topo-node-card {
+  fill: var(--bg-raised);
+  stroke: var(--rule-strong);
+  stroke-width: 1.5;
+  transition: stroke 0.14s ease, filter 0.14s ease;
+}
+.topo-node-card.controller {
+  stroke: var(--hot);
+}
+.topo-node-card.cuda {
+  stroke: color-mix(in srgb, var(--good) 55%, var(--rule-strong));
+}
+.topo-node-card.mps {
+  stroke: color-mix(in srgb, var(--np) 55%, var(--rule-strong));
+}
+.topo-node-card.offline {
+  fill: color-mix(in srgb, var(--bad-soft) 30%, var(--bg-raised));
+  stroke: var(--bad);
+}
+.topo-node-group.clickable {
+  cursor: pointer;
+}
+.topo-node-group.clickable:hover .topo-node-card {
+  stroke: var(--hot);
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.08));
+}
+.topo-node-card.selected {
+  stroke: var(--hot);
+  stroke-width: 2.5;
+}
+
+.topo-dot.controller { fill: var(--hot); }
+.topo-dot.cuda { fill: var(--good); }
+.topo-dot.mps { fill: var(--np); }
+.topo-dot.cpu { fill: var(--cc); }
+.topo-dot.offline { fill: var(--bad); }
+
+.topo-node-title {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 700;
+  fill: var(--ink);
+}
+.topo-node-sub {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--muted);
+}
+.topo-node-meta {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  fill: var(--ink-soft);
+}
+.topo-node-meta.offline {
+  fill: var(--bad);
+  font-weight: 600;
+}
+
+.topo-badge-bg.controller { fill: var(--hot-soft); }
+.topo-badge-bg.cuda { fill: var(--good-soft); }
+.topo-badge-bg.mps { fill: var(--np-soft); }
+.topo-badge-bg.cpu { fill: var(--cc-soft); }
+.topo-badge-bg.offline { fill: var(--bad-soft); }
+
+.topo-badge-txt {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+.topo-badge-txt.controller { fill: var(--hot); }
+.topo-badge-txt.cuda { fill: var(--good); }
+.topo-badge-txt.mps { fill: var(--np); }
+.topo-badge-txt.cpu { fill: var(--cc); }
+.topo-badge-txt.offline { fill: var(--bad); }
+
+.topo-mem-track {
+  fill: var(--panel);
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+.topo-mem-t0 { fill: var(--hot); }
+.topo-mem-t0.cuda { fill: var(--good); }
+.topo-mem-t0.mps { fill: var(--np); }
+.topo-mem-t1 { fill: #8b5cf6; }

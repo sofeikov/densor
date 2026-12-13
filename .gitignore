@@ -13,3 +13,5 @@ nvml_shim/trampolines.S
 .DS_Store
 *.pid
 /tmp/
+frontend/node_modules/
+frontend/.cache/

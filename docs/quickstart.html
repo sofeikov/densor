@@ -140,9 +140,9 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
           </table>
         </div>
 
-        <h2 id="dashboard">Embedded debug dashboard (FastAPI + SSE + Web UI)</h2>
+        <h2 id="dashboard">Embedded debug dashboard (FastAPI + SSE + React UI)</h2>
         <p>
-          Launch a modular FastAPI + Uvicorn server (<code>densor/dashboard/</code> with typed Pydantic v2 OpenAPI schemas, static assets under <code>static/</code>, and live Server-Sent Events — zero Node/npm build step) directly from Python (<code>densor.serve_dashboard(port=7700)</code>) or from the CLI (<code>python -m densor.dashboard</code> / <code>densor-dashboard</code>) to inspect live cluster topology, per-node Tier-0 VRAM vs. Tier-1 Pinned RAM usage, <code>StorageEntry</code> shard placement, native GPU vs. <code>_cpu_fallback</code> ATen ops, active controller sessions, manual GC triggers, and interactive OpenAPI docs at <code>/docs</code>.
+          Launch a modular FastAPI + Uvicorn server (<code>densor/dashboard/</code> with typed Pydantic v2 OpenAPI schemas, pre-built React + TypeScript + Vite + Tailwind v4 assets bundled under <code>densor/dashboard/static/</code>, and live Server-Sent Events — zero Node/Bun required for end users) directly from Python (<code>densor.serve_dashboard(port=7700)</code>) or from the CLI (<code>python -m densor.dashboard</code> / <code>densor-dashboard</code>) to inspect live cluster topology, per-node Tier-0 VRAM vs. Tier-1 Pinned RAM usage, <code>StorageEntry</code> shard placement, native GPU vs. <code>_cpu_fallback</code> ATen ops, active controller sessions, manual GC triggers, and interactive OpenAPI docs at <code>/docs</code>.
         </p>
         <pre class="code"><code># Standalone CLI (serves http://127.0.0.1:7700)
 .venv/bin/python -m densor.dashboard --port 7700
@@ -151,6 +151,12 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
 # Or embed inside a training / inference script:
 import densor
 srv = densor.serve_dashboard(port=7700)  # non-blocking background thread
+
+# Frontend development (React + TypeScript + Vite + Tailwind v4 + Bun):
+cd frontend &amp;&amp; bun install
+bun run gen:types   # regenerate src/api/schema.d.ts from densor/dashboard/schemas.py
+bun run dev         # Vite HMR dev server on :5173 proxying /api -&gt; :7700
+bun run build       # typecheck + emit pre-built bundle into ../densor/dashboard/static/
 
 # Agent / CLI JSON &amp; SSE endpoints:
 curl -s http://localhost:7700/api/cluster
@@ -165,7 +171,7 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
               <tr><th>Endpoint / Flag</th><th>Behavior</th></tr>
             </thead>
             <tbody>
-              <tr><td class="mono">GET /</td><td>Zero-build interactive Web UI (topology, Tier-0/Tier-1 bars, shard table, op feed, GC).</td></tr>
+              <tr><td class="mono">GET /</td><td>Pre-built React + TypeScript interactive Web UI (topology, Tier-0/Tier-1 bars, shard table, op feed, GC).</td></tr>
               <tr><td class="mono">GET /docs</td><td>Interactive OpenAPI / Swagger UI backed by typed Pydantic v2 schemas.</td></tr>
               <tr><td class="mono">GET /api/events</td><td>Server-Sent Events (SSE) stream emitting live <code>DashboardSnapshot</code> frames.</td></tr>
               <tr><td class="mono">GET /api/cluster</td><td>Live per-worker VRAM, Tier-1 RAM, <code>nvidia-smi</code>/<code>ioreg</code> telemetry, RTT, and bandwidth.</td></tr>

@@ -148,8 +148,9 @@ export DENSOR_REMOTE=user@your-gpu-host
 .venv/bin/densor-smi -l 1            # live 1s refresh (or `densor-smi watch`)
 .venv/bin/densor-smi --json          # structured JSON telemetry
 
-# Launch the zero-build FastAPI + Uvicorn cluster debug dashboard (Web UI + SSE + OpenAPI)
+# Launch the FastAPI + Uvicorn cluster debug dashboard (pre-built React/TS/Tailwind Web UI + SSE + OpenAPI)
 .venv/bin/python -m densor.dashboard --port 7700   # or: .venv/bin/densor-dashboard
+# (No Node/Bun needed to run; for frontend development: `cd frontend && bun install && bun run dev`)
 # Open http://localhost:7700 (Web UI) or http://localhost:7700/docs (OpenAPI), or query JSON / SSE:
 curl -s http://localhost:7700/api/cluster
 curl -s http://localhost:7700/api/shards
