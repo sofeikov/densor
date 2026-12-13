@@ -95,6 +95,11 @@ chmod +x build.sh densor-smi
 # Prove 1 GiB allocation from Mac:
 .venv/bin/python scripts/prove_allocation.py
 
+# Monitor unified VRAM + Tier-1 RAM live on macOS or Ubuntu:
+.venv/bin/densor-smi
+.venv/bin/densor-smi -l 1            # or: .venv/bin/densor-smi watch
+.venv/bin/densor-smi --json
+
 # Or run the exact same proof from Ubuntu:
 ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allocation.py'
 
@@ -107,6 +112,26 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
           <li><code>~/.densor/cluster.json</code> (or path set in <code>DENSOR_CLUSTER_FILE</code>).</li>
           <li>Fallback to <code>127.0.0.1:7701</code>.</li>
         </ol>
+
+        <h2 id="cli"><code>densor-smi</code> CLI reference</h2>
+        <p>
+          Installed as a console script in <code>.venv/bin/densor-smi</code> (and wrapped by <code>nvml_shim/densor-smi</code>). On Ubuntu with NVIDIA drivers and the built shim, it delegates directly to unmodified <code>/usr/bin/nvidia-smi</code>; on macOS (zero SIP changes) or nodes without NVIDIA drivers, it renders a matching 91-column table combining local Apple Silicon <code>IOAccelerator</code>/<code>torch.mps</code>, remote CUDA, Tier-1 RAM, and unified <code>densor:0</code> totals.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Command / Flag</th><th>Behavior</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">densor-smi</td><td>Single snapshot: <code>nvidia-smi</code> via NVML shim on Linux, 91-col table on macOS.</td></tr>
+              <tr><td class="mono">-l &lt;sec&gt; / watch [sec]</td><td>Live-refresh Tier-0 VRAM and Tier-1 RAM usage (supports fractional intervals).</td></tr>
+              <tr><td class="mono">--json</td><td>Emit structured JSON (or compact NDJSON stream when paired with <code>-l</code> / <code>watch</code>).</td></tr>
+              <tr><td class="mono">--table / --no-nvml</td><td>Force the cross-platform Python table on Linux instead of delegating to <code>nvidia-smi</code>.</td></tr>
+              <tr><td class="mono">--workers &lt;spec&gt;</td><td>Override worker endpoints (<code>[name=]host:port,...</code> or JSON array).</td></tr>
+              <tr><td class="mono">--state-file &lt;path&gt;</td><td>Render snapshot from an NVML <code>densor_cluster_state.json</code> file.</td></tr>
+            </tbody>
+          </table>
+        </div>
 
         <h2 id="api">Python API reference</h2>
         <div class="table-wrap">
@@ -141,6 +166,7 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
         <li><a href="#nvml">Build NVML shim</a></li>
         <li><a href="#cluster">Launch cluster &amp; proof</a></li>
         <li><a href="#discovery">Worker discovery</a></li>
+        <li><a href="#cli">densor-smi CLI</a></li>
         <li><a href="#api">Python API reference</a></li>
       </ul>
     </aside>

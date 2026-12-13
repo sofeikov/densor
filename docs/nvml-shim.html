@@ -59,7 +59,7 @@
         <p class="kicker">Chapter 2 of 3 <span class="minutes">5 min read</span></p>
         <h1>Making real <code>/usr/bin/nvidia-smi</code> see the cluster</h1>
         <p class="standfirst">
-          <code>densor-smi</code> does not fake a table in Python or patch system binaries. It runs the original <code>/usr/bin/nvidia-smi</code> executable against a standalone proxy <code>libnvidia-ml.so.1</code> loaded via <code>LD_LIBRARY_PATH</code>.
+          On Linux, <code>densor-smi</code> delegates to the unmodified <code>/usr/bin/nvidia-smi</code> executable against a standalone proxy <code>libnvidia-ml.so.1</code> loaded via <code>LD_LIBRARY_PATH</code>. On macOS (where SIP blocks <code>DYLD_INSERT_LIBRARIES</code> on Apple-signed binaries), <code>densor-smi</code> renders a matching 91-column table combining <code>IOAccelerator</code>/<code>torch.mps</code>, remote CUDA, Tier-1 RAM, and unified <code>densor:0</code> totals with zero SIP changes.
         </p>
       </header>
 
@@ -96,12 +96,25 @@
           Even after rendering the full GPU and Processes tables, <code>nvidia-smi</code> checks <code>nvmlDeviceIsMigDeviceHandle</code>, <code>nvmlDeviceGetMaxMigDeviceCount</code>, and <code>nvmlDeviceValidateInforom</code>, exiting with status <code>3</code> if any returns unsupported. Overriding those three calls for <code>0xDEADBEEF0001</code> yields exit code <code>0</code> across <code>densor-smi</code>, <code>-L</code>, <code>-i 1</code>, and <code>--query-gpu=...</code>.
         </p>
 
-        <h2 id="usage">Reloading in an SSH shell</h2>
-        <pre class="code"><code># Run directly or watch live every second
-~/densor/nvml_shim/densor-smi
-watch -n 1 ~/densor/nvml_shim/densor-smi
+        <h2 id="cross-platform">4. Cross-platform <code>densor-smi</code> on macOS &amp; Linux</h2>
+        <p>
+          On macOS, System Integrity Protection (SIP) and Hardened Runtime strip <code>DYLD_INSERT_LIBRARIES</code> and <code>DYLD_LIBRARY_PATH</code> from Apple-signed binaries like Activity Monitor and <code>/usr/bin/powermetrics</code>. Instead of requiring SIP to be disabled, the <code>densor-smi</code> CLI entrypoint (<code>densor/smi.py</code>) and <code>nvml_shim/densor-smi</code> provide transparent cross-platform parity:
+        </p>
+        <ul>
+          <li><strong>Ubuntu Linux (NVIDIA + built shim):</strong> delegates directly to <code>nvml_shim/densor-smi</code> (auto-refreshing <code>/tmp/densor_cluster_state.json</code> with combined Tier-0 VRAM + Tier-1 RAM if stale), or wraps it for <code>watch</code> / fractional <code>-l &lt;sec&gt;</code> loops.</li>
+          <li><strong>macOS Apple Silicon &amp; non-NVIDIA hosts:</strong> polls all configured workers in parallel alongside local <code>IOAccelerator</code>, <code>torch.mps</code>, and <code>sysctl</code>/<code>vm_stat</code> host RAM, rendering a 91-column <code>nvidia-smi</code>-style table or <code>--json</code> / NDJSON stream (falling back to standalone <code>LOCAL MPS</code> view if no remote workers are reachable).</li>
+        </ul>
 
-# Or alias nvidia-smi in your current shell
+        <h2 id="usage">Cross-platform CLI &amp; SSH usage</h2>
+        <pre class="code"><code># Cross-platform entrypoint (Linux nvidia-smi shim OR macOS MPS table)
+.venv/bin/densor-smi
+.venv/bin/densor-smi -l 1
+.venv/bin/densor-smi watch 0.5
+.venv/bin/densor-smi --json
+.venv/bin/densor-smi --table      # force Python table on Linux
+
+# Direct NVML shim invocation or alias on Ubuntu
+~/densor/nvml_shim/densor-smi
 alias nvidia-smi="$HOME/densor/nvml_shim/densor-smi"</code></pre>
 
         <div class="callout warning">
@@ -123,7 +136,8 @@ alias nvidia-smi="$HOME/densor/nvml_shim/densor-smi"</code></pre>
         <li><a href="#trampolines">413 assembly trampolines</a></li>
         <li><a href="#export-table">Export table wrapping</a></li>
         <li><a href="#exit-zero">Getting EXIT=0</a></li>
-        <li><a href="#usage">Reloading in SSH</a></li>
+        <li><a href="#cross-platform">Cross-platform densor-smi</a></li>
+        <li><a href="#usage">CLI &amp; SSH usage</a></li>
       </ul>
     </aside>
   </div>

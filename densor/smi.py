@@ -1,0 +1,1100 @@
+"""Cross-platform densor-smi CLI (macOS MPS + Linux nvidia-smi parity)."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+
+from .client import WorkerClient
+from .runtime import discover_endpoints
+
+_MIB = 1024 * 1024
+_GIB = 1024 * 1024 * 1024
+_TIB = 1024 * 1024 * 1024 * 1024
+
+_NON_DELEGATING_FLAGS = frozenset(
+    {
+        "--json",
+        "--table",
+        "--no-nvml",
+        "--workers",
+        "--state-file",
+        "--timeout",
+        "--count",
+        "-c",
+        "--no-clear",
+        "-h",
+        "--help",
+    }
+)
+
+_NON_DELEGATING_PREFIXES = (
+    "--workers=",
+    "--state-file=",
+    "--timeout=",
+    "--count=",
+)
+
+
+def find_nvml_shim_dir() -> Path | None:
+    """Locate a built nvml_shim directory containing densor-smi and libnvidia-ml.so.1."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("DENSOR_NVML_SHIM_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.append(Path(__file__).resolve().parent.parent / "nvml_shim")
+    candidates.append(Path.home() / "densor" / "nvml_shim")
+
+    for cand in candidates:
+        if (cand / "densor-smi").is_file() and (cand / "libnvidia-ml.so.1").is_file():
+            return cand
+    return None
+
+
+def can_use_nvml_shim(platform_name: str | None = None) -> Path | None:
+    """Return nvml_shim/densor-smi path when running on Linux with NVIDIA + built shim."""
+    plat = platform_name if platform_name is not None else sys.platform
+    if not plat.startswith("linux"):
+        return None
+    if os.environ.get("DENSOR_SMI_NO_NVML", "").strip():
+        return None
+    if not os.access("/usr/bin/nvidia-smi", os.X_OK):
+        return None
+    shim_dir = find_nvml_shim_dir()
+    if shim_dir is None:
+        return None
+    return shim_dir / "densor-smi"
+
+
+def parse_workers_spec(spec: str) -> list[dict[str, Any]]:
+    """Parse DENSOR_WORKERS-style JSON array or comma-separated [name=]host:port spec."""
+    raw = spec.strip()
+    if not raw:
+        return []
+    if raw.startswith("["):
+        data = json.loads(raw)
+        return [
+            {
+                "name": e.get("name", f"{e['host']}:{e['port']}"),
+                "host": e["host"],
+                "port": int(e["port"]),
+            }
+            for e in data
+        ]
+    endpoints: list[dict[str, Any]] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            name, hostport = item.split("=", 1)
+        else:
+            name, hostport = item, item
+        host, port_str = hostport.rsplit(":", 1)
+        endpoints.append({"name": name.strip(), "host": host.strip(), "port": int(port_str)})
+    return endpoints
+
+
+def _as_int(val: Any, default: int = 0) -> int:
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    total_vram = _as_int(raw.get("total_vram"))
+    used_vram = _as_int(raw.get("used_vram"))
+    tier0_total = _as_int(raw.get("tier0_total"), total_vram)
+    tier0_used = _as_int(raw.get("tier0_used"), used_vram)
+    tier1_total = _as_int(raw.get("tier1_total"))
+    tier1_used = _as_int(raw.get("tier1_used"))
+    host = ep["host"]
+    port = int(ep["port"])
+    endpoint = raw.get("endpoint") or f"{host}:{port}"
+    return {
+        "name": raw.get("name") or ep.get("name") or endpoint,
+        "endpoint": endpoint,
+        "host": host,
+        "port": port,
+        "status": "online",
+        "backend": str(raw.get("backend") or "unknown").lower(),
+        "device_name": str(raw.get("device_name") or raw.get("backend") or "Unknown"),
+        "pid": raw.get("pid"),
+        "total_vram_bytes": total_vram,
+        "used_vram_bytes": used_vram,
+        "tier0_total_bytes": tier0_total,
+        "tier0_used_bytes": tier0_used,
+        "tier1_total_bytes": tier1_total,
+        "tier1_used_bytes": tier1_used,
+        "evictions": _as_int(raw.get("evictions")),
+        "host_ram_total_bytes": _as_int(raw.get("host_ram_total")),
+        "host_ram_used_bytes": _as_int(raw.get("host_ram_used")),
+        "torch_allocated_bytes": _as_int(raw.get("torch_allocated")),
+        "torch_reserved_bytes": _as_int(raw.get("torch_reserved")),
+        "driver_vram_bytes": _as_int(raw.get("driver_vram")),
+        "shard_bytes": _as_int(raw.get("shard_bytes")),
+        "num_shards": _as_int(raw.get("num_shards")),
+        "util_gpu": min(max(_as_int(raw.get("util_gpu")), 0), 100),
+        "ioreg_in_use_bytes": _as_int(raw.get("ioreg_in_use")),
+        "ioreg_alloc_bytes": _as_int(raw.get("ioreg_alloc")),
+        "error": None,
+    }
+
+
+def _offline_worker_info(ep: dict[str, Any], error: str) -> dict[str, Any]:
+    host = ep["host"]
+    port = int(ep["port"])
+    endpoint = f"{host}:{port}"
+    concise_err = error.strip().splitlines()[0] if error.strip() else "unreachable"
+    if len(concise_err) > 80:
+        concise_err = concise_err[:77] + "..."
+    return {
+        "name": ep.get("name") or endpoint,
+        "endpoint": endpoint,
+        "host": host,
+        "port": port,
+        "status": "offline",
+        "backend": "offline",
+        "device_name": "Worker Offline",
+        "pid": None,
+        "total_vram_bytes": 0,
+        "used_vram_bytes": 0,
+        "tier0_total_bytes": 0,
+        "tier0_used_bytes": 0,
+        "tier1_total_bytes": 0,
+        "tier1_used_bytes": 0,
+        "evictions": 0,
+        "host_ram_total_bytes": 0,
+        "host_ram_used_bytes": 0,
+        "torch_allocated_bytes": 0,
+        "torch_reserved_bytes": 0,
+        "driver_vram_bytes": 0,
+        "shard_bytes": 0,
+        "num_shards": 0,
+        "util_gpu": 0,
+        "ioreg_in_use_bytes": 0,
+        "ioreg_alloc_bytes": 0,
+        "error": concise_err,
+    }
+
+
+class ClusterPoller:
+    """Maintains persistent TCP connections and polls all densor workers concurrently."""
+
+    def __init__(self, endpoints: list[dict[str, Any]], timeout: float = 2.0) -> None:
+        self.endpoints = [
+            {
+                "name": ep.get("name", f"{ep['host']}:{ep['port']}"),
+                "host": ep["host"],
+                "port": int(ep["port"]),
+            }
+            for ep in endpoints
+        ]
+        self.timeout = float(timeout)
+        self.clients = [
+            WorkerClient(ep["host"], ep["port"], name=ep.get("name"), timeout=self.timeout)
+            for ep in self.endpoints
+        ]
+        self._pool = ThreadPoolExecutor(
+            max_workers=max(1, len(self.clients)),
+            thread_name_prefix="densor-smi",
+        )
+
+    def _poll_one(self, idx: int) -> dict[str, Any]:
+        ep = self.endpoints[idx]
+        client = self.clients[idx]
+        try:
+            raw = client.info()
+            return _normalize_worker_info(ep, raw)
+        except Exception as exc:
+            return _offline_worker_info(ep, str(exc))
+
+    def poll(self) -> list[dict[str, Any]]:
+        if not self.clients:
+            return []
+        if len(self.clients) == 1:
+            return [self._poll_one(0)]
+        futures = [self._pool.submit(self._poll_one, idx) for idx in range(len(self.clients))]
+        return [f.result() for f in futures]
+
+    def close(self) -> None:
+        for client in self.clients:
+            client.close()
+        self._pool.shutdown(wait=False)
+
+    def __enter__(self) -> ClusterPoller:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def probe_host_ram(platform_name: str | None = None) -> tuple[int, int]:
+    """Return (used_bytes, total_bytes) of host RAM using OS probes."""
+    plat = platform_name if platform_name is not None else sys.platform
+    try:
+        if plat == "darwin":
+            total_b = int(
+                subprocess.check_output(
+                    ["sysctl", "-n", "hw.memsize"],
+                    text=True,
+                    timeout=1.0,
+                ).strip()
+            )
+            page_size = int(
+                subprocess.check_output(
+                    ["sysctl", "-n", "hw.pagesize"],
+                    text=True,
+                    timeout=1.0,
+                ).strip()
+            )
+            vm_out = subprocess.check_output(["vm_stat"], text=True, timeout=1.0)
+            pages: dict[str, int] = {}
+            for line in vm_out.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                m = re.search(r"(\d+)", v)
+                if m:
+                    pages[k.strip()] = int(m.group(1))
+            used_pages = (
+                pages.get("Pages active", 0)
+                + pages.get("Pages wired down", 0)
+                + pages.get("Pages occupied by compressor", 0)
+            )
+            used_b = min(max(used_pages * page_size, 0), total_b)
+            return used_b, total_b
+
+        if plat.startswith("linux"):
+            meminfo: dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    m = re.search(r"(\d+)", v)
+                    if m:
+                        meminfo[k.strip()] = int(m.group(1)) * 1024
+            total_b = meminfo.get("MemTotal", 0)
+            if total_b <= 0:
+                return 0, 0
+            avail_b = meminfo.get("MemAvailable")
+            if avail_b is None:
+                avail_b = (
+                    meminfo.get("MemFree", 0)
+                    + meminfo.get("Buffers", 0)
+                    + meminfo.get("Cached", 0)
+                )
+            used_b = min(max(total_b - avail_b, 0), total_b)
+            return used_b, total_b
+    except Exception:
+        pass
+    return 0, 0
+
+
+def probe_local_macos_gpu() -> dict[str, Any] | None:
+    """Query local Apple Silicon IOAccelerator, torch.mps, and host RAM telemetry."""
+    if sys.platform != "darwin":
+        return None
+
+    device_name = "Apple Silicon GPU"
+    gpu_core_count = 0
+    ioreg_in_use = 0
+    ioreg_alloc = 0
+    util_gpu = 0
+
+    try:
+        out = subprocess.check_output(
+            ["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
+            text=True,
+            timeout=2.0,
+        )
+        m_model = re.search(r'"model"\s*=\s*"([^"]+)"', out)
+        m_cores = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out)
+        m_in_use = re.search(r'"In use system memory"=(\d+)', out)
+        m_alloc = re.search(r'"Alloc system memory"=(\d+)', out)
+        m_util = re.search(r'"Device Utilization %"=(\d+)', out)
+        if m_model:
+            device_name = m_model.group(1)
+        if m_cores:
+            gpu_core_count = int(m_cores.group(1))
+        if m_in_use:
+            ioreg_in_use = int(m_in_use.group(1))
+        if m_alloc:
+            ioreg_alloc = int(m_alloc.group(1))
+        if m_util:
+            util_gpu = min(max(int(m_util.group(1)), 0), 100)
+    except Exception:
+        pass
+
+    if device_name == "Apple Silicon GPU":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                timeout=1.0,
+            ).strip()
+            if brand:
+                device_name = brand
+        except Exception:
+            pass
+
+    mps_available = False
+    mps_rec_max = 0
+    try:
+        import torch
+
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            mps_available = True
+            mps_rec_max = int(torch.mps.recommended_max_memory())
+    except Exception:
+        pass
+
+    host_ram_used, host_ram_total = probe_host_ram("darwin")
+    return {
+        "platform": "darwin",
+        "hostname": socket.gethostname(),
+        "device_name": device_name,
+        "gpu_core_count": gpu_core_count,
+        "mps_available": mps_available,
+        "mps_recommended_max_bytes": mps_rec_max,
+        "ioreg_in_use_bytes": ioreg_in_use,
+        "ioreg_alloc_bytes": ioreg_alloc,
+        "util_gpu": util_gpu,
+        "host_ram_used_bytes": host_ram_used,
+        "host_ram_total_bytes": host_ram_total,
+    }
+
+
+def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[str, ...]) -> dict[str, Any]:
+    active = [r for r in rows if r.get("status") in active_statuses]
+    tier0_total = sum(_as_int(r.get("tier0_total_bytes")) for r in active)
+    tier0_used = sum(_as_int(r.get("tier0_used_bytes")) for r in active)
+    tier1_total = sum(_as_int(r.get("tier1_total_bytes")) for r in active)
+    tier1_used = sum(_as_int(r.get("tier1_used_bytes")) for r in active)
+    return {
+        "device": "densor:0",
+        "name": "Densor Unified (CUDA+MPS)",
+        "tier0_total_bytes": tier0_total,
+        "tier0_used_bytes": tier0_used,
+        "tier1_total_bytes": tier1_total,
+        "tier1_used_bytes": tier1_used,
+        "pool_total_bytes": tier0_total + tier1_total,
+        "pool_used_bytes": tier0_used + tier1_used,
+        "util_gpu": max((_as_int(r.get("util_gpu")) for r in active), default=0),
+        "evictions": sum(_as_int(r.get("evictions")) for r in active),
+        "num_shards": sum(_as_int(r.get("num_shards")) for r in active),
+        "torch_allocated_bytes": sum(_as_int(r.get("torch_allocated_bytes")) for r in active),
+        "shard_bytes": sum(_as_int(r.get("shard_bytes")) for r in active),
+        "active_nodes": len(active),
+        "configured_nodes": sum(1 for r in rows if r.get("status") != "local"),
+    }
+
+
+def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
+    """Load an nvml_shim cluster state JSON file into the standard densor-smi snapshot schema."""
+    p = Path(state_path)
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    workers: list[dict[str, Any]] = []
+    for idx, w in enumerate(raw.get("workers", [])):
+        total_vram = _as_int(w.get("total_vram"))
+        used_vram = _as_int(w.get("used_vram"))
+        workers.append(
+            {
+                "name": w.get("name") or f"worker-{idx}",
+                "endpoint": w.get("endpoint") or "state-file",
+                "host": "state-file",
+                "port": 0,
+                "status": "online",
+                "backend": str(w.get("backend") or "unknown").lower(),
+                "device_name": str(w.get("device_name") or w.get("backend") or "Unknown"),
+                "pid": w.get("pid"),
+                "total_vram_bytes": total_vram,
+                "used_vram_bytes": used_vram,
+                "tier0_total_bytes": _as_int(w.get("tier0_total"), total_vram),
+                "tier0_used_bytes": _as_int(w.get("tier0_used"), used_vram),
+                "tier1_total_bytes": _as_int(w.get("tier1_total")),
+                "tier1_used_bytes": _as_int(w.get("tier1_used")),
+                "evictions": _as_int(w.get("evictions")),
+                "host_ram_total_bytes": _as_int(w.get("host_ram_total")),
+                "host_ram_used_bytes": _as_int(w.get("host_ram_used")),
+                "torch_allocated_bytes": _as_int(w.get("torch_allocated")),
+                "torch_reserved_bytes": _as_int(w.get("torch_reserved")),
+                "driver_vram_bytes": _as_int(w.get("driver_vram")),
+                "shard_bytes": _as_int(w.get("shard_bytes")),
+                "num_shards": _as_int(w.get("num_shards")),
+                "util_gpu": min(max(_as_int(w.get("util_gpu", raw.get("util_gpu"))), 0), 100),
+                "ioreg_in_use_bytes": _as_int(w.get("ioreg_in_use")),
+                "ioreg_alloc_bytes": _as_int(w.get("ioreg_alloc")),
+                "error": None,
+            }
+        )
+
+    if workers:
+        unified = _compute_unified_totals(workers, ("online",))
+    else:
+        total_b = _as_int(raw.get("total_bytes"))
+        used_b = _as_int(raw.get("used_bytes"))
+        tier0_total = _as_int(raw.get("tier0_total"), total_b)
+        tier0_used = _as_int(raw.get("tier0_used"), used_b)
+        tier1_total = _as_int(raw.get("tier1_total"))
+        tier1_used = _as_int(raw.get("tier1_used"))
+        unified = {
+            "device": "densor:0",
+            "name": str(raw.get("name") or "Densor Unified (CUDA+MPS)"),
+            "tier0_total_bytes": tier0_total,
+            "tier0_used_bytes": tier0_used,
+            "tier1_total_bytes": tier1_total,
+            "tier1_used_bytes": tier1_used,
+            "pool_total_bytes": tier0_total + tier1_total,
+            "pool_used_bytes": tier0_used + tier1_used,
+            "util_gpu": min(max(_as_int(raw.get("util_gpu")), 0), 100),
+            "evictions": _as_int(raw.get("evictions")),
+            "num_shards": 0,
+            "torch_allocated_bytes": 0,
+            "shard_bytes": 0,
+            "active_nodes": 0,
+            "configured_nodes": 0,
+        }
+
+    return {
+        "timestamp": float(raw.get("updated_at") or time.time()),
+        "platform": sys.platform,
+        "mode": "state-file",
+        "unified": unified,
+        "workers": workers,
+        "local_host": None,
+        "state_file": str(p),
+    }
+
+
+def _is_local_host(host: str) -> bool:
+    h = host.strip().lower()
+    if h in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    local_names = {socket.gethostname().lower(), socket.getfqdn().lower()}
+    return h in local_names
+
+
+def collect_snapshot(
+    poller: ClusterPoller | None = None,
+    state_file: str | Path | None = None,
+    include_local_probe: bool = True,
+) -> dict[str, Any]:
+    """Collect live telemetry from densor workers and local Apple Silicon host."""
+    if state_file is not None:
+        return load_snapshot_from_state_file(state_file)
+
+    workers = poller.poll() if poller is not None else []
+    local_host = probe_local_macos_gpu() if include_local_probe else None
+
+    if local_host is not None:
+        for w in workers:
+            if w["status"] == "online" and w["backend"] == "mps" and _is_local_host(w.get("host", "")):
+                if w["host_ram_total_bytes"] == 0:
+                    w["host_ram_total_bytes"] = local_host["host_ram_total_bytes"]
+                    w["host_ram_used_bytes"] = local_host["host_ram_used_bytes"]
+                if w["ioreg_in_use_bytes"] == 0:
+                    w["ioreg_in_use_bytes"] = local_host["ioreg_in_use_bytes"]
+                if w["ioreg_alloc_bytes"] == 0:
+                    w["ioreg_alloc_bytes"] = local_host["ioreg_alloc_bytes"]
+                if w["util_gpu"] == 0:
+                    w["util_gpu"] = local_host["util_gpu"]
+
+    online_count = sum(1 for w in workers if w["status"] == "online")
+    has_local_mps = local_host is not None and (
+        bool(local_host.get("mps_available"))
+        or _as_int(local_host.get("mps_recommended_max_bytes")) > 0
+        or _as_int(local_host.get("ioreg_in_use_bytes")) > 0
+    )
+
+    if online_count == 0 and has_local_mps and local_host is not None:
+        mode = "local"
+        dev_name = str(local_host.get("device_name") or "Apple Silicon GPU")
+        if "(MPS)" not in dev_name:
+            dev_name = f"{dev_name} (MPS)"
+        tier0_total = _as_int(local_host.get("mps_recommended_max_bytes")) or _as_int(
+            local_host.get("host_ram_total_bytes")
+        )
+        tier0_used = _as_int(local_host.get("ioreg_in_use_bytes"))
+        local_row = {
+            "name": local_host.get("hostname") or "local-mps",
+            "endpoint": "local",
+            "host": "127.0.0.1",
+            "port": 0,
+            "status": "local",
+            "backend": "mps",
+            "device_name": dev_name,
+            "pid": None,
+            "total_vram_bytes": tier0_total,
+            "used_vram_bytes": tier0_used,
+            "tier0_total_bytes": tier0_total,
+            "tier0_used_bytes": tier0_used,
+            "tier1_total_bytes": 0,
+            "tier1_used_bytes": 0,
+            "evictions": 0,
+            "host_ram_total_bytes": _as_int(local_host.get("host_ram_total_bytes")),
+            "host_ram_used_bytes": _as_int(local_host.get("host_ram_used_bytes")),
+            "torch_allocated_bytes": 0,
+            "torch_reserved_bytes": 0,
+            "driver_vram_bytes": 0,
+            "shard_bytes": 0,
+            "num_shards": 0,
+            "util_gpu": _as_int(local_host.get("util_gpu")),
+            "ioreg_in_use_bytes": _as_int(local_host.get("ioreg_in_use_bytes")),
+            "ioreg_alloc_bytes": _as_int(local_host.get("ioreg_alloc_bytes")),
+            "error": None,
+        }
+        rows = [local_row, *workers]
+        unified = _compute_unified_totals(rows, ("local",))
+    else:
+        mode = "cluster"
+        rows = workers
+        unified = _compute_unified_totals(rows, ("online",))
+
+    return {
+        "timestamp": time.time(),
+        "platform": sys.platform,
+        "mode": mode,
+        "unified": unified,
+        "workers": rows,
+        "local_host": local_host,
+    }
+
+
+def _trunc(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width <= 3:
+        return text[:width]
+    return text[: width - 3] + "..."
+
+
+def _fmt_short(nbytes: int) -> str:
+    val = max(0, int(nbytes))
+    if val >= _TIB:
+        return f"{val / _TIB:.1f}T"
+    if val >= 10 * _GIB:
+        return f"{val / _GIB:.1f}G"
+    mib = round(val / _MIB)
+    if mib >= 10000:
+        return f"{val / _GIB:.1f}G"
+    return f"{mib}M"
+
+
+def _fmt_pair(used_b: int, total_b: int, width: int) -> str:
+    u = max(0, int(used_b))
+    t = max(0, int(total_b))
+    candidates = [
+        f"{round(u / _MIB)}MiB / {round(t / _MIB)}MiB",
+        f"{u / _GIB:.1f}GiB / {t / _GIB:.1f}GiB",
+        f"{u / _TIB:.1f}TiB / {t / _TIB:.1f}TiB",
+        f"{_fmt_short(u)} / {_fmt_short(t)}",
+    ]
+    for c in candidates:
+        if len(c) <= width:
+            return c
+    return _trunc(candidates[-1], width)
+
+
+def _format_row(col1: str, col2: str, col3: str) -> str:
+    return f"| {_trunc(col1, 39):<39} | {_trunc(col2, 22):>22} | {_trunc(col3, 20):>20} |"
+
+
+def _format_full(text: str) -> str:
+    return f"| {_trunc(text, 87):<87} |"
+
+
+def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
+    """Render a 91-column nvidia-smi-style terminal table for densor-smi."""
+    outer = "+" + ("-" * 89) + "+"
+    split = "+" + ("-" * 41) + "+" + ("-" * 24) + "+" + ("-" * 22) + "+"
+    thick = "+" + ("=" * 41) + "+" + ("=" * 24) + "+" + ("=" * 22) + "+"
+
+    ts = snapshot.get("timestamp")
+    if now_str is None:
+        dt = datetime.fromtimestamp(float(ts)) if ts is not None else datetime.now()
+        now_str = dt.strftime("%a %b %d %H:%M:%S %Y")
+
+    unified = snapshot.get("unified", {})
+    workers = snapshot.get("workers", [])
+    mode = str(snapshot.get("mode") or "cluster")
+    active_nodes = _as_int(unified.get("active_nodes"))
+    configured_nodes = _as_int(unified.get("configured_nodes"), len(workers))
+
+    if mode == "local":
+        mode_desc = "LOCAL MPS"
+    elif mode == "state-file":
+        mode_desc = f"STATE-FILE ({active_nodes} nodes)"
+    else:
+        mode_desc = f"CLUSTER ({active_nodes}/{configured_nodes} online)"
+
+    lines: list[str] = [
+        f"{now_str:<91}"[:91],
+        outer,
+        _format_full(f"DENSOR-SMI 0.1.0    Device: densor:0    Mode: {mode_desc}"),
+        split,
+        _format_row(f"{'Idx  Device / Worker':<31} {'Backend':>7}", "Tier-0 VRAM (Used/Tot)", "Tier-1 RAM / Status"),
+        _format_row("     Endpoint / Shards", "Alloc / Driver Detail", "Util / Evict / State"),
+        thick,
+    ]
+
+    for idx, w in enumerate(workers):
+        status = str(w.get("status") or "offline")
+        backend = str(w.get("backend") or "unknown").lower()
+        tag = _trunc(backend.upper(), 7)
+        dev_name = str(w.get("device_name") or "Unknown")
+        col1_l1 = f"{idx:>3d}  {_trunc(dev_name, 26):<26} {tag:>7}"
+
+        w_name = str(w.get("name") or f"worker-{idx}")
+        endpoint = str(w.get("endpoint") or "")
+        shards = _as_int(w.get("num_shards"))
+
+        if status == "offline":
+            col1_l2 = f"     {_trunc(f'{w_name} ({endpoint})', 34)}"
+            col2_l1 = "N/A"
+            col2_l2 = _trunc(str(w.get("error") or "unreachable"), 22)
+            col3_l1 = "OFFLINE"
+            col3_l2 = "Check worker/net"
+        else:
+            sh_label = f"sh:{shards}"
+            left_space = 39 - 5 - 1 - len(sh_label)
+            id_str = f"{w_name} ({endpoint})" if endpoint else w_name
+            col1_l2 = f"     {_trunc(id_str, left_space):<{left_space}} {sh_label}"
+
+            t0_used = _as_int(w.get("tier0_used_bytes"))
+            t0_total = _as_int(w.get("tier0_total_bytes"))
+            col2_l1 = _fmt_pair(t0_used, t0_total, 22)
+
+            pt_alloc = _as_int(w.get("torch_allocated_bytes"))
+            if backend == "mps":
+                io_use = _as_int(w.get("ioreg_in_use_bytes"))
+                col2_l2 = f"mps:{_fmt_short(pt_alloc)} io:{_fmt_short(io_use)}"
+            else:
+                sh_bytes = _as_int(w.get("shard_bytes"))
+                col2_l2 = f"pt:{_fmt_short(pt_alloc)} sh:{_fmt_short(sh_bytes)}"
+
+            t1_used = _as_int(w.get("tier1_used_bytes"))
+            t1_total = _as_int(w.get("tier1_total_bytes"))
+            if backend == "mps" and t1_total == 0 and t1_used == 0:
+                col3_l1 = "Unified (MPS)"
+            else:
+                col3_l1 = _fmt_pair(t1_used, t1_total, 20)
+
+            state_lbl = "LOCAL" if status == "local" else "ONLINE"
+            util = _as_int(w.get("util_gpu"))
+            ev = _as_int(w.get("evictions"))
+            if ev > 0:
+                cand = f"{util}% ev:{ev} {state_lbl}"
+                col3_l2 = cand if len(cand) <= 20 else f"{util}% {state_lbl}"
+            else:
+                col3_l2 = f"{util}%  {state_lbl}"
+
+        lines.append(_format_row(col1_l1, col2_l1, col3_l1))
+        lines.append(_format_row(col1_l2, col2_l2, col3_l2))
+        lines.append(split)
+
+    # Summary unified row
+    u_t0_used = _as_int(unified.get("tier0_used_bytes"))
+    u_t0_total = _as_int(unified.get("tier0_total_bytes"))
+    u_t1_used = _as_int(unified.get("tier1_used_bytes"))
+    u_t1_total = _as_int(unified.get("tier1_total_bytes"))
+    pool_used = _as_int(unified.get("pool_used_bytes"), u_t0_used + u_t1_used)
+    pool_total = _as_int(unified.get("pool_total_bytes"), u_t0_total + u_t1_total)
+    u_shards = _as_int(unified.get("num_shards"))
+    u_util = _as_int(unified.get("util_gpu"))
+    u_ev = _as_int(unified.get("evictions"))
+
+    if mode == "local":
+        nodes_summary = f"local MPS, {u_shards} shards"
+    else:
+        nodes_summary = f"{active_nodes}/{configured_nodes} nodes, {u_shards} shards"
+
+    pool_cand = f"Pool:{_fmt_pair(pool_used, pool_total, 17)}"
+    if len(pool_cand) > 22:
+        pool_cand = f"Pool:{_fmt_short(pool_used)}/{_fmt_short(pool_total)}"
+
+    pct = (pool_used * 100.0 / pool_total) if pool_total > 0 else 0.0
+    if u_ev > 0:
+        u_col3_l2 = f"{u_util}% ev:{u_ev} {pct:.1f}%"
+        if len(u_col3_l2) > 20:
+            u_col3_l2 = f"{u_util}% {pct:.1f}% used"
+    else:
+        u_col3_l2 = f"{u_util}% {pct:.1f}% used"
+
+    lines.append(_format_row(f"  *  {'Densor Unified (densor:0)':<26} {'UNIFIED':>7}", _fmt_pair(u_t0_used, u_t0_total, 22), _fmt_pair(u_t1_used, u_t1_total, 20)))
+    lines.append(_format_row(f"     {nodes_summary}", pool_cand, u_col3_l2))
+
+    local_host = snapshot.get("local_host")
+    if isinstance(local_host, dict) and _as_int(local_host.get("host_ram_total_bytes")) > 0:
+        lines.append(split)
+        host_dev = str(local_host.get("device_name") or "Apple Silicon")
+        cores = _as_int(local_host.get("gpu_core_count"))
+        core_txt = f" ({cores}c GPU)" if cores > 0 else ""
+        ram_str = _fmt_pair(
+            _as_int(local_host.get("host_ram_used_bytes")),
+            _as_int(local_host.get("host_ram_total_bytes")),
+            22,
+        )
+        io_str = _fmt_short(_as_int(local_host.get("ioreg_in_use_bytes")))
+        lines.append(_format_full(f"Host: {host_dev}{core_txt} | Host RAM: {ram_str} | IOAccel: {io_str}"))
+        lines.append(outer)
+    else:
+        lines.append(split)
+
+    return "\n".join(lines)
+
+
+def maybe_refresh_nvml_state_file(
+    state_path: Path, max_age_sec: float = 5.0, timeout: float = 1.5
+) -> None:
+    """Best-effort refresh of /tmp/densor_cluster_state.json when missing or stale."""
+    try:
+        if state_path.exists():
+            age = time.time() - state_path.stat().st_mtime
+            if age <= max_age_sec:
+                return
+        endpoints = discover_endpoints()
+        with ClusterPoller(endpoints, timeout=timeout) as poller:
+            workers = poller.poll()
+        online = [w for w in workers if w["status"] == "online"]
+        if not online:
+            return
+
+        tier0_total = sum(w["tier0_total_bytes"] for w in online)
+        tier0_used = sum(w["tier0_used_bytes"] for w in online)
+        tier1_total = sum(w["tier1_total_bytes"] for w in online)
+        tier1_used = sum(w["tier1_used_bytes"] for w in online)
+        evictions = sum(w["evictions"] for w in online)
+        payload = {
+            "name": "Densor Unified (CUDA+MPS)",
+            "total_bytes": tier0_total + tier1_total,
+            "used_bytes": tier0_used + tier1_used,
+            "tier0_total": tier0_total,
+            "tier0_used": tier0_used,
+            "tier1_total": tier1_total,
+            "tier1_used": tier1_used,
+            "evictions": evictions,
+            "util_gpu": max((w["util_gpu"] for w in online), default=0),
+            "updated_at": time.time(),
+            "workers": [
+                {
+                    "name": w["name"],
+                    "backend": w["backend"],
+                    "device_name": w["device_name"],
+                    "total_vram": w["total_vram_bytes"],
+                    "used_vram": w["used_vram_bytes"],
+                    "tier0_total": w["tier0_total_bytes"],
+                    "tier0_used": w["tier0_used_bytes"],
+                    "tier1_total": w["tier1_total_bytes"],
+                    "tier1_used": w["tier1_used_bytes"],
+                    "evictions": w["evictions"],
+                    "torch_allocated": w["torch_allocated_bytes"],
+                    "num_shards": w["num_shards"],
+                }
+                for w in online
+            ],
+        }
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = state_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp_path, state_path)
+    except Exception:
+        pass
+
+
+def _should_skip_nvml_delegation(argv: list[str]) -> bool:
+    for arg in argv:
+        if arg in _NON_DELEGATING_FLAGS or any(arg.startswith(p) for p in _NON_DELEGATING_PREFIXES):
+            return True
+    return False
+
+
+def _extract_loop_interval(argv: list[str]) -> tuple[str | None, list[str]]:
+    """Extract -l / --loop value and remaining args, if present."""
+    remaining: list[str] = []
+    loop_val: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in {"-l", "--loop"} and i + 1 < len(argv):
+            loop_val = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--loop="):
+            loop_val = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg.startswith("-l") and len(arg) > 2:
+            loop_val = arg[2:]
+            i += 1
+            continue
+        remaining.append(arg)
+        i += 1
+    return loop_val, remaining
+
+
+def _parse_watch_interval(watch_args: list[str]) -> float | None:
+    """Parse interval for `densor-smi watch [interval]` delegation on Linux."""
+    interval = 1.0
+    i = 0
+    positional_seen = False
+    while i < len(watch_args):
+        arg = watch_args[i]
+        if arg in {"-n", "--interval", "-l", "--loop"}:
+            if i + 1 >= len(watch_args):
+                return None
+            try:
+                interval = float(watch_args[i + 1])
+            except ValueError:
+                return None
+            i += 2
+            continue
+        if arg.startswith("--interval=") or arg.startswith("--loop="):
+            try:
+                interval = float(arg.split("=", 1)[1])
+            except ValueError:
+                return None
+            i += 1
+            continue
+        if arg.startswith("-") or positional_seen:
+            return None
+        try:
+            interval = float(arg)
+            positional_seen = True
+        except ValueError:
+            return None
+        i += 1
+    return interval if interval > 0 else None
+
+
+def _run_nvml_loop(shim_bin: Path, extra_args: list[str], interval: float, state_path: Path) -> int:
+    env = {**os.environ, "DENSOR_SMI_DELEGATED": "1"}
+    is_tty = sys.stdout.isatty()
+    try:
+        if is_tty:
+            sys.stdout.write("\033[?25l")
+            sys.stdout.flush()
+        while True:
+            t0 = time.monotonic()
+            maybe_refresh_nvml_state_file(state_path)
+            if is_tty:
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.flush()
+            proc = subprocess.run([str(shim_bin), *extra_args], env=env, check=False)
+            if proc.returncode != 0:
+                return proc.returncode
+            elapsed = time.monotonic() - t0
+            sleep_for = max(0.0, interval - elapsed)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if is_tty:
+            sys.stdout.write("\033[?25h")
+            sys.stdout.flush()
+
+
+def _try_delegate_linux_nvml(argv: list[str]) -> int | None:
+    if os.environ.get("DENSOR_SMI_DELEGATED", "").strip():
+        return None
+    if _should_skip_nvml_delegation(argv):
+        return None
+    shim_bin = can_use_nvml_shim()
+    if shim_bin is None:
+        return None
+
+    state_path = Path(os.environ.get("DENSOR_STATE_FILE", "/tmp/densor_cluster_state.json"))
+    if argv and argv[0] == "watch":
+        interval = _parse_watch_interval(argv[1:])
+        if interval is None:
+            return None
+        return _run_nvml_loop(shim_bin, [], interval, state_path)
+
+    loop_val, remaining = _extract_loop_interval(argv)
+    if loop_val is not None and not (loop_val.isdigit() and int(loop_val) >= 1):
+        try:
+            interval = float(loop_val)
+        except ValueError:
+            return None
+        if interval <= 0:
+            return None
+        return _run_nvml_loop(shim_bin, remaining, interval, state_path)
+
+    maybe_refresh_nvml_state_file(state_path)
+    env = {**os.environ, "DENSOR_SMI_DELEGATED": "1"}
+    try:
+        proc = subprocess.run([str(shim_bin), *argv], env=env, check=False)
+        return proc.returncode
+    except KeyboardInterrupt:
+        return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="densor-smi",
+        description="Cross-platform Densor unified GPU + tiered memory monitor (macOS MPS & Linux CUDA)",
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["watch"],
+        help="Optional subcommand: 'watch' refreshes live until interrupted",
+    )
+    parser.add_argument(
+        "watch_interval",
+        nargs="?",
+        type=float,
+        help="Refresh interval in seconds when using 'watch' (default: 1.0)",
+    )
+    parser.add_argument(
+        "-l",
+        "--loop",
+        "-n",
+        "--interval",
+        dest="interval",
+        type=float,
+        default=None,
+        help="Refresh continuously every N seconds (supports fractional intervals)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON (compact NDJSON stream when used with -l / watch)",
+    )
+    parser.add_argument(
+        "--table",
+        action="store_true",
+        help="Force Python cross-platform table even when Linux NVML nvidia-smi shim is available",
+    )
+    parser.add_argument(
+        "--no-nvml",
+        action="store_true",
+        help="Disable Linux NVML nvidia-smi delegation",
+    )
+    parser.add_argument(
+        "--workers",
+        default=None,
+        help="Override worker endpoints ([name=]host:port,... or JSON array)",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=None,
+        help="Read telemetry snapshot from an NVML cluster state JSON file instead of polling workers",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=2.0,
+        help="Per-worker RPC timeout in seconds (default: 2.0)",
+    )
+    parser.add_argument(
+        "-c",
+        "--count",
+        type=int,
+        default=None,
+        help="Maximum number of refresh iterations before exiting",
+    )
+    parser.add_argument(
+        "--no-clear",
+        action="store_true",
+        help="Do not emit ANSI clear-screen escapes during TTY live refresh",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    delegated_rc = _try_delegate_linux_nvml(raw_argv)
+    if delegated_rc is not None:
+        return delegated_rc
+
+    parser = _build_parser()
+    args = parser.parse_args(raw_argv)
+
+    interval: float | None = args.interval
+    if args.command == "watch" and interval is None:
+        interval = args.watch_interval if args.watch_interval is not None else 1.0
+    elif args.watch_interval is not None and args.command != "watch":
+        parser.error(f"unrecognized arguments: {args.watch_interval}")
+
+    if interval is not None and interval <= 0:
+        parser.error("refresh interval must be > 0")
+    if args.count is not None and args.count < 1:
+        parser.error("--count must be >= 1")
+
+    poller: ClusterPoller | None = None
+    if args.state_file is None:
+        endpoints = parse_workers_spec(args.workers) if args.workers else discover_endpoints()
+        poller = ClusterPoller(endpoints, timeout=args.timeout)
+
+    is_loop = interval is not None or (args.count is not None and args.count > 1)
+    effective_interval = interval if interval is not None else 1.0
+    use_ansi = is_loop and not args.json and not args.no_clear and sys.stdout.isatty()
+
+    try:
+        if use_ansi:
+            sys.stdout.write("\033[?25l")
+            sys.stdout.flush()
+
+        iteration = 0
+        while True:
+            t0 = time.monotonic()
+            snapshot = collect_snapshot(poller=poller, state_file=args.state_file)
+            if args.json:
+                if is_loop:
+                    sys.stdout.write(json.dumps(snapshot, separators=(",", ":")) + "\n")
+                else:
+                    sys.stdout.write(json.dumps(snapshot, indent=2) + "\n")
+                sys.stdout.flush()
+            else:
+                table = render_table(snapshot)
+                if use_ansi:
+                    sys.stdout.write("\033[2J\033[H" + table + "\n")
+                else:
+                    if iteration > 0:
+                        sys.stdout.write("\n")
+                    sys.stdout.write(table + "\n")
+                sys.stdout.flush()
+
+            iteration += 1
+            if not is_loop:
+                break
+            if args.count is not None and iteration >= args.count:
+                break
+
+            elapsed = time.monotonic() - t0
+            sleep_for = max(0.0, effective_interval - elapsed)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if use_ansi:
+            sys.stdout.write("\033[?25h")
+            sys.stdout.flush()
+        if poller is not None:
+            poller.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

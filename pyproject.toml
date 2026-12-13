@@ -11,5 +11,8 @@ dependencies = [
     "numpy",
 ]
 
+[project.scripts]
+densor-smi = "densor.smi:main"
+
 [tool.setuptools.packages.find]
 include = ["densor*"]
