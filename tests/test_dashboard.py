@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import threading
 import time
 import unittest
@@ -419,11 +420,30 @@ class DashboardIntegrationTests(unittest.TestCase):
 
     def test_export_dashboard_schema_openapi(self) -> None:
         script_path = Path(__file__).resolve().parent.parent / "scripts" / "export_dashboard_schema.py"
-        spec = importlib.util.spec_from_file_location("export_dashboard_schema", script_path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        doc = mod.build_openapi_document()
+        if importlib.util.find_spec("typer") is not None:
+            spec = importlib.util.spec_from_file_location("export_dashboard_schema", script_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            doc = mod.build_openapi_document()
+        else:
+            proc = subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "--no-project",
+                    "--with",
+                    "pydantic",
+                    "--with",
+                    "typer",
+                    "python",
+                    str(script_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            doc = json.loads(proc.stdout)
         self.assertEqual(doc["openapi"], "3.1.0")
         schemas = doc["components"]["schemas"]
         for name in (
