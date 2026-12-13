@@ -1,32 +1,169 @@
-"""TCP client and parallel cluster fan-out for densor workers."""
+"""TCP client, async command queue, call-site capture, and cluster fan-out."""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+import linecache
 import os
 import socket
+import sys
 import threading
 from typing import Any, Callable, TypeVar
+
+import torch
 
 from .protocol import recv_frame, send_frame
 
 T = TypeVar("T")
 
+_DENSOR_DIR = os.path.realpath(os.path.dirname(__file__))
+_TORCH_DIR = os.path.realpath(os.path.dirname(torch.__file__))
+
+
+def is_debug_enabled() -> bool:
+    """Return True when DENSOR_DEBUG is enabled for call-site traceback capture."""
+    val = os.environ.get("DENSOR_DEBUG", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+@dataclass(frozen=True)
+class CallSite:
+    """Lightweight Python caller frame captured when dispatching an RPC."""
+
+    filename: str
+    lineno: int
+    line: str
+    func_name: str = ""
+
+    def format_short(self) -> str:
+        base = os.path.basename(self.filename) or self.filename
+        if self.line:
+            return f'{base}:{self.lineno} -> "{self.line}"'
+        return f"{base}:{self.lineno}"
+
+
+def _is_under_dir(path: str, directory: str) -> bool:
+    return path == directory or path.startswith(directory + os.sep)
+
+
+def capture_call_site() -> CallSite | None:
+    """Capture the originating user Python frame when DENSOR_DEBUG=1."""
+    if not is_debug_enabled():
+        return None
+
+    try:
+        frame = sys._getframe(1)
+    except (AttributeError, ValueError):
+        return None
+
+    torch_fallback: tuple[str, int, str] | None = None
+    while frame is not None:
+        code = frame.f_code
+        filename = code.co_filename
+        lineno = frame.f_lineno
+        if not filename.startswith("<frozen"):
+            real_path = os.path.realpath(filename) if os.path.exists(filename) else filename
+            if not _is_under_dir(real_path, _DENSOR_DIR):
+                if _is_under_dir(real_path, _TORCH_DIR):
+                    if torch_fallback is None:
+                        torch_fallback = (filename, lineno, code.co_name)
+                else:
+                    line = linecache.getline(filename, lineno).strip()
+                    if not line and os.path.isfile(filename):
+                        linecache.checkcache(filename)
+                        line = linecache.getline(filename, lineno).strip()
+                    return CallSite(
+                        filename=filename,
+                        lineno=lineno,
+                        line=line,
+                        func_name=code.co_name,
+                    )
+        frame = frame.f_back
+
+    if torch_fallback is not None:
+        filename, lineno, func_name = torch_fallback
+        line = linecache.getline(filename, lineno).strip()
+        return CallSite(filename=filename, lineno=lineno, line=line, func_name=func_name)
+    return None
+
+
+def _format_worker_error(
+    *,
+    worker_name: str,
+    remote_error: str,
+    remote_traceback: str,
+    op_name: str | None,
+    call_site: CallSite | None,
+) -> str:
+    if not remote_error and not remote_traceback and op_name is None and call_site is None:
+        return worker_name
+
+    parts = [f"WorkerError on {worker_name}"]
+    if op_name:
+        parts.append(f" during {op_name}")
+    if call_site is not None:
+        parts.append(f" (enqueued at {call_site.format_short()})")
+    header = "".join(parts)
+    if remote_error:
+        header = f"{header}: {remote_error}"
+    if remote_traceback:
+        return f"{header}\n{remote_traceback}"
+    return header
+
 
 class WorkerError(RuntimeError):
     """Raised when a remote worker returns an error response."""
 
+    def __init__(
+        self,
+        worker_name: str,
+        remote_error: str = "",
+        remote_traceback: str = "",
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> None:
+        self.worker_name = worker_name
+        self.remote_error = remote_error
+        self.remote_traceback = remote_traceback
+        self.op_name = op_name
+        self.call_site = call_site
+        super().__init__(
+            _format_worker_error(
+                worker_name=worker_name,
+                remote_error=remote_error,
+                remote_traceback=remote_traceback,
+                op_name=op_name,
+                call_site=call_site,
+            )
+        )
+
+
+RpcObserver = Callable[[str, str, int, int, dict[str, Any]], None]
+
 
 class WorkerClient:
-    """Thread-safe persistent TCP client to one densor worker."""
+    """Thread-safe persistent TCP client with optional per-worker FIFO async queue."""
 
-    def __init__(self, host: str, port: int, name: str | None = None, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        name: str | None = None,
+        timeout: float = 60.0,
+        rpc_observer: RpcObserver | None = None,
+    ) -> None:
         self.host = host
         self.port = int(port)
         self.name = name or f"{host}:{port}"
         self.timeout = timeout
+        self.rpc_observer = rpc_observer
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._pending_lock = threading.Lock()
+        self._pending: list[Future[tuple[dict[str, Any], bytes]]] = []
+        self._async_pool: ThreadPoolExecutor | None = None
 
     def _connect(self) -> socket.socket:
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
@@ -34,6 +171,10 @@ class WorkerClient:
         return sock
 
     def close(self) -> None:
+        try:
+            self.flush()
+        except Exception:
+            pass
         with self._lock:
             if self._sock is not None:
                 try:
@@ -41,8 +182,19 @@ class WorkerClient:
                 except OSError:
                     pass
                 self._sock = None
+        with self._pending_lock:
+            if self._async_pool is not None:
+                self._async_pool.shutdown(wait=False)
+                self._async_pool = None
 
-    def call(self, req: dict[str, Any], payload: bytes = b"") -> tuple[dict[str, Any], bytes]:
+    def _send_and_recv(
+        self,
+        req: dict[str, Any],
+        payload: bytes = b"",
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> tuple[dict[str, Any], bytes]:
         with self._lock:
             last_exc: Exception | None = None
             for attempt in range(2):
@@ -52,7 +204,22 @@ class WorkerClient:
                     send_frame(self._sock, req, payload)
                     resp, resp_payload = recv_frame(self._sock)
                     if not resp.get("ok", False):
-                        raise WorkerError(f"[{self.name}] {resp.get('error', 'unknown error')}\n{resp.get('traceback', '')}")
+                        raise WorkerError(
+                            self.name,
+                            str(resp.get("error", "unknown error")),
+                            str(resp.get("traceback", "")),
+                            op_name=op_name,
+                            call_site=call_site,
+                        )
+                    observer = self.rpc_observer
+                    if observer is not None:
+                        observer(
+                            self.name,
+                            str(req.get("cmd", "")),
+                            len(payload),
+                            len(resp_payload),
+                            resp,
+                        )
                     return resp, resp_payload
                 except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
                     last_exc = exc
@@ -63,8 +230,66 @@ class WorkerClient:
                             pass
                         self._sock = None
                     if attempt == 1:
-                        raise ConnectionError(f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {last_exc}") from exc
+                        raise ConnectionError(
+                            f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {last_exc}"
+                        ) from exc
             raise ConnectionError(f"Failed to reach densor worker {self.name}")
+
+    def enqueue(
+        self,
+        req: dict[str, Any],
+        payload: bytes = b"",
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> Future[tuple[dict[str, Any], bytes]]:
+        """Enqueue an RPC onto this worker's FIFO background executor."""
+        resolved_site = call_site if call_site is not None else capture_call_site()
+        with self._pending_lock:
+            if self._async_pool is None:
+                self._async_pool = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix=f"densor-async-{self.name}",
+                )
+            fut = self._async_pool.submit(
+                self._send_and_recv,
+                req,
+                payload,
+                op_name=op_name,
+                call_site=resolved_site,
+            )
+            self._pending.append(fut)
+            return fut
+
+    def flush(self) -> None:
+        """Drain all queued async RPCs for this worker and surface any error."""
+        first_exc: Exception | None = None
+        while True:
+            with self._pending_lock:
+                if not self._pending:
+                    break
+                batch = self._pending
+                self._pending = []
+            for fut in batch:
+                try:
+                    fut.result()
+                except Exception as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+    def call(
+        self,
+        req: dict[str, Any],
+        payload: bytes = b"",
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> tuple[dict[str, Any], bytes]:
+        resolved_site = call_site if call_site is not None else capture_call_site()
+        self.flush()
+        return self._send_and_recv(req, payload, op_name=op_name, call_site=resolved_site)
 
     def info(self) -> dict[str, Any]:
         resp, _ = self.call({"cmd": "INFO"})
@@ -75,35 +300,127 @@ class WorkerClient:
 class ClusterClient:
     """Manages connections to all heterogeneous densor workers."""
 
-    def __init__(self, endpoints: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        endpoints: list[dict[str, Any]],
+        rpc_observer: RpcObserver | None = None,
+    ) -> None:
         if not endpoints:
             raise ValueError("ClusterClient requires at least one worker endpoint")
+        self._rpc_observer = rpc_observer
         self.workers = [
-            WorkerClient(ep["host"], ep["port"], name=ep.get("name"))
+            WorkerClient(
+                ep["host"],
+                ep["port"],
+                name=ep.get("name"),
+                rpc_observer=rpc_observer,
+            )
             for ep in endpoints
         ]
-        self._pool = ThreadPoolExecutor(max_workers=max(2, len(self.workers) * 2), thread_name_prefix="densor-rpc")
+        self._pool = ThreadPoolExecutor(
+            max_workers=max(2, len(self.workers) * 2),
+            thread_name_prefix="densor-rpc",
+        )
+
+    def set_rpc_observer(self, observer: RpcObserver | None) -> None:
+        self._rpc_observer = observer
+        for w in self.workers:
+            w.rpc_observer = observer
 
     def map_workers(self, fn: Callable[[int, WorkerClient], T]) -> list[T]:
         if len(self.workers) == 1:
             return [fn(0, self.workers[0])]
         futures = [self._pool.submit(fn, idx, w) for idx, w in enumerate(self.workers)]
-        return [f.result() for f in futures]
+        return _await_all_futures(futures)
 
     def map_subset(self, tasks: list[tuple[int, Callable[[WorkerClient], T]]]) -> list[T]:
         if len(tasks) == 1:
             idx, fn = tasks[0]
             return [fn(self.workers[idx])]
         futures = [self._pool.submit(fn, self.workers[idx]) for idx, fn in tasks]
-        return [f.result() for f in futures]
+        return _await_all_futures(futures)
+
+    def enqueue_rpc(
+        self,
+        items: list[tuple[int, dict[str, Any], bytes]],
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> None:
+        resolved_site = call_site if call_site is not None else capture_call_site()
+        for w_idx, req, payload in items:
+            self.workers[w_idx].enqueue(
+                req,
+                payload,
+                op_name=op_name,
+                call_site=resolved_site,
+            )
+
+    def call_rpc(
+        self,
+        items: list[tuple[int, dict[str, Any], bytes]],
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> list[tuple[dict[str, Any], bytes]]:
+        resolved_site = call_site if call_site is not None else capture_call_site()
+        if len(items) == 1:
+            w_idx, req, payload = items[0]
+            return [
+                self.workers[w_idx].call(
+                    req,
+                    payload,
+                    op_name=op_name,
+                    call_site=resolved_site,
+                )
+            ]
+        futures = [
+            self._pool.submit(
+                self.workers[w_idx].call,
+                req,
+                payload,
+                op_name=op_name,
+                call_site=resolved_site,
+            )
+            for w_idx, req, payload in items
+        ]
+        return _await_all_futures(futures)
+
+    def flush(self) -> None:
+        first_exc: Exception | None = None
+        for w in self.workers:
+            try:
+                w.flush()
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
     def info(self) -> list[dict[str, Any]]:
         return self.map_workers(lambda _idx, w: w.info())
 
     def synchronize(self) -> None:
+        self.flush()
         self.map_workers(lambda _idx, w: w.call({"cmd": "SYNC"}))
 
     def close(self) -> None:
         for w in self.workers:
             w.close()
         self._pool.shutdown(wait=False)
+
+
+def _await_all_futures(futures: list[Future[T]]) -> list[T]:
+    results: list[T] = []
+    first_exc: Exception | None = None
+    for fut in futures:
+        try:
+            res = fut.result()
+            if first_exc is None:
+                results.append(res)
+        except Exception as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
+    return results

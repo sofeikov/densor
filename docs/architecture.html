@@ -118,6 +118,13 @@
         <p>
           Tensors serialize via <code>t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()</code>, which works identically for 0-D scalars, <code>bfloat16</code>, <code>float16</code>, and <code>bool</code> across little-endian <code>arm64</code> (PyTorch 2.8) and <code>x86_64</code> (PyTorch 2.9.1+cu128).
         </p>
+
+        <h2 id="dx">5. Safe <code>print()</code>, profiling &amp; async debug tracebacks</h2>
+        <ul>
+          <li><strong>Corner-only <code>print()</code> (<code>densor/formatting.py</code>):</strong> Hooks <code>torch._tensor_str._str</code> for <code>densor</code> tensors with <code>numel &gt; 1024</code>, sending targeted <code>GET_SLICE</code> RPCs (per-dim <code>ranges</code> for base views or <code>flat_offsets</code> for strided views) only to shards overlapping the printed corners and appending a <code>placement=</code> shard/tier summary.</li>
+          <li><strong>Execution profiler (<code>densor/profiler.py</code>):</strong> <code>with densor.profile():</code> tracks native GPU vs <code>_cpu_fallback</code> op counts, per-op fallback latency and gather/scatter bytes, Tier-1 ↔ Tier-0 DMA spill deltas, and wire payload totals.</li>
+          <li><strong>Call-site attribution (<code>DENSOR_DEBUG=1</code>):</strong> Captures the originating non-framework Python frame <code>(file, lineno, line)</code> on the caller thread before enqueuing sync or <code>DENSOR_ASYNC=1</code> FIFO worker RPCs, so <code>WorkerError</code> reports the exact Python line that launched a failing op.</li>
+        </ul>
       </div>
 
       <nav class="pager" aria-label="Chapter">
@@ -134,6 +141,7 @@
         <li><a href="#sharding">Dim-0 sharding &amp; VRAM pool</a></li>
         <li><a href="#fallback">Native kernels + CPU fallback</a></li>
         <li><a href="#wire">Pickle-free wire protocol</a></li>
+        <li><a href="#dx">Safe print, profiling &amp; debug</a></li>
       </ul>
     </aside>
   </div>

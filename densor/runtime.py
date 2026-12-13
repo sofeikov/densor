@@ -14,8 +14,14 @@ from typing import Any
 
 import torch
 
-from .client import ClusterClient
+from .client import CallSite, ClusterClient, capture_call_site, is_debug_enabled
+from .formatting import compute_corner_plan
 from .protocol import dtype_to_name, name_to_dtype, pack_tensor, unpack_tensor
+
+
+def _is_async_enabled() -> bool:
+    val = os.environ.get("DENSOR_ASYNC", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
 
 
 @dataclass
@@ -24,6 +30,7 @@ class ShardSpec:
     shard_id: int
     start: int
     end: int
+    tier: str = "tier0"
 
 
 @dataclass
@@ -128,6 +135,13 @@ def _collect_written_pairs(
             _collect_written_pairs(orig_item, cpu_item, pairs)
 
 
+def _find_shard_for_row(shards: list[ShardSpec], row: int) -> ShardSpec:
+    for sh in shards:
+        if sh.start <= row < sh.end:
+            return sh
+    return shards[-1]
+
+
 class DensorRuntime:
     """Manages distributed storage shards, GC sweeping, and ATen execution."""
 
@@ -141,20 +155,81 @@ class DensorRuntime:
         self._closed = False
         self._sweeper_started = False
         self._c_mod: Any = None
+        self._profiler_lock = threading.Lock()
+        self._profilers: list[Any] = []
+        self._tls = threading.local()
 
     def bind_c_module(self, c_mod: Any) -> None:
         self._c_mod = c_mod
+
+    def register_profiler(self, profiler: Any) -> None:
+        with self._profiler_lock:
+            self._profilers.append(profiler)
+
+    def unregister_profiler(self, profiler: Any) -> None:
+        with self._profiler_lock:
+            self._profilers = [p for p in self._profilers if p is not profiler]
+
+    def _active_profilers(self) -> list[Any]:
+        with self._profiler_lock:
+            return list(self._profilers)
+
+    def _on_rpc_complete(
+        self,
+        worker_name: str,
+        cmd: str,
+        tx_bytes: int,
+        rx_bytes: int,
+        resp: dict[str, Any],
+    ) -> None:
+        for prof in self._active_profilers():
+            prof.record_rpc(worker_name, cmd, tx_bytes, rx_bytes, resp)
+
+    def _snapshot_tier_stats(self) -> dict[str, dict[str, int]]:
+        if self._cluster is None:
+            return {}
+        infos = self._cluster.info()
+        out: dict[str, dict[str, int]] = {}
+        for info in infos:
+            name = str(info.get("name", info.get("endpoint", "worker")))
+            out[name] = {
+                "tier0_to_tier1_bytes": int(info.get("tier0_to_tier1_bytes", info.get("dma_evict_bytes", 0))),
+                "tier1_to_tier0_bytes": int(info.get("tier1_to_tier0_bytes", info.get("dma_promote_bytes", 0))),
+                "evictions": int(info.get("evictions", 0)),
+                "promotions": int(info.get("promotions", 0)),
+                "tier1_used": int(info.get("tier1_used", 0)),
+            }
+        return out
+
+    def _dispatch_rpc(
+        self,
+        items: list[tuple[int, dict[str, Any], bytes]],
+        *,
+        fire_and_forget: bool = False,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> list[tuple[dict[str, Any], bytes]]:
+        cluster = self._get_cluster()
+        resolved_op = op_name if op_name is not None else getattr(self._tls, "current_op", None)
+        resolved_site = call_site if call_site is not None else getattr(self._tls, "current_call_site", None)
+        if fire_and_forget and _is_async_enabled():
+            cluster.enqueue_rpc(items, op_name=resolved_op, call_site=resolved_site)
+            return []
+        return cluster.call_rpc(items, op_name=resolved_op, call_site=resolved_site)
 
     def connect(self, endpoints: list[dict[str, Any]] | None = None) -> ClusterClient:
         with self._lock:
             if endpoints is not None:
                 if self._cluster is not None:
+                    self._storages.clear()
+                    if self._c_mod is not None:
+                        self._c_mod.drain_freed_storage_ids()
                     self._cluster.close()
                 self._endpoints = endpoints
-                self._cluster = ClusterClient(endpoints)
+                self._cluster = ClusterClient(endpoints, rpc_observer=self._on_rpc_complete)
             elif self._cluster is None:
                 self._endpoints = discover_endpoints()
-                self._cluster = ClusterClient(self._endpoints)
+                self._cluster = ClusterClient(self._endpoints, rpc_observer=self._on_rpc_complete)
 
             if not self._sweeper_started:
                 self._sweeper_started = True
@@ -197,12 +272,16 @@ class DensorRuntime:
             return 0
 
         cluster = self._get_cluster()
-        tasks = [
-            (w_idx, (lambda sids: lambda w: w.call({"cmd": "FREE", "shard_ids": sids}))(shard_ids))
+        n_workers = len(cluster.workers)
+        items = [
+            (w_idx, {"cmd": "FREE", "shard_ids": shard_ids}, b"")
             for w_idx, shard_ids in by_worker.items()
+            if 0 <= w_idx < n_workers
         ]
-        cluster.map_subset(tasks)
-        return sum(len(v) for v in by_worker.values())
+        if not items:
+            return 0
+        self._dispatch_rpc(items, fire_and_forget=True, op_name="densor::gc_free")
+        return sum(len(req["shard_ids"]) for _, req, _ in items)
 
     def shutdown(self) -> None:
         try:
@@ -265,12 +344,11 @@ class DensorRuntime:
             by_worker: dict[int, list[int]] = {}
             for sh in old_entry.shards:
                 by_worker.setdefault(sh.worker_idx, []).append(sh.shard_id)
-            cluster = self._get_cluster()
-            tasks = [
-                (w_idx, (lambda sids: lambda w: w.call({"cmd": "FREE", "shard_ids": sids}))(sids))
+            items = [
+                (w_idx, {"cmd": "FREE", "shard_ids": sids}, b"")
                 for w_idx, sids in by_worker.items()
             ]
-            cluster.map_subset(tasks)
+            self._dispatch_rpc(items, fire_and_forget=True, op_name="densor::rebind_free")
 
         return entry
 
@@ -284,20 +362,22 @@ class DensorRuntime:
         shape_t = tuple(int(d) for d in shape)
         shards = self._plan_shards(shape_t)
         self._register_entry(int(storage_id), shape_t, dtype_name, shards)
-        cluster = self._get_cluster()
 
-        tasks = []
+        call_site = getattr(self._tls, "current_call_site", None)
+        if call_site is None and is_debug_enabled():
+            call_site = capture_call_site()
+
+        items = []
         for sh in shards:
             sh_shape = list(self._shard_shape(shape_t, sh))
-            tasks.append(
+            items.append(
                 (
                     sh.worker_idx,
-                    (lambda sid, shp, dt: lambda w: w.call(
-                        {"cmd": "ALLOC_EMPTY", "shard_id": sid, "shape": shp, "dtype": dt}
-                    ))(sh.shard_id, sh_shape, dtype_name),
+                    {"cmd": "ALLOC_EMPTY", "shard_id": sh.shard_id, "shape": sh_shape, "dtype": dtype_name},
+                    b"",
                 )
             )
-        cluster.map_subset(tasks)
+        self._dispatch_rpc(items, fire_and_forget=True, op_name="aten::empty", call_site=call_site)
 
     def _get_entry(self, t: torch.Tensor) -> StorageEntry:
         sid = int(self._c_mod.storage_id(t))
@@ -316,17 +396,146 @@ class DensorRuntime:
         )
 
     def _gather_base_cpu(self, entry: StorageEntry) -> torch.Tensor:
-        cluster = self._get_cluster()
-        tasks = [
-            (sh.worker_idx, (lambda sid: lambda w: w.call({"cmd": "GET", "shard_id": sid}))(sh.shard_id))
+        items = [
+            (sh.worker_idx, {"cmd": "GET", "shard_id": sh.shard_id}, b"")
             for sh in entry.shards
         ]
-        results = cluster.map_subset(tasks)
+        results = self._dispatch_rpc(items, fire_and_forget=False)
+        for sh, (resp, _) in zip(entry.shards, results):
+            if "tier" in resp:
+                sh.tier = str(resp["tier"])
         if len(results) == 1:
             resp, raw = results[0]
             return unpack_tensor(raw, resp["shape"], resp["dtype"])
         parts = [unpack_tensor(raw, resp["shape"], resp["dtype"]) for resp, raw in results]
         return torch.cat(parts, dim=0)
+
+    def _gather_corner_cpu(
+        self,
+        t: torch.Tensor,
+        edgeitems: int,
+    ) -> tuple[torch.Tensor | None, Any, StorageEntry, dict[int, str]]:
+        entry = self._get_entry(t)
+        plan = compute_corner_plan(tuple(t.shape), edgeitems)
+        if plan.summary_only:
+            return None, plan, entry, {}
+
+        if self._is_base_view(t, entry):
+            if len(t.shape) == 0:
+                return self._gather_base_cpu(entry), plan, entry, {sh.shard_id: sh.tier for sh in entry.shards}
+            dim0_spans = plan.dim_spans[0]
+            tail_ranges = [[list(sp) for sp in spans] for spans in plan.dim_spans[1:]]
+            items: list[tuple[int, dict[str, Any], bytes]] = []
+            touched_shards: list[ShardSpec] = []
+            for sh in entry.shards:
+                local_spans: list[list[int]] = []
+                for g_start, g_len in dim0_spans:
+                    g_end = g_start + g_len
+                    ov_start = max(g_start, sh.start)
+                    ov_end = min(g_end, sh.end)
+                    if ov_end > ov_start:
+                        local_spans.append([ov_start - sh.start, ov_end - ov_start])
+                if local_spans:
+                    touched_shards.append(sh)
+                    items.append(
+                        (
+                            sh.worker_idx,
+                            {
+                                "cmd": "GET_SLICE",
+                                "shard_id": sh.shard_id,
+                                "ranges": [local_spans] + tail_ranges,
+                            },
+                            b"",
+                        )
+                    )
+            results = self._dispatch_rpc(items, fire_and_forget=False, op_name="densor::print_slice")
+            fetched_tiers: dict[int, str] = {}
+            parts: list[torch.Tensor] = []
+            for sh, (resp, raw) in zip(touched_shards, results):
+                tier = str(resp.get("tier", sh.tier))
+                sh.tier = tier
+                fetched_tiers[sh.shard_id] = tier
+                parts.append(unpack_tensor(raw, resp["shape"], resp["dtype"]))
+            corner = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+            return corner, plan, entry, fetched_tiers
+
+        # General strided / transposed / sliced view: fetch exact corner flat offsets per shard
+        dim_indices = [
+            [idx for start, length in spans for idx in range(start, start + length)]
+            for spans in plan.dim_spans
+        ]
+        strides = tuple(int(s) for s in t.stride())
+        base_off = int(t.storage_offset())
+        t_elem_size = t.element_size()
+        base_elem_size = _dtype_nbytes(entry.dtype_name)
+        same_dtype = dtype_to_name(t.dtype) == entry.dtype_name
+        row_elems = _num_elements(entry.base_shape[1:]) if len(entry.base_shape) > 1 else 1
+
+        by_shard: dict[int, tuple[ShardSpec, list[int], dict[int, int]]] = {}
+        ordered_refs: list[tuple[int, int]] = []
+        can_use_flat = True
+        for coords in itertools.product(*dim_indices):
+            storage_off = base_off + sum(c * s for c, s in zip(coords, strides))
+            if same_dtype:
+                global_row = 0 if len(entry.base_shape) == 0 else storage_off // row_elems
+                target_sh = _find_shard_for_row(entry.shards, global_row)
+                local_off = storage_off if len(entry.base_shape) == 0 else storage_off - target_sh.start * row_elems
+            else:
+                byte_off = storage_off * t_elem_size
+                row_bytes = row_elems * base_elem_size
+                global_row = 0 if len(entry.base_shape) == 0 else byte_off // row_bytes
+                target_sh = _find_shard_for_row(entry.shards, global_row)
+                local_byte_off = byte_off if len(entry.base_shape) == 0 else byte_off - target_sh.start * row_bytes
+                if local_byte_off < 0 or local_byte_off % t_elem_size != 0:
+                    can_use_flat = False
+                    break
+                local_off = local_byte_off // t_elem_size
+
+            bucket = by_shard.get(target_sh.shard_id)
+            if bucket is None:
+                bucket = (target_sh, [], {})
+                by_shard[target_sh.shard_id] = bucket
+            _, unique_offs, off_to_idx = bucket
+            if local_off not in off_to_idx:
+                off_to_idx[local_off] = len(unique_offs)
+                unique_offs.append(local_off)
+            ordered_refs.append((target_sh.shard_id, off_to_idx[local_off]))
+
+        if not can_use_flat:
+            cpu_val = self._gather_cpu_tensor(t)
+            sub = cpu_val
+            for d, spans in enumerate(plan.dim_spans):
+                if len(spans) == 1:
+                    sub = sub.narrow(d, spans[0][0], spans[0][1])
+                else:
+                    sub = torch.cat([sub.narrow(d, s, l) for s, l in spans], dim=d)
+            return sub, plan, entry, {sh.shard_id: sh.tier for sh in entry.shards}
+
+        shard_list = list(by_shard.values())
+        items = []
+        for sh, unique_offs, _ in shard_list:
+            req: dict[str, Any] = {
+                "cmd": "GET_SLICE",
+                "shard_id": sh.shard_id,
+                "flat_offsets": unique_offs,
+            }
+            if not same_dtype:
+                req["view_dtype"] = dtype_to_name(t.dtype)
+            items.append((sh.worker_idx, req, b""))
+
+        results = self._dispatch_rpc(items, fire_and_forget=False, op_name="densor::print_slice")
+        fetched_tiers = {}
+        shard_vecs: dict[int, list[Any]] = {}
+        for (sh, _, _), (resp, raw) in zip(shard_list, results):
+            tier = str(resp.get("tier", sh.tier))
+            sh.tier = tier
+            fetched_tiers[sh.shard_id] = tier
+            vec = unpack_tensor(raw, resp["shape"], resp["dtype"])
+            shard_vecs[sh.shard_id] = vec.tolist()
+
+        flat_vals = [shard_vecs[sid][pos] for sid, pos in ordered_refs]
+        corner = torch.tensor(flat_vals, dtype=t.dtype).reshape(plan.corner_shape)
+        return corner, plan, entry, fetched_tiers
 
     def _gather_cpu_tensor(self, t: torch.Tensor) -> torch.Tensor:
         entry = self._get_entry(t)
@@ -340,36 +549,34 @@ class DensorRuntime:
         return base_cpu.as_strided(tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
 
     def _scatter_base_cpu(self, entry: StorageEntry, cpu_tensor: torch.Tensor) -> None:
-        cluster = self._get_cluster()
         src = cpu_tensor.detach().to("cpu").contiguous()
         if len(entry.shards) == 1:
             sh = entry.shards[0]
             raw = pack_tensor(src)
-            cluster.map_subset([
-                (
-                    sh.worker_idx,
-                    lambda w: w.call(
+            self._dispatch_rpc(
+                [
+                    (
+                        sh.worker_idx,
                         {"cmd": "PUT", "shard_id": sh.shard_id, "shape": list(src.shape), "dtype": dtype_to_name(src.dtype)},
                         raw,
-                    ),
-                )
-            ])
+                    )
+                ],
+                fire_and_forget=False,
+            )
             return
 
-        tasks = []
+        items = []
         for sh in entry.shards:
             sl = src[sh.start : sh.end]
             raw = pack_tensor(sl)
-            tasks.append(
+            items.append(
                 (
                     sh.worker_idx,
-                    (lambda sid, shp, dt, buf: lambda w: w.call(
-                        {"cmd": "PUT", "shard_id": sid, "shape": shp, "dtype": dt},
-                        buf,
-                    ))(sh.shard_id, list(sl.shape), dtype_to_name(sl.dtype), raw),
+                    {"cmd": "PUT", "shard_id": sh.shard_id, "shape": list(sl.shape), "dtype": dtype_to_name(sl.dtype)},
+                    raw,
                 )
             )
-        cluster.map_subset(tasks)
+        self._dispatch_rpc(items, fire_and_forget=False)
 
     def _wrap_shards(self, shape: tuple[int, ...], dtype: torch.dtype, shards: list[ShardSpec]) -> torch.Tensor:
         t = self._c_mod.make_empty_unmaterialized(list(shape), dtype)
@@ -463,17 +670,15 @@ class DensorRuntime:
                 and len(src_entry.shards) == len(dst_entry.shards)
                 and all(a.worker_idx == b.worker_idx and a.start == b.start and a.end == b.end for a, b in zip(src_entry.shards, dst_entry.shards))
             ):
-                cluster = self._get_cluster()
-                tasks = [
+                items = [
                     (
                         s_sh.worker_idx,
-                        (lambda s_id, d_id: lambda w: w.call({"cmd": "COPY_SHARD", "src_id": s_id, "dst_id": d_id}))(
-                            s_sh.shard_id, d_sh.shard_id
-                        ),
+                        {"cmd": "COPY_SHARD", "src_id": s_sh.shard_id, "dst_id": d_sh.shard_id},
+                        b"",
                     )
                     for s_sh, d_sh in zip(src_entry.shards, dst_entry.shards)
                 ]
-                cluster.map_subset(tasks)
+                self._dispatch_rpc(items, fire_and_forget=True)
                 return dst
 
             src_cpu = self._gather_cpu_tensor(src)
@@ -501,17 +706,15 @@ class DensorRuntime:
         if self._is_base_view(self_t, entry):
             out_shards = self._make_matching_shards(entry)
             dt_name = dtype_to_name(target_dt)
-            cluster = self._get_cluster()
-            tasks = [
+            items = [
                 (
                     in_sh.worker_idx,
-                    (lambda in_id, out_id, dt: lambda w: w.call(
-                        {"cmd": "UNARY", "in_id": in_id, "out_id": out_id, "op": "cast", "dtype": dt}
-                    ))(in_sh.shard_id, out_sh.shard_id, dt_name),
+                    {"cmd": "UNARY", "in_id": in_sh.shard_id, "out_id": out_sh.shard_id, "op": "cast", "dtype": dt_name},
+                    b"",
                 )
                 for in_sh, out_sh in zip(entry.shards, out_shards)
             ]
-            cluster.map_subset(tasks)
+            self._dispatch_rpc(items, fire_and_forget=True)
             return self._wrap_shards(entry.base_shape, target_dt, out_shards)
         return None
 
@@ -519,15 +722,15 @@ class DensorRuntime:
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
-        cluster = self._get_cluster()
-        tasks = [
+        items = [
             (
                 sh.worker_idx,
-                (lambda sid: lambda w: w.call({"cmd": "INPLACE_INIT", "shard_id": sid, "op": op, **kwargs}))(sh.shard_id),
+                {"cmd": "INPLACE_INIT", "shard_id": sh.shard_id, "op": op, **kwargs},
+                b"",
             )
             for sh in entry.shards
         ]
-        cluster.map_subset(tasks)
+        self._dispatch_rpc(items, fire_and_forget=True)
         return t
 
     def _handle_unary(
@@ -541,7 +744,6 @@ class DensorRuntime:
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
-        cluster = self._get_cluster()
         if inplace:
             out_shards = entry.shards
         elif out is not None:
@@ -550,16 +752,15 @@ class DensorRuntime:
                 return None
         else:
             out_shards = self._make_matching_shards(entry)
-        tasks = [
+        items = [
             (
                 in_sh.worker_idx,
-                (lambda in_id, out_id: lambda w: w.call(
-                    {"cmd": "UNARY", "in_id": in_id, "out_id": out_id, "op": op, "inplace": inplace, **kwargs}
-                ))(in_sh.shard_id, out_sh.shard_id),
+                {"cmd": "UNARY", "in_id": in_sh.shard_id, "out_id": out_sh.shard_id, "op": op, "inplace": inplace, **kwargs},
+                b"",
             )
             for in_sh, out_sh in zip(entry.shards, out_shards)
         ]
-        cluster.map_subset(tasks)
+        self._dispatch_rpc(items, fire_and_forget=True)
         if inplace:
             return t
         if out is not None:
@@ -582,8 +783,6 @@ class DensorRuntime:
         if not self._is_base_view(a, a_entry):
             return None
 
-        cluster = self._get_cluster()
-
         def _pick_out_shards() -> list[ShardSpec] | None:
             if inplace:
                 return a_entry.shards
@@ -603,25 +802,24 @@ class DensorRuntime:
                 out_shards = _pick_out_shards()
                 if out_shards is None:
                     return None
-                tasks = [
+                items = [
                     (
                         sa.worker_idx,
-                        (lambda aid, bid, oid: lambda w: w.call(
-                            {
-                                "cmd": "BINARY",
-                                "a_id": aid,
-                                "b_id": bid,
-                                "out_id": oid,
-                                "op": op,
-                                "inplace": inplace,
-                                "alpha": alpha,
-                                "threshold": threshold,
-                            }
-                        ))(sa.shard_id, sb.shard_id, so.shard_id),
+                        {
+                            "cmd": "BINARY",
+                            "a_id": sa.shard_id,
+                            "b_id": sb.shard_id,
+                            "out_id": so.shard_id,
+                            "op": op,
+                            "inplace": inplace,
+                            "alpha": alpha,
+                            "threshold": threshold,
+                        },
+                        b"",
                     )
                     for sa, sb, so in zip(a_entry.shards, b_entry.shards, out_shards)
                 ]
-                cluster.map_subset(tasks)
+                self._dispatch_rpc(items, fire_and_forget=True)
                 if inplace:
                     return a
                 if out is not None:
@@ -635,27 +833,25 @@ class DensorRuntime:
                     return None
                 b_cpu = self._gather_cpu_tensor(b)
                 b_raw = pack_tensor(b_cpu)
-                tasks = [
+                items = [
                     (
                         sa.worker_idx,
-                        (lambda aid, oid: lambda w: w.call(
-                            {
-                                "cmd": "BINARY",
-                                "a_id": aid,
-                                "b_id": None,
-                                "out_id": oid,
-                                "op": op,
-                                "inplace": inplace,
-                                "alpha": alpha,
-                                "b_shape": list(b_cpu.shape),
-                                "b_dtype": dtype_to_name(b_cpu.dtype),
-                            },
-                            b_raw,
-                        ))(sa.shard_id, so.shard_id),
+                        {
+                            "cmd": "BINARY",
+                            "a_id": sa.shard_id,
+                            "b_id": None,
+                            "out_id": so.shard_id,
+                            "op": op,
+                            "inplace": inplace,
+                            "alpha": alpha,
+                            "b_shape": list(b_cpu.shape),
+                            "b_dtype": dtype_to_name(b_cpu.dtype),
+                        },
+                        b_raw,
                     )
                     for sa, so in zip(a_entry.shards, out_shards)
                 ]
-                cluster.map_subset(tasks)
+                self._dispatch_rpc(items, fire_and_forget=True)
                 if inplace:
                     return a
                 if out is not None:
@@ -677,36 +873,36 @@ class DensorRuntime:
             return None
 
         norm_dims = _normalize_dims(dim, t.ndim)
-        cluster = self._get_cluster()
         dt_str = dtype_to_name(dtype) if dtype is not None else None
 
         # Full reduction or reduction along dim 0
         if norm_dims is None or len(norm_dims) == 0 or 0 in norm_dims:
             if len(entry.shards) == 1:
                 sh = entry.shards[0]
-                resp, raw = cluster.map_subset([
-                    (
-                        sh.worker_idx,
-                        lambda w: w.call(
-                            {"cmd": "REDUCE", "in_id": sh.shard_id, "op": op, "dim": norm_dims, "keepdim": keepdim, "dtype": dt_str}
-                        ),
-                    )
-                ])[0]
+                resp, raw = self._dispatch_rpc(
+                    [
+                        (
+                            sh.worker_idx,
+                            {"cmd": "REDUCE", "in_id": sh.shard_id, "op": op, "dim": norm_dims, "keepdim": keepdim, "dtype": dt_str},
+                            b"",
+                        )
+                    ],
+                    fire_and_forget=False,
+                )[0]
                 return self._wrap_cpu_tensor(unpack_tensor(raw, resp["shape"], resp["dtype"]))
 
             # Reduce with keepdim=True if dim is specified so partials concatenate along dim 0
             worker_dim = norm_dims
             worker_keepdim = True if norm_dims is not None else False
-            tasks = [
+            items = [
                 (
                     sh.worker_idx,
-                    (lambda sid: lambda w: w.call(
-                        {"cmd": "REDUCE", "in_id": sid, "op": op, "dim": worker_dim, "keepdim": worker_keepdim, "dtype": dt_str}
-                    ))(sh.shard_id),
+                    {"cmd": "REDUCE", "in_id": sh.shard_id, "op": op, "dim": worker_dim, "keepdim": worker_keepdim, "dtype": dt_str},
+                    b"",
                 )
                 for sh in entry.shards
             ]
-            results = cluster.map_subset(tasks)
+            results = self._dispatch_rpc(items, fire_and_forget=False)
             partials = [unpack_tensor(raw, resp["shape"], resp["dtype"]) for resp, raw in results]
             if norm_dims is None:
                 stacked = torch.stack(partials)
@@ -781,32 +977,28 @@ class DensorRuntime:
             bias_dtype = dtype_to_name(bias_cpu.dtype)
 
         payload = b_raw + bias_raw
-        cluster = self._get_cluster()
-
-        tasks = [
+        items = [
             (
                 in_sh.worker_idx,
-                (lambda aid, oid: lambda w: w.call(
-                    {
-                        "cmd": "MM",
-                        "op": op_kind,
-                        "a_id": aid,
-                        "out_id": oid,
-                        "b_shape": list(b_cpu.shape),
-                        "b_dtype": dtype_to_name(b_cpu.dtype),
-                        "b_nbytes": len(b_raw),
-                        "bias_shape": bias_shape,
-                        "bias_dtype": bias_dtype,
-                        "bias_nbytes": len(bias_raw),
-                        "beta": beta,
-                        "alpha": alpha,
-                    },
-                    payload,
-                ))(in_sh.shard_id, out_sh.shard_id),
+                {
+                    "cmd": "MM",
+                    "op": op_kind,
+                    "a_id": in_sh.shard_id,
+                    "out_id": out_sh.shard_id,
+                    "b_shape": list(b_cpu.shape),
+                    "b_dtype": dtype_to_name(b_cpu.dtype),
+                    "b_nbytes": len(b_raw),
+                    "bias_shape": bias_shape,
+                    "bias_dtype": bias_dtype,
+                    "bias_nbytes": len(bias_raw),
+                    "beta": beta,
+                    "alpha": alpha,
+                },
+                payload,
             )
             for in_sh, out_sh in zip(a_entry.shards, out_shards)
         ]
-        cluster.map_subset(tasks)
+        self._dispatch_rpc(items, fire_and_forget=True)
         if out is not None:
             return out
         return self._wrap_shards(out_shape, a.dtype, out_shards)
@@ -816,9 +1008,50 @@ class DensorRuntime:
     def on_fallback(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> Any:
         self.sweep_freed()
 
+        prev_depth = getattr(self._tls, "dispatch_depth", 0)
+        prev_op = getattr(self._tls, "current_op", None)
+        prev_site = getattr(self._tls, "current_call_site", None)
+
+        self._tls.dispatch_depth = prev_depth + 1
+        self._tls.current_op = op_name
+        if prev_depth == 0:
+            self._tls.current_call_site = capture_call_site() if is_debug_enabled() else None
+
+        profilers = self._active_profilers() if prev_depth == 0 else []
+        t0 = time.perf_counter() if profilers else 0.0
+
+        try:
+            handled, res = self._dispatch_native(op_name, overload_name, args)
+            if handled:
+                if profilers:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    full_op = f"{op_name}.{overload_name}" if overload_name and overload_name != "default" else op_name
+                    for prof in profilers:
+                        prof.record_native_op(full_op, elapsed_ms)
+                return res
+
+            fb_stats: dict[str, int] | None = {"gather_bytes": 0, "scatter_bytes": 0} if profilers else None
+            res = self._cpu_fallback(op_name, overload_name, args, stats_out=fb_stats)
+            if profilers and fb_stats is not None:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                full_op = f"{op_name}.{overload_name}" if overload_name and overload_name != "default" else op_name
+                for prof in profilers:
+                    prof.record_fallback_op(
+                        full_op,
+                        elapsed_ms,
+                        fb_stats["gather_bytes"],
+                        fb_stats["scatter_bytes"],
+                    )
+            return res
+        finally:
+            self._tls.dispatch_depth = prev_depth
+            self._tls.current_op = prev_op
+            self._tls.current_call_site = prev_site
+
+    def _dispatch_native(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> tuple[bool, Any]:
         # Copy operations
         if op_name == "aten::_copy_from":
-            return self._handle_copy_from(args[0], args[1])
+            return True, self._handle_copy_from(args[0], args[1])
 
         if op_name == "aten::_copy_from_and_resize":
             src, dst = args[0], args[1]
@@ -830,39 +1063,39 @@ class DensorRuntime:
                     # Free old shards and rebind
                     old_sid = dst_entry.storage_id
                     self._register_entry(old_sid, tuple(int(d) for d in src.shape), dtype_to_name(dst.dtype), shards)
-                return self._handle_copy_from(src, dst)
+                return True, self._handle_copy_from(src, dst)
 
         if op_name == "aten::_to_copy":
             res = self._handle_to_copy(args)
             if res is not None:
-                return res
+                return True, res
 
         if op_name == "aten::_local_scalar_dense":
             cpu_val = self._gather_cpu_tensor(args[0])
-            return cpu_val.item()
+            return True, cpu_val.item()
 
         if op_name == "aten::equal":
             a_cpu = self._gather_cpu_tensor(args[0]) if _is_densor(args[0]) else args[0]
             b_cpu = self._gather_cpu_tensor(args[1]) if _is_densor(args[1]) else args[1]
-            return bool(torch.equal(a_cpu, b_cpu))
+            return True, bool(torch.equal(a_cpu, b_cpu))
 
         # In-place initializers
         if op_name == "aten::zero_":
             res = self._handle_inplace_init(args[0], "zero_")
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::fill_" and overload_name == "Scalar":
             res = self._handle_inplace_init(args[0], "fill_", value=args[1])
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::normal_":
             res = self._handle_inplace_init(args[0], "normal_", mean=args[1], std=args[2])
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::uniform_":
             res = self._handle_inplace_init(args[0], "uniform_", a=args[1], b=args[2])
             if res is not None:
-                return res
+                return True, res
 
         # Unary distributed ops
         unary_map = {
@@ -893,75 +1126,75 @@ class DensorRuntime:
             out_arg = args[-1] if overload_name == "out" else None
             res = self._handle_unary(args[0], u_op, inplace=inplace, out=out_arg)
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::gelu" and overload_name in ("", "default", "out"):
             out_arg = args[2] if overload_name == "out" else None
             res = self._handle_unary(args[0], "gelu", inplace=False, out=out_arg, approximate=args[1])
             if res is not None:
-                return res
+                return True, res
         elif op_name in ("aten::mul", "aten::mul_") and overload_name == "Scalar":
             res = self._handle_unary(args[0], "mul_scalar", inplace=op_name.endswith("_"), scalar=args[1])
             if res is not None:
-                return res
+                return True, res
         elif op_name in ("aten::add", "aten::add_") and overload_name == "Scalar":
             res = self._handle_unary(args[0], "add_scalar", inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
             if res is not None:
-                return res
+                return True, res
         elif op_name in ("aten::sub", "aten::sub_") and overload_name == "Scalar":
             res = self._handle_unary(args[0], "sub_scalar", inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
             if res is not None:
-                return res
+                return True, res
         elif op_name in ("aten::div", "aten::div_") and overload_name == "Scalar":
             res = self._handle_unary(args[0], "div_scalar", inplace=op_name.endswith("_"), scalar=args[1])
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::pow" and overload_name in ("Tensor_Scalar", "Tensor_Scalar_out"):
             out_arg = args[2] if overload_name == "Tensor_Scalar_out" else None
             res = self._handle_unary(args[0], "pow_scalar", inplace=False, out=out_arg, scalar=args[1])
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::clamp" and overload_name in ("", "default", "out"):
             out_arg = args[3] if overload_name == "out" else None
             res = self._handle_unary(args[0], "clamp", inplace=False, out=out_arg, min=args[1], max=args[2])
             if res is not None:
-                return res
+                return True, res
 
         # Binary distributed ops
         if op_name in ("aten::add", "aten::add_") and overload_name in ("Tensor", "out"):
             out_arg = args[3] if overload_name == "out" else None
             res = self._handle_binary(args[0], args[1], "add", inplace=op_name.endswith("_"), alpha=args[2], out=out_arg)
             if res is not None:
-                return res
+                return True, res
         elif op_name in ("aten::sub", "aten::sub_") and overload_name in ("Tensor", "out"):
             out_arg = args[3] if overload_name == "out" else None
             res = self._handle_binary(args[0], args[1], "sub", inplace=op_name.endswith("_"), alpha=args[2], out=out_arg)
             if res is not None:
-                return res
+                return True, res
         elif op_name in ("aten::mul", "aten::mul_") and overload_name in ("Tensor", "out"):
             out_arg = args[2] if overload_name == "out" else None
             res = self._handle_binary(args[0], args[1], "mul", inplace=op_name.endswith("_"), out=out_arg)
             if res is not None:
-                return res
+                return True, res
         elif op_name in ("aten::div", "aten::div_") and overload_name in ("Tensor", "out"):
             out_arg = args[2] if overload_name == "out" else None
             res = self._handle_binary(args[0], args[1], "div", inplace=op_name.endswith("_"), out=out_arg)
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::threshold_backward" and overload_name in ("", "default", "grad_input"):
             out_arg = args[3] if overload_name == "grad_input" else None
             res = self._handle_binary(args[0], args[1], "threshold_backward", inplace=False, threshold=args[2], out=out_arg)
             if res is not None:
-                return res
+                return True, res
 
         # Reductions
         if op_name == "aten::sum" and overload_name in ("", "default"):
             res = self._handle_reduce(args[0], "sum", dim=None, keepdim=False, dtype=args[1])
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::sum" and overload_name == "dim_IntList":
             res = self._handle_reduce(args[0], "sum", dim=args[1], keepdim=args[2], dtype=args[3])
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::sum" and overload_name == "IntList_out":
             res = self._handle_reduce(args[0], "sum", dim=args[1], keepdim=args[2], dtype=args[3])
             if res is not None:
@@ -971,37 +1204,41 @@ class DensorRuntime:
                     out_entry = self._get_entry(out_t)
                     new_shards = self._plan_shards(tuple(int(d) for d in res.shape))
                     self._register_entry(out_entry.storage_id, tuple(int(d) for d in res.shape), dtype_to_name(out_t.dtype), new_shards)
-                return self._handle_copy_from(res, out_t)
+                return True, self._handle_copy_from(res, out_t)
         elif op_name == "aten::mean" and overload_name in ("", "default"):
             if args[0].numel() > 0:
                 s = self._handle_reduce(args[0], "sum", dim=None, keepdim=False, dtype=args[1])
                 if s is not None:
-                    return s / args[0].numel()
+                    return True, s / args[0].numel()
         elif op_name == "aten::amax" and overload_name in ("", "default"):
             res = self._handle_reduce(args[0], "amax", dim=args[1], keepdim=args[2])
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::amin" and overload_name in ("", "default"):
             res = self._handle_reduce(args[0], "amin", dim=args[1], keepdim=args[2])
             if res is not None:
-                return res
+                return True, res
 
         # Matmul
         if op_name == "aten::mm" and overload_name in ("", "default", "out"):
             out_arg = args[2] if overload_name == "out" else None
             res = self._handle_mm(args[0], args[1], out=out_arg)
             if res is not None:
-                return res
+                return True, res
         elif op_name == "aten::addmm" and overload_name in ("", "default", "out"):
             out_arg = args[5] if overload_name == "out" else None
             res = self._handle_mm(args[1], args[2], bias=args[0], beta=args[3], alpha=args[4], out=out_arg)
             if res is not None:
-                return res
+                return True, res
 
-        # Universal CPU fallback for all remaining ~1,900 ATen ops
-        return self._cpu_fallback(op_name, overload_name, args)
+        return False, None
 
-    def _write_back_cpu(self, dst: torch.Tensor, cpu_val: torch.Tensor) -> None:
+    def _write_back_cpu(
+        self,
+        dst: torch.Tensor,
+        cpu_val: torch.Tensor,
+        stats_out: dict[str, int] | None = None,
+    ) -> None:
         dst_entry = self._get_entry(dst)
         if tuple(dst.shape) != tuple(cpu_val.shape) and dst.storage_offset() == 0:
             dst.resize_(list(cpu_val.shape))
@@ -1013,13 +1250,25 @@ class DensorRuntime:
                 new_shards,
             )
         if self._is_base_view(dst, dst_entry):
+            if stats_out is not None:
+                stats_out["scatter_bytes"] += cpu_val.numel() * cpu_val.element_size()
             self._scatter_base_cpu(dst_entry, cpu_val)
         else:
             base_cpu = self._gather_base_cpu(dst_entry)
+            if stats_out is not None:
+                stats_out["gather_bytes"] += base_cpu.numel() * base_cpu.element_size()
             base_cpu.as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(cpu_val)
+            if stats_out is not None:
+                stats_out["scatter_bytes"] += base_cpu.numel() * base_cpu.element_size()
             self._scatter_base_cpu(dst_entry, base_cpu)
 
-    def _cpu_fallback(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> Any:
+    def _cpu_fallback(
+        self,
+        op_name: str,
+        overload_name: str,
+        args: tuple[Any, ...],
+        stats_out: dict[str, int] | None = None,
+    ) -> Any:
         cpu_fn = _resolve_cpu_op(op_name, overload_name)
         base_cache: dict[int, torch.Tensor] = {}
         tensor_cache: dict[int, torch.Tensor] = {}
@@ -1035,6 +1284,8 @@ class DensorRuntime:
             if base_cpu is None:
                 base_cpu = self._gather_base_cpu(entry)
                 base_cache[entry.storage_id] = base_cpu
+                if stats_out is not None:
+                    stats_out["gather_bytes"] += base_cpu.numel() * base_cpu.element_size()
             if self._is_base_view(t, entry):
                 cpu_t = base_cpu.alias() if was_cached else base_cpu
             else:
@@ -1067,7 +1318,7 @@ class DensorRuntime:
             orig_id = id(orig_t)
             if orig_id not in seen_written_orig_ids:
                 seen_written_orig_ids.add(orig_id)
-                self._write_back_cpu(orig_t, cpu_t)
+                self._write_back_cpu(orig_t, cpu_t, stats_out=stats_out)
 
         # Map any returned CPU tensors that alias written inputs back to their densor tensors
         def _map_out(t: torch.Tensor) -> torch.Tensor:
@@ -1075,6 +1326,8 @@ class DensorRuntime:
             if aliased is not None:
                 return aliased
             if t.device.type == "cpu":
+                if stats_out is not None:
+                    stats_out["scatter_bytes"] += t.numel() * t.element_size()
                 return self._wrap_cpu_tensor(t)
             return t
 
@@ -1097,7 +1350,9 @@ class DensorRuntime:
 
     def empty_cache(self) -> None:
         self.sweep_freed()
-        self._get_cluster().map_workers(lambda _idx, w: w.call({"cmd": "FREE", "shard_ids": []}))
+        cluster = self._get_cluster()
+        cluster.flush()
+        cluster.map_workers(lambda _idx, w: w.call({"cmd": "FREE", "shard_ids": []}))
 
 
 RUNTIME = DensorRuntime()

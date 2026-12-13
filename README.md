@@ -150,6 +150,25 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 ./scripts/stop_cluster.sh
 ```
 
+### 4. Safe `print()`, `densor.profile()`, and `DENSOR_DEBUG=1`
+
+```python
+import torch, densor
+
+# Corner-only print(): fetches only edge slices (< 50 ms even on 20+ GiB tensors)
+x = torch.randn(16384, 16384, device="densor:0")
+print(x)  # annotates size=(16384, 16384) and placement='2 shards: ...@tier0'
+
+# Profile native GPU % vs _cpu_fallback ops, Tier-1 DMA spills, and network I/O
+with densor.profile() as prof:
+    y = torch.relu(x)
+    vals, _ = torch.sort(y, dim=-1)  # flagged with exact ms & gather/scatter bytes
+
+# Capture originating Python call sites for async or remote worker errors
+# DENSOR_ASYNC=1 DENSOR_DEBUG=1 python train.py
+# -> WorkerError on mac-mps during aten::mm (enqueued at train.py:42 -> "y = x @ w")
+```
+
 ---
 
 ## Honest Tradeoffs & Roadmap
