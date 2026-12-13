@@ -1,5 +1,13 @@
 # Densor Project Rules
 
+## Design-Doc-First Workflow
+
+For any non-trivial feature, architectural change, or GitHub issue implementation in this repository, write the design document **first** and then implement it in the **same PR**, unless explicitly instructed otherwise.
+
+- **Location & naming:** Place design documents under `docs/design/<issue-or-slug>.md` (for example `docs/design/0003-async-dispatch-and-batching.md`) and commit the design document as the initial commit on the feature branch before writing implementation code.
+- **Required contents:** Cover problem/motivation, wire/API/runtime design, concurrency and error-propagation invariants, edge cases, backward compatibility, and the verification plan.
+- **Keep in sync:** If implementation details evolve during the PR, update the design document in the same PR before marking it ready for review.
+
 ## GitHub Pages Documentation Rule
 
 Every time a user-facing change is made in this repository—including CLI commands or flags, Python APIs, installation or build steps, monitoring tools (such as `densor-smi`), cluster scripts, architecture changes, or observable runtime behavior—you **must** update the corresponding GitHub Pages documentation under `docs/` (deployed automatically from `docs/` by `.github/workflows/pages.yml`) alongside `README.md` in the same PR.
