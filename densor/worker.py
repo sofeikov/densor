@@ -3203,7 +3203,7 @@ class DensorWorker:
                     out_dtype=out_dtype,
                     use_fast_accum=use_fast_accum,
                 )
-            except (RuntimeError, NotImplementedError, TypeError):
+            except (RuntimeError, NotImplementedError, TypeError, ValueError):
                 pass
 
         # Dequantize to float32 on compute_dev (CPU -> MPS float32 on Apple Silicon, avoiding MPS FP8 rejection)

@@ -512,6 +512,7 @@ class DensorRuntime:
         self._current_device: int = 0
         self._closed: bool = False
         self._sweeper_started: bool = False
+        self._sweeper_thread: threading.Thread | None = None
         self._sweeper_wakeup: threading.Event = threading.Event()
         self._c_mod: Any = None
         self.session_id: str = f"ctrl-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -747,9 +748,10 @@ class DensorRuntime:
             self._last_heartbeat_at = time.time()
             self._sweeper_wakeup.set()
 
-            if not self._sweeper_started:
+            if not self._sweeper_started or self._sweeper_thread is None or not self._sweeper_thread.is_alive():
                 self._sweeper_started = True
                 t = threading.Thread(target=self._gc_sweeper_loop, name="densor-gc", daemon=True)
+                self._sweeper_thread = t
                 t.start()
             return self._cluster
 
@@ -840,6 +842,7 @@ class DensorRuntime:
         except Exception:
             pass
         self._closed = True
+        self._sweeper_started = False
         self._sweeper_wakeup.set()
         try:
             if self._cluster is not None:
@@ -847,6 +850,9 @@ class DensorRuntime:
                 self._cluster.close()
         except Exception:
             pass
+        finally:
+            self._cluster = None
+            self._storages.clear()
 
     def _plan_shards(self, shape: tuple[int, ...]) -> list[ShardSpec]:
         """Partition a tensor shape along dimension 0 across available workers.

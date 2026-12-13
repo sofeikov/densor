@@ -343,6 +343,7 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
         out_pad_l = [int(v) for v in output_padding]
 
         def _run() -> tuple[bool, Any]:
+            """Execute convolution forward on the runtime and report whether handled."""
             res = runtime._handle_convolution_fwd(
                 input_t,
                 weight,
@@ -398,6 +399,7 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
         )
 
         def _run() -> tuple[bool, Any]:
+            """Execute convolution backward on the runtime and report whether handled."""
             res = runtime._handle_convolution_bwd(
                 grad_output,
                 input_t,
