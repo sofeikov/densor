@@ -10,16 +10,19 @@ For any non-trivial feature, architectural change, or GitHub issue implementatio
 
 ## GitHub Pages Documentation Rule
 
-Every time a user-facing change is made in this repository—including CLI commands or flags, Python APIs, installation or build steps, monitoring tools (such as `densor-smi`), cluster scripts, architecture changes, or observable runtime behavior—you **must** update the corresponding GitHub Pages documentation under `docs/` (deployed automatically from `docs/` by `.github/workflows/pages.yml`) alongside `README.md` in the same PR.
+The GitHub Pages site under `docs/` (deployed automatically from `docs/` by `.github/workflows/pages.yml`) is the **complete, canonical public description of the project**. Every shipped subsystem, runtime/wire behavior, CLI command and flag, environment variable, Python API, verification benchmark/proof, interactive widget, and slide deck entry must be thoroughly and accurately described there alongside `README.md` in the same PR whenever any user-facing, behavioral, architectural, or performance change is made.
+
+A single-line mention in one file is **not** sufficient. Whenever a PR modifies user-facing APIs, CLI tools, runtime architecture, memory/GC/dispatch mechanics, benchmarks, or roadmap capabilities, audit **every** page and asset below and update all affected files in the same PR:
 
 ### GitHub Pages Map
 
-- `docs/index.html` — Landing page overview, hero examples, and feature cards.
-- `docs/quickstart.html` — Installation, build commands, cluster launch, CLI reference, and Python API reference.
+- `docs/index.html` — Landing page overview, hero metrics, complete platform capabilities grid, code examples, and engineering-note cards.
+- `docs/architecture.html` — Full system architecture (`PrivateUse1` C++ backend, dim-0 sharding, Tier-0/Tier-1 LRU memory, native LLM kernels + `densor.strict()`, wire protocol, async pipelining & TCP `BATCH` coalescing, `shaperules` sync barriers, safe `print()` / profiler / `DENSOR_DEBUG`, dashboard telemetry, session-lease GC, and links to `docs/design/`).
 - `docs/nvml-shim.html` — Linux NVML `nvidia-smi` shim internals and cross-platform `densor-smi` CLI usage.
-- `docs/architecture.html` — `PrivateUse1` C++ backend, runtime sharding, transport, and execution design.
-- `docs/proof.html` — Measured benchmarks and live allocation proof.
-- `docs/slides.html` — 5-slide deck (update when core narrative or capabilities change).
+- `docs/proof.html` — Measured hardware allocation proofs, async/`BATCH` throughput & error-barrier verification, `densor.judge` & LLM strict-mode verification, and design boundaries.
+- `docs/quickstart.html` — Installation, build commands, cluster launch, every CLI (`densor-smi`, `densor-dashboard`, `densor-judge`, `densor.worker`), environment variables, and full Python API reference.
+- `docs/slides.html` (and root `slides.html`, kept identical except for the `← Docs` footer link in `docs/slides.html`) — 5-slide deck reflecting current shipped capabilities and accurate roadmap (never leave shipped features listed under "Next Steps").
+- `docs/assets/widgets.js` — Interactive figures (`dispatch-tracer`, `vram-pool`, `nvml-router`, `proof-explorer`) kept accurate whenever dispatch, batching, memory, or telemetry change.
 
 ## CI/CD Speed & Test Efficiency Rules
 

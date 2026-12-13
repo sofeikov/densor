@@ -241,7 +241,11 @@ with densor.profile() as prof:
 
 # 4. Capture originating Python lines across async or remote worker failures:
 #    DENSOR_DEBUG=1 python train.py
-#    -&gt; WorkerError on mac-mps during aten::mm (enqueued at train.py:42 -&gt; "y = x @ w")</code></pre>
+#    -&gt; WorkerError on mac-mps during aten::mm (enqueued at train.py:42 -&gt; "y = x @ w")
+
+# 5. Async pipelining &amp; TCP BATCH coalescing (enabled by default):
+#    DENSOR_ASYNC=1 DENSOR_BATCH_MAX_SIZE=64 DENSOR_BATCH_LINGER_US=200 python train.py
+#    Set DENSOR_ASYNC=0 to force per-op synchronous TCP round-trips.</code></pre>
 
         <h2 id="api">Python API reference</h2>
         <div class="table-wrap">
@@ -264,7 +268,7 @@ with densor.profile() as prof:
               <tr><td class="mono">print(tensor) / repr(tensor)</td><td>Corner-only <code>GET_SLICE</code> summarization for <code>numel &gt; 1024</code> with shard &amp; tier placement summary.</td></tr>
               <tr><td class="mono">DENSOR_DEBUG=1</td><td>Captures originating <code>(file, lineno, line)</code> on RPCs so <code>WorkerError</code> reports exact call sites (including mid-<code>BATCH</code> failures).</td></tr>
               <tr><td class="mono">DENSOR_ASYNC=1 / 0</td><td>Per-worker full-duplex async RPC pipelining (enabled by default; set <code>0</code> for synchronous round-trips) flushed at explicit and <code>shaperules</code> data-dependent sync barriers.</td></tr>
-              <tr><td class="mono">DENSOR_BATCH_MAX_SIZE / DENSOR_BATCH_LINGER_US / DENSOR_ASYNC_MAX_INFLIGHT</td><td>Tune TCP <code>BATCH</code> coalescing size (default <code>64</code>), flush-aware micro-linger window in &micro;s (default <code>200</code>), and per-worker in-flight backpressure cap (default <code>4096</code>).</td></tr>
+              <tr><td class="mono">DENSOR_BATCH_MAX_SIZE / DENSOR_BATCH_LINGER_US / DENSOR_ASYNC_MAX_INFLIGHT / DENSOR_ASYNC_MAX_INFLIGHT_BYTES</td><td>Tune TCP <code>BATCH</code> coalescing size (default <code>64</code>), flush-aware micro-linger window in &micro;s (default <code>200</code>), max in-flight async commands (default <code>4096</code>), and max in-flight payload bytes (default <code>64MiB</code>).</td></tr>
               <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and async queues, then synchronizes CUDA + MPS.</td></tr>
               <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached driver memory back to CUDA and Metal.</td></tr>
               <tr><td class="mono">densor.serve_dashboard(port=7700)</td><td>Starts the embedded HTTP debug dashboard (Web UI + JSON API) in a background thread.</td></tr>

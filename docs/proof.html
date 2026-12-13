@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bidirectional proof · densor</title>
-  <meta name="description" content="Measured VRAM telemetry from allocating 1 GiB on densor:0 from both macOS and Ubuntu, plus autograd verification and design boundaries.">
+  <title>Bidirectional proof &amp; benchmarks · densor</title>
+  <meta name="description" content="Measured VRAM telemetry from allocating 1 GiB on densor:0 from both macOS and Ubuntu, async BATCH dispatch latency speedups, densor.judge verification, and design boundaries.">
   <script>
     (function () {
       var t = null;
@@ -56,10 +56,10 @@
 
     <main id="main" class="article">
       <header class="article-head">
-        <p class="kicker">Chapter 3 of 3 <span class="minutes">4 min read</span></p>
-        <h1>Measured bidirectional proof</h1>
+        <p class="kicker">Chapter 3 of 3 <span class="minutes">6 min read</span></p>
+        <h1>Measured proof &amp; continuous verification</h1>
         <p class="standfirst">
-          Running <code>scripts/prove_allocation.py</code> from either macOS or Ubuntu executes a single <code>torch.randn(16384, 16384, device="densor:0")</code> (<code>1,024.0 MiB</code>) and checks real VRAM on both GPUs before, during, and after <code>del x</code>.
+          Running <code>scripts/prove_allocation.py</code> from either macOS or Ubuntu executes a single <code>torch.randn(16384, 16384, device="densor:0")</code> (<code>1,024.0 MiB</code>) and verifies real VRAM across both GPUs before, during, and after <code>del x</code> — backed by async TCP <code>BATCH</code> speedup benchmarks, <code>densor.strict("error")</code> Transformer parity, and <code>densor.judge</code> zero-leak fuzzing in CI.
         </p>
       </header>
 
@@ -156,6 +156,26 @@ Sun Dec 13 19:31:48 2026
 | Host: Apple M1 Pro (14c GPU) | Host RAM: 22259MiB / 32768MiB | IOAccel: 1164M           |
 +-----------------------------------------------------------------------------------------+</code></pre>
 
+        <h2 id="async-batching">Async pipelining &amp; TCP <code>BATCH</code> coalescing verification</h2>
+        <p>
+          <code>tests/test_async_dispatch_and_batching.py</code> validates every async pipelining, batching, error-propagation, and sync-barrier guarantee in continuous CI across Linux and macOS:
+        </p>
+        <ul>
+          <li><strong>&ge; 10&times; dispatch latency &amp; wire-frame reduction:</strong> Over a simulated WAN/SSH per-frame delay, a 500-op chain on <code>densor:0</code> executes <strong>&ge; 10&times; faster</strong> and cuts wire frame count by <strong>&ge; 10&times;</strong> under default <code>DENSOR_ASYNC=1</code> + flush-aware <code>BATCH</code> coalescing (up to 64 zero-payload ops/frame) compared to synchronous <code>DENSOR_ASYNC=0</code>, while matching CPU outputs bit-for-bit.</li>
+          <li><strong>Deterministic async error &amp; <code>DENSOR_DEBUG=1</code> attribution:</strong> Deferred worker exceptions (including mid-<code>BATCH</code> failures flagged via <code>failed_index</code>) propagate deterministically across every sync barrier — <code>.cpu()</code>, <code>.item()</code>, <code>torch.equal()</code>, <code>print()</code>, <code>densor.synchronize()</code>, and <code>densor.cluster_info()</code> — reporting the exact originating Python line.</li>
+          <li><strong><code>shaperules</code> data-dependent sync barriers:</strong> <code>shaperules.library("torch")</code> flags dynamic-shape ops (<code>nonzero</code>, <code>argwhere</code>, <code>masked_select</code>, boolean-mask <code>index</code>, <code>unique</code>, <code>bincount</code>) cleanly while keeping O(1) static ops async, preserving exact numerical parity after prior pipelined ops.</li>
+          <li><strong>Legacy-worker fallback &amp; out-of-band heartbeats:</strong> If a worker rejects the initial serialized <code>BATCH</code> probe, <code>WorkerClient</code> automatically falls back to ordered sequential sub-commands, and periodic <code>cmd_seq=0</code> <code>HEARTBEAT</code> frames interleave safely without stalling or misrouting active async futures.</li>
+        </ul>
+
+        <h2 id="judge-verification">Automated CI verification: <code>densor.judge</code> &amp; strict LLM parity</h2>
+        <p>
+          Every PR and push to <code>main</code> runs parallel Linux and macOS test suites (<code>linux-unit</code>, <code>linux-judge</code>, <code>macos-unit</code>, <code>macos-judge</code>) covering:
+        </p>
+        <ul>
+          <li><strong><code>densor.judge</code> differential fuzzing &amp; zero-leak assertions:</strong> Tests randomized tensor shapes, dtypes (<code>float32</code>, <code>float16</code>, <code>bfloat16</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>), non-contiguous strided views, autograd backward passes, and forced Tier-0 &harr; Tier-1 LRU eviction under tight <code>--vram-budget</code> caps, asserting zero stranded shards after every case.</li>
+          <li><strong>Full Transformer training under <code>densor.strict("error")</code>:</strong> <code>tests/test_llm_ops_and_strict.py</code> verifies an end-to-end multi-layer Transformer (<code>Embedding &rarr; 2&times; [RMSNorm &rarr; QKV Linear &rarr; SDPA &rarr; Proj &rarr; SwiGLU MLP] &rarr; RMSNorm &rarr; LM Head &rarr; CrossEntropy &rarr; backward &rarr; AdamW / _fused_adamw_</code>) executes with zero CPU fallbacks (<code>prof.result.fallback_ops == 0</code>), zero shard leaks, and full <code>torch.allclose</code> parity against CPU PyTorch.</li>
+        </ul>
+
         <h2 id="walls">Why <code>densor:0</code> instead of spoofing <code>cuda:0</code>?</h2>
         <p>
           Making PyTorch select literal <code>torch.device("cuda:0")</code> across an NVIDIA GPU and an Apple Silicon GPU hits two hard physical and software walls:
@@ -182,6 +202,8 @@ Sun Dec 13 19:31:48 2026
         <li><a href="#tables">Full measurements</a></li>
         <li><a href="#autograd">Correctness &amp; autograd</a></li>
         <li><a href="#tiered-proof">32 GiB tiered unified proof</a></li>
+        <li><a href="#async-batching">Async &amp; BATCH benchmarks</a></li>
+        <li><a href="#judge-verification">densor.judge &amp; LLM parity</a></li>
         <li><a href="#walls">Why not cuda:0?</a></li>
       </ul>
     </aside>
