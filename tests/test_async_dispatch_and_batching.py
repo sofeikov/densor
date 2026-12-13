@@ -191,7 +191,7 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
 
     def test_500_op_chain_dispatch_latency_speedup_and_numerical_parity(self) -> None:
         """Verify 500 eager ops achieve >=10x lower dispatch latency and exact parity."""
-        w0, srv0, p0, thr0, stop0 = _start_worker("lat-0", frame_delay_s=0.001)
+        w0, srv0, p0, thr0, stop0 = _start_worker("lat-0", frame_delay_s=0.0008)
         ep = [{"name": "lat-0", "host": "127.0.0.1", "port": p0}]
         try:
             torch.manual_seed(123)
@@ -199,12 +199,15 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
             w_cpu = torch.eye(4, dtype=torch.float32) * 0.99
 
             def _run_500_ops(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-                cur = x
+                cur = x.clone()
                 for i in range(125):
-                    cur = torch.relu(cur)
-                    cur = cur + 0.01
-                    cur = cur * 0.99
-                    cur = cur @ w if (i % 5 == 0) else (cur - 0.005)
+                    cur.relu_()
+                    cur.add_(0.01)
+                    cur.mul_(0.99)
+                    if i % 10 == 0:
+                        cur = cur @ w
+                    else:
+                        cur.sub_(0.005)
                 return cur
 
             ref = _run_500_ops(x_cpu, w_cpu)
