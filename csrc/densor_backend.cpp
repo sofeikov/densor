@@ -495,6 +495,17 @@ static void sync_streams_if_needed(
   ev.block(*dst);
 }
 
+using NodePtr = decltype(std::declval<torch::autograd::Edge>().function);
+
+template <typename T>
+static NodePtr lock_pynode_cdata(const T& cdata) {
+  if constexpr (requires { cdata.lock(); }) {
+    return cdata.lock();
+  } else {
+    return cdata;
+  }
+}
+
 static torch::autograd::Edge parse_edge_item(py::handle obj, bool for_root) {
   PyObject* ptr = obj.ptr();
   if (THPVariable_Check(ptr)) {
@@ -519,7 +530,7 @@ static torch::autograd::Edge parse_edge_item(py::handle obj, bool for_root) {
     }
     if (THPFunction_Check(nptr)) {
       auto* py_fn = reinterpret_cast<THPFunction*>(nptr);
-      return torch::autograd::Edge(py_fn->cdata.lock(), output_nr);
+      return torch::autograd::Edge(lock_pynode_cdata(py_fn->cdata), output_nr);
     }
   }
   TORCH_CHECK(false, "Expected Tensor or GradientEdge in cotenant_run_backward");
@@ -648,7 +659,7 @@ struct CotenantExecInfo {
 };
 
 struct CotenantNodeKey {
-  std::shared_ptr<torch::autograd::Node> fn;
+  NodePtr fn;
   uint64_t seq_nr;
 };
 
@@ -752,7 +763,7 @@ static py::object cotenant_run_backward(
     }
 
     // Step 1: Discover reachable nodes (filtered by min_topo_nr) and reverse edges.
-    std::unordered_map<torch::autograd::Node*, std::shared_ptr<torch::autograd::Node>> node_ptrs;
+    std::unordered_map<torch::autograd::Node*, NodePtr> node_ptrs;
     std::unordered_map<torch::autograd::Node*, std::vector<torch::autograd::Node*>> reverse_edges;
     std::vector<torch::autograd::Node*> bfs_queue;
 
@@ -861,7 +872,7 @@ static py::object cotenant_run_backward(
     std::priority_queue<CotenantNodeKey, std::vector<CotenantNodeKey>, CotenantNodeCmp> ready_queue;
     std::unordered_set<torch::autograd::Node*> queued_roots;
 
-    auto ensure_pending = [&](const std::shared_ptr<torch::autograd::Node>& fn) -> CotenantPendingInput& {
+    auto ensure_pending = [&](const NodePtr& fn) -> CotenantPendingInput& {
       auto it = pending.find(fn.get());
       if (it == pending.end()) {
         it = pending.emplace(fn.get(), CotenantPendingInput(fn->num_inputs())).first;
@@ -938,7 +949,7 @@ static py::object cotenant_run_backward(
     while (!ready_queue.empty()) {
       CotenantNodeKey item = std::move(const_cast<CotenantNodeKey&>(ready_queue.top()));
       ready_queue.pop();
-      std::shared_ptr<torch::autograd::Node> fn = std::move(item.fn);
+      NodePtr fn = std::move(item.fn);
 
       CotenantPendingInput input_buf(fn->num_inputs());
       auto pit = pending.find(fn.get());
