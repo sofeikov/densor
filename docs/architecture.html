@@ -130,6 +130,17 @@
         <p>
           <code>DensorRuntime</code> and <code>WorkerClient</code> track per-op dispatch path (<code>native</code> vs. <code>cpu_fallback</code>), round-trip latency, and framed wire bytes in a bounded 500-op ring buffer alongside active <code>StorageEntry</code> shard placements. Calling <code>densor.serve_dashboard(port=7700)</code> or running <code>python -m densor.dashboard</code> exposes those live structures via the modular <code>densor/dashboard/</code> FastAPI + Uvicorn package (<code>APIRouter</code>, <code>lifespan</code>, Pydantic v2 schemas, static assets under <code>static/</code>, SSE <code>/api/events</code>, OpenAPI <code>/docs</code>, and JSON endpoints). See <a href="quickstart.html#dashboard">Embedded debug dashboard</a>.
         </p>
+
+        <h2 id="session-leases">7. Session-lease heartbeat GC (crash recovery)</h2>
+        <p>
+          While the C++ deleter frees tensors during normal execution, a hard controller crash (<code>kill -9</code> / <code>SIGKILL</code>, SSH drop, or laptop sleep) would leave remote GPU shards stranded without a lease boundary. Densor pairs every controller with an automatic worker-side lease:
+        </p>
+        <ul>
+          <li><strong>Session registration &amp; shard tagging:</strong> On connect, <code>ClusterClient</code> registers a unique UUID <code>session_id</code> with each worker via <code>REGISTER_SESSION</code> (default <code>lease_ttl_s=15.0</code>, configurable via <code>DENSOR_LEASE_TTL_S</code>). Every shard-creating RPC (<code>ALLOC_EMPTY</code>, <code>PUT</code>, <code>UNARY</code>, <code>BINARY</code>, <code>MM</code>, <code>COPY_SHARD</code>) tags <code>shard_meta</code> with <code>session_id</code> and <code>owner_pid</code>.</li>
+          <li><strong>3-second background heartbeat:</strong> <code>DensorRuntime._gc_sweeper_loop</code> sends lightweight <code>HEARTBEAT</code> frames every <code>3.0s</code> (or <code>min(3.0, lease_ttl_s / 3)</code>) directly on each worker socket without disturbing <code>DENSOR_ASYNC=1</code> queues or <code>densor.profile()</code> totals.</li>
+          <li><strong>Autonomous worker reaper &amp; ephemeral mode:</strong> Each <code>DensorWorker</code> runs a reaper thread that frees all shards belonging to expired leases and runs <code>gc.collect()</code> + <code>synchronize()</code> + <code>empty_cache()</code>. When connected with <code>ephemeral=True</code> (or <code>DENSOR_EPHEMERAL_SESSION=1</code>), closing the controller's TCP socket triggers immediate shard reaping without waiting for the TTL.</li>
+          <li><strong>Graceful exit &amp; telemetry:</strong> Normal shutdown sends <code>UNREGISTER_SESSION</code> for instant cleanup, while worker <code>INFO</code> exposes <code>session_count</code>, per-session <code>bytes</code> (<code>session_bytes</code>), and cumulative <code>reaped_sessions</code>/<code>reaped_shards</code>/<code>reaped_bytes</code>.</li>
+        </ul>
       </div>
 
       <nav class="pager" aria-label="Chapter">
@@ -148,6 +159,7 @@
         <li><a href="#wire">Pickle-free wire protocol</a></li>
         <li><a href="#dx">Safe print, profiling &amp; debug</a></li>
         <li><a href="#telemetry">Runtime instrumentation</a></li>
+        <li><a href="#session-leases">Session-lease heartbeat GC</a></li>
       </ul>
     </aside>
   </div>

@@ -28,6 +28,31 @@ def _is_async_enabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
+def _resolve_lease_ttl_s(explicit: float | None = None) -> float:
+    if explicit is not None:
+        val = float(explicit)
+    else:
+        raw = os.environ.get("DENSOR_LEASE_TTL_S", "").strip()
+        val = float(raw) if raw else 15.0
+    return max(0.05, val)
+
+
+def _resolve_heartbeat_interval_s(lease_ttl_s: float, explicit: float | None = None) -> float:
+    if explicit is not None:
+        val = float(explicit)
+    else:
+        raw = os.environ.get("DENSOR_HEARTBEAT_INTERVAL_S", "").strip()
+        val = float(raw) if raw else min(3.0, max(0.05, lease_ttl_s / 3.0))
+    return max(0.02, val)
+
+
+def _resolve_ephemeral_session(explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get("DENSOR_EPHEMERAL_SESSION", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 @dataclass
 class ShardSpec:
     worker_idx: int
@@ -189,9 +214,15 @@ class DensorRuntime:
         self._current_device = 0
         self._closed = False
         self._sweeper_started = False
+        self._sweeper_wakeup = threading.Event()
         self._c_mod: Any = None
         self.session_id = f"ctrl-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.lease_ttl_s = _resolve_lease_ttl_s()
+        self.heartbeat_interval_s = _resolve_heartbeat_interval_s(self.lease_ttl_s)
+        self.ephemeral = _resolve_ephemeral_session()
         self._started_at = time.time()
+        self._last_heartbeat_mono = time.monotonic()
+        self._last_heartbeat_at: float | None = None
         self._hostname = socket.gethostname()
         self._op_lock = threading.Lock()
         self._op_history: deque[dict[str, Any]] = deque(maxlen=500)
@@ -265,19 +296,70 @@ class DensorRuntime:
             return []
         return cluster.call_rpc(items, op_name=resolved_op, call_site=resolved_site)
 
-    def connect(self, endpoints: list[dict[str, Any]] | None = None) -> ClusterClient:
+    def connect(
+        self,
+        endpoints: list[dict[str, Any]] | None = None,
+        *,
+        lease_ttl_s: float | None = None,
+        heartbeat_interval_s: float | None = None,
+        ephemeral: bool | None = None,
+    ) -> ClusterClient:
         with self._lock:
+            self._closed = False
+            if endpoints is not None or lease_ttl_s is not None or self._cluster is None:
+                self.lease_ttl_s = _resolve_lease_ttl_s(
+                    lease_ttl_s if lease_ttl_s is not None else (self.lease_ttl_s if self._cluster is not None else None)
+                )
+            if endpoints is not None or lease_ttl_s is not None or heartbeat_interval_s is not None or self._cluster is None:
+                self.heartbeat_interval_s = _resolve_heartbeat_interval_s(
+                    self.lease_ttl_s,
+                    heartbeat_interval_s,
+                )
+            if endpoints is not None or ephemeral is not None or self._cluster is None:
+                self.ephemeral = _resolve_ephemeral_session(
+                    ephemeral if ephemeral is not None else (self.ephemeral if self._cluster is not None else None)
+                )
+
+            owner_pid = os.getpid()
             if endpoints is not None:
                 if self._cluster is not None:
                     self._storages.clear()
                     if self._c_mod is not None:
                         self._c_mod.drain_freed_storage_ids()
+                    self._cluster.unregister_session()
                     self._cluster.close()
                 self._endpoints = endpoints
-                self._cluster = ClusterClient(endpoints, rpc_observer=self._on_rpc_complete)
+                self._cluster = ClusterClient(
+                    endpoints,
+                    rpc_observer=self._on_rpc_complete,
+                    session_id=self.session_id,
+                    lease_ttl_s=self.lease_ttl_s,
+                    ephemeral=self.ephemeral,
+                    owner_pid=owner_pid,
+                    hostname=self._hostname,
+                )
             elif self._cluster is None:
                 self._endpoints = discover_endpoints()
-                self._cluster = ClusterClient(self._endpoints, rpc_observer=self._on_rpc_complete)
+                self._cluster = ClusterClient(
+                    self._endpoints,
+                    rpc_observer=self._on_rpc_complete,
+                    session_id=self.session_id,
+                    lease_ttl_s=self.lease_ttl_s,
+                    ephemeral=self.ephemeral,
+                    owner_pid=owner_pid,
+                    hostname=self._hostname,
+                )
+            elif lease_ttl_s is not None or heartbeat_interval_s is not None or ephemeral is not None:
+                self._cluster.lease_ttl_s = self.lease_ttl_s
+                self._cluster.ephemeral = self.ephemeral
+                for w in self._cluster.workers:
+                    w.lease_ttl_s = self.lease_ttl_s
+                    w.ephemeral = self.ephemeral
+                self._cluster.register_session(best_effort=True)
+
+            self._last_heartbeat_mono = time.monotonic()
+            self._last_heartbeat_at = time.time()
+            self._sweeper_wakeup.set()
 
             if not self._sweeper_started:
                 self._sweeper_started = True
@@ -290,13 +372,31 @@ class DensorRuntime:
             return self.connect()
         return self._cluster
 
+    def send_heartbeat(self) -> int:
+        cluster = self._cluster
+        if self._closed or cluster is None:
+            return 0
+        acked = cluster.heartbeat()
+        if acked > 0:
+            self._last_heartbeat_at = time.time()
+        return acked
+
     def _gc_sweeper_loop(self) -> None:
         while not self._closed:
-            time.sleep(0.05)
+            self._sweeper_wakeup.wait(timeout=0.05)
+            self._sweeper_wakeup.clear()
             if self._closed:
                 break
             try:
                 self.sweep_freed()
+            except Exception:
+                pass
+            try:
+                if self._cluster is not None:
+                    now_mono = time.monotonic()
+                    if (now_mono - self._last_heartbeat_mono) >= self.heartbeat_interval_s:
+                        self._last_heartbeat_mono = now_mono
+                        self.send_heartbeat()
             except Exception:
                 pass
 
@@ -337,8 +437,10 @@ class DensorRuntime:
         except Exception:
             pass
         self._closed = True
+        self._sweeper_wakeup.set()
         try:
             if self._cluster is not None:
+                self._cluster.unregister_session()
                 self._cluster.close()
         except Exception:
             pass
@@ -840,10 +942,20 @@ class DensorRuntime:
                 and len(src_entry.shards) == len(dst_entry.shards)
                 and all(a.worker_idx == b.worker_idx and a.start == b.start and a.end == b.end for a, b in zip(src_entry.shards, dst_entry.shards))
             ):
+                owner_pid = os.getpid()
                 items = [
                     (
                         s_sh.worker_idx,
-                        {"cmd": "COPY_SHARD", "src_id": s_sh.shard_id, "dst_id": d_sh.shard_id},
+                        {
+                            "cmd": "COPY_SHARD",
+                            "src_id": s_sh.shard_id,
+                            "dst_id": d_sh.shard_id,
+                            "storage_id": dst_entry.storage_id,
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": d_sh.start,
+                            "end": d_sh.end,
+                        },
                         b"",
                     )
                     for s_sh, d_sh in zip(src_entry.shards, dst_entry.shards)
@@ -876,10 +988,21 @@ class DensorRuntime:
         if self._is_base_view(self_t, entry):
             out_shards = self._make_matching_shards(entry)
             dt_name = dtype_to_name(target_dt)
+            owner_pid = os.getpid()
             items = [
                 (
                     in_sh.worker_idx,
-                    {"cmd": "UNARY", "in_id": in_sh.shard_id, "out_id": out_sh.shard_id, "op": "cast", "dtype": dt_name},
+                    {
+                        "cmd": "UNARY",
+                        "in_id": in_sh.shard_id,
+                        "out_id": out_sh.shard_id,
+                        "op": "cast",
+                        "dtype": dt_name,
+                        "session_id": self.session_id,
+                        "owner_pid": owner_pid,
+                        "start": out_sh.start,
+                        "end": out_sh.end,
+                    },
                     b"",
                 )
                 for in_sh, out_sh in zip(entry.shards, out_shards)
@@ -922,10 +1045,22 @@ class DensorRuntime:
                 return None
         else:
             out_shards = self._make_matching_shards(entry)
+        owner_pid = os.getpid()
         items = [
             (
                 in_sh.worker_idx,
-                {"cmd": "UNARY", "in_id": in_sh.shard_id, "out_id": out_sh.shard_id, "op": op, "inplace": inplace, **kwargs},
+                {
+                    "cmd": "UNARY",
+                    "in_id": in_sh.shard_id,
+                    "out_id": out_sh.shard_id,
+                    "op": op,
+                    "inplace": inplace,
+                    "session_id": self.session_id,
+                    "owner_pid": owner_pid,
+                    "start": out_sh.start,
+                    "end": out_sh.end,
+                    **kwargs,
+                },
                 b"",
             )
             for in_sh, out_sh in zip(entry.shards, out_shards)
@@ -972,6 +1107,7 @@ class DensorRuntime:
                 out_shards = _pick_out_shards()
                 if out_shards is None:
                     return None
+                owner_pid = os.getpid()
                 items = [
                     (
                         sa.worker_idx,
@@ -984,6 +1120,10 @@ class DensorRuntime:
                             "inplace": inplace,
                             "alpha": alpha,
                             "threshold": threshold,
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": so.start,
+                            "end": so.end,
                         },
                         b"",
                     )
@@ -1003,6 +1143,7 @@ class DensorRuntime:
                     return None
                 b_cpu = self._gather_cpu_tensor(b)
                 b_raw = pack_tensor(b_cpu)
+                owner_pid = os.getpid()
                 items = [
                     (
                         sa.worker_idx,
@@ -1016,6 +1157,10 @@ class DensorRuntime:
                             "alpha": alpha,
                             "b_shape": list(b_cpu.shape),
                             "b_dtype": dtype_to_name(b_cpu.dtype),
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": so.start,
+                            "end": so.end,
                         },
                         b_raw,
                     )
@@ -1147,6 +1292,7 @@ class DensorRuntime:
             bias_dtype = dtype_to_name(bias_cpu.dtype)
 
         payload = b_raw + bias_raw
+        owner_pid = os.getpid()
         items = [
             (
                 in_sh.worker_idx,
@@ -1163,6 +1309,10 @@ class DensorRuntime:
                     "bias_nbytes": len(bias_raw),
                     "beta": beta,
                     "alpha": alpha,
+                    "session_id": self.session_id,
+                    "owner_pid": owner_pid,
+                    "start": out_sh.start,
+                    "end": out_sh.end,
                 },
                 payload,
             )
@@ -1708,7 +1858,10 @@ class DensorRuntime:
             "num_shards": num_shards,
             "allocated_bytes": allocated_bytes,
             "op_count": op_count,
-            "lease_ttl_s": None,
+            "lease_ttl_s": self.lease_ttl_s,
+            "heartbeat_interval_s": self.heartbeat_interval_s,
+            "ephemeral": self.ephemeral,
+            "last_heartbeat_at": self._last_heartbeat_at,
         }
 
     def trigger_gc(self, empty_cache: bool = True) -> dict[str, Any]:

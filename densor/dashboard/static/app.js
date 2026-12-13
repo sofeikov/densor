@@ -336,12 +336,15 @@
       html += '  <div class="session-head">';
       html += '    <strong class="mono">' + escHtml(s.session_id) + "</strong>";
       html += '    <span class="badge ' + (s.is_local ? "cuda" : "hot") + '">' +
-        (s.is_local ? "Controller" : "Remote Lease") + "</span>";
+        (s.is_local ? "Controller" : "Remote Lease") +
+        (s.ephemeral ? " · Ephemeral" : "") + "</span>";
       html += "  </div>";
       html += '  <div class="mono" style="font-size:12px;color:var(--muted);">';
       html += "    PID: " + escHtml(s.pid || s.owner_pid || "--") +
         " · Host: " + escHtml(s.hostname || "worker") +
-        (s.uptime_s !== undefined && s.uptime_s !== null ? " · Up " + escHtml(s.uptime_s) + "s" : "") + "<br>";
+        (s.uptime_s !== undefined && s.uptime_s !== null ? " · Up " + escHtml(s.uptime_s) + "s" : "") +
+        (s.lease_ttl_s !== undefined && s.lease_ttl_s !== null ? " · TTL: " + escHtml(s.lease_ttl_s) + "s" : "") +
+        (s.expires_in_s !== undefined && s.expires_in_s !== null ? " · Expires: " + escHtml(s.expires_in_s) + "s" : "") + "<br>";
       html += "    Storages: " + escHtml(s.num_storages !== undefined && s.num_storages !== null ? s.num_storages : "--") +
         " · Shards: " + escHtml(s.num_shards || 0) +
         " · Alloc: " + escHtml(fmtBytes(s.allocated_bytes || s.bytes || 0));

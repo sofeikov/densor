@@ -453,19 +453,33 @@ class DashboardState:
                     sessions[sid] = {
                         "session_id": sid,
                         "pid": ws.get("owner_pid"),
-                        "hostname": w_name or "remote",
-                        "status": "active",
+                        "hostname": ws.get("hostname") or w_name or "remote",
+                        "status": ws.get("status") or "active",
                         "is_local": False,
+                        "started_at": ws.get("registered_at"),
                         "num_storages": None,
                         "num_shards": int(ws.get("num_shards") or 0),
                         "allocated_bytes": int(ws.get("bytes") or 0),
-                        "lease_ttl_s": None,
+                        "lease_ttl_s": ws.get("lease_ttl_s"),
+                        "ephemeral": ws.get("ephemeral"),
+                        "expires_in_s": ws.get("expires_in_s"),
+                        "last_heartbeat_at": ws.get("last_heartbeat_at"),
                         "workers": [w_name] if w_name else [],
                     }
                 else:
                     existing.setdefault("workers", [])
                     if w_name and w_name not in existing["workers"]:
                         existing["workers"].append(w_name)
+                    if existing.get("lease_ttl_s") is None and ws.get("lease_ttl_s") is not None:
+                        existing["lease_ttl_s"] = ws.get("lease_ttl_s")
+                    if existing.get("ephemeral") is None and ws.get("ephemeral") is not None:
+                        existing["ephemeral"] = ws.get("ephemeral")
+                    if ws.get("expires_in_s") is not None:
+                        prev_exp = existing.get("expires_in_s")
+                        cur_exp = ws.get("expires_in_s")
+                        existing["expires_in_s"] = cur_exp if prev_exp is None else min(float(prev_exp), float(cur_exp))
+                    if existing.get("last_heartbeat_at") is None and ws.get("last_heartbeat_at") is not None:
+                        existing["last_heartbeat_at"] = ws.get("last_heartbeat_at")
                     if not existing.get("is_local"):
                         existing["num_shards"] += int(ws.get("num_shards") or 0)
                         existing["allocated_bytes"] += int(ws.get("bytes") or 0)
