@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Create virtual environment
+        run: uv venv --python 3.12 .venv
+
+      - name: Install PyTorch and dependencies (Linux CPU)
+        if: runner.os == 'Linux'
+        run: |
+          uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install --python .venv/bin/python numpy setuptools wheel ninja
+
+      - name: Install PyTorch and dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: uv pip install --python .venv/bin/python torch numpy setuptools wheel ninja
+
+      - name: Build C++ extension and install editable package
+        run: |
+          .venv/bin/python setup.py build_ext --inplace
+          uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
+
+      - name: Syntax-check Python sources
+        run: find densor nvml_shim scripts tests -name '*.py' -print0 | xargs -0 .venv/bin/python -m py_compile
+
+      - name: Run unit and integration tests
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+      - name: Smoke-test densor-smi CLI and nvml_shim wrapper
+        run: |
+          .venv/bin/densor-smi --help
+          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json
+          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
+          ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
