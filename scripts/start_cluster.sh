@@ -42,6 +42,13 @@ rsync -az \
     "$ROOT_DIR/" "${REMOTE_HOST}:~/densor/"
 
 echo "[4/5] Starting Ubuntu CUDA worker (${CUDA_PORT}) and NVML state updater..."
+CUDA_BUDGET_FLAGS=""
+if [[ -n "${DENSOR_CUDA_VRAM_BUDGET:-}" ]]; then
+    CUDA_BUDGET_FLAGS+=" --vram-budget ${DENSOR_CUDA_VRAM_BUDGET}"
+fi
+if [[ -n "${DENSOR_CUDA_RAM_BUDGET:-}" ]]; then
+    CUDA_BUDGET_FLAGS+=" --ram-budget ${DENSOR_CUDA_RAM_BUDGET}"
+fi
 ssh "$REMOTE_HOST" "bash -lc '
     cd ~/densor
     mkdir -p ~/.densor
@@ -53,6 +60,7 @@ ssh "$REMOTE_HOST" "bash -lc '
 EOF
     PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python -m densor.worker \
         --host 0.0.0.0 --port ${CUDA_PORT} --device cuda:0 --name ubuntu-rtx5070ti \
+        ${CUDA_BUDGET_FLAGS} \
         </dev/null >/tmp/densor_cuda_worker.log 2>&1 &
     echo \$! > ~/.densor/cuda_worker.pid
 

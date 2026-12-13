@@ -36,21 +36,59 @@ loss = (lin(a).relu() * 1.5).sum()
 loss.backward()
 ```
 
-### 2. Watch real `/usr/bin/nvidia-smi` on Ubuntu
+### 2. Watch real `/usr/bin/nvidia-smi` on Ubuntu (and `densor-smi` on macOS)
+
+Allocating **32 GiB** across an **Ubuntu RTX 5070 Ti (16 GiB VRAM + 23.5 GiB Tier-1 pinned DDR5)** and a **Mac M1 Pro (25.5 GiB MPS)** automatically spills 4 GiB to pinned host RAM once CUDA passes its 85% high-water mark, while `/usr/bin/nvidia-smi` displays the unified **65,362 MiB (63.8 GiB)** pool live:
 
 ```text
+Sun Dec 13 19:31:47 2026       
 +-----------------------------------------------------------------------------------------+
 | NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
 +-----------------------------------------+------------------------+----------------------+
 | GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
 | Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
 |=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0 Off |                  N/A |
-|  0%   32C    P1             40W /  300W |    2094MiB /  16303MiB |      0%      Default |
+|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0  On |                  N/A |
+|  0%   39C    P1             51W /  300W |   12945MiB /  16303MiB |      0%      Default |
+|                                         |                        |                  N/A |
 +-----------------------------------------+------------------------+----------------------+
 |   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
-| N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
+| N/A   N/A    P0            N/A  /  N/A  |   32777MiB /  65362MiB |     10%      Default |
+|                                         |                        |                  N/A |
 +-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|    0   N/A  N/A            5742      G   /usr/bin/gnome-shell                    249MiB |
+|    0   N/A  N/A            6024      G   /usr/bin/Xwayland                         4MiB |
+|    0   N/A  N/A            6777    C+G   ...88185955192 --disable-logging         27MiB |
+|    0   N/A  N/A          125064      C   ...eikov/densor/.venv/bin/python      12556MiB |
++-----------------------------------------------------------------------------------------+
+```
+
+```text
+Sun Dec 13 19:31:48 2026                                                                   
++-----------------------------------------------------------------------------------------+
+| DENSOR-SMI 0.1.0    Device: densor:0    Mode: CLUSTER (2/2 online)                      |
++-----------------------------------------+------------------------+----------------------+
+| Idx  Device / Worker            Backend | Tier-0 VRAM (Used/Tot) |  Tier-1 RAM / Status |
+|      Endpoint / Shards                  |  Alloc / Driver Detail | Util / Evict / State |
++=========================================+========================+======================+
+|   0  NVIDIA GeForce RTX 5070 Ti    CUDA |    12288MiB / 16303MiB |   4096MiB / 23500MiB |
+|      ubuntu-rtx5070ti (100.68.1... sh:8 |      pt:12.0G sh:16.0G |       0% ev:2 ONLINE |
++-----------------------------------------+------------------------+----------------------+
+|   1  Apple M1 Pro (MPS)             MPS |    16392MiB / 25559MiB |        Unified (MPS) |
+|      mac-mps (127.0.0.1:7702)      sh:8 |     mps:16.0G io:1164M |          64%  ONLINE |
++-----------------------------------------+------------------------+----------------------+
+|   *  Densor Unified (densor:0)  UNIFIED |    28680MiB / 41862MiB |   4096MiB / 23500MiB |
+|      2/2 nodes, 16 shards               | Pool:32.0GiB / 63.8GiB |       64% ev:2 50.1% |
++-----------------------------------------+------------------------+----------------------+
+| Host: Apple M1 Pro (14c GPU) | Host RAM: 22259MiB / 32768MiB | IOAccel: 1164M           |
++-----------------------------------------------------------------------------------------+
 ```
 
 ---
@@ -65,7 +103,8 @@ Densor flips the constraint: **what if you stop caring about network bandwidth a
 - **First-Class PyTorch Device (`PrivateUse1`):** Not a fragile Python `Tensor` subclass wrapper. `x.device` is literally `device(type='densor', index=0)`, `model.to("densor")` works natively, and PyTorch's C++ autograd engine records and dispatches `backward()` automatically.
 - **100% Op Coverage + Native LLM Core Ops:** Elementwise math, reductions, `mm`/`addmm` (including transposed-`A` partial weight grads), `bmm`, shard-preserving views (`view`, `slice`, `select`, `permute`, `transpose`, `cat`, `index_select`), `embedding` (+ backward), `native_layer_norm`, `rms_norm`, `_softmax`/`_log_softmax`, `scaled_dot_product_attention` (batch- & head-sharded with zero cross-node comm), `nll_loss`/`cross_entropy`, and `AdamW`/`_fused_adamw_` run natively in parallel across CUDA & MPS VRAM. All other ~1,900 ATen ops transparently route through a schema-aware CPU fallback, and `densor.strict("error" | "warn" | "off")` catches any unexpected fallback immediately.
 - **Zero-Leak C++ Deleter & Crash-Safe Session Leases:** `DensorAllocator` returns opaque `DensorStorageMeta*` handles; when Python or autograd drops a tensor, the C++ deleter queues its ID for batched `FREE` + `empty_cache()` RPCs across every GPU. If a controller is `SIGKILL`ed or disconnects, a 3s `HEARTBEAT` session-lease GC (`REGISTER_SESSION` with 15s default TTL, or immediate `ephemeral=True` TCP disconnect reaping) automatically frees orphaned shards and empties VRAM caches.
-- **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU live with `EXIT=0`.
+- **Tier-0 VRAM ↔ Tier-1 Pinned Host RAM Unified Memory:** `ShardStore` in `densor/worker.py` automatically spills untouched shards from discrete CUDA VRAM (85% high-water default) to page-locked DDR5 host RAM (75% host RAM default, e.g., 48 GiB on a 64 GiB Ubuntu host — skipped on Apple Silicon MPS since macOS already uses unified memory) via bulk `non_blocking=True` DMA, recovers from `torch.OutOfMemoryError`, and routes oversized (> VRAM) shards directly to Tier-1 CPU — expanding the pooled `densor:0` capacity to ~90 GiB and giving `AdamW` automatic ZeRO-Offload with zero user config. See [docs/design/unified-tiered-memory.md](docs/design/unified-tiered-memory.md).
+- **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU (VRAM + Tier-1 pinned RAM) live with `EXIT=0`.
 
 ---
 
@@ -105,8 +144,9 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
    ┌─────┴───────────────────────────┐
    ▼                                 ▼
   Worker 0: Ubuntu CUDA (7701)      Worker 1: macOS MPS (7702)
-  NVIDIA RTX 5070 Ti (16,303 MiB)   Apple M1 Pro (25,559 MiB)
-  └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi
+  RTX 5070 Ti (16 GiB VRAM)         Apple M1 Pro (25.5 GiB Unified)
+  └─► Tier-1 Pinned DDR5 (48 GiB)
+  └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi (~89.5 GiB)
 ```
 
 ---
@@ -171,8 +211,9 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 .venv/bin/python -m densor.judge                # or: .venv/bin/densor-judge
 .venv/bin/densor-judge --local --quick          # fast smoke run on local workers
 .venv/bin/python -m densor.judge --suite eviction --eviction-budget 128MiB
-# Start a worker with an explicit Tier-0 VRAM cap before Tier-1 host RAM eviction:
+# Start a worker with explicit Tier-0 VRAM / Tier-1 RAM budgets (CUDA defaults: 85% VRAM / 75% RAM; pass 0 to disable):
 #   .venv/bin/python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB
+#   (or set DENSOR_CUDA_VRAM_BUDGET / DENSOR_CUDA_RAM_BUDGET before ./scripts/start_cluster.sh)
 
 # Stop workers and SSH tunnel when finished
 ./scripts/stop_cluster.sh

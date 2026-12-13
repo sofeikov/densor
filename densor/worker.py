@@ -13,10 +13,11 @@ import sys
 import threading
 import time
 import traceback
+import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -28,6 +29,690 @@ from .logging_utils import configure_logging, get_logger
 from .protocol import dtype_to_name, name_to_dtype, pack_tensor, recv_frame, send_frame, unpack_tensor
 
 logger = get_logger(__name__)
+
+_T = TypeVar("_T")
+
+DEFAULT_CUDA_VRAM_HIGH_WATER: float = 0.85
+DEFAULT_CUDA_RAM_FRACTION: float = 0.75
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` represents a PyTorch/CUDA/MPS out-of-memory error.
+
+    Args:
+        exc: Raised exception instance.
+
+    Returns:
+        ``True`` if ``exc`` is ``torch.OutOfMemoryError`` or an OOM ``RuntimeError``.
+    """
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "out of memory" in msg or "oom" in msg
+    return False
+
+
+@dataclass(frozen=True)
+class TierMoveStats:
+    """Accumulates Tier-0 <-> Tier-1 eviction and promotion counts and byte volumes."""
+
+    evictions: int = 0
+    promotions: int = 0
+    evicted_bytes: int = 0
+    promoted_bytes: int = 0
+
+    def __add__(self, other: TierMoveStats) -> TierMoveStats:
+        """Combine two :class:`TierMoveStats` deltas elementwise.
+
+        Args:
+            other: Second movement delta to accumulate.
+
+        Returns:
+            Summed :class:`TierMoveStats` instance.
+        """
+        return TierMoveStats(
+            evictions=self.evictions + other.evictions,
+            promotions=self.promotions + other.promotions,
+            evicted_bytes=self.evicted_bytes + other.evicted_bytes,
+            promoted_bytes=self.promoted_bytes + other.promoted_bytes,
+        )
+
+    def to_rpc_fields(self) -> dict[str, int]:
+        """Serialize non-zero DMA movement counters for RPC responses and profiling.
+
+        Returns:
+            Dictionary containing non-zero ``evicted``, ``evictions_delta``,
+            ``promotions_delta``, ``dma_to_tier1_bytes``, and ``dma_to_tier0_bytes`` keys.
+        """
+        fields: dict[str, int] = {}
+        if self.evictions > 0:
+            fields["evicted"] = self.evictions
+            fields["evictions_delta"] = self.evictions
+        if self.promotions > 0:
+            fields["promotions_delta"] = self.promotions
+        if self.evicted_bytes > 0:
+            fields["dma_to_tier1_bytes"] = self.evicted_bytes
+        if self.promoted_bytes > 0:
+            fields["dma_to_tier0_bytes"] = self.promoted_bytes
+        return fields
+
+
+class ShardStore(MutableMapping[int, torch.Tensor]):
+    """Two-tier LRU shard store managing Tier-0 GPU VRAM and Tier-1 pinned host RAM."""
+
+    def __init__(
+        self,
+        *,
+        device: torch.device,
+        total_vram: int,
+        host_ram_total: int,
+        vram_budget: int | None = None,
+        ram_budget: int | None = None,
+        vram_high_water: float = DEFAULT_CUDA_VRAM_HIGH_WATER,
+        ram_fraction: float = DEFAULT_CUDA_RAM_FRACTION,
+        sync_fn: Callable[[], None] | None = None,
+        empty_cache_fn: Callable[[], None] | None = None,
+        target_device_fn: Callable[[torch.dtype], torch.device] | None = None,
+        on_tier_change: Callable[[int, str], None] | None = None,
+    ) -> None:
+        """Initialize the tiered shard store and resolve backend-specific tier budgets.
+
+        Args:
+            device: Target PyTorch execution device for Tier-0 shards.
+            total_vram: Physical or recommended Tier-0 memory capacity in bytes.
+            host_ram_total: Total host system RAM in bytes.
+            vram_budget: Optional Tier-0 cap (``None`` uses backend policy, ``0`` disables Tier-1).
+            ram_budget: Optional Tier-1 cap (``None`` uses backend policy, ``0`` disables Tier-1).
+            vram_high_water: Default CUDA Tier-0 high-water fraction before LRU eviction.
+            ram_fraction: Default CUDA Tier-1 host RAM fraction when ``ram_budget`` is ``None``.
+            sync_fn: Optional device synchronization callback.
+            empty_cache_fn: Optional driver cache-flush callback.
+            target_device_fn: Optional dtype-aware Tier-0 device resolver.
+            on_tier_change: Optional callback invoked with ``(shard_id, tier)`` on tier moves.
+
+        Raises:
+            ValueError: If ``vram_budget`` or ``ram_budget`` is negative.
+        """
+        if vram_budget is not None and int(vram_budget) < 0:
+            raise ValueError(f"vram_budget must be >= 0, got {vram_budget}")
+        if ram_budget is not None and int(ram_budget) < 0:
+            raise ValueError(f"ram_budget must be >= 0, got {ram_budget}")
+
+        self.device: torch.device = device
+        self.backend: str = device.type
+        self.total_vram: int = max(0, int(total_vram))
+        self.host_ram_total: int = max(0, int(host_ram_total))
+        self._sync_fn: Callable[[], None] = sync_fn if sync_fn is not None else (lambda: None)
+        self._empty_cache_fn: Callable[[], None] = empty_cache_fn if empty_cache_fn is not None else (lambda: None)
+        self._target_device_fn: Callable[[torch.dtype], torch.device] = (
+            target_device_fn if target_device_fn is not None else (lambda _dt: self.device)
+        )
+        self._on_tier_change: Callable[[int, str], None] | None = on_tier_change
+        self._warned_pin_failure: bool = False
+
+        vb = int(vram_budget) if vram_budget is not None else None
+        rb = int(ram_budget) if ram_budget is not None else None
+
+        if vb == 0 or rb == 0:
+            self.tier1_enabled: bool = False
+            self.explicit_vram_budget: bool = False
+            self.vram_budget: int | None = None
+            self.ram_budget: int | None = 0 if rb == 0 else None
+        elif vb is not None:
+            self.tier1_enabled = True
+            self.explicit_vram_budget = True
+            self.vram_budget = vb
+            self.ram_budget = rb
+        elif self.backend == "cuda":
+            self.tier1_enabled = True
+            self.explicit_vram_budget = False
+            self.vram_budget = max(1, int(self.total_vram * vram_high_water)) if self.total_vram > 0 else None
+            if rb is not None:
+                self.ram_budget = rb
+            elif self.host_ram_total > 0:
+                self.ram_budget = max(1, int(self.host_ram_total * ram_fraction))
+            else:
+                self.ram_budget = None
+        else:
+            # MPS already uses unified system memory; CPU workers skip Tier-1 unless budgeted.
+            self.tier1_enabled = False
+            self.explicit_vram_budget = False
+            self.vram_budget = None
+            self.ram_budget = rb if (rb is not None and self.backend == "cpu") else None
+
+        self.tier0: OrderedDict[int, torch.Tensor] = OrderedDict()
+        self.tier1: dict[int, torch.Tensor] = {}
+        self.evictions: int = 0
+        self.promotions: int = 0
+        self.tier0_to_tier1_bytes: int = 0
+        self.tier1_to_tier0_bytes: int = 0
+        self.oom_retries: int = 0
+        self.direct_tier1_allocs: int = 0
+
+    @staticmethod
+    def nbytes(tensor: torch.Tensor) -> int:
+        """Compute total byte footprint of a tensor shard.
+
+        Args:
+            tensor: PyTorch tensor shard.
+
+        Returns:
+            Number of occupied bytes.
+        """
+        return int(tensor.numel() * tensor.element_size())
+
+    def __getitem__(self, sid: int) -> torch.Tensor:
+        """Return shard ``sid`` from Tier-0 or Tier-1 without changing tier placement.
+
+        Args:
+            sid: Shard identifier.
+
+        Returns:
+            Stored tensor shard.
+
+        Raises:
+            KeyError: If ``sid`` is not stored in either tier.
+        """
+        if sid in self.tier0:
+            return self.tier0[sid]
+        if sid in self.tier1:
+            return self.tier1[sid]
+        raise KeyError(sid)
+
+    def __setitem__(self, sid: int, tensor: torch.Tensor) -> None:
+        """Insert or replace shard ``sid`` directly in Tier-0 at MRU position.
+
+        Args:
+            sid: Shard identifier.
+            tensor: Materialized tensor shard.
+        """
+        self.tier1.pop(sid, None)
+        self.tier0[sid] = tensor
+        self.tier0.move_to_end(sid)
+
+    def __delitem__(self, sid: int) -> None:
+        """Delete shard ``sid`` from whichever tier currently holds it.
+
+        Args:
+            sid: Shard identifier.
+
+        Raises:
+            KeyError: If ``sid`` is absent from both tiers.
+        """
+        if sid in self.tier0:
+            del self.tier0[sid]
+            return
+        if sid in self.tier1:
+            del self.tier1[sid]
+            return
+        raise KeyError(sid)
+
+    def __iter__(self) -> Iterator[int]:
+        """Iterate over shard IDs across Tier-0 and Tier-1.
+
+        Returns:
+            Iterator over shard IDs.
+        """
+        yield from self.tier0.keys()
+        yield from self.tier1.keys()
+
+    def __len__(self) -> int:
+        """Return total number of stored shards across both tiers.
+
+        Returns:
+            Combined shard count.
+        """
+        return len(self.tier0) + len(self.tier1)
+
+    def __contains__(self, sid: object) -> bool:
+        """Return whether ``sid`` exists in Tier-0 or Tier-1.
+
+        Args:
+            sid: Candidate shard identifier.
+
+        Returns:
+            ``True`` if present in either tier.
+        """
+        return sid in self.tier0 or sid in self.tier1
+
+    def tier0_bytes(self) -> int:
+        """Return total byte footprint of shards resident in Tier-0.
+
+        Returns:
+            Sum of Tier-0 shard bytes.
+        """
+        return sum(self.nbytes(t) for t in self.tier0.values())
+
+    def tier1_bytes(self) -> int:
+        """Return total byte footprint of shards offloaded to Tier-1.
+
+        Returns:
+            Sum of Tier-1 shard bytes.
+        """
+        return sum(self.nbytes(t) for t in self.tier1.values())
+
+    def _is_tensor_pinned(self, tensor: torch.Tensor) -> bool:
+        """Return whether ``tensor`` resides in page-locked host memory for ``self.device``.
+
+        Because importing ``densor`` registers ``PrivateUse1`` as PyTorch's active
+        accelerator, bare ``tensor.is_pinned()`` queries ``densor`` rather than
+        CUDA on worker processes; passing ``self.device`` for CUDA avoids false
+        ``False`` readings.
+
+        Args:
+            tensor: Host CPU tensor to inspect.
+
+        Returns:
+            ``True`` if ``tensor`` is pinned for ``self.device``.
+        """
+        try:
+            if self.backend == "cuda":
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    return bool(tensor.is_pinned(self.device))
+            return bool(tensor.is_pinned())
+        except TypeError:
+            try:
+                return bool(tensor.is_pinned())
+            except Exception:
+                return False
+        except Exception:
+            return False
+
+    def tier1_pinned_bytes(self) -> int:
+        """Return total byte footprint of Tier-1 shards backed by pinned host memory.
+
+        Returns:
+            Sum of page-locked Tier-1 shard bytes.
+        """
+        return sum(self.nbytes(t) for t in self.tier1.values() if self._is_tensor_pinned(t))
+
+    def tier_of(self, sid: int) -> str:
+        """Return the current memory tier label for ``sid``.
+
+        Args:
+            sid: Shard identifier.
+
+        Returns:
+            ``"tier1"`` if ``sid`` resides in Tier-1, otherwise ``"tier0"``.
+        """
+        return "tier1" if sid in self.tier1 else "tier0"
+
+    def fits_in_tier0(self, nbytes: int) -> bool:
+        """Return whether a single shard of ``nbytes`` can fit inside Tier-0 alone.
+
+        Args:
+            nbytes: Shard byte footprint.
+
+        Returns:
+            ``True`` when Tier-1 is disabled, ``vram_budget`` is unset, or ``nbytes <= vram_budget``.
+        """
+        if not self.tier1_enabled or self.vram_budget is None:
+            return True
+        return int(nbytes) <= self.vram_budget
+
+    def _check_ram_budget(self, add_bytes: int) -> None:
+        """Verify adding ``add_bytes`` to Tier-1 will not exceed ``ram_budget``.
+
+        Args:
+            add_bytes: Incremental bytes to place in Tier-1.
+
+        Raises:
+            MemoryError: If adding ``add_bytes`` exceeds ``self.ram_budget``.
+        """
+        if add_bytes <= 0 or self.ram_budget is None:
+            return
+        cur = self.tier1_bytes()
+        if cur + add_bytes > self.ram_budget:
+            raise MemoryError(
+                f"Tier-1 host RAM budget exceeded: tier1_used={cur} + need={add_bytes} > ram_budget={self.ram_budget}"
+            )
+
+    def _cuda_available_vram(self) -> int | None:
+        """Query free CUDA driver memory plus cached PyTorch allocator headroom.
+
+        Returns:
+            Estimated available CUDA VRAM in bytes, or ``None`` for non-CUDA backends.
+        """
+        if self.backend != "cuda":
+            return None
+        try:
+            free_b, _ = torch.cuda.mem_get_info(self.device)
+            alloc_b = int(torch.cuda.memory_allocated(self.device))
+            res_b = int(torch.cuda.memory_reserved(self.device))
+            return int(free_b) + max(0, res_b - alloc_b)
+        except Exception:
+            return None
+
+    def _to_tier1_tensor(self, tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        """Copy ``tensor`` into Tier-1 host RAM, preferring single-copy pinned DMA on CUDA.
+
+        Args:
+            tensor: Source tensor shard (usually on CUDA/MPS or CPU).
+
+        Returns:
+            Tuple of ``(host_tensor, is_pinned)``.
+        """
+        nbytes = self.nbytes(tensor)
+        if self.backend == "cuda" and nbytes > 0:
+            try:
+                dst = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
+                dst.copy_(tensor.detach(), non_blocking=True)
+                return dst, True
+            except RuntimeError as exc:
+                if not self._warned_pin_failure:
+                    self._warned_pin_failure = True
+                    logger.warning("Falling back to pageable Tier-1 host memory (pin_memory failed): %s", exc)
+                return tensor.detach().to("cpu"), False
+        if self.backend == "cpu":
+            return tensor.detach().clone(), False
+        return tensor.detach().to("cpu"), False
+
+    def evict_one_lru(
+        self,
+        *,
+        protect: set[int] | None = None,
+        sync_and_clear: bool = True,
+    ) -> TierMoveStats:
+        """Evict the least-recently-used non-empty, unprotected Tier-0 shard to Tier-1.
+
+        Args:
+            protect: Optional set of shard IDs pinned against eviction.
+            sync_and_clear: Synchronize and flush allocator cache immediately when ``True``.
+
+        Returns:
+            :class:`TierMoveStats` describing the single eviction (all zeros if none possible).
+        """
+        if not self.tier1_enabled:
+            return TierMoveStats()
+        prot = protect or set()
+        victim: int | None = None
+        for cand_sid, cand_t in self.tier0.items():
+            if cand_sid not in prot and self.nbytes(cand_t) > 0:
+                victim = cand_sid
+                break
+        if victim is None:
+            return TierMoveStats()
+
+        t = self.tier0[victim]
+        victim_bytes = self.nbytes(t)
+        self._check_ram_budget(victim_bytes)
+        cpu_t, _ = self._to_tier1_tensor(t)
+        self.tier0.pop(victim, None)
+        self.tier1[victim] = cpu_t
+        if self._on_tier_change is not None:
+            self._on_tier_change(victim, "tier1")
+        self.evictions += 1
+        self.tier0_to_tier1_bytes += victim_bytes
+        del t
+        if sync_and_clear:
+            self._sync_fn()
+            self._empty_cache_fn()
+        return TierMoveStats(evictions=1, evicted_bytes=victim_bytes)
+
+    def evict_for_budget(
+        self,
+        need_bytes: int,
+        *,
+        protect: set[int] | None = None,
+    ) -> TierMoveStats:
+        """Evict LRU Tier-0 shards until ``need_bytes`` fits within Tier-0 headroom.
+
+        Args:
+            need_bytes: Additional Tier-0 bytes required for an incoming shard or op output.
+            protect: Optional set of shard IDs pinned against eviction.
+
+        Returns:
+            Aggregated :class:`TierMoveStats` across all evictions performed.
+        """
+        if not self.tier1_enabled or self.vram_budget is None:
+            return TierMoveStats()
+        prot = protect or set()
+        used = self.tier0_bytes()
+        total = TierMoveStats()
+
+        while True:
+            over_budget = used + need_bytes > self.vram_budget
+            cuda_short = False
+            if not over_budget and not self.explicit_vram_budget and need_bytes > 0 and self.backend == "cuda":
+                avail = self._cuda_available_vram()
+                if avail is not None and avail < need_bytes:
+                    cuda_short = True
+            if not over_budget and not cuda_short:
+                break
+            step = self.evict_one_lru(protect=prot, sync_and_clear=False)
+            if step.evictions == 0:
+                break
+            used = max(0, used - step.evicted_bytes)
+            total = total + step
+
+        if total.evictions > 0:
+            self._sync_fn()
+            self._empty_cache_fn()
+        return total
+
+    def ensure_in_vram(
+        self,
+        sid: int,
+        *,
+        protect: set[int] | None = None,
+        allow_tier1_fallback: bool = True,
+    ) -> tuple[torch.Tensor, TierMoveStats]:
+        """Ensure shard ``sid`` is ready for compute (promoting from Tier-1 if it fits).
+
+        Args:
+            sid: Shard identifier to access.
+            protect: Optional set of shard IDs pinned against eviction during promotion.
+            allow_tier1_fallback: When ``True``, oversized shards that exceed ``vram_budget``
+                remain in Tier-1 host RAM for CPU execution instead of failing.
+
+        Returns:
+            Tuple of ``(tensor, movement_stats)``.
+
+        Raises:
+            KeyError: If ``sid`` is not present in either tier.
+        """
+        if sid in self.tier0:
+            self.tier0.move_to_end(sid)
+            return self.tier0[sid], TierMoveStats()
+        if sid not in self.tier1:
+            raise KeyError(sid)
+
+        cpu_t = self.tier1[sid]
+        nbytes = self.nbytes(cpu_t)
+        if allow_tier1_fallback and not self.fits_in_tier0(nbytes):
+            return cpu_t, TierMoveStats()
+
+        prot = (protect or set()) | {sid}
+        stats = self.evict_for_budget(nbytes, protect=prot)
+        dev = self._target_device_fn(cpu_t.dtype)
+
+        while True:
+            try:
+                if dev.type == "cpu" and self.backend == "cpu":
+                    dev_t = cpu_t.detach().clone()
+                else:
+                    is_pinned = self._is_tensor_pinned(cpu_t)
+                    dev_t = cpu_t.to(device=dev, non_blocking=(dev.type == "cuda" and is_pinned))
+                break
+            except Exception as exc:
+                if not _is_oom_error(exc):
+                    raise
+                self._sync_fn()
+                self._empty_cache_fn()
+                extra = self.evict_one_lru(protect=prot, sync_and_clear=True)
+                stats = stats + extra
+                if extra.evictions == 0:
+                    if allow_tier1_fallback:
+                        return cpu_t, stats
+                    raise
+                self.oom_retries += 1
+
+        self.tier1.pop(sid, None)
+        self.tier0[sid] = dev_t
+        self.tier0.move_to_end(sid)
+        if self._on_tier_change is not None:
+            self._on_tier_change(sid, "tier0")
+        self.promotions += 1
+        self.tier1_to_tier0_bytes += nbytes
+        return dev_t, stats + TierMoveStats(promotions=1, promoted_bytes=nbytes)
+
+    def ensure_many_in_vram(
+        self,
+        sids: Sequence[int],
+        *,
+        protect: set[int] | None = None,
+        allow_tier1_fallback: bool = True,
+    ) -> tuple[list[torch.Tensor], TierMoveStats]:
+        """Promote multiple shards together while protecting all of them from mutual eviction.
+
+        Args:
+            sids: Ordered sequence of shard IDs required by a multi-input operation.
+            protect: Optional extra shard IDs pinned against eviction.
+            allow_tier1_fallback: Allow oversized shards to execute directly from Tier-1 CPU.
+
+        Returns:
+            Tuple of ``(tensors_matching_sids, aggregated_movement_stats)``.
+        """
+        unique_sids = list(dict.fromkeys(int(s) for s in sids))
+        all_protect = (protect or set()) | set(unique_sids)
+        stats = TierMoveStats()
+        for s in unique_sids:
+            _, one_stats = self.ensure_in_vram(
+                s,
+                protect=all_protect,
+                allow_tier1_fallback=allow_tier1_fallback,
+            )
+            stats = stats + one_stats
+        return [self[int(s)] for s in sids], stats
+
+    def put_tier0(
+        self,
+        sid: int,
+        tensor: torch.Tensor,
+        *,
+        protect: set[int] | None = None,
+    ) -> TierMoveStats:
+        """Store or replace ``sid`` in Tier-0 VRAM while enforcing ``vram_budget``.
+
+        Args:
+            sid: Destination shard identifier.
+            tensor: Materialized tensor shard.
+            protect: Optional set of shard IDs protected from eviction.
+
+        Returns:
+            :class:`TierMoveStats` describing any LRU evictions triggered.
+        """
+        new_bytes = self.nbytes(tensor)
+        old_bytes = self.nbytes(self.tier0[sid]) if sid in self.tier0 else 0
+        delta_bytes = max(0, new_bytes - old_bytes)
+        prot = (protect or set()) | {sid}
+        stats = self.evict_for_budget(delta_bytes, protect=prot)
+        self.tier1.pop(sid, None)
+        self.tier0[sid] = tensor
+        self.tier0.move_to_end(sid)
+        if self._on_tier_change is not None:
+            self._on_tier_change(sid, "tier0")
+        return stats
+
+    def put_tier1(
+        self,
+        sid: int,
+        tensor: torch.Tensor,
+        *,
+        count_direct: bool = False,
+    ) -> None:
+        """Store or replace ``sid`` directly in Tier-1 host RAM (pinned on CUDA).
+
+        Args:
+            sid: Destination shard identifier.
+            tensor: Materialized tensor shard.
+            count_direct: Increment ``direct_tier1_allocs`` counter when ``True``.
+        """
+        new_bytes = self.nbytes(tensor)
+        old_tier1_bytes = self.nbytes(self.tier1[sid]) if sid in self.tier1 else 0
+        self._check_ram_budget(max(0, new_bytes - old_tier1_bytes))
+        if tensor.device.type == "cpu":
+            if self.backend == "cuda" and new_bytes > 0:
+                if self._is_tensor_pinned(tensor):
+                    cpu_t = tensor.detach()
+                else:
+                    try:
+                        cpu_t = tensor.detach().contiguous().pin_memory()
+                    except RuntimeError as exc:
+                        if not self._warned_pin_failure:
+                            self._warned_pin_failure = True
+                            logger.warning("Falling back to pageable Tier-1 host memory (pin_memory failed): %s", exc)
+                        cpu_t = tensor.detach()
+            else:
+                cpu_t = tensor.detach()
+        else:
+            cpu_t, _ = self._to_tier1_tensor(tensor)
+            if self.backend == "cuda":
+                self._sync_fn()
+        self.tier0.pop(sid, None)
+        self.tier1[sid] = cpu_t
+        if self._on_tier_change is not None:
+            self._on_tier_change(sid, "tier1")
+        if count_direct:
+            self.direct_tier1_allocs += 1
+
+    def alloc_tier1(
+        self,
+        sid: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Allocate an uninitialized shard directly in Tier-1 host RAM.
+
+        Args:
+            sid: Destination shard identifier.
+            shape: Tensor dimensions.
+            dtype: Scalar tensor dtype.
+
+        Returns:
+            Newly allocated CPU (pinned on CUDA) tensor stored in ``tier1``.
+        """
+        n_elems = 1
+        for dim in shape:
+            n_elems *= dim
+        need_bytes = n_elems * torch.empty((), dtype=dtype).element_size()
+        old_tier1_bytes = self.nbytes(self.tier1[sid]) if sid in self.tier1 else 0
+        self._check_ram_budget(max(0, need_bytes - old_tier1_bytes))
+
+        if self.backend == "cuda" and need_bytes > 0:
+            try:
+                t = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            except RuntimeError as exc:
+                if not self._warned_pin_failure:
+                    self._warned_pin_failure = True
+                    logger.warning("Falling back to pageable Tier-1 host memory (pin_memory failed): %s", exc)
+                t = torch.empty(shape, dtype=dtype, device="cpu")
+        else:
+            t = torch.empty(shape, dtype=dtype, device="cpu")
+
+        self.tier0.pop(sid, None)
+        self.tier1[sid] = t
+        if self._on_tier_change is not None:
+            self._on_tier_change(sid, "tier1")
+        self.direct_tier1_allocs += 1
+        return t
+
+    def remove(self, sid: int) -> torch.Tensor | None:
+        """Remove and return shard ``sid`` from whichever tier holds it, or ``None``.
+
+        Args:
+            sid: Shard identifier.
+
+        Returns:
+            Removed tensor shard or ``None`` if absent.
+        """
+        t = self.tier0.pop(sid, None)
+        if t is not None:
+            return t
+        return self.tier1.pop(sid, None)
 
 
 def _select_device(requested: str) -> torch.device:
@@ -266,7 +951,7 @@ class SessionLease:
 
 
 class DensorWorker:
-    """In-memory GPU shard store and ATen kernel executor."""
+    """In-memory two-tier GPU/RAM shard store and ATen kernel executor."""
 
     def __init__(
         self,
@@ -278,27 +963,50 @@ class DensorWorker:
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.5,
     ) -> None:
-        """Initialize a worker shard store and launch its lease-reaper thread.
+        """Initialize a worker tiered shard store and launch its lease-reaper thread.
 
         Args:
             name: Human-readable worker identifier.
             device: Target PyTorch execution device (CUDA, MPS, or CPU).
-            vram_budget: Optional Tier-0 VRAM cap in bytes before LRU eviction.
-            ram_budget: Optional Tier-1 host RAM capacity advertised in telemetry.
+            vram_budget: Optional Tier-0 VRAM cap in bytes (``None`` uses backend
+                default; ``0`` disables Tier-1 offloading).
+            ram_budget: Optional Tier-1 host RAM cap in bytes (``None`` uses backend
+                default; ``0`` disables Tier-1 offloading).
             default_lease_ttl_s: Default controller session lease TTL in seconds.
             reap_interval_s: Background reaper polling interval in seconds.
         """
         self.name: str = name
         self.device: torch.device = device
         self.backend: str = device.type
-        self.vram_budget: int | None = int(vram_budget) if (vram_budget is not None and int(vram_budget) > 0) else None
-        self.ram_budget: int | None = int(ram_budget) if (ram_budget is not None and int(ram_budget) > 0) else None
         self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
-        self.shards: dict[int, torch.Tensor] = {}
+
+        if self.backend == "cuda":
+            _, total_vram = torch.cuda.mem_get_info(self.device)
+            device_name = torch.cuda.get_device_name(self.device)
+        elif self.backend == "mps":
+            total_vram = int(torch.mps.recommended_max_memory())
+            device_name = _get_mac_chip_name()
+        else:
+            total_vram = 8 * 1024 * 1024 * 1024
+            device_name = "CPU"
+        self.device_name: str = device_name
+        _, host_ram_total = _query_host_ram()
+
         self.shard_meta: dict[int, dict[str, Any]] = {}
-        self.tier0_order: OrderedDict[int, int] = OrderedDict()
         self.tier1_shards: set[int] = set()
+        self.store: ShardStore = ShardStore(
+            device=self.device,
+            total_vram=int(total_vram),
+            host_ram_total=int(host_ram_total),
+            vram_budget=vram_budget,
+            ram_budget=ram_budget,
+            sync_fn=self._sync_device,
+            empty_cache_fn=self._empty_cache,
+            target_device_fn=self._target_device,
+            on_tier_change=self._on_shard_tier_change_locked,
+        )
+        self.shards: ShardStore = self.store
         self.sessions: dict[str, SessionLease] = {}
         self.reaped_sessions: int = 0
         self.reaped_shards: int = 0
@@ -307,24 +1015,123 @@ class DensorWorker:
         self._conn_tls: threading.local = threading.local()
         self._stop_event: threading.Event = threading.Event()
         self._reaper_wakeup: threading.Event = threading.Event()
-        self.tier0_to_tier1_bytes: int = 0
-        self.tier1_to_tier0_bytes: int = 0
-        self.evictions: int = 0
-        self.promotions: int = 0
-        device_name: str
-        if self.backend == "cuda":
-            device_name = torch.cuda.get_device_name(self.device)
-        elif self.backend == "mps":
-            device_name = _get_mac_chip_name()
-        else:
-            device_name = "CPU"
-        self.device_name: str = device_name
         self._reaper_thread: threading.Thread = threading.Thread(
             target=self._reaper_loop,
             name=f"densor-reaper-{name}",
             daemon=True,
         )
         self._reaper_thread.start()
+
+    @property
+    def vram_budget(self) -> int | None:
+        """Return the active Tier-0 VRAM high-water budget in bytes, or ``None``.
+
+        Returns:
+            Tier-0 VRAM budget in bytes or ``None`` if unbounded.
+        """
+        return self.store.vram_budget
+
+    @property
+    def ram_budget(self) -> int | None:
+        """Return the active Tier-1 host RAM capacity budget in bytes, or ``None``.
+
+        Returns:
+            Tier-1 host RAM budget in bytes or ``None``.
+        """
+        return self.store.ram_budget
+
+    @property
+    def tier0_order(self) -> OrderedDict[int, torch.Tensor]:
+        """Expose the underlying Tier-0 LRU ``OrderedDict`` for inspection.
+
+        Returns:
+            Tier-0 ``OrderedDict`` mapping shard IDs to resident tensors.
+        """
+        return self.store.tier0
+
+    @property
+    def evictions(self) -> int:
+        """Return cumulative Tier-0 -> Tier-1 shard eviction count.
+
+        Returns:
+            Cumulative eviction count.
+        """
+        return self.store.evictions
+
+    @evictions.setter
+    def evictions(self, value: int) -> None:
+        """Update cumulative Tier-0 -> Tier-1 shard eviction count.
+
+        Args:
+            value: New eviction count.
+        """
+        self.store.evictions = int(value)
+
+    @property
+    def promotions(self) -> int:
+        """Return cumulative Tier-1 -> Tier-0 shard promotion count.
+
+        Returns:
+            Cumulative promotion count.
+        """
+        return self.store.promotions
+
+    @promotions.setter
+    def promotions(self, value: int) -> None:
+        """Update cumulative Tier-1 -> Tier-0 shard promotion count.
+
+        Args:
+            value: New promotion count.
+        """
+        self.store.promotions = int(value)
+
+    @property
+    def tier0_to_tier1_bytes(self) -> int:
+        """Return cumulative bytes evicted from Tier-0 VRAM to Tier-1 RAM.
+
+        Returns:
+            Cumulative D2H eviction byte volume.
+        """
+        return self.store.tier0_to_tier1_bytes
+
+    @tier0_to_tier1_bytes.setter
+    def tier0_to_tier1_bytes(self, value: int) -> None:
+        """Update cumulative Tier-0 -> Tier-1 eviction byte volume.
+
+        Args:
+            value: New byte total.
+        """
+        self.store.tier0_to_tier1_bytes = int(value)
+
+    @property
+    def tier1_to_tier0_bytes(self) -> int:
+        """Return cumulative bytes promoted from Tier-1 RAM to Tier-0 VRAM.
+
+        Returns:
+            Cumulative H2D promotion byte volume.
+        """
+        return self.store.tier1_to_tier0_bytes
+
+    @tier1_to_tier0_bytes.setter
+    def tier1_to_tier0_bytes(self, value: int) -> None:
+        """Update cumulative Tier-1 -> Tier-0 promotion byte volume.
+
+        Args:
+            value: New byte total.
+        """
+        self.store.tier1_to_tier0_bytes = int(value)
+
+    def _on_shard_tier_change_locked(self, sid: int, tier: str) -> None:
+        """Synchronize ``shard_meta`` and legacy override sets when ``ShardStore`` moves ``sid``.
+
+        Args:
+            sid: Shard identifier whose tier changed.
+            tier: New tier label (``"tier0"`` or ``"tier1"``).
+        """
+        if tier == "tier0":
+            self.tier1_shards.discard(sid)
+        if sid in self.shard_meta:
+            self.shard_meta[sid]["tier"] = tier
 
     def close(self) -> None:
         """Stop the background session-lease reaper thread."""
@@ -426,38 +1233,29 @@ class DensorWorker:
         """
         return sum(
             self._nbytes(t)
-            for sid, t in self.shards.items()
+            for sid, t in self.store.tier0.items()
             if self._shard_tier(sid) != "tier1"
         )
 
     def _evict_to_tier1_locked(self, sid: int) -> None:
-        """Spill a Tier-0 shard to Tier-1 host CPU memory.
+        """Spill a specific Tier-0 shard ``sid`` to Tier-1 host CPU memory.
 
         Args:
             sid: Shard identifier to evict.
         """
-        t = self.shards[sid]
+        t = self.store.tier0[sid]
         nbytes = self._nbytes(t)
-        cpu_t = t.detach().to("cpu")
-        if self.backend == "cuda" and nbytes > 0:
-            try:
-                cpu_t = cpu_t.pin_memory()
-            except Exception:
-                pass
-        elif self.backend == "cpu":
-            cpu_t = cpu_t.clone()
-        self.shards[sid] = cpu_t
-        self.tier0_order.pop(sid, None)
-        self.tier1_shards.add(sid)
-        if sid in self.shard_meta:
-            self.shard_meta[sid]["tier"] = "tier1"
-        else:
-            self._record_shard_meta(sid, cpu_t, tier="tier1")
-        self.evictions += 1
-        self.tier0_to_tier1_bytes += nbytes
+        self.store._check_ram_budget(nbytes)
+        cpu_t, _ = self.store._to_tier1_tensor(t)
+        self.store.tier0.pop(sid, None)
+        self.store.tier1[sid] = cpu_t
+        self._on_shard_tier_change_locked(sid, "tier1")
+        self.store.evictions += 1
+        self.store.tier0_to_tier1_bytes += nbytes
         del t
+        self._sync_device()
 
-    def _evict_for_budget_locked(self, need_bytes: int, protect: set[int]) -> int:
+    def _evict_for_budget_locked(self, need_bytes: int, protect: set[int]) -> TierMoveStats:
         """Evict LRU Tier-0 shards until ``need_bytes`` fits within ``vram_budget``.
 
         Args:
@@ -465,62 +1263,62 @@ class DensorWorker:
             protect: Set of shard IDs pinned for the current operation.
 
         Returns:
-            Number of shards evicted to Tier-1.
+            :class:`TierMoveStats` describing evicted shards and byte volume.
         """
-        if self.vram_budget is None:
-            return 0
-        evicted = 0
-        used = self._tier0_shard_bytes_locked()
-        while used + need_bytes > self.vram_budget:
-            victim: int | None = None
-            for cand_sid in self.tier0_order:
-                if cand_sid not in protect and cand_sid in self.shards and cand_sid not in self.tier1_shards:
-                    victim = cand_sid
-                    break
-            if victim is None:
-                break
-            victim_bytes = self._nbytes(self.shards[victim])
-            self._evict_to_tier1_locked(victim)
-            used = max(0, used - victim_bytes)
-            evicted += 1
-        if evicted > 0:
-            self._empty_cache()
-        return evicted
+        return self.store.evict_for_budget(need_bytes, protect=protect)
 
-    def _ensure_in_tier0_locked(self, sid: int, protect: set[int]) -> tuple[torch.Tensor, int]:
+    def _ensure_in_tier0_locked(
+        self,
+        sid: int,
+        protect: set[int],
+        *,
+        allow_tier1_fallback: bool = True,
+    ) -> tuple[torch.Tensor, TierMoveStats]:
         """Promote a shard from Tier-1 to Tier-0 if needed and refresh LRU order.
 
         Args:
             sid: Shard identifier to access.
             protect: Set of shard IDs pinned against eviction during promotion.
+            allow_tier1_fallback: Keep oversized shards in Tier-1 for CPU execution.
 
         Returns:
-            Tuple of ``(tier0_tensor, evicted_count)``.
+            Tuple of ``(tensor, movement_stats)``.
         """
-        t = self.shards[sid]
-        if sid not in self.tier1_shards:
-            if sid in self.tier0_order:
-                self.tier0_order.move_to_end(sid)
-            return t, 0
-        nbytes = self._nbytes(t)
-        evicted = self._evict_for_budget_locked(nbytes, protect | {sid})
-        dev = self._target_device(t.dtype)
-        non_blocking = self.backend == "cuda" and dev.type == "cuda"
-        if dev.type == "cpu" and self.backend == "cpu":
-            dev_t = t.detach().clone()
-        else:
-            dev_t = t.to(device=dev, non_blocking=non_blocking)
-        self.shards[sid] = dev_t
-        self.tier1_shards.discard(sid)
-        self.tier0_order[sid] = nbytes
-        self.tier0_order.move_to_end(sid)
-        if sid in self.shard_meta:
-            self.shard_meta[sid]["tier"] = "tier0"
-        else:
-            self._record_shard_meta(sid, dev_t, tier="tier0")
-        self.promotions += 1
-        self.tier1_to_tier0_bytes += nbytes
-        return dev_t, evicted
+        return self.store.ensure_in_vram(
+            sid,
+            protect=protect,
+            allow_tier1_fallback=allow_tier1_fallback,
+        )
+
+    def _run_with_oom_retry_locked(
+        self,
+        fn: Callable[[], _T],
+        *,
+        protect: set[int],
+    ) -> tuple[_T, TierMoveStats]:
+        """Execute ``fn`` and retry after evicting additional LRU shards on OOM.
+
+        Args:
+            fn: Zero-argument callable executing a GPU allocation or ATen op.
+            protect: Shard IDs pinned against eviction during OOM recovery.
+
+        Returns:
+            Tuple of ``(fn_result, extra_eviction_stats)``.
+        """
+        stats = TierMoveStats()
+        while True:
+            try:
+                return fn(), stats
+            except Exception as exc:
+                if not self.store.tier1_enabled or not _is_oom_error(exc):
+                    raise
+                self._sync_device()
+                self._empty_cache()
+                extra = self.store.evict_one_lru(protect=protect, sync_and_clear=True)
+                stats = stats + extra
+                if extra.evictions == 0:
+                    raise
+                self.store.oom_retries += 1
 
     def _store_shard_locked(
         self,
@@ -530,8 +1328,10 @@ class DensorWorker:
         *,
         src_sid: int | None = None,
         protect: set[int] | None = None,
-    ) -> int:
-        """Insert or replace a shard in Tier-0 while enforcing ``vram_budget``.
+        force_tier1: bool = False,
+        count_direct_tier1: bool = False,
+    ) -> TierMoveStats:
+        """Insert or replace a shard in Tier-0 (or Tier-1 if oversized/forced).
 
         Args:
             sid: Destination shard identifier.
@@ -539,20 +1339,21 @@ class DensorWorker:
             req: Optional originating RPC metadata dictionary.
             src_sid: Optional source shard ID whose metadata should be inherited.
             protect: Optional set of shard IDs protected from eviction.
+            force_tier1: Place ``tensor`` in Tier-1 even if it fits in Tier-0.
+            count_direct_tier1: Increment ``direct_tier1_allocs`` when placed in Tier-1.
 
         Returns:
-            Number of shards evicted to make room for ``tensor``.
+            :class:`TierMoveStats` describing any LRU evictions triggered.
         """
-        new_bytes = self._nbytes(tensor)
-        old_bytes = self._nbytes(self.shards[sid]) if (sid in self.shards and sid not in self.tier1_shards) else 0
-        delta_bytes = max(0, new_bytes - old_bytes)
-        prot = (set(protect) if protect is not None else set()) | {sid}
-        evicted = self._evict_for_budget_locked(delta_bytes, prot)
-        self.shards[sid] = tensor
-        self.tier1_shards.discard(sid)
-        self.tier0_order[sid] = new_bytes
-        self.tier0_order.move_to_end(sid)
+        nbytes = self._nbytes(tensor)
         explicit_tier = req.get("tier") if req else None
+        oversized = self.store.tier1_enabled and not self.store.fits_in_tier0(nbytes)
+        if force_tier1 or oversized or explicit_tier == "tier1":
+            self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
+            self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier="tier1")
+            return TierMoveStats()
+
+        stats = self.store.put_tier0(sid, tensor, protect=protect)
         self._record_shard_meta(
             sid,
             tensor,
@@ -560,7 +1361,7 @@ class DensorWorker:
             src_sid=src_sid,
             tier=str(explicit_tier) if explicit_tier is not None else "tier0",
         )
-        return evicted
+        return stats
 
     def _shard_tier(self, sid: int) -> str:
         """Determine the current memory tier label for ``sid``.
@@ -571,8 +1372,7 @@ class DensorWorker:
         Returns:
             ``"tier1"`` or ``"tier0"``.
         """
-        tier1_shards = getattr(self, "tier1_shards", None)
-        if tier1_shards is not None and sid in tier1_shards:
+        if sid in self.store.tier1 or sid in self.tier1_shards:
             return "tier1"
         meta_tier = self.shard_meta.get(sid, {}).get("tier")
         if meta_tier:
@@ -725,19 +1525,19 @@ class DensorWorker:
         self._empty_cache()
         self._sync_device()
 
-    def _discard_tier1_locked(self, sid: int) -> None:
-        """Remove ``sid`` from Tier-1 tracking structures.
+    def _remove_shard_locked(self, sid: int) -> torch.Tensor | None:
+        """Remove ``sid`` from ``ShardStore``, metadata, and legacy Tier-1 tracking.
 
         Args:
-            sid: Shard identifier to discard.
+            sid: Shard identifier to remove.
+
+        Returns:
+            Removed tensor shard or ``None`` if absent.
         """
-        tier1_shards = getattr(self, "tier1_shards", None)
-        if tier1_shards is None:
-            return
-        if isinstance(tier1_shards, dict):
-            tier1_shards.pop(sid, None)
-        else:
-            tier1_shards.discard(sid)
+        t = self.store.remove(sid)
+        self.shard_meta.pop(sid, None)
+        self.tier1_shards.discard(sid)
+        return t
 
     def _free_session_shards_locked(
         self,
@@ -766,10 +1566,7 @@ class DensorWorker:
         freed_shards = 0
         freed_bytes = 0
         for sid in target_sids:
-            t = self.shards.pop(sid, None)
-            self.shard_meta.pop(sid, None)
-            self.tier0_order.pop(sid, None)
-            self._discard_tier1_locked(sid)
+            t = self._remove_shard_locked(sid)
             if t is not None:
                 freed_shards += 1
                 freed_bytes += int(t.numel() * t.element_size())
@@ -910,27 +1707,39 @@ class DensorWorker:
             Dictionary returned in response to ``INFO`` RPCs.
         """
         with self.lock:
-            num_shards = len(self.shards)
-            shard_bytes = sum(t.numel() * t.element_size() for t in self.shards.values())
-            tier1_used = sum(
-                t.numel() * t.element_size()
-                for sid, t in self.shards.items()
-                if self._shard_tier(sid) == "tier1"
-            )
-            tier0_shard_bytes = sum(
-                t.numel() * t.element_size()
-                for sid, t in self.shards.items()
-                if self._shard_tier(sid) != "tier1"
-            )
+            num_shards = len(self.store)
+            tier1_used = 0
+            tier0_shard_bytes = 0
+            tier0_shards = 0
+            tier1_shards = 0
+            for sid, t in self.store.tier0.items():
+                nb = self._nbytes(t)
+                if self._shard_tier(sid) == "tier1":
+                    tier1_used += nb
+                    tier1_shards += 1
+                else:
+                    tier0_shard_bytes += nb
+                    tier0_shards += 1
+            for t in self.store.tier1.values():
+                tier1_used += self._nbytes(t)
+                tier1_shards += 1
+            shard_bytes = tier0_shard_bytes + tier1_used
+            tier1_pinned_bytes = self.store.tier1_pinned_bytes()
             sessions = self._sessions_summary_locked()
             session_bytes = {s["session_id"]: int(s["bytes"]) for s in sessions}
             reaped_sessions = int(self.reaped_sessions)
             reaped_shards = int(self.reaped_shards)
             reaped_bytes = int(self.reaped_bytes)
-            evictions = int(self.evictions)
-            promotions = int(self.promotions)
-            t0_to_t1 = int(self.tier0_to_tier1_bytes)
-            t1_to_t0 = int(self.tier1_to_tier0_bytes)
+            evictions = int(self.store.evictions)
+            promotions = int(self.store.promotions)
+            t0_to_t1 = int(self.store.tier0_to_tier1_bytes)
+            t1_to_t0 = int(self.store.tier1_to_tier0_bytes)
+            oom_retries = int(self.store.oom_retries)
+            direct_tier1_allocs = int(self.store.direct_tier1_allocs)
+            tier1_enabled = bool(self.store.tier1_enabled)
+            explicit_vram_budget = bool(self.store.explicit_vram_budget)
+            vram_budget = self.store.vram_budget
+            ram_budget = self.store.ram_budget
             if self.backend == "cuda":
                 free_b, total_b = torch.cuda.mem_get_info(self.device)
                 torch_alloc = int(torch.cuda.memory_allocated(self.device))
@@ -945,10 +1754,10 @@ class DensorWorker:
                 used_vram = max(torch_alloc, driver_vram)
             else:
                 total_b = 8 * 1024 * 1024 * 1024
-                torch_alloc = shard_bytes
-                torch_res = shard_bytes
-                driver_vram = shard_bytes
-                used_vram = shard_bytes
+                torch_alloc = tier0_shard_bytes
+                torch_res = tier0_shard_bytes
+                driver_vram = tier0_shard_bytes
+                used_vram = tier0_shard_bytes
 
         util_gpu = 0
         ioreg_in_use = 0
@@ -967,12 +1776,18 @@ class DensorWorker:
 
         host_ram_used, host_ram_total = _query_host_ram()
 
-        tier0_total = self.vram_budget if self.vram_budget is not None else total_b
-        tier0_used = tier0_shard_bytes if self.vram_budget is not None else used_vram
-        if self.vram_budget is not None:
-            tier1_total = self.ram_budget if self.ram_budget is not None else host_ram_total
+        if explicit_vram_budget and vram_budget is not None:
+            tier0_total = int(vram_budget)
+            tier0_used = tier0_shard_bytes
+            tier1_total = int(ram_budget) if ram_budget is not None else host_ram_total
+        elif tier1_enabled:
+            tier0_total = total_b
+            tier0_used = tier0_shard_bytes
+            tier1_total = int(ram_budget) if ram_budget is not None else host_ram_total
         else:
-            tier1_total = self.ram_budget if self.ram_budget is not None else 0
+            tier0_total = total_b
+            tier0_used = used_vram
+            tier1_total = int(ram_budget) if (ram_budget is not None and ram_budget > 0) else 0
 
         return {
             "ok": True,
@@ -984,11 +1799,18 @@ class DensorWorker:
             "tier0_total": tier0_total,
             "tier0_used": tier0_used,
             "tier0_shard_bytes": tier0_shard_bytes,
+            "tier0_shards": tier0_shards,
             "tier1_total": tier1_total,
             "tier1_used": tier1_used,
-            "vram_budget": self.vram_budget,
+            "tier1_shards": tier1_shards,
+            "tier1_pinned_bytes": tier1_pinned_bytes,
+            "tier1_enabled": tier1_enabled,
+            "vram_budget": vram_budget,
+            "ram_budget": ram_budget,
             "evictions": evictions,
             "promotions": promotions,
+            "oom_retries": oom_retries,
+            "direct_tier1_allocs": direct_tier1_allocs,
             "tier0_to_tier1_bytes": t0_to_t1,
             "tier1_to_tier0_bytes": t1_to_t0,
             "tier1_dma_bytes": t0_to_t1 + t1_to_t0,
@@ -1066,13 +1888,32 @@ class DensorWorker:
         tensor = unpack_tensor(chunk, list(shape), dtype_name).to(device=device)
         return tensor, offset + nbytes
 
+    def _ensure_many_locked(
+        self,
+        sids: Sequence[int],
+        protect: set[int],
+    ) -> TierMoveStats:
+        """Ensure multiple shards are ready for compute while protecting all of them.
+
+        Args:
+            sids: Sequence of shard identifiers required by an operation.
+            protect: Shard IDs pinned against mutual eviction.
+
+        Returns:
+            Aggregated :class:`TierMoveStats` across any evictions and promotions.
+        """
+        if not sids:
+            return TierMoveStats()
+        _, stats = self.store.ensure_many_in_vram(list(sids), protect=protect)
+        return stats
+
     def _promote_with_view_locked(
         self,
         sid: int,
         view_spec: dict[str, Any] | None,
         protect: set[int],
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Promote shard ``sid`` into Tier-0 and apply an optional local view spec.
+    ) -> tuple[torch.Tensor, torch.Tensor, TierMoveStats]:
+        """Promote shard ``sid`` into Tier-0 (when it fits) and apply an optional local view spec.
 
         Args:
             sid: Shard identifier to promote.
@@ -1080,10 +1921,10 @@ class DensorWorker:
             protect: Set of shard IDs protected from eviction.
 
         Returns:
-            Tuple of ``(materialized_tensor, base_shard_tensor, evicted_count)``.
+            Tuple of ``(materialized_tensor, base_shard_tensor, movement_stats)``.
         """
-        base, evicted = self._ensure_in_tier0_locked(sid, protect)
-        return self._materialize_view(base, view_spec), base, evicted
+        base, stats = self._ensure_in_tier0_locked(sid, protect)
+        return self._materialize_view(base, view_spec), base, stats
 
     def _store_and_resp_locked(
         self,
@@ -1093,8 +1934,10 @@ class DensorWorker:
         *,
         src_sid: int | None,
         protect: set[int],
-        evicted: int,
+        stats: TierMoveStats,
         store_tensor: torch.Tensor | None = None,
+        force_tier1: bool = False,
+        count_direct_tier1: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         """Persist ``store_tensor`` (or ``out``) into ``out_id`` and build a standard OK header.
 
@@ -1104,23 +1947,153 @@ class DensorWorker:
             req: Originating RPC request dictionary.
             src_sid: Optional source shard ID whose metadata is inherited.
             protect: Set of protected shard IDs during budget eviction.
-            evicted: Prior eviction count accumulated during input promotion.
+            stats: Prior tier movement stats accumulated during input promotion.
             store_tensor: Optional explicit tensor to store instead of ``out``
                 (used when mutating a base shard in place through a view).
+            force_tier1: Place ``to_store`` in Tier-1 even if it fits in Tier-0.
+            count_direct_tier1: Increment ``direct_tier1_allocs`` when placed in Tier-1.
 
         Returns:
             Tuple of ``(response_header_dict, b"")``.
         """
         to_store = store_tensor if store_tensor is not None else out
-        evicted += self._store_shard_locked(out_id, to_store, req, src_sid=src_sid, protect=protect | {out_id})
+        total_stats = stats + self._store_shard_locked(
+            out_id,
+            to_store,
+            req,
+            src_sid=src_sid,
+            protect=protect | {out_id},
+            force_tier1=force_tier1,
+            count_direct_tier1=count_direct_tier1,
+        )
         resp: dict[str, Any] = {
             "ok": True,
             "shape": list(out.shape),
             "dtype": dtype_to_name(out.dtype),
+            **total_stats.to_rpc_fields(),
         }
-        if evicted > 0:
-            resp["evicted"] = evicted
         return resp, b""
+
+    def _exec_unary_op(
+        self,
+        op: str,
+        x: torch.Tensor,
+        req: dict[str, Any],
+        *,
+        cpu_target: bool = False,
+    ) -> torch.Tensor:
+        """Execute a unary ATen kernel on ``x`` (in Tier-0 VRAM or CPU fallback).
+
+        Args:
+            op: Unary op name (such as ``"relu"``, ``"rsqrt"``, or ``"cast"``).
+            x: Input shard tensor.
+            req: RPC command dictionary with op parameters.
+            cpu_target: Keep ``cast`` output on CPU when executing in Tier-1 CPU mode.
+
+        Returns:
+            Resulting tensor shard.
+
+        Raises:
+            ValueError: If ``op`` is unrecognized.
+        """
+        inplace = bool(req.get("inplace", False))
+        if op == "relu":
+            return x.relu_() if inplace else torch.relu(x)
+        if op == "neg":
+            return x.neg_() if inplace else torch.neg(x)
+        if op == "abs":
+            return x.abs_() if inplace else torch.abs(x)
+        if op == "exp":
+            return x.exp_() if inplace else torch.exp(x)
+        if op == "log":
+            return x.log_() if inplace else torch.log(x)
+        if op == "sin":
+            return x.sin_() if inplace else torch.sin(x)
+        if op == "cos":
+            return x.cos_() if inplace else torch.cos(x)
+        if op == "tanh":
+            return x.tanh_() if inplace else torch.tanh(x)
+        if op == "sigmoid":
+            return x.sigmoid_() if inplace else torch.sigmoid(x)
+        if op == "sqrt":
+            return x.sqrt_() if inplace else torch.sqrt(x)
+        if op == "rsqrt":
+            return x.rsqrt_() if inplace else torch.rsqrt(x)
+        if op == "isneginf":
+            return torch.isneginf(x)
+        if op == "tril":
+            return torch.tril(x, diagonal=int(req.get("diagonal", 0)))
+        if op == "triu":
+            return torch.triu(x, diagonal=int(req.get("diagonal", 0)))
+        if op == "gelu":
+            return torch.nn.functional.gelu(x, approximate=req.get("approximate", "none"))
+        if op == "silu":
+            return torch.ops.aten.silu_.default(x) if inplace else torch.nn.functional.silu(x)
+        if op == "mul_scalar":
+            return x.mul_(req["scalar"]) if inplace else x * req["scalar"]
+        if op == "add_scalar":
+            return x.add_(req["scalar"], alpha=req.get("alpha", 1)) if inplace else x + req["scalar"] * req.get("alpha", 1)
+        if op == "sub_scalar":
+            return x.sub_(req["scalar"], alpha=req.get("alpha", 1)) if inplace else x - req["scalar"] * req.get("alpha", 1)
+        if op == "div_scalar":
+            return x.div_(req["scalar"]) if inplace else x / req["scalar"]
+        if op == "pow_scalar":
+            return torch.pow(x, req["scalar"])
+        if op == "clamp":
+            return torch.clamp(x, min=req.get("min"), max=req.get("max"))
+        if op == "cast":
+            target_dt = name_to_dtype(req["dtype"])
+            target_dev = torch.device("cpu") if cpu_target else self._target_device(target_dt)
+            if target_dev.type == "cpu" and x.device.type != "cpu":
+                return x.to(device=target_dev).to(dtype=target_dt)
+            return x.to(dtype=target_dt).to(device=target_dev)
+        raise ValueError(f"Unknown UNARY op: {op}")
+
+    @staticmethod
+    def _exec_binary_op(
+        op: str,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        req: dict[str, Any],
+    ) -> torch.Tensor:
+        """Execute a binary ATen kernel on aligned tensors ``a`` and ``b``.
+
+        Args:
+            op: Binary op name (such as ``"add"``, ``"lerp_scalar"``, or ``"silu_backward"``).
+            a: Left-hand operand tensor.
+            b: Right-hand operand tensor on the same device as ``a``.
+            req: RPC command dictionary containing ``inplace``, ``alpha``, ``weight``, or ``threshold``.
+
+        Returns:
+            Resulting tensor shard.
+
+        Raises:
+            ValueError: If ``op`` is unrecognized.
+        """
+        inplace = bool(req.get("inplace", False))
+        alpha = req.get("alpha", 1)
+        if op == "add":
+            return a.add_(b, alpha=alpha) if inplace else torch.add(a, b, alpha=alpha)
+        if op == "sub":
+            return a.sub_(b, alpha=alpha) if inplace else torch.sub(a, b, alpha=alpha)
+        if op == "mul":
+            return a.mul_(b) if inplace else torch.mul(a, b)
+        if op == "div":
+            return a.div_(b) if inplace else torch.div(a, b)
+        if op == "lerp_scalar":
+            weight = req["weight"]
+            return a.lerp_(b, weight) if inplace else torch.lerp(a, b, weight)
+        if op == "threshold_backward":
+            return torch.ops.aten.threshold_backward.default(a, b, req.get("threshold", 0))
+        if op == "silu_backward":
+            return torch.ops.aten.silu_backward.default(a, b)
+        if op == "gelu_backward":
+            return torch.ops.aten.gelu_backward.default(a, b, approximate=req.get("approximate", "none"))
+        if op == "sigmoid_backward":
+            return torch.ops.aten.sigmoid_backward.default(a, b)
+        if op == "tanh_backward":
+            return torch.ops.aten.tanh_backward.default(a, b)
+        raise ValueError(f"Unknown BINARY op: {op}")
 
     def _run_reduce_op(self, x: torch.Tensor, req: dict[str, Any]) -> torch.Tensor:
         """Execute a reduction kernel on a local tensor shard.
@@ -1357,14 +2330,14 @@ class DensorWorker:
         if cmd == "COPY_VIEW":
             src_id = int(req["src_id"])
             dst_id = int(req["dst_id"])
-            x, _, evicted = self._promote_with_view_locked(src_id, req.get("in_view"), {src_id})
+            x, _, stats = self._promote_with_view_locked(src_id, req.get("in_view"), {src_id})
             target_dt = name_to_dtype(req["dtype"]) if req.get("dtype") else x.dtype
             target_dev = self._target_device(target_dt)
             if target_dev.type == "cpu" and x.device.type != "cpu":
                 out = x.to(device=target_dev).to(dtype=target_dt).contiguous()
             else:
                 out = x.to(dtype=target_dt).to(device=target_dev).contiguous()
-            return self._store_and_resp_locked(dst_id, out, req, src_sid=src_id, protect={src_id}, evicted=evicted)
+            return self._store_and_resp_locked(dst_id, out, req, src_sid=src_id, protect={src_id}, stats=stats)
 
         if cmd == "CAT":
             in_ids = [int(s) for s in req["in_ids"]]
@@ -1372,10 +2345,7 @@ class DensorWorker:
             out_id = int(req["out_id"])
             dim = int(req["dim"])
             protect = set(in_ids)
-            evicted = 0
-            for sid in in_ids:
-                _, ev = self._ensure_in_tier0_locked(sid, protect)
-                evicted += ev
+            stats = self._ensure_many_locked(in_ids, protect)
             parts = [
                 self._materialize_view(self.shards[sid], v_spec)
                 for sid, v_spec in zip(in_ids, in_views, strict=True)
@@ -1387,7 +2357,7 @@ class DensorWorker:
                 req,
                 src_sid=in_ids[0] if in_ids else None,
                 protect=protect,
-                evicted=evicted,
+                stats=stats,
             )
 
         if cmd == "INDEX_SELECT":
@@ -1396,14 +2366,14 @@ class DensorWorker:
             in_view = req.get("in_view")
             idx_id = req.get("index_id")
             protect = {in_id} | ({int(idx_id)} if idx_id is not None else set())
-            x, _, evicted = self._promote_with_view_locked(in_id, in_view, protect)
             if idx_id is not None:
-                idx, _, idx_ev = self._promote_with_view_locked(int(idx_id), req.get("index_view"), protect)
-                evicted += idx_ev
+                stats = self._ensure_many_locked([in_id, int(idx_id)], protect)
                 x = self._materialize_view(self.shards[in_id], in_view)
+                idx = self._materialize_view(self.shards[int(idx_id)], req.get("index_view"))
                 if idx.device != x.device:
                     idx = idx.to(device=x.device)
             else:
+                x, _, stats = self._promote_with_view_locked(in_id, in_view, protect)
                 idx = unpack_tensor(payload, req["index_shape"], req["index_dtype"]).to(device=x.device)
 
             if mode == "vocab_partial":
@@ -1423,11 +2393,9 @@ class DensorWorker:
                     out = gathered * mask_view
                 out_id = req.get("out_id")
                 if out_id is not None:
-                    return self._store_and_resp_locked(int(out_id), out, req, src_sid=in_id, protect=protect, evicted=evicted)
+                    return self._store_and_resp_locked(int(out_id), out, req, src_sid=in_id, protect=protect, stats=stats)
                 self._sync_device()
-                resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype)}
-                if evicted > 0:
-                    resp["evicted"] = evicted
+                resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype), **stats.to_rpc_fields()}
                 return resp, pack_tensor(out)
 
             dim = int(req.get("dim", 0))
@@ -1442,22 +2410,22 @@ class DensorWorker:
                 )
             else:
                 out = torch.index_select(x, dim, idx)
-            return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect=protect, evicted=evicted)
+            return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect=protect, stats=stats)
 
         if cmd == "EMBEDDING_BWD":
             grad_id = int(req["grad_id"])
             grad_view = req.get("grad_view")
             idx_id = req.get("index_id")
             protect = {grad_id} | ({int(idx_id)} if idx_id is not None else set())
-            grad, _, evicted = self._promote_with_view_locked(grad_id, grad_view, protect)
             offset = 0
             if idx_id is not None:
-                idx, _, idx_ev = self._promote_with_view_locked(int(idx_id), req.get("index_view"), protect)
-                evicted += idx_ev
+                stats = self._ensure_many_locked([grad_id, int(idx_id)], protect)
                 grad = self._materialize_view(self.shards[grad_id], grad_view)
+                idx = self._materialize_view(self.shards[int(idx_id)], req.get("index_view"))
                 if idx.device != grad.device:
                     idx = idx.to(device=grad.device)
             else:
+                grad, _, stats = self._promote_with_view_locked(grad_id, grad_view, protect)
                 idx_t, offset = self._unpack_payload_part(
                     payload,
                     offset,
@@ -1509,11 +2477,9 @@ class DensorWorker:
                 )
             out_id = req.get("out_id")
             if out_id is not None:
-                return self._store_and_resp_locked(int(out_id), out, req, src_sid=grad_id, protect=protect, evicted=evicted)
+                return self._store_and_resp_locked(int(out_id), out, req, src_sid=grad_id, protect=protect, stats=stats)
             self._sync_device()
-            resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype)}
-            if evicted > 0:
-                resp["evicted"] = evicted
+            resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype), **stats.to_rpc_fields()}
             return resp, pack_tensor(out)
 
         return None
@@ -1537,7 +2503,7 @@ class DensorWorker:
         """
         if cmd == "LAYER_NORM_FWD":
             in_id = int(req["in_id"])
-            x, _, evicted = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
+            x, _, stats = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
             offset = 0
             weight, offset = self._unpack_payload_part(
                 payload, offset, int(req.get("weight_nbytes", 0)), req.get("weight_shape"), req.get("weight_dtype"), x.device
@@ -1551,9 +2517,9 @@ class DensorWorker:
             mean_id = int(req["mean_id"])
             rstd_id = int(req["rstd_id"])
             protect = {in_id, out_id, mean_id, rstd_id}
-            evicted += self._store_shard_locked(out_id, out, req, src_sid=in_id, protect=protect)
-            evicted += self._store_shard_locked(mean_id, mean, req, src_sid=in_id, protect=protect)
-            evicted += self._store_shard_locked(rstd_id, rstd, req, src_sid=in_id, protect=protect)
+            stats = stats + self._store_shard_locked(out_id, out, req, src_sid=in_id, protect=protect)
+            stats = stats + self._store_shard_locked(mean_id, mean, req, src_sid=in_id, protect=protect)
+            stats = stats + self._store_shard_locked(rstd_id, rstd, req, src_sid=in_id, protect=protect)
             resp: dict[str, Any] = {
                 "ok": True,
                 "out_shape": list(out.shape),
@@ -1562,9 +2528,8 @@ class DensorWorker:
                 "mean_dtype": dtype_to_name(mean.dtype),
                 "rstd_shape": list(rstd.shape),
                 "rstd_dtype": dtype_to_name(rstd.dtype),
+                **stats.to_rpc_fields(),
             }
-            if evicted > 0:
-                resp["evicted"] = evicted
             return resp, b""
 
         if cmd == "LAYER_NORM_BWD":
@@ -1573,10 +2538,7 @@ class DensorWorker:
             mean_id = int(req["mean_id"])
             rstd_id = int(req["rstd_id"])
             protect = {grad_id, in_id, mean_id, rstd_id}
-            evicted = 0
-            for sid in (grad_id, in_id, mean_id, rstd_id):
-                _, ev = self._ensure_in_tier0_locked(sid, protect)
-                evicted += ev
+            stats = self._ensure_many_locked([grad_id, in_id, mean_id, rstd_id], protect)
             grad_out = self._materialize_view(self.shards[grad_id], req.get("grad_view"))
             x = self._materialize_view(self.shards[in_id], req.get("in_view"))
             mean = self._materialize_view(self.shards[mean_id], req.get("mean_view"))
@@ -1596,7 +2558,7 @@ class DensorWorker:
             grad_in_id = req.get("grad_in_id")
             if mask[0] and gx is not None and grad_in_id is not None:
                 gid = int(grad_in_id)
-                evicted += self._store_shard_locked(gid, gx, req, src_sid=in_id, protect=protect | {gid})
+                stats = stats + self._store_shard_locked(gid, gx, req, src_sid=in_id, protect=protect | {gid})
             gw_raw = pack_tensor(gw) if (mask[1] and gw is not None) else b""
             gb_raw = pack_tensor(gb) if (mask[2] and gb is not None) else b""
             if gw_raw or gb_raw:
@@ -1609,14 +2571,13 @@ class DensorWorker:
                 "gb_shape": list(gb.shape) if (mask[2] and gb is not None) else None,
                 "gb_dtype": dtype_to_name(gb.dtype) if (mask[2] and gb is not None) else None,
                 "gb_nbytes": len(gb_raw),
+                **stats.to_rpc_fields(),
             }
-            if evicted > 0:
-                resp["evicted"] = evicted
             return resp, gw_raw + gb_raw
 
         if cmd == "RMS_NORM_FWD":
             in_id = int(req["in_id"])
-            x, _, evicted = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
+            x, _, stats = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
             weight, _ = self._unpack_payload_part(
                 payload, 0, int(req.get("weight_nbytes", 0)), req.get("weight_shape"), req.get("weight_dtype"), x.device
             )
@@ -1627,17 +2588,16 @@ class DensorWorker:
             out_id = int(req["out_id"])
             rstd_id = req.get("rstd_id")
             protect = {in_id, out_id} | ({int(rstd_id)} if rstd_id is not None else set())
-            evicted += self._store_shard_locked(out_id, out, req, src_sid=in_id, protect=protect)
+            stats = stats + self._store_shard_locked(out_id, out, req, src_sid=in_id, protect=protect)
             resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype)}
             if rstd_id is not None:
                 dims = tuple(range(x.ndim - len(norm_shape), x.ndim))
                 eps_eff = eps_f if eps_f is not None else float(torch.finfo(x.dtype).eps)
                 rstd = torch.rsqrt(x.float().pow(2).mean(dim=dims, keepdim=True) + eps_eff)
-                evicted += self._store_shard_locked(int(rstd_id), rstd, req, src_sid=in_id, protect=protect)
+                stats = stats + self._store_shard_locked(int(rstd_id), rstd, req, src_sid=in_id, protect=protect)
                 resp["rstd_shape"] = list(rstd.shape)
                 resp["rstd_dtype"] = dtype_to_name(rstd.dtype)
-            if evicted > 0:
-                resp["evicted"] = evicted
+            resp.update(stats.to_rpc_fields())
             return resp, b""
 
         if cmd == "RMS_NORM_BWD":
@@ -1645,10 +2605,7 @@ class DensorWorker:
             in_id = int(req["in_id"])
             rstd_id = int(req["rstd_id"])
             protect = {grad_id, in_id, rstd_id}
-            evicted = 0
-            for sid in (grad_id, in_id, rstd_id):
-                _, ev = self._ensure_in_tier0_locked(sid, protect)
-                evicted += ev
+            stats = self._ensure_many_locked([grad_id, in_id, rstd_id], protect)
             grad_out = self._materialize_view(self.shards[grad_id], req.get("grad_view"))
             x = self._materialize_view(self.shards[in_id], req.get("in_view"))
             rstd = self._materialize_view(self.shards[rstd_id], req.get("rstd_view"))
@@ -1669,7 +2626,7 @@ class DensorWorker:
                 dot = (go_w * x_f).mean(dim=dims, keepdim=True)
                 gx = (r_f * (go_w - x_f * (r_f * r_f) * dot)).to(dtype=x.dtype)
                 gid = int(grad_in_id)
-                evicted += self._store_shard_locked(gid, gx, req, src_sid=in_id, protect=protect | {gid})
+                stats = stats + self._store_shard_locked(gid, gx, req, src_sid=in_id, protect=protect | {gid})
 
             gw_raw = b""
             gw_shape: list[int] | None = None
@@ -1683,30 +2640,33 @@ class DensorWorker:
                 gw_shape = list(gw.shape)
                 gw_dtype = dtype_to_name(gw.dtype)
 
-            resp = {"ok": True, "gw_shape": gw_shape, "gw_dtype": gw_dtype, "gw_nbytes": len(gw_raw)}
-            if evicted > 0:
-                resp["evicted"] = evicted
+            resp = {
+                "ok": True,
+                "gw_shape": gw_shape,
+                "gw_dtype": gw_dtype,
+                "gw_nbytes": len(gw_raw),
+                **stats.to_rpc_fields(),
+            }
             return resp, gw_raw
 
         if cmd == "SOFTMAX":
             in_id = int(req["in_id"])
             out_id = int(req["out_id"])
-            x, _, evicted = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
+            x, _, stats = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
             dim = int(req["dim"])
             half_to_float = bool(req.get("half_to_float", False))
             if bool(req.get("log", False)):
                 out = torch.ops.aten._log_softmax.default(x, dim, half_to_float)
             else:
                 out = torch.ops.aten._softmax.default(x, dim, half_to_float)
-            return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect={in_id}, evicted=evicted)
+            return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect={in_id}, stats=stats)
 
         if cmd == "SOFTMAX_BWD":
             grad_id = int(req["grad_id"])
             out_in_id = int(req["out_in_id"])
             grad_in_id = int(req["grad_in_id"])
             protect = {grad_id, out_in_id}
-            _, ev1 = self._ensure_in_tier0_locked(grad_id, protect)
-            _, ev2 = self._ensure_in_tier0_locked(out_in_id, protect)
+            stats = self._ensure_many_locked([grad_id, out_in_id], protect)
             grad_out = self._materialize_view(self.shards[grad_id], req.get("grad_view"))
             out_in = self._materialize_view(self.shards[out_in_id], req.get("out_view"))
             dim = int(req["dim"])
@@ -1716,7 +2676,7 @@ class DensorWorker:
             else:
                 out = torch.ops.aten._softmax_backward_data.default(grad_out, out_in, dim, in_dt)
             return self._store_and_resp_locked(
-                grad_in_id, out, req, src_sid=out_in_id, protect=protect, evicted=ev1 + ev2
+                grad_in_id, out, req, src_sid=out_in_id, protect=protect, stats=stats
             )
 
         return None
@@ -1745,10 +2705,7 @@ class DensorWorker:
             mask_id = req.get("mask_id")
             out_id = int(req["out_id"])
             protect = {q_id, k_id, v_id} | ({int(mask_id)} if mask_id is not None else set())
-            evicted = 0
-            for sid in protect:
-                _, ev = self._ensure_in_tier0_locked(sid, protect)
-                evicted += ev
+            stats = self._ensure_many_locked(sorted(protect), protect)
             q = self._materialize_view(self.shards[q_id], req.get("q_view"))
             k = self._materialize_view(self.shards[k_id], req.get("k_view"))
             v = self._materialize_view(self.shards[v_id], req.get("v_view"))
@@ -1769,7 +2726,7 @@ class DensorWorker:
                 enable_gqa=bool(req.get("enable_gqa", False)),
                 seed=req.get("seed"),
             )
-            return self._store_and_resp_locked(out_id, out, req, src_sid=q_id, protect=protect, evicted=evicted)
+            return self._store_and_resp_locked(out_id, out, req, src_sid=q_id, protect=protect, stats=stats)
 
         if cmd == "SDPA_BWD":
             grad_id = int(req["grad_id"])
@@ -1778,10 +2735,7 @@ class DensorWorker:
             v_id = int(req["v_id"])
             mask_id = req.get("mask_id")
             protect = {grad_id, q_id, k_id, v_id} | ({int(mask_id)} if mask_id is not None else set())
-            evicted = 0
-            for sid in protect:
-                _, ev = self._ensure_in_tier0_locked(sid, protect)
-                evicted += ev
+            stats = self._ensure_many_locked(sorted(protect), protect)
             grad_out = self._materialize_view(self.shards[grad_id], req.get("grad_view"))
             q0 = self._materialize_view(self.shards[q_id], req.get("q_view"))
             k0 = self._materialize_view(self.shards[k_id], req.get("k_view"))
@@ -1819,14 +2773,12 @@ class DensorWorker:
                 if oid is not None:
                     out_protect.add(int(oid))
             if dq is not None and dq_id is not None:
-                evicted += self._store_shard_locked(int(dq_id), dq, req, src_sid=q_id, protect=out_protect)
+                stats = stats + self._store_shard_locked(int(dq_id), dq, req, src_sid=q_id, protect=out_protect)
             if dk is not None and dk_id is not None:
-                evicted += self._store_shard_locked(int(dk_id), dk, req, src_sid=k_id, protect=out_protect)
+                stats = stats + self._store_shard_locked(int(dk_id), dk, req, src_sid=k_id, protect=out_protect)
             if dv is not None and dv_id is not None:
-                evicted += self._store_shard_locked(int(dv_id), dv, req, src_sid=v_id, protect=out_protect)
-            resp: dict[str, Any] = {"ok": True}
-            if evicted > 0:
-                resp["evicted"] = evicted
+                stats = stats + self._store_shard_locked(int(dv_id), dv, req, src_sid=v_id, protect=out_protect)
+            resp: dict[str, Any] = {"ok": True, **stats.to_rpc_fields()}
             return resp, b""
 
         if cmd == "BMM":
@@ -1834,10 +2786,7 @@ class DensorWorker:
             b_id = req.get("b_id")
             out_id = int(req["out_id"])
             protect = ({int(a_id)} if a_id is not None else set()) | ({int(b_id)} if b_id is not None else set())
-            evicted = 0
-            for sid in protect:
-                _, ev = self._ensure_in_tier0_locked(sid, protect)
-                evicted += ev
+            stats = self._ensure_many_locked(sorted(protect), protect)
             a = self._materialize_view(self.shards[int(a_id)], req.get("a_view")) if a_id is not None else None
             b = self._materialize_view(self.shards[int(b_id)], req.get("b_view")) if b_id is not None else None
             if a is None:
@@ -1853,14 +2802,13 @@ class DensorWorker:
             else:
                 assert b_id is not None
                 src_sid = int(b_id)
-            return self._store_and_resp_locked(out_id, out, req, src_sid=src_sid, protect=protect, evicted=evicted)
+            return self._store_and_resp_locked(out_id, out, req, src_sid=src_sid, protect=protect, stats=stats)
 
         if cmd == "MM_PARTIAL":
             a_id = int(req["a_id"])
             b_id = int(req["b_id"])
             protect = {a_id, b_id}
-            _, ev1 = self._ensure_in_tier0_locked(a_id, protect)
-            _, ev2 = self._ensure_in_tier0_locked(b_id, protect)
+            stats = self._ensure_many_locked([a_id, b_id], protect)
             a = self._materialize_view(self.shards[a_id], req.get("a_view"))
             b = self._materialize_view(self.shards[b_id], req.get("b_view"))
             if bool(req.get("transpose_a", True)):
@@ -1871,21 +2819,17 @@ class DensorWorker:
             out_id = req.get("out_id")
             if out_id is not None:
                 return self._store_and_resp_locked(
-                    int(out_id), out, req, src_sid=a_id, protect=protect, evicted=ev1 + ev2
+                    int(out_id), out, req, src_sid=a_id, protect=protect, stats=stats
                 )
             self._sync_device()
-            resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype)}
-            if ev1 + ev2 > 0:
-                resp["evicted"] = ev1 + ev2
+            resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype), **stats.to_rpc_fields()}
             return resp, pack_tensor(out)
 
         if cmd == "NLL_LOSS_FWD":
             in_id = int(req["in_id"])
             tgt_id = int(req["target_id"])
             protect = {in_id, tgt_id}
-            _, ev1 = self._ensure_in_tier0_locked(in_id, protect)
-            _, ev2 = self._ensure_in_tier0_locked(tgt_id, protect)
-            evicted = ev1 + ev2
+            stats = self._ensure_many_locked([in_id, tgt_id], protect)
             x = self._materialize_view(self.shards[in_id], req.get("in_view"))
             target = self._materialize_view(self.shards[tgt_id], req.get("target_view"))
             if target.device != x.device:
@@ -1909,7 +2853,7 @@ class DensorWorker:
                 local_tw = (weight.index_select(0, safe_t.reshape(-1)).reshape(target.shape) * valid_mask.to(dtype=weight.dtype)).sum()
             out_id = req.get("out_id")
             if reduction == 0 and out_id is not None:
-                evicted += self._store_shard_locked(int(out_id), out, req, src_sid=in_id, protect=protect | {int(out_id)})
+                stats = stats + self._store_shard_locked(int(out_id), out, req, src_sid=in_id, protect=protect | {int(out_id)})
                 self._sync_device()
                 tw_raw = pack_tensor(local_tw)
                 resp = {
@@ -1920,9 +2864,8 @@ class DensorWorker:
                     "tw_shape": list(local_tw.shape),
                     "tw_dtype": dtype_to_name(local_tw.dtype),
                     "tw_nbytes": len(tw_raw),
+                    **stats.to_rpc_fields(),
                 }
-                if evicted > 0:
-                    resp["evicted"] = evicted
                 return resp, tw_raw
             self._sync_device()
             out_raw = pack_tensor(out)
@@ -1935,9 +2878,8 @@ class DensorWorker:
                 "tw_shape": list(local_tw.shape),
                 "tw_dtype": dtype_to_name(local_tw.dtype),
                 "tw_nbytes": len(tw_raw),
+                **stats.to_rpc_fields(),
             }
-            if evicted > 0:
-                resp["evicted"] = evicted
             return resp, out_raw + tw_raw
 
         if cmd == "NLL_LOSS_BWD":
@@ -1946,10 +2888,7 @@ class DensorWorker:
             grad_id = req.get("grad_id")
             grad_in_id = int(req["grad_in_id"])
             protect = {in_id, tgt_id} | ({int(grad_id)} if grad_id is not None else set())
-            evicted = 0
-            for sid in protect:
-                _, ev = self._ensure_in_tier0_locked(sid, protect)
-                evicted += ev
+            stats = self._ensure_many_locked(sorted(protect), protect)
             x = self._materialize_view(self.shards[in_id], req.get("in_view"))
             target = self._materialize_view(self.shards[tgt_id], req.get("target_view"))
             if target.device != x.device:
@@ -1980,7 +2919,7 @@ class DensorWorker:
                 out = torch.ops.aten.nll_loss_backward.default(
                     grad_out, x, target, weight, reduction, ignore_index, tw
                 )
-            return self._store_and_resp_locked(grad_in_id, out, req, src_sid=in_id, protect=protect, evicted=evicted)
+            return self._store_and_resp_locked(grad_in_id, out, req, src_sid=in_id, protect=protect, stats=stats)
 
         if cmd == "FUSED_ADAMW":
             found_inf_val = req.get("found_inf")
@@ -2001,72 +2940,84 @@ class DensorWorker:
                 all_sids.update((int(ent["p_id"]), int(ent["g_id"]), int(ent["m_id"]), int(ent["v_id"])))
                 if amsgrad and ent.get("max_v_id") is not None:
                     all_sids.add(int(ent["max_v_id"]))
-            evicted = 0
-            for sid in all_sids:
-                _, ev = self._ensure_in_tier0_locked(sid, all_sids)
-                evicted += ev
 
-            by_device: dict[
-                torch.device,
-                tuple[
-                    list[torch.Tensor],
-                    list[torch.Tensor],
-                    list[torch.Tensor],
-                    list[torch.Tensor],
-                    list[torch.Tensor],
-                    list[torch.Tensor],
-                ],
-            ] = {}
-            for ent in entries:
-                p = self.shards[int(ent["p_id"])]
-                g = self.shards[int(ent["g_id"])]
-                m = self.shards[int(ent["m_id"])]
-                v = self.shards[int(ent["v_id"])]
-                dev = p.device
-                if g.device != dev:
-                    g = g.to(dev)
-                if m.device != dev:
-                    m = m.to(dev)
-                if v.device != dev:
-                    v = v.to(dev)
-                bucket = by_device.setdefault(dev, ([], [], [], [], [], []))
-                bucket[0].append(p)
-                bucket[1].append(g)
-                bucket[2].append(m)
-                bucket[3].append(v)
-                if amsgrad and ent.get("max_v_id") is not None:
-                    mv = self.shards[int(ent["max_v_id"])]
-                    if mv.device != dev:
-                        mv = mv.to(dev)
-                    bucket[4].append(mv)
-                step_dt = name_to_dtype(str(ent.get("step_dtype", "float32")))
-                step_t = torch.tensor(float(ent["step"]), dtype=step_dt, device=dev)
-                bucket[5].append(step_t)
+            total_adamw_bytes = sum(self._nbytes(self.store[sid]) for sid in all_sids if sid in self.store)
+            chunked_offload = (
+                self.store.tier1_enabled
+                and self.store.vram_budget is not None
+                and total_adamw_bytes > self.store.vram_budget
+                and len(entries) > 1
+            )
+            groups = [[ent] for ent in entries] if chunked_offload else [entries]
+            stats = TierMoveStats()
 
-            for dev, (ps, gs, ms, vs, mvs, steps) in by_device.items():
-                gs_t = torch.tensor(float(grad_scale_val), dtype=torch.float32, device=dev) if grad_scale_val is not None else None
-                fi_t = torch.tensor(float(found_inf_val), dtype=torch.float32, device=dev) if found_inf_val is not None else None
-                torch.ops.aten._fused_adamw_.default(
-                    ps,
-                    gs,
-                    ms,
-                    vs,
-                    mvs if amsgrad else [],
-                    steps,
-                    lr=lr,
-                    beta1=beta1,
-                    beta2=beta2,
-                    weight_decay=weight_decay,
-                    eps=eps,
-                    amsgrad=amsgrad,
-                    maximize=maximize,
-                    grad_scale=gs_t,
-                    found_inf=fi_t,
-                )
+            for group in groups:
+                group_sids: set[int] = set()
+                for ent in group:
+                    group_sids.update((int(ent["p_id"]), int(ent["g_id"]), int(ent["m_id"]), int(ent["v_id"])))
+                    if amsgrad and ent.get("max_v_id") is not None:
+                        group_sids.add(int(ent["max_v_id"]))
+                stats = stats + self._ensure_many_locked(sorted(group_sids), group_sids)
+
+                by_device: dict[
+                    torch.device,
+                    tuple[
+                        list[torch.Tensor],
+                        list[torch.Tensor],
+                        list[torch.Tensor],
+                        list[torch.Tensor],
+                        list[torch.Tensor],
+                        list[torch.Tensor],
+                    ],
+                ] = {}
+                for ent in group:
+                    p = self.shards[int(ent["p_id"])]
+                    g = self.shards[int(ent["g_id"])]
+                    m = self.shards[int(ent["m_id"])]
+                    v = self.shards[int(ent["v_id"])]
+                    dev = p.device
+                    if g.device != dev:
+                        g = g.to(dev)
+                    if m.device != dev:
+                        m = m.to(dev)
+                    if v.device != dev:
+                        v = v.to(dev)
+                    bucket = by_device.setdefault(dev, ([], [], [], [], [], []))
+                    bucket[0].append(p)
+                    bucket[1].append(g)
+                    bucket[2].append(m)
+                    bucket[3].append(v)
+                    if amsgrad and ent.get("max_v_id") is not None:
+                        mv = self.shards[int(ent["max_v_id"])]
+                        if mv.device != dev:
+                            mv = mv.to(dev)
+                        bucket[4].append(mv)
+                    step_dt = name_to_dtype(str(ent.get("step_dtype", "float32")))
+                    step_t = torch.tensor(float(ent["step"]), dtype=step_dt, device=dev)
+                    bucket[5].append(step_t)
+
+                for dev, (ps, gs, ms, vs, mvs, steps) in by_device.items():
+                    gs_t = torch.tensor(float(grad_scale_val), dtype=torch.float32, device=dev) if grad_scale_val is not None else None
+                    fi_t = torch.tensor(float(found_inf_val), dtype=torch.float32, device=dev) if found_inf_val is not None else None
+                    torch.ops.aten._fused_adamw_.default(
+                        ps,
+                        gs,
+                        ms,
+                        vs,
+                        mvs if amsgrad else [],
+                        steps,
+                        lr=lr,
+                        beta1=beta1,
+                        beta2=beta2,
+                        weight_decay=weight_decay,
+                        eps=eps,
+                        amsgrad=amsgrad,
+                        maximize=maximize,
+                        grad_scale=gs_t,
+                        found_inf=fi_t,
+                    )
             self._sync_device()
-            resp = {"ok": True}
-            if evicted > 0:
-                resp["evicted"] = evicted
+            resp = {"ok": True, **stats.to_rpc_fields()}
             return resp, b""
 
         return None
@@ -2190,10 +3141,7 @@ class DensorWorker:
                     if bool(req.get("unregister", False)):
                         self.sessions.pop(sess_id, None)
                 for sid in target_ids:
-                    t = self.shards.pop(sid, None)
-                    self.shard_meta.pop(sid, None)
-                    self.tier0_order.pop(sid, None)
-                    self._discard_tier1_locked(sid)
+                    t = self._remove_shard_locked(sid)
                     if t is not None:
                         freed += 1
                         freed_bytes += int(t.numel() * t.element_size())
@@ -2211,20 +3159,32 @@ class DensorWorker:
                 sid = int(req["shard_id"])
                 shape = tuple(int(d) for d in req["shape"])
                 dtype = name_to_dtype(req["dtype"])
-                self.shards.pop(sid, None)
-                self.tier0_order.pop(sid, None)
-                self.tier1_shards.discard(sid)
+                self._remove_shard_locked(sid)
                 need_bytes = 1
                 for d in shape:
                     need_bytes *= d
                 need_bytes *= torch.empty((), dtype=dtype).element_size()
-                evicted = self._evict_for_budget_locked(need_bytes, {sid})
-                dev = self._target_device(dtype)
-                tensor = torch.empty(shape, dtype=dtype, device=dev)
-                evicted += self._store_shard_locked(sid, tensor, req, protect={sid})
-                resp: dict[str, Any] = {"ok": True}
-                if evicted > 0:
-                    resp["evicted"] = evicted
+                stats = TierMoveStats()
+                if self.store.tier1_enabled and not self.store.fits_in_tier0(need_bytes):
+                    tensor = self.store.alloc_tier1(sid, shape, dtype)
+                    self._record_shard_meta(sid, tensor, req, tier="tier1")
+                else:
+                    stats = self.store.evict_for_budget(need_bytes, protect={sid})
+                    dev = self._target_device(dtype)
+                    try:
+                        tensor, oom_stats = self._run_with_oom_retry_locked(
+                            lambda: torch.empty(shape, dtype=dtype, device=dev),
+                            protect={sid},
+                        )
+                        stats = stats + oom_stats
+                        stats = stats + self._store_shard_locked(sid, tensor, req, protect={sid})
+                    except Exception as exc:
+                        if self.store.tier1_enabled and _is_oom_error(exc):
+                            tensor = self.store.alloc_tier1(sid, shape, dtype)
+                            self._record_shard_meta(sid, tensor, req, tier="tier1")
+                        else:
+                            raise
+                resp: dict[str, Any] = {"ok": True, **stats.to_rpc_fields()}
                 return resp, b""
 
             if cmd == "PUT":
@@ -2232,23 +3192,38 @@ class DensorWorker:
                 shape = tuple(int(d) for d in req["shape"])
                 dtype = name_to_dtype(req["dtype"])
                 cpu_t = unpack_tensor(payload, shape, req["dtype"])
-                self.shards.pop(sid, None)
-                self.tier0_order.pop(sid, None)
-                self.tier1_shards.discard(sid)
-                evicted = self._evict_for_budget_locked(self._nbytes(cpu_t), {sid})
-                dev = self._target_device(dtype)
-                tensor = cpu_t.to(device=dev)
-                evicted += self._store_shard_locked(sid, tensor, req, protect={sid})
-                self._sync_device()
-                resp = {"ok": True}
-                if evicted > 0:
-                    resp["evicted"] = evicted
+                self._remove_shard_locked(sid)
+                need_bytes = self._nbytes(cpu_t)
+                stats = TierMoveStats()
+                if self.store.tier1_enabled and not self.store.fits_in_tier0(need_bytes):
+                    self.store.put_tier1(sid, cpu_t, count_direct=True)
+                    self._record_shard_meta(sid, self.store[sid], req, tier="tier1")
+                else:
+                    stats = self.store.evict_for_budget(need_bytes, protect={sid})
+                    dev = self._target_device(dtype)
+                    try:
+                        tensor, oom_stats = self._run_with_oom_retry_locked(
+                            lambda: cpu_t.to(device=dev),
+                            protect={sid},
+                        )
+                        stats = stats + oom_stats
+                        stats = stats + self._store_shard_locked(sid, tensor, req, protect={sid})
+                        self._sync_device()
+                    except Exception as exc:
+                        if self.store.tier1_enabled and _is_oom_error(exc):
+                            self.store.put_tier1(sid, cpu_t, count_direct=True)
+                            self._record_shard_meta(sid, self.store[sid], req, tier="tier1")
+                        else:
+                            raise
+                resp = {"ok": True, **stats.to_rpc_fields()}
                 return resp, b""
 
             if cmd == "GET":
                 sid = int(req["shard_id"])
-                t = self.shards[sid]
-                self._sync_device()
+                t = self.store[sid]
+                if sid in self.store.tier0:
+                    self.store.tier0.move_to_end(sid)
+                    self._sync_device()
                 raw = pack_tensor(t)
                 return {
                     "ok": True,
@@ -2259,7 +3234,7 @@ class DensorWorker:
 
             if cmd == "GET_SLICE":
                 sid = int(req["shard_id"])
-                t = self.shards[sid]
+                t = self.store[sid]
                 if "ranges" in req:
                     sub = t
                     for dim_idx, spans in enumerate(req["ranges"]):
@@ -2315,11 +3290,7 @@ class DensorWorker:
                 freed_bytes = 0
                 shard_ids = req.get("shard_ids", [])
                 for sid in shard_ids:
-                    sid_int = int(sid)
-                    t = self.shards.pop(sid_int, None)
-                    self.shard_meta.pop(sid_int, None)
-                    self.tier0_order.pop(sid_int, None)
-                    self._discard_tier1_locked(sid_int)
+                    t = self._remove_shard_locked(int(sid))
                     if t is not None:
                         freed += 1
                         freed_bytes += self._nbytes(t)
@@ -2331,18 +3302,55 @@ class DensorWorker:
             if cmd == "COPY_SHARD":
                 src_id = int(req["src_id"])
                 dst_id = int(req["dst_id"])
-                src, evicted = self._ensure_in_tier0_locked(src_id, {src_id})
-                out = src.clone()
-                evicted += self._store_shard_locked(dst_id, out, req, src_sid=src_id, protect={src_id, dst_id})
-                resp = {"ok": True}
-                if evicted > 0:
-                    resp["evicted"] = evicted
+                src, stats = self.store.ensure_in_vram(src_id, protect={src_id})
+                src_nbytes = self._nbytes(src)
+                if src_id in self.store.tier1 or (self.store.tier1_enabled and not self.store.fits_in_tier0(src_nbytes)):
+                    out = src.detach().clone()
+                    stats = stats + self._store_shard_locked(
+                        dst_id,
+                        out,
+                        req,
+                        src_sid=src_id,
+                        protect={src_id, dst_id},
+                        force_tier1=True,
+                        count_direct_tier1=True,
+                    )
+                else:
+                    stats = stats + self.store.evict_for_budget(src_nbytes, protect={src_id, dst_id})
+                    try:
+                        out, oom_stats = self._run_with_oom_retry_locked(
+                            lambda: self.store[src_id].clone(),
+                            protect={src_id, dst_id},
+                        )
+                        stats = stats + oom_stats
+                        stats = stats + self._store_shard_locked(
+                            dst_id,
+                            out,
+                            req,
+                            src_sid=src_id,
+                            protect={src_id, dst_id},
+                        )
+                    except Exception as exc:
+                        if self.store.tier1_enabled and _is_oom_error(exc):
+                            out = self.store[src_id].detach().to("cpu").clone()
+                            stats = stats + self._store_shard_locked(
+                                dst_id,
+                                out,
+                                req,
+                                src_sid=src_id,
+                                protect={src_id, dst_id},
+                                force_tier1=True,
+                                count_direct_tier1=True,
+                            )
+                        else:
+                            raise
+                resp = {"ok": True, **stats.to_rpc_fields()}
                 return resp, b""
 
             if cmd == "INPLACE_INIT":
                 sid = int(req["shard_id"])
                 op = req["op"]
-                t, evicted = self._ensure_in_tier0_locked(sid, {sid})
+                t, stats = self.store.ensure_in_vram(sid, protect={sid})
                 if op == "zero_":
                     t.zero_()
                 elif op == "fill_":
@@ -2353,10 +3361,9 @@ class DensorWorker:
                     t.uniform_(float(req.get("a", 0.0)), float(req.get("b", 1.0)))
                 else:
                     raise ValueError(f"Unknown INPLACE_INIT op: {op}")
-                self._sync_device()
-                resp = {"ok": True}
-                if evicted > 0:
-                    resp["evicted"] = evicted
+                if t.device.type in ("cuda", "mps"):
+                    self._sync_device()
+                resp = {"ok": True, **stats.to_rpc_fields()}
                 return resp, b""
 
             if cmd == "UNARY":
@@ -2365,68 +3372,79 @@ class DensorWorker:
                 op = req["op"]
                 in_view = req.get("in_view")
                 inplace = bool(req.get("inplace", False))
-                x, base_x, evicted = self._promote_with_view_locked(in_id, in_view, {in_id})
+                x, base_x, stats = self._promote_with_view_locked(in_id, in_view, {in_id})
                 if inplace and in_view is not None and not base_x.is_contiguous():
                     raise ValueError("In-place UNARY on a view requires contiguous base shard storage")
+                in_tier1 = in_id in self.store.tier1
+                out_elem_sz = torch.empty((), dtype=name_to_dtype(req["dtype"])).element_size() if op == "cast" else x.element_size()
+                est_out_bytes = 0 if (inplace and out_id == in_id) else int(x.numel() * out_elem_sz)
 
-                if op == "relu":
-                    out = x.relu_() if inplace else torch.relu(x)
-                elif op == "neg":
-                    out = x.neg_() if inplace else torch.neg(x)
-                elif op == "abs":
-                    out = x.abs_() if inplace else torch.abs(x)
-                elif op == "exp":
-                    out = x.exp_() if inplace else torch.exp(x)
-                elif op == "log":
-                    out = x.log_() if inplace else torch.log(x)
-                elif op == "sin":
-                    out = x.sin_() if inplace else torch.sin(x)
-                elif op == "cos":
-                    out = x.cos_() if inplace else torch.cos(x)
-                elif op == "tanh":
-                    out = x.tanh_() if inplace else torch.tanh(x)
-                elif op == "sigmoid":
-                    out = x.sigmoid_() if inplace else torch.sigmoid(x)
-                elif op == "sqrt":
-                    out = x.sqrt_() if inplace else torch.sqrt(x)
-                elif op == "rsqrt":
-                    out = x.rsqrt_() if inplace else torch.rsqrt(x)
-                elif op == "isneginf":
-                    out = torch.isneginf(x)
-                elif op == "tril":
-                    out = torch.tril(x, diagonal=int(req.get("diagonal", 0)))
-                elif op == "triu":
-                    out = torch.triu(x, diagonal=int(req.get("diagonal", 0)))
-                elif op == "gelu":
-                    out = torch.nn.functional.gelu(x, approximate=req.get("approximate", "none"))
-                elif op == "silu":
-                    out = torch.ops.aten.silu_.default(x) if inplace else torch.nn.functional.silu(x)
-                elif op == "mul_scalar":
-                    out = x.mul_(req["scalar"]) if inplace else x * req["scalar"]
-                elif op == "add_scalar":
-                    out = x.add_(req["scalar"], alpha=req.get("alpha", 1)) if inplace else x + req["scalar"] * req.get("alpha", 1)
-                elif op == "sub_scalar":
-                    out = x.sub_(req["scalar"], alpha=req.get("alpha", 1)) if inplace else x - req["scalar"] * req.get("alpha", 1)
-                elif op == "div_scalar":
-                    out = x.div_(req["scalar"]) if inplace else x / req["scalar"]
-                elif op == "pow_scalar":
-                    out = torch.pow(x, req["scalar"])
-                elif op == "clamp":
-                    out = torch.clamp(x, min=req.get("min"), max=req.get("max"))
-                elif op == "cast":
-                    target_dt = name_to_dtype(req["dtype"])
-                    target_dev = self._target_device(target_dt)
-                    if target_dev.type == "cpu" and x.device.type != "cpu":
-                        out = x.to(device=target_dev).to(dtype=target_dt)
-                    else:
-                        out = x.to(dtype=target_dt).to(device=target_dev)
-                else:
-                    raise ValueError(f"Unknown UNARY op: {op}")
+                if in_tier1 or (not inplace and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
+                    base_cpu = base_x if base_x.device.type == "cpu" else base_x.detach().to("cpu")
+                    x_cpu = self._materialize_view(base_cpu, in_view)
+                    out = self._exec_unary_op(op, x_cpu, req, cpu_target=True)
+                    keep_tier1 = self.store.tier1_enabled and (
+                        (in_tier1 and inplace and out_id == in_id) or not self.store.fits_in_tier0(self._nbytes(out))
+                    )
+                    store_t = base_cpu if (inplace and in_view is not None and out_id == in_id) else out
+                    if not keep_tier1 and store_t.device.type == "cpu":
+                        target_dev = self._target_device(out.dtype)
+                        if target_dev.type != "cpu":
+                            store_t = store_t.to(device=target_dev)
+                    return self._store_and_resp_locked(
+                        out_id,
+                        out,
+                        req,
+                        src_sid=in_id,
+                        protect={in_id},
+                        stats=stats,
+                        store_tensor=store_t,
+                        force_tier1=keep_tier1,
+                        count_direct_tier1=keep_tier1 and not (inplace and out_id == in_id),
+                    )
 
-                store_t = base_x if (inplace and in_view is not None and out_id == in_id) else out
-                return self._store_and_resp_locked(
-                    out_id, out, req, src_sid=in_id, protect={in_id}, evicted=evicted, store_tensor=store_t
-                )
+                if est_out_bytes > 0:
+                    stats = stats + self.store.evict_for_budget(est_out_bytes, protect={in_id, out_id})
+
+                def _run_unary_gpu() -> tuple[torch.Tensor, torch.Tensor]:
+                    cur_base = self.store[in_id]
+                    cur_x = self._materialize_view(cur_base, in_view)
+                    return self._exec_unary_op(op, cur_x, req, cpu_target=False), cur_base
+
+                try:
+                    (out, cur_base), oom_stats = self._run_with_oom_retry_locked(
+                        _run_unary_gpu,
+                        protect={in_id, out_id},
+                    )
+                    stats = stats + oom_stats
+                    store_t = cur_base if (inplace and in_view is not None and out_id == in_id) else out
+                    return self._store_and_resp_locked(
+                        out_id,
+                        out,
+                        req,
+                        src_sid=in_id,
+                        protect={in_id},
+                        stats=stats,
+                        store_tensor=store_t,
+                    )
+                except Exception as exc:
+                    if self.store.tier1_enabled and _is_oom_error(exc):
+                        base_cpu = self.store[in_id].detach().to("cpu")
+                        x_cpu = self._materialize_view(base_cpu, in_view)
+                        out = self._exec_unary_op(op, x_cpu, req, cpu_target=True)
+                        store_t = base_cpu if (inplace and in_view is not None and out_id == in_id) else out
+                        return self._store_and_resp_locked(
+                            out_id,
+                            out,
+                            req,
+                            src_sid=in_id,
+                            protect={in_id},
+                            stats=stats,
+                            store_tensor=store_t,
+                            force_tier1=True,
+                            count_direct_tier1=not (inplace and out_id == in_id),
+                        )
+                    raise
 
             if cmd == "BINARY":
                 a_id = req.get("a_id")
@@ -2437,68 +3455,146 @@ class DensorWorker:
                 a_view = req.get("a_view")
                 b_view = req.get("b_view")
                 protect = ({int(a_id)} if a_id is not None else set()) | ({int(b_id)} if b_id is not None else set())
-                evicted = 0
-                for sid in protect:
-                    _, ev = self._ensure_in_tier0_locked(sid, protect)
-                    evicted += ev
+                stats = self._ensure_many_locked(sorted(protect), protect)
+                any_tier1 = any(sid in self.store.tier1 for sid in protect)
 
                 a_base: torch.Tensor | None = None
+                a_mat: torch.Tensor | None = None
                 if a_id is not None:
                     a_base = self.shards[int(a_id)]
                     if inplace and a_view is not None and not a_base.is_contiguous():
                         raise ValueError("In-place BINARY on a view requires contiguous base shard storage")
-                    a = self._materialize_view(a_base, a_view)
-                else:
-                    a = None
-
+                    a_mat = self._materialize_view(a_base, a_view)
+                b_mat: torch.Tensor | None = None
                 if b_id is not None:
-                    b = self._materialize_view(self.shards[int(b_id)], b_view)
-                else:
-                    b = None
-
-                if a is None:
-                    assert b is not None
-                    a = unpack_tensor(payload, req["a_shape"], req["a_dtype"]).to(device=b.device)
-                elif b is None:
-                    b = unpack_tensor(payload, req["b_shape"], req["b_dtype"]).to(device=a.device)
-
-                if a.device != b.device:
-                    b = b.to(a.device)
-
-                alpha = req.get("alpha", 1)
-                if op == "add":
-                    out = a.add_(b, alpha=alpha) if inplace else torch.add(a, b, alpha=alpha)
-                elif op == "sub":
-                    out = a.sub_(b, alpha=alpha) if inplace else torch.sub(a, b, alpha=alpha)
-                elif op == "mul":
-                    out = a.mul_(b) if inplace else torch.mul(a, b)
-                elif op == "div":
-                    out = a.div_(b) if inplace else torch.div(a, b)
-                elif op == "lerp_scalar":
-                    weight = req["weight"]
-                    out = a.lerp_(b, weight) if inplace else torch.lerp(a, b, weight)
-                elif op == "threshold_backward":
-                    out = torch.ops.aten.threshold_backward.default(a, b, req.get("threshold", 0))
-                elif op == "silu_backward":
-                    out = torch.ops.aten.silu_backward.default(a, b)
-                elif op == "gelu_backward":
-                    out = torch.ops.aten.gelu_backward.default(a, b, approximate=req.get("approximate", "none"))
-                elif op == "sigmoid_backward":
-                    out = torch.ops.aten.sigmoid_backward.default(a, b)
-                elif op == "tanh_backward":
-                    out = torch.ops.aten.tanh_backward.default(a, b)
-                else:
-                    raise ValueError(f"Unknown BINARY op: {op}")
+                    b_mat = self._materialize_view(self.shards[int(b_id)], b_view)
 
                 if a_id is not None:
                     src_sid = int(a_id)
                 else:
                     assert b_id is not None
                     src_sid = int(b_id)
-                store_t = a_base if (inplace and a_view is not None and a_id is not None and out_id == int(a_id)) else out
-                return self._store_and_resp_locked(
-                    out_id, out, req, src_sid=src_sid, protect=protect, evicted=evicted, store_tensor=store_t
-                )
+                ref_tensor = a_mat if a_mat is not None else b_mat
+                assert ref_tensor is not None
+                est_out_bytes = 0 if (inplace and a_id is not None and out_id == int(a_id)) else self._nbytes(ref_tensor)
+                est_need = est_out_bytes + (len(payload) if (a_id is None or b_id is None) else 0)
+
+                if any_tier1 or (not inplace and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
+                    a_cpu_base = (
+                        a_base if a_base.device.type == "cpu" else a_base.detach().to("cpu")
+                    ) if a_base is not None else None
+                    a_cpu = (
+                        self._materialize_view(a_cpu_base, a_view)
+                        if a_cpu_base is not None
+                        else unpack_tensor(payload, req["a_shape"], req["a_dtype"])
+                    )
+                    if b_id is not None:
+                        b_base_cur = self.shards[int(b_id)]
+                        b_cpu_base = b_base_cur if b_base_cur.device.type == "cpu" else b_base_cur.detach().to("cpu")
+                        b_cpu = self._materialize_view(b_cpu_base, b_view)
+                    else:
+                        b_cpu = unpack_tensor(payload, req["b_shape"], req["b_dtype"])
+                    out = self._exec_binary_op(op, a_cpu, b_cpu, req)
+                    keep_tier1 = self.store.tier1_enabled and (
+                        (a_id is not None and (int(a_id) in self.store.tier1) and inplace and out_id == int(a_id))
+                        or not self.store.fits_in_tier0(self._nbytes(out))
+                    )
+                    store_t = (
+                        a_cpu_base
+                        if (inplace and a_view is not None and a_id is not None and out_id == int(a_id) and a_cpu_base is not None)
+                        else out
+                    )
+                    if not keep_tier1 and store_t.device.type == "cpu":
+                        target_dev = self._target_device(out.dtype)
+                        if target_dev.type != "cpu":
+                            store_t = store_t.to(device=target_dev)
+                    return self._store_and_resp_locked(
+                        out_id,
+                        out,
+                        req,
+                        src_sid=src_sid,
+                        protect=protect,
+                        stats=stats,
+                        store_tensor=store_t,
+                        force_tier1=keep_tier1,
+                        count_direct_tier1=keep_tier1 and not (inplace and a_id is not None and out_id == int(a_id)),
+                    )
+
+                if est_need > 0:
+                    stats = stats + self.store.evict_for_budget(est_need, protect=protect | {out_id})
+
+                def _run_binary_gpu() -> tuple[torch.Tensor, torch.Tensor | None]:
+                    cur_a_base: torch.Tensor | None = None
+                    if a_id is not None:
+                        cur_a_base = self.shards[int(a_id)]
+                        cur_a = self._materialize_view(cur_a_base, a_view)
+                    else:
+                        cur_a = None
+                    if b_id is not None:
+                        cur_b = self._materialize_view(self.shards[int(b_id)], b_view)
+                    else:
+                        cur_b = None
+                    if cur_a is None:
+                        assert cur_b is not None
+                        cur_a = unpack_tensor(payload, req["a_shape"], req["a_dtype"]).to(device=cur_b.device)
+                    elif cur_b is None:
+                        cur_b = unpack_tensor(payload, req["b_shape"], req["b_dtype"]).to(device=cur_a.device)
+                    if cur_a.device != cur_b.device:
+                        cur_b = cur_b.to(cur_a.device)
+                    return self._exec_binary_op(op, cur_a, cur_b, req), cur_a_base
+
+                try:
+                    (out, cur_a_base), oom_stats = self._run_with_oom_retry_locked(
+                        _run_binary_gpu,
+                        protect=protect | {out_id},
+                    )
+                    stats = stats + oom_stats
+                    store_t = (
+                        cur_a_base
+                        if (inplace and a_view is not None and a_id is not None and out_id == int(a_id) and cur_a_base is not None)
+                        else out
+                    )
+                    return self._store_and_resp_locked(
+                        out_id,
+                        out,
+                        req,
+                        src_sid=src_sid,
+                        protect=protect,
+                        stats=stats,
+                        store_tensor=store_t,
+                    )
+                except Exception as exc:
+                    if self.store.tier1_enabled and _is_oom_error(exc):
+                        a_cpu_base = (
+                            self.shards[int(a_id)].detach().to("cpu") if a_id is not None else None
+                        )
+                        a_cpu = (
+                            self._materialize_view(a_cpu_base, a_view)
+                            if a_cpu_base is not None
+                            else unpack_tensor(payload, req["a_shape"], req["a_dtype"])
+                        )
+                        if b_id is not None:
+                            b_cpu = self._materialize_view(self.shards[int(b_id)].detach().to("cpu"), b_view)
+                        else:
+                            b_cpu = unpack_tensor(payload, req["b_shape"], req["b_dtype"])
+                        out = self._exec_binary_op(op, a_cpu, b_cpu, req)
+                        store_t = (
+                            a_cpu_base
+                            if (inplace and a_view is not None and a_id is not None and out_id == int(a_id) and a_cpu_base is not None)
+                            else out
+                        )
+                        return self._store_and_resp_locked(
+                            out_id,
+                            out,
+                            req,
+                            src_sid=src_sid,
+                            protect=protect,
+                            stats=stats,
+                            store_tensor=store_t,
+                            force_tier1=True,
+                            count_direct_tier1=not (inplace and a_id is not None and out_id == int(a_id)),
+                        )
+                    raise
 
             if cmd == "TERNARY":
                 a_id = req.get("a_id")
@@ -2509,10 +3605,7 @@ class DensorWorker:
                 inplace = bool(req.get("inplace", False))
                 a_view = req.get("a_view")
                 protect = {int(s) for s in (a_id, b_id, c_id) if s is not None}
-                evicted = 0
-                for sid in protect:
-                    _, ev = self._ensure_in_tier0_locked(sid, protect)
-                    evicted += ev
+                stats = self._ensure_many_locked(sorted(protect), protect)
                 ref_sid = next(iter(protect))
                 ref_dev = self.shards[ref_sid].device
 
@@ -2567,60 +3660,149 @@ class DensorWorker:
                 src_sid = int(a_id) if a_id is not None else ref_sid
                 store_t = a_base if (inplace and a_view is not None and a_id is not None and out_id == int(a_id)) else out
                 return self._store_and_resp_locked(
-                    out_id, out, req, src_sid=src_sid, protect=protect, evicted=evicted, store_tensor=store_t
+                    out_id, out, req, src_sid=src_sid, protect=protect, stats=stats, store_tensor=store_t
                 )
 
             if cmd == "REDUCE":
                 in_id = int(req["in_id"])
-                x, _, evicted = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
-                out = self._run_reduce_op(x, req)
-                self._sync_device()
+                in_view = req.get("in_view")
+                _, _, stats = self._promote_with_view_locked(in_id, in_view, {in_id})
+                try:
+                    out, oom_stats = self._run_with_oom_retry_locked(
+                        lambda: self._run_reduce_op(self._materialize_view(self.store[in_id], in_view), req),
+                        protect={in_id},
+                    )
+                    stats = stats + oom_stats
+                except Exception as exc:
+                    if self.store.tier1_enabled and _is_oom_error(exc):
+                        x_cpu = self._materialize_view(self.store[in_id].detach().to("cpu"), in_view)
+                        out = self._run_reduce_op(x_cpu, req)
+                    else:
+                        raise
+                if out.device.type in ("cuda", "mps"):
+                    self._sync_device()
                 resp = {
                     "ok": True,
                     "shape": list(out.shape),
                     "dtype": dtype_to_name(out.dtype),
+                    **stats.to_rpc_fields(),
                 }
-                if evicted > 0:
-                    resp["evicted"] = evicted
                 return resp, pack_tensor(out)
 
             if cmd == "REDUCE_TO_SHARD":
                 in_id = int(req["in_id"])
                 out_id = int(req["out_id"])
-                x, _, evicted = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
+                in_view = req.get("in_view")
+                x, _, stats = self._promote_with_view_locked(in_id, in_view, {in_id})
                 out = self._run_reduce_op(x, req)
-                return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect={in_id}, evicted=evicted)
+                return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect={in_id}, stats=stats)
 
             if cmd == "MM":
                 a_id = int(req["a_id"])
                 b_id = req.get("b_id")
                 out_id = int(req["out_id"])
                 op = req.get("op", "mm")
+                a_view = req.get("a_view")
+                b_view = req.get("b_view")
                 protect = {a_id} | ({int(b_id)} if b_id is not None else set())
-                evicted = 0
-                for sid in protect:
-                    _, ev = self._ensure_in_tier0_locked(sid, protect)
-                    evicted += ev
-                a = self._materialize_view(self.shards[a_id], req.get("a_view"))
+                stats = self._ensure_many_locked(sorted(protect), protect)
+                any_tier1 = any(sid in self.store.tier1 for sid in protect)
+
+                a_mat = self._materialize_view(self.shards[a_id], a_view)
                 b_nbytes = int(req.get("b_nbytes", 0))
                 if b_id is not None:
-                    b = self._materialize_view(self.shards[int(b_id)], req.get("b_view"))
-                    if b.device != a.device:
-                        b = b.to(a.device)
+                    b_mat = self._materialize_view(self.shards[int(b_id)], b_view)
+                    b_cols = int(b_mat.shape[1]) if b_mat.ndim >= 2 else 1
                 else:
-                    b_raw = payload[:b_nbytes]
-                    b = unpack_tensor(b_raw, req["b_shape"], req["b_dtype"]).to(device=a.device)
-                if op == "mm":
-                    out = torch.mm(a, b)
-                elif op == "addmm":
-                    bias_raw = payload[b_nbytes:]
-                    bias = unpack_tensor(bias_raw, req["bias_shape"], req["bias_dtype"]).to(device=a.device)
-                    beta = req.get("beta", 1)
-                    alpha = req.get("alpha", 1)
-                    out = torch.addmm(bias, a, b, beta=beta, alpha=alpha)
-                else:
+                    b_shape = req["b_shape"]
+                    b_cols = int(b_shape[1]) if len(b_shape) >= 2 else 1
+                est_out_bytes = int(a_mat.shape[0]) * b_cols * a_mat.element_size()
+                est_need = est_out_bytes + (len(payload) if b_id is None else 0)
+
+                def _run_mm_on(a_cur: torch.Tensor, b_cur: torch.Tensor, target_dev: torch.device) -> torch.Tensor:
+                    if op == "mm":
+                        return torch.mm(a_cur, b_cur)
+                    if op == "addmm":
+                        bias_raw = payload[b_nbytes:]
+                        bias = unpack_tensor(bias_raw, req["bias_shape"], req["bias_dtype"]).to(device=target_dev)
+                        beta = req.get("beta", 1)
+                        alpha = req.get("alpha", 1)
+                        return torch.addmm(bias, a_cur, b_cur, beta=beta, alpha=alpha)
                     raise ValueError(f"Unknown MM op: {op}")
-                return self._store_and_resp_locked(out_id, out, req, src_sid=a_id, protect=protect, evicted=evicted)
+
+                if any_tier1 or (self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
+                    a_cpu = self._materialize_view(
+                        self.shards[a_id] if self.shards[a_id].device.type == "cpu" else self.shards[a_id].detach().to("cpu"),
+                        a_view,
+                    )
+                    if b_id is not None:
+                        b_raw_t = self.shards[int(b_id)]
+                        b_cpu = self._materialize_view(
+                            b_raw_t if b_raw_t.device.type == "cpu" else b_raw_t.detach().to("cpu"),
+                            b_view,
+                        )
+                    else:
+                        b_cpu = unpack_tensor(payload[:b_nbytes], req["b_shape"], req["b_dtype"])
+                    out = _run_mm_on(a_cpu, b_cpu, torch.device("cpu"))
+                    keep_tier1 = self.store.tier1_enabled and not self.store.fits_in_tier0(self._nbytes(out))
+                    if not keep_tier1:
+                        out = out.to(device=self._target_device(out.dtype))
+                    return self._store_and_resp_locked(
+                        out_id,
+                        out,
+                        req,
+                        src_sid=a_id,
+                        protect=protect,
+                        stats=stats,
+                        force_tier1=keep_tier1,
+                        count_direct_tier1=keep_tier1,
+                    )
+
+                stats = stats + self.store.evict_for_budget(est_need, protect=protect | {out_id})
+
+                def _run_mm_gpu() -> torch.Tensor:
+                    cur_a = self._materialize_view(self.shards[a_id], a_view)
+                    if b_id is not None:
+                        cur_b = self._materialize_view(self.shards[int(b_id)], b_view)
+                        if cur_b.device != cur_a.device:
+                            cur_b = cur_b.to(cur_a.device)
+                    else:
+                        cur_b = unpack_tensor(payload[:b_nbytes], req["b_shape"], req["b_dtype"]).to(device=cur_a.device)
+                    return _run_mm_on(cur_a, cur_b, cur_a.device)
+
+                try:
+                    out, oom_stats = self._run_with_oom_retry_locked(
+                        _run_mm_gpu,
+                        protect=protect | {out_id},
+                    )
+                    stats = stats + oom_stats
+                    return self._store_and_resp_locked(
+                        out_id,
+                        out,
+                        req,
+                        src_sid=a_id,
+                        protect=protect,
+                        stats=stats,
+                    )
+                except Exception as exc:
+                    if self.store.tier1_enabled and _is_oom_error(exc):
+                        a_cpu = self._materialize_view(self.shards[a_id].detach().to("cpu"), a_view)
+                        if b_id is not None:
+                            b_cpu = self._materialize_view(self.shards[int(b_id)].detach().to("cpu"), b_view)
+                        else:
+                            b_cpu = unpack_tensor(payload[:b_nbytes], req["b_shape"], req["b_dtype"])
+                        out = _run_mm_on(a_cpu, b_cpu, torch.device("cpu"))
+                        return self._store_and_resp_locked(
+                            out_id,
+                            out,
+                            req,
+                            src_sid=a_id,
+                            protect=protect,
+                            stats=stats,
+                            force_tier1=True,
+                            count_direct_tier1=True,
+                        )
+                    raise
 
             llm_resp = (
                 self._handle_shape_index_cmd_locked(cmd, req, payload)
@@ -2696,14 +3878,16 @@ def run_worker(
         str | None,
         typer.Option(
             "--vram-budget",
-            help="Optional Tier-0 VRAM byte budget before LRU eviction to Tier-1 CPU RAM (e.g. 128MiB).",
+            envvar="DENSOR_VRAM_BUDGET",
+            help="Tier-0 VRAM high-water budget before LRU eviction to Tier-1 RAM (default: 85% on CUDA, off on MPS/CPU; 0 disables).",
         ),
     ] = None,
     ram_budget: Annotated[
         str | None,
         typer.Option(
             "--ram-budget",
-            help="Optional Tier-1 host RAM byte budget advertised in worker telemetry (e.g. 48GiB).",
+            envvar="DENSOR_RAM_BUDGET",
+            help="Tier-1 host RAM capacity budget (default: 75% of host RAM on CUDA, off on MPS; 0 disables).",
         ),
     ] = None,
     default_lease_ttl: Annotated[
@@ -2765,13 +3949,16 @@ def run_worker(
     srv.listen(64)
 
     logger.info(
-        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs)",
+        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, vram_budget=%s, ram_budget=%s)",
         worker.name,
         worker.device,
         worker.device_name,
         host,
         port,
         worker.default_lease_ttl_s,
+        "enabled" if worker.store.tier1_enabled else "disabled",
+        f"{worker.vram_budget // (1024 * 1024)}MiB" if worker.vram_budget is not None else "unbounded",
+        f"{worker.ram_budget // (1024 * 1024)}MiB" if worker.ram_budget is not None else "unbounded",
     )
 
     try:

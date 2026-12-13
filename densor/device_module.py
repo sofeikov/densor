@@ -118,23 +118,53 @@ def total_vram() -> int:
 
 
 def format_status() -> str:
-    """Format unified virtual GPU VRAM status and per-node breakdown.
+    """Format unified virtual GPU VRAM and Tier-1 RAM status with per-node breakdown.
 
     Returns:
         Multi-line human-readable status summary string.
     """
     infos = cluster_info()
-    total_b = sum(i["total_vram"] for i in infos)
-    used_b = sum(i["used_vram"] for i in infos)
-    lines = [
-        f"Densor Unified Device (densor:0): {used_b / (1024**2):.1f} MiB / {total_b / (1024**2):.1f} MiB across {len(infos)} nodes"
-    ]
-    for idx, i in enumerate(infos):
-        lines.append(
-            f"  [{idx}] {i['name']} ({i['backend'].upper()} - {i['device_name']}): "
-            f"used={i['used_vram'] / (1024**2):.1f} MiB / total={i['total_vram'] / (1024**2):.1f} MiB, "
-            f"torch_alloc={i['torch_allocated'] / (1024**2):.1f} MiB, shards={i['num_shards']}"
+    total_b = sum(int(i["total_vram"]) for i in infos)
+    used_b = sum(int(i["used_vram"]) for i in infos)
+    tier0_total = sum(int(i.get("tier0_total", i["total_vram"])) for i in infos)
+    tier0_used = sum(int(i.get("tier0_used", i["used_vram"])) for i in infos)
+    tier1_total = sum(int(i.get("tier1_total", 0)) for i in infos)
+    tier1_used = sum(int(i.get("tier1_used", 0)) for i in infos)
+    mib = 1024**2
+    has_tier1 = tier1_total > 0 or tier1_used > 0 or any(int(i.get("evictions", 0)) > 0 for i in infos)
+
+    if has_tier1:
+        pool_used = tier0_used + tier1_used
+        pool_total = tier0_total + tier1_total
+        header = (
+            f"Densor Unified Device (densor:0): {pool_used / mib:.1f} MiB / {pool_total / mib:.1f} MiB "
+            f"(Tier-0={tier0_used / mib:.1f}/{tier0_total / mib:.1f} MiB, "
+            f"Tier-1={tier1_used / mib:.1f}/{tier1_total / mib:.1f} MiB) across {len(infos)} nodes"
         )
+    else:
+        header = (
+            f"Densor Unified Device (densor:0): {used_b / mib:.1f} MiB / {total_b / mib:.1f} MiB "
+            f"across {len(infos)} nodes"
+        )
+
+    lines = [header]
+    for idx, i in enumerate(infos):
+        line = (
+            f"  [{idx}] {i['name']} ({i['backend'].upper()} - {i['device_name']}): "
+            f"used={i['used_vram'] / mib:.1f} MiB / total={i['total_vram'] / mib:.1f} MiB, "
+            f"torch_alloc={i['torch_allocated'] / mib:.1f} MiB, shards={i['num_shards']}"
+        )
+        t1_tot = int(i.get("tier1_total", 0))
+        t1_use = int(i.get("tier1_used", 0))
+        ev = int(i.get("evictions", 0))
+        if t1_tot > 0 or t1_use > 0 or ev > 0:
+            t0_tot = int(i.get("tier0_total", i["total_vram"]))
+            t0_use = int(i.get("tier0_used", i["used_vram"]))
+            line += (
+                f", tier0={t0_use / mib:.1f}/{t0_tot / mib:.1f} MiB, "
+                f"tier1={t1_use / mib:.1f}/{t1_tot / mib:.1f} MiB, evictions={ev}"
+            )
+        lines.append(line)
     return "\n".join(lines)
 
 
