@@ -44,8 +44,13 @@ class RpcCommand(StrEnum):
     REDUCE_TO_SHARD = "REDUCE_TO_SHARD"
     MM = "MM"
     MM_PARTIAL = "MM_PARTIAL"
+    SCALED_MM = "SCALED_MM"
     BMM = "BMM"
+    CONV_FWD = "CONV_FWD"
+    CONV_BWD = "CONV_BWD"
     CAT = "CAT"
+    ARANGE = "ARANGE"
+    CUMSUM = "CUMSUM"
     INDEX_SELECT = "INDEX_SELECT"
     EMBEDDING_BWD = "EMBEDDING_BWD"
     LAYER_NORM_FWD = "LAYER_NORM_FWD"
@@ -112,6 +117,12 @@ class UnaryOp(StrEnum):
     POW_SCALAR = "pow_scalar"
     CLAMP = "clamp"
     CAST = "cast"
+    EQ_SCALAR = "eq_scalar"
+    NE_SCALAR = "ne_scalar"
+    LT_SCALAR = "lt_scalar"
+    LE_SCALAR = "le_scalar"
+    GT_SCALAR = "gt_scalar"
+    GE_SCALAR = "ge_scalar"
 
 
 class BinaryOp(StrEnum):
@@ -127,6 +138,12 @@ class BinaryOp(StrEnum):
     GELU_BACKWARD = "gelu_backward"
     SIGMOID_BACKWARD = "sigmoid_backward"
     TANH_BACKWARD = "tanh_backward"
+    EQ = "eq"
+    NE = "ne"
+    LT = "lt"
+    LE = "le"
+    GT = "gt"
+    GE = "ge"
 
 
 class TernaryOp(StrEnum):
@@ -145,6 +162,9 @@ class ReduceOp(StrEnum):
     AMAX = "amax"
     AMIN = "amin"
     ALL = "all"
+    ANY = "any"
+    ARGMAX = "argmax"
+    ARGMIN = "argmin"
 
 
 class MatmulOp(StrEnum):

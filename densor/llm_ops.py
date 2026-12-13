@@ -325,11 +325,120 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
             _run,
         )
 
+    def _convolution_overrideable_impl(
+        input_t: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        stride: Sequence[int],
+        padding: Sequence[int],
+        dilation: Sequence[int],
+        transposed: bool,
+        output_padding: Sequence[int],
+        groups: int,
+    ) -> torch.Tensor:
+        """Dispatch ``aten::convolution_overrideable`` natively across batch shards."""
+        stride_l = [int(v) for v in stride]
+        padding_l = [int(v) for v in padding]
+        dilation_l = [int(v) for v in dilation]
+        out_pad_l = [int(v) for v in output_padding]
+
+        def _run() -> tuple[bool, Any]:
+            res = runtime._handle_convolution_fwd(
+                input_t,
+                weight,
+                bias,
+                stride_l,
+                padding_l,
+                dilation_l,
+                bool(transposed),
+                out_pad_l,
+                int(groups),
+            )
+            return (res is not None, res)
+
+        return runtime.run_registered_native_op(
+            "aten::convolution",
+            "default",
+            (
+                input_t,
+                weight,
+                bias,
+                stride_l,
+                padding_l,
+                dilation_l,
+                bool(transposed),
+                out_pad_l,
+                int(groups),
+            ),
+            _run,
+        )
+
+    def _convolution_backward_overrideable_impl(
+        grad_output: torch.Tensor,
+        input_t: torch.Tensor,
+        weight: torch.Tensor,
+        stride: Sequence[int],
+        padding: Sequence[int],
+        dilation: Sequence[int],
+        transposed: bool,
+        output_padding: Sequence[int],
+        groups: int,
+        output_mask: Sequence[bool],
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Dispatch ``aten::convolution_backward_overrideable`` natively across batch shards."""
+        stride_l = [int(v) for v in stride]
+        padding_l = [int(v) for v in padding]
+        dilation_l = [int(v) for v in dilation]
+        out_pad_l = [int(v) for v in output_padding]
+        mask = [bool(m) for m in output_mask]
+        bias_sizes: list[int] | None = (
+            [int(weight.shape[0] if not transposed else weight.shape[1] * int(groups))]
+            if len(mask) >= 3 and mask[2]
+            else None
+        )
+
+        def _run() -> tuple[bool, Any]:
+            res = runtime._handle_convolution_bwd(
+                grad_output,
+                input_t,
+                weight,
+                bias_sizes,
+                stride_l,
+                padding_l,
+                dilation_l,
+                bool(transposed),
+                out_pad_l,
+                int(groups),
+                mask,
+            )
+            return (res is not None, res)
+
+        return runtime.run_registered_native_op(
+            "aten::convolution_backward",
+            "default",
+            (
+                grad_output,
+                input_t,
+                weight,
+                bias_sizes,
+                stride_l,
+                padding_l,
+                dilation_l,
+                bool(transposed),
+                out_pad_l,
+                int(groups),
+                mask,
+            ),
+            _run,
+        )
+
     lib.impl("scaled_dot_product_attention", _sdpa_impl, "AutogradPrivateUse1")
     lib.impl("scaled_dot_product_attention", _sdpa_impl, "PrivateUse1")
     lib.impl("rms_norm", _rms_norm_impl, "AutogradPrivateUse1")
     lib.impl("rms_norm", _rms_norm_impl, "PrivateUse1")
     lib.impl("native_layer_norm", _native_layer_norm_impl, "PrivateUse1")
     lib.impl("embedding", _embedding_impl, "PrivateUse1")
+    lib.impl("convolution_overrideable", _convolution_overrideable_impl, "PrivateUse1")
+    lib.impl("convolution_backward_overrideable", _convolution_backward_overrideable_impl, "PrivateUse1")
 
     _ATEN_LIB = lib

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import itertools
 import json
+import math
 import os
 import socket
 import threading
@@ -38,7 +39,7 @@ from .enums import (
 )
 from .formatting import compute_corner_plan
 from .logging_utils import ensure_logging, get_logger
-from .protocol import dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor, unpack_tensor
+from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor, unpack_tensor
 from .sync_barriers import is_data_dependent_op
 
 logger = get_logger(__name__)
@@ -66,6 +67,27 @@ _SCALAR_UNARY_OPS: frozenset[UnaryOp] = frozenset(
         UnaryOp.SUB_SCALAR,
         UnaryOp.MUL_SCALAR,
         UnaryOp.POW_SCALAR,
+    }
+)
+_COMPARE_SCALAR_UNARY_OPS: frozenset[UnaryOp] = frozenset(
+    {
+        UnaryOp.EQ_SCALAR,
+        UnaryOp.NE_SCALAR,
+        UnaryOp.LT_SCALAR,
+        UnaryOp.LE_SCALAR,
+        UnaryOp.GT_SCALAR,
+        UnaryOp.GE_SCALAR,
+    }
+)
+_BOOL_OUT_UNARY_OPS: frozenset[UnaryOp] = frozenset({UnaryOp.ISNEGINF}) | _COMPARE_SCALAR_UNARY_OPS
+_BOOL_OUT_BINARY_OPS: frozenset[BinaryOp] = frozenset(
+    {
+        BinaryOp.EQ,
+        BinaryOp.NE,
+        BinaryOp.LT,
+        BinaryOp.LE,
+        BinaryOp.GT,
+        BinaryOp.GE,
     }
 )
 _BINARY_TO_SCALAR_UNARY: dict[BinaryOp, UnaryOp] = {
@@ -1617,7 +1639,8 @@ class DensorRuntime:
         if len(s_shape) > len(target_shape):
             return False
         if len(s_shape) == len(target_shape) and len(s_shape) > 0 and s_shape[0] != 1:
-            return False
+            if small.stride()[0] != 0:
+                return False
         return all(sd == 1 or sd == td for td, sd in zip(reversed(target_shape), reversed(s_shape), strict=False))
 
     def _rebind_if_resized(self, t: torch.Tensor, entry: StorageEntry) -> StorageEntry:
@@ -1640,6 +1663,79 @@ class DensorRuntime:
             new_shards = self._plan_shards(shape_t)
             return self._register_entry(entry.storage_id, shape_t, dtype_to_name(t.dtype), new_shards)
         return entry
+
+    @staticmethod
+    def _shards_to_views(shards: list[ShardSpec]) -> list[dict[str, Any]]:
+        """Convert a list of :class:`ShardSpec` descriptors into view dictionaries.
+
+        Args:
+            shards: Shard descriptors to wrap.
+
+        Returns:
+            List of ``{"shard", "view", "start", "end"}`` dictionaries.
+        """
+        return [{"shard": sh, "view": None, "start": sh.start, "end": sh.end} for sh in shards]
+
+    @staticmethod
+    def _is_non_overlapping_strided(t: torch.Tensor) -> bool:
+        """Return whether ``t``'s layout maps distinct logical indices to distinct storage offsets.
+
+        Args:
+            t: Tensor to inspect.
+
+        Returns:
+            ``True`` if ``t`` is contiguous or non-overlapping with positive strides.
+        """
+        if t.is_contiguous():
+            return True
+        dims = [(int(st), int(sz)) for sz, st in zip(t.shape, t.stride(), strict=True) if int(sz) > 1]
+        if any(st <= 0 for st, _ in dims):
+            return False
+        dims.sort(key=lambda pair: pair[0])
+        for i in range(len(dims) - 1):
+            st_cur, sz_cur = dims[i]
+            st_nxt, _ = dims[i + 1]
+            if st_nxt < st_cur * sz_cur:
+                return False
+        return True
+
+    def _resolve_out_views(
+        self,
+        ref: StorageEntry | list[dict[str, Any]],
+        out: torch.Tensor,
+        expected_shape: tuple[int, ...],
+        expected_dtype: torch.dtype,
+        *,
+        input_sids: set[int] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Validate ``out=`` and return per-worker shard/view specs (including strided views).
+
+        Args:
+            ref: Reference :class:`StorageEntry` or resolved shard-view list.
+            out: Caller-supplied ``out=`` tensor.
+            expected_shape: Required output tensor shape.
+            expected_dtype: Required output tensor dtype.
+            input_sids: Optional set of input storage IDs to guard against aliasing
+                when rebinding shards.
+
+        Returns:
+            Matching output view descriptor list ``{"shard", "view", "start", "end"}``,
+            or ``None`` if CPU fallback is required.
+        """
+        if not _is_densor(out) or out.dtype != expected_dtype:
+            return None
+        out_shards = self._resolve_out_shards(ref, out, expected_shape, expected_dtype, input_sids=input_sids)
+        if out_shards is not None:
+            return self._shards_to_views(out_shards)
+        if tuple(int(d) for d in out.shape) != expected_shape or not self._is_non_overlapping_strided(out):
+            return None
+        ref_views: list[dict[str, Any]] = (
+            ref if isinstance(ref, list) else self._shards_to_views(ref.shards)
+        )
+        out_views = self._resolve_shard_views(out)
+        if out_views is None or not self._views_match_split(ref_views, out_views):
+            return None
+        return out_views
 
     def _resolve_out_shards(
         self,
@@ -1890,6 +1986,8 @@ class DensorRuntime:
         Returns:
             Output densor tensor, or ``None`` when preconditions require CPU fallback.
         """
+        if t.dtype in FP8_DTYPES and op != UnaryOp.CAST:
+            return None
         views = self._resolve_shard_views(t)
         if views is None:
             return None
@@ -1912,18 +2010,20 @@ class DensorRuntime:
         if op in (UnaryOp.TRIL, UnaryOp.TRIU) and t.ndim < 2:
             return None
 
-        out_dtype = torch.bool if op == UnaryOp.ISNEGINF else t.dtype
+        out_dtype = torch.bool if op in _BOOL_OUT_UNARY_OPS else t.dtype
         shape_t = tuple(int(d) for d in t.shape)
         if inplace:
             if not self._is_base_view(t, entry):
                 return None
-            out_shards = entry.shards
+            out_views = self._shards_to_views(entry.shards)
         elif out is not None:
-            out_shards = self._resolve_out_shards(views, out, shape_t, out_dtype, input_sids={entry.storage_id})
-            if out_shards is None:
+            out_views_opt = self._resolve_out_views(views, out, shape_t, out_dtype, input_sids={entry.storage_id})
+            if out_views_opt is None:
                 return None
+            out_views = out_views_opt
         else:
             out_shards = self._make_shards_from_views(views)
+            out_views = self._shards_to_views(out_shards)
         owner_pid = os.getpid()
         items = [
             (
@@ -1931,26 +2031,27 @@ class DensorRuntime:
                 {
                     "cmd": RpcCommand.UNARY,
                     "in_id": v["shard"].shard_id,
-                    "out_id": out_sh.shard_id,
+                    "out_id": ov["shard"].shard_id,
                     "in_view": v["view"],
+                    "out_view": ov["view"],
                     "op": op,
                     "inplace": inplace,
                     "session_id": self.session_id,
                     "owner_pid": owner_pid,
-                    "start": out_sh.start,
-                    "end": out_sh.end,
+                    "start": ov["start"],
+                    "end": ov["end"],
                     **kwargs,
                 },
                 b"",
             )
-            for v, out_sh in zip(views, out_shards, strict=True)
+            for v, ov in zip(views, out_views, strict=True)
         ]
         self._dispatch_rpc(items, fire_and_forget=True)
         if inplace:
             return t
         if out is not None:
             return out
-        return self._wrap_shards(shape_t, out_dtype, out_shards)
+        return self._wrap_shards(shape_t, out_dtype, [ov["shard"] for ov in out_views])
 
     def _handle_binary(
         self,
@@ -1997,11 +2098,15 @@ class DensorRuntime:
                 return self._handle_unary(b, UnaryOp.MUL_SCALAR, inplace=False, out=out, scalar=a)
 
         if isinstance(a, torch.Tensor):
+            if a.dtype in FP8_DTYPES:
+                return None
             a_dtype = a.dtype
         else:
             return None
 
         if isinstance(b, torch.Tensor):
+            if b.dtype in FP8_DTYPES:
+                return None
             b_dtype = b.dtype
         else:
             return None
@@ -2013,9 +2118,12 @@ class DensorRuntime:
         if op == BinaryOp.SUB and a_dtype == torch.bool:
             return None
 
-        res_dtype = torch.result_type(a, b) if op != BinaryOp.DIV else (
-            torch.promote_types(a_dtype, b_dtype) if (a.is_floating_point() or b.is_floating_point()) else torch.float32
-        )
+        if op in _BOOL_OUT_BINARY_OPS:
+            res_dtype = torch.bool
+        elif op == BinaryOp.DIV:
+            res_dtype = torch.promote_types(a_dtype, b_dtype) if (a.is_floating_point() or b.is_floating_point()) else torch.float32
+        else:
+            res_dtype = torch.result_type(a, b)
         if inplace and res_dtype != a_dtype:
             return None
         if op == BinaryOp.DIV and res_dtype != a_dtype and not (a_is_d and not b_is_d and b.numel() == 1):
@@ -2029,70 +2137,94 @@ class DensorRuntime:
         b_shape = tuple(int(d) for d in b.shape)
         owner_pid = os.getpid()
 
-        # Case 1: both are densor tensors with identical shape, dtype, and shard split
-        if a_views is not None and b_views is not None and a_shape == b_shape and a_dtype == b_dtype and self._views_match_split(a_views, b_views):
-            a_entry = self._get_entry(a)
-            b_entry = self._get_entry(b)
-            if inplace:
-                if not self._is_base_view(a, a_entry):
-                    return None
-                out_shards = a_entry.shards
-            elif out is not None:
-                out_shards = self._resolve_out_shards(
-                    a_views, out, a_shape, res_dtype, input_sids={a_entry.storage_id, b_entry.storage_id}
-                )
-                if out_shards is None:
-                    return None
-            else:
-                out_shards = self._make_shards_from_views(a_views)
-            items = [
-                (
-                    va["shard"].worker_idx,
-                    {
-                        "cmd": RpcCommand.BINARY,
-                        "a_id": va["shard"].shard_id,
-                        "b_id": vb["shard"].shard_id,
-                        "a_view": va["view"],
-                        "b_view": vb["view"],
-                        "out_id": so.shard_id,
-                        "op": op,
-                        "inplace": inplace,
-                        "alpha": alpha,
-                        "threshold": threshold,
-                        "weight": weight,
-                        "approximate": approximate,
-                        "session_id": self.session_id,
-                        "owner_pid": owner_pid,
-                        "start": so.start,
-                        "end": so.end,
-                    },
-                    b"",
-                )
-                for va, vb, so in zip(a_views, b_views, out_shards, strict=True)
-            ]
-            self._dispatch_rpc(items, fire_and_forget=True)
-            if inplace:
-                return a
-            if out is not None:
-                return out
-            return self._wrap_shards(a_shape, res_dtype, out_shards)
+        # Case 1: both are densor tensors with matching dim-0 shard splits (exact shape or trailing broadcast)
+        if (
+            a_views is not None
+            and b_views is not None
+            and len(a_shape) == len(b_shape) >= 1
+            and a_shape[0] == b_shape[0]
+            and (a_dtype == b_dtype or op in _BOOL_OUT_BINARY_OPS)
+            and self._views_match_split(a_views, b_views)
+        ):
+            try:
+                out_shape = tuple(int(d) for d in torch.broadcast_shapes(a_shape, b_shape))
+            except RuntimeError:
+                out_shape = ()
+            if out_shape and out_shape[0] == a_shape[0] and (not inplace or out_shape == a_shape):
+                a_entry = self._get_entry(a)
+                b_entry = self._get_entry(b)
+                if inplace:
+                    if not self._is_base_view(a, a_entry):
+                        return None
+                    out_views = self._shards_to_views(a_entry.shards)
+                elif out is not None:
+                    out_views_opt = self._resolve_out_views(
+                        a_views, out, out_shape, res_dtype, input_sids={a_entry.storage_id, b_entry.storage_id}
+                    )
+                    if out_views_opt is None:
+                        return None
+                    out_views = out_views_opt
+                else:
+                    out_shards = self._make_shards_from_views(a_views)
+                    out_views = self._shards_to_views(out_shards)
+                items = [
+                    (
+                        va["shard"].worker_idx,
+                        {
+                            "cmd": RpcCommand.BINARY,
+                            "a_id": va["shard"].shard_id,
+                            "b_id": vb["shard"].shard_id,
+                            "a_view": va["view"],
+                            "b_view": vb["view"],
+                            "out_id": vo["shard"].shard_id,
+                            "out_view": vo["view"],
+                            "op": op,
+                            "inplace": inplace,
+                            "alpha": alpha,
+                            "threshold": threshold,
+                            "weight": weight,
+                            "approximate": approximate,
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": vo["start"],
+                            "end": vo["end"],
+                        },
+                        b"",
+                    )
+                    for va, vb, vo in zip(a_views, b_views, out_views, strict=True)
+                ]
+                self._dispatch_rpc(items, fire_and_forget=True)
+                if inplace:
+                    return a
+                if out is not None:
+                    return out
+                return self._wrap_shards(out_shape, res_dtype, [vo["shard"] for vo in out_views])
 
         # Case 2: `a` is sharded and `b` is a CPU tensor or small broadcastable tensor
-        if a_views is not None and self._can_broadcast_small(a_shape, b) and (res_dtype == a_dtype or (op == BinaryOp.DIV and a.is_floating_point())):
+        if (
+            a_views is not None
+            and self._can_broadcast_small(a_shape, b)
+            and (res_dtype == a_dtype or op in _BOOL_OUT_BINARY_OPS or (op == BinaryOp.DIV and a.is_floating_point()))
+        ):
             a_entry = self._get_entry(a)
+            out_dt = res_dtype if op in _BOOL_OUT_BINARY_OPS else a_dtype
             if inplace:
                 if not self._is_base_view(a, a_entry):
                     return None
-                out_shards = a_entry.shards
+                out_views = self._shards_to_views(a_entry.shards)
             elif out is not None:
                 sids = {a_entry.storage_id} | ({self._get_entry(b).storage_id} if b_is_d else set())
-                out_shards = self._resolve_out_shards(a_views, out, a_shape, a_dtype, input_sids=sids)
-                if out_shards is None:
+                out_views_opt = self._resolve_out_views(a_views, out, a_shape, out_dt, input_sids=sids)
+                if out_views_opt is None:
                     return None
+                out_views = out_views_opt
             else:
                 out_shards = self._make_shards_from_views(a_views)
+                out_views = self._shards_to_views(out_shards)
 
             b_cpu = self._gather_cpu_tensor(b) if b_is_d else b.detach().to(Backend.CPU)
+            if len(b_shape) == len(a_shape) > 0 and b_shape[0] != 1 and b.stride()[0] == 0:
+                b_cpu = b_cpu[:1].contiguous()
             if b_cpu.dtype != a_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
                 if b_cpu.numel() == 1 or b_cpu.dtype == a_dtype or torch.result_type(a, b_cpu) == a_dtype:
                     b_cpu = b_cpu.to(dtype=a_dtype)
@@ -2105,7 +2237,8 @@ class DensorRuntime:
                         "a_id": va["shard"].shard_id,
                         "b_id": None,
                         "a_view": va["view"],
-                        "out_id": so.shard_id,
+                        "out_id": vo["shard"].shard_id,
+                        "out_view": vo["view"],
                         "op": op,
                         "inplace": inplace,
                         "alpha": alpha,
@@ -2116,32 +2249,42 @@ class DensorRuntime:
                         "b_dtype": dtype_to_name(b_cpu.dtype),
                         "session_id": self.session_id,
                         "owner_pid": owner_pid,
-                        "start": so.start,
-                        "end": so.end,
+                        "start": vo["start"],
+                        "end": vo["end"],
                     },
                     b_raw,
                 )
-                for va, so in zip(a_views, out_shards, strict=True)
+                for va, vo in zip(a_views, out_views, strict=True)
             ]
             self._dispatch_rpc(items, fire_and_forget=True)
             if inplace:
                 return a
             if out is not None:
                 return out
-            return self._wrap_shards(a_shape, a_dtype, out_shards)
+            return self._wrap_shards(a_shape, out_dt, [vo["shard"] for vo in out_views])
 
         # Case 3: `b` is sharded and `a` is a CPU tensor or small broadcastable tensor
-        if not inplace and b_views is not None and self._can_broadcast_small(b_shape, a) and (res_dtype == b_dtype or (op == BinaryOp.DIV and b.is_floating_point())):
+        if (
+            not inplace
+            and b_views is not None
+            and self._can_broadcast_small(b_shape, a)
+            and (res_dtype == b_dtype or op in _BOOL_OUT_BINARY_OPS or (op == BinaryOp.DIV and b.is_floating_point()))
+        ):
             b_entry = self._get_entry(b)
+            out_dt = res_dtype if op in _BOOL_OUT_BINARY_OPS else b_dtype
             if out is not None:
                 sids = {b_entry.storage_id} | ({self._get_entry(a).storage_id} if a_is_d else set())
-                out_shards = self._resolve_out_shards(b_views, out, b_shape, b_dtype, input_sids=sids)
-                if out_shards is None:
+                out_views_opt = self._resolve_out_views(b_views, out, b_shape, out_dt, input_sids=sids)
+                if out_views_opt is None:
                     return None
+                out_views = out_views_opt
             else:
                 out_shards = self._make_shards_from_views(b_views)
+                out_views = self._shards_to_views(out_shards)
 
             a_cpu = self._gather_cpu_tensor(a) if a_is_d else a.detach().to(Backend.CPU)
+            if len(a_shape) == len(b_shape) > 0 and a_shape[0] != 1 and a.stride()[0] == 0:
+                a_cpu = a_cpu[:1].contiguous()
             if a_cpu.dtype != b_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
                 if a_cpu.numel() == 1 or torch.result_type(a_cpu, b) == b_dtype:
                     a_cpu = a_cpu.to(dtype=b_dtype)
@@ -2154,7 +2297,8 @@ class DensorRuntime:
                         "a_id": None,
                         "b_id": vb["shard"].shard_id,
                         "b_view": vb["view"],
-                        "out_id": so.shard_id,
+                        "out_id": vo["shard"].shard_id,
+                        "out_view": vo["view"],
                         "op": op,
                         "inplace": False,
                         "alpha": alpha,
@@ -2165,17 +2309,17 @@ class DensorRuntime:
                         "a_dtype": dtype_to_name(a_cpu.dtype),
                         "session_id": self.session_id,
                         "owner_pid": owner_pid,
-                        "start": so.start,
-                        "end": so.end,
+                        "start": vo["start"],
+                        "end": vo["end"],
                     },
                     a_raw,
                 )
-                for vb, so in zip(b_views, out_shards, strict=True)
+                for vb, vo in zip(b_views, out_views, strict=True)
             ]
             self._dispatch_rpc(items, fire_and_forget=True)
             if out is not None:
                 return out
-            return self._wrap_shards(b_shape, b_dtype, out_shards)
+            return self._wrap_shards(b_shape, out_dt, [vo["shard"] for vo in out_views])
 
         return None
 
@@ -2208,6 +2352,8 @@ class DensorRuntime:
         if not any(_is_densor(x) for x in ops):
             return None
         if not all(isinstance(x, torch.Tensor) for x in ops):
+            return None
+        if any(x.dtype in FP8_DTYPES for x in ops):
             return None
 
         target_shape = tuple(int(d) for d in torch.broadcast_shapes(a.shape, b.shape, c.shape))
@@ -2257,29 +2403,33 @@ class DensorRuntime:
                 return None
 
         if inplace:
-            out_shards = self._get_entry(a).shards
+            out_views = self._shards_to_views(self._get_entry(a).shards)
         elif out is not None:
-            out_shards = self._resolve_out_shards(ref_views, out, target_shape, res_dtype, input_sids=input_sids)
-            if out_shards is None:
+            out_views_opt = self._resolve_out_views(ref_views, out, target_shape, res_dtype, input_sids=input_sids)
+            if out_views_opt is None:
                 return None
+            out_views = out_views_opt
         else:
             out_shards = self._make_shards_from_views(ref_views)
+            out_views = self._shards_to_views(out_shards)
 
         payload_buf = b"".join(p[2] for p in per_op_payloads if not p[0])
         owner_pid = os.getpid()
         names = ("a", "b", "c")
         items = []
-        for w_idx, out_sh in enumerate(out_shards):
+        for w_idx, ov in enumerate(out_views):
+            out_sh = ov["shard"]
             req: dict[str, Any] = {
                 "cmd": RpcCommand.TERNARY,
                 "op": op,
                 "out_id": out_sh.shard_id,
+                "out_view": ov["view"],
                 "inplace": inplace,
                 "value": value,
                 "session_id": self.session_id,
                 "owner_pid": owner_pid,
-                "start": out_sh.start,
-                "end": out_sh.end,
+                "start": ov["start"],
+                "end": ov["end"],
             }
             for nm, (is_sh, vx, raw, sh_list, dt_name) in zip(names, per_op_payloads, strict=True):
                 if is_sh:
@@ -2298,7 +2448,7 @@ class DensorRuntime:
             return a
         if out is not None:
             return out
-        return self._wrap_shards(target_shape, res_dtype, out_shards)
+        return self._wrap_shards(target_shape, res_dtype, [ov["shard"] for ov in out_views])
 
     def _handle_reduce(
         self,
@@ -2322,6 +2472,8 @@ class DensorRuntime:
         Returns:
             Reduced densor tensor, or ``None`` when CPU fallback is required.
         """
+        if t.dtype in FP8_DTYPES:
+            return None
         views = self._resolve_shard_views(t)
         if views is None:
             return None
@@ -2334,6 +2486,7 @@ class DensorRuntime:
             norm_dims = sorted(set(norm_dims))
         dtype_norm = normalize_dtype(dtype) if dtype is not None else None
         dt_str = dtype_to_name(dtype_norm) if dtype_norm is not None else None
+        bool_out_reduce = op in (ReduceOp.ALL, ReduceOp.ANY)
 
         # Non-dim-0 reduction on multi-shard (or single-shard): keep output distributed on workers!
         if norm_dims is not None and 0 not in norm_dims and len(t.shape) >= 1:
@@ -2342,15 +2495,17 @@ class DensorRuntime:
                 out_shape = tuple(1 if i in norm_dims else s for i, s in enumerate(t_shape))
             else:
                 out_shape = tuple(s for i, s in enumerate(t_shape) if i not in norm_dims)
-            out_dtype = torch.bool if op == ReduceOp.ALL else (dtype_norm if dtype_norm is not None else t.dtype)
+            out_dtype = torch.bool if bool_out_reduce else (dtype_norm if dtype_norm is not None else t.dtype)
             if out is not None:
-                out_shards = self._resolve_out_shards(
+                out_views_opt = self._resolve_out_views(
                     views, out, out_shape, out_dtype, input_sids={t_entry.storage_id}
                 )
-                if out_shards is None:
+                if out_views_opt is None:
                     return None
+                out_views = out_views_opt
             else:
                 out_shards = self._make_shards_from_views(views)
+                out_views = self._shards_to_views(out_shards)
             owner_pid = os.getpid()
             items = [
                 (
@@ -2359,30 +2514,30 @@ class DensorRuntime:
                         "cmd": RpcCommand.REDUCE_TO_SHARD,
                         "in_id": v["shard"].shard_id,
                         "in_view": v["view"],
-                        "out_id": out_sh.shard_id,
+                        "out_id": ov["shard"].shard_id,
+                        "out_view": ov["view"],
                         "op": op,
                         "dim": norm_dims,
                         "keepdim": keepdim,
                         "dtype": dt_str,
                         "session_id": self.session_id,
                         "owner_pid": owner_pid,
-                        "start": out_sh.start,
-                        "end": out_sh.end,
+                        "start": ov["start"],
+                        "end": ov["end"],
                     },
                     b"",
                 )
-                for v, out_sh in zip(views, out_shards, strict=True)
+                for v, ov in zip(views, out_views, strict=True)
             ]
             self._dispatch_rpc(items, fire_and_forget=True)
             if out is not None:
                 return out
-            return self._wrap_shards(out_shape, out_dtype, out_shards)
+            return self._wrap_shards(out_shape, out_dtype, [ov["shard"] for ov in out_views])
 
         # Single-shard full or dim-0 reduction
         if len(views) == 1:
             v = views[0]
             if out is not None:
-                out_shape = tuple(int(d) for d in out.shape)
                 # Compute expected output shape cleanly
                 t_shape = tuple(int(d) for d in t.shape)
                 if norm_dims is None:
@@ -2391,39 +2546,70 @@ class DensorRuntime:
                     exp_shape = tuple(1 if i in norm_dims else s for i, s in enumerate(t_shape))
                 else:
                     exp_shape = tuple(s for i, s in enumerate(t_shape) if i not in norm_dims)
-                exp_dtype = torch.bool if op == ReduceOp.ALL else (dtype_norm if dtype_norm is not None else t.dtype)
-                out_entry = self._rebind_if_resized(out, self._get_entry(out))
-                if not _is_densor(out) or out.dtype != exp_dtype or not self._is_base_view(out, out_entry):
+                exp_dtype = torch.bool if bool_out_reduce else (dtype_norm if dtype_norm is not None else t.dtype)
+                if not _is_densor(out) or out.dtype != exp_dtype:
                     return None
-                if tuple(int(d) for d in out.shape) != exp_shape:
-                    out.resize_(list(exp_shape))
-                    new_sh = [ShardSpec(worker_idx=v["shard"].worker_idx, shard_id=next(self._shard_counter), start=0, end=exp_shape[0] if exp_shape else 0)]
-                    out_entry = self._register_entry(out_entry.storage_id, exp_shape, dtype_to_name(exp_dtype), new_sh)
-                if len(out_entry.shards) == 1 and out_entry.shards[0].worker_idx == v["shard"].worker_idx:
-                    self._dispatch_rpc(
-                        [
-                            (
-                                v["shard"].worker_idx,
-                                {
-                                    "cmd": RpcCommand.REDUCE_TO_SHARD,
-                                    "in_id": v["shard"].shard_id,
-                                    "in_view": v["view"],
-                                    "out_id": out_entry.shards[0].shard_id,
-                                    "op": op,
-                                    "dim": norm_dims,
-                                    "keepdim": keepdim,
-                                    "dtype": dt_str,
-                                    "session_id": self.session_id,
-                                    "owner_pid": os.getpid(),
-                                    "start": out_entry.shards[0].start,
-                                    "end": out_entry.shards[0].end,
-                                },
-                                b"",
-                            )
-                        ],
-                        fire_and_forget=True,
-                    )
-                    return out
+                out_entry = self._rebind_if_resized(out, self._get_entry(out))
+                if self._is_base_view(out, out_entry):
+                    if tuple(int(d) for d in out.shape) != exp_shape:
+                        out.resize_(list(exp_shape))
+                        new_sh = [ShardSpec(worker_idx=v["shard"].worker_idx, shard_id=next(self._shard_counter), start=0, end=exp_shape[0] if exp_shape else 0)]
+                        out_entry = self._register_entry(out_entry.storage_id, exp_shape, dtype_to_name(exp_dtype), new_sh)
+                    if len(out_entry.shards) == 1 and out_entry.shards[0].worker_idx == v["shard"].worker_idx:
+                        self._dispatch_rpc(
+                            [
+                                (
+                                    v["shard"].worker_idx,
+                                    {
+                                        "cmd": RpcCommand.REDUCE_TO_SHARD,
+                                        "in_id": v["shard"].shard_id,
+                                        "in_view": v["view"],
+                                        "out_id": out_entry.shards[0].shard_id,
+                                        "out_view": None,
+                                        "op": op,
+                                        "dim": norm_dims,
+                                        "keepdim": keepdim,
+                                        "dtype": dt_str,
+                                        "session_id": self.session_id,
+                                        "owner_pid": os.getpid(),
+                                        "start": out_entry.shards[0].start,
+                                        "end": out_entry.shards[0].end,
+                                    },
+                                    b"",
+                                )
+                            ],
+                            fire_and_forget=True,
+                        )
+                        return out
+                elif tuple(int(d) for d in out.shape) == exp_shape and self._is_non_overlapping_strided(out):
+                    out_views_1 = self._resolve_shard_views(out)
+                    if out_views_1 is not None and len(out_views_1) == 1 and out_views_1[0]["shard"].worker_idx == v["shard"].worker_idx:
+                        ov1 = out_views_1[0]
+                        self._dispatch_rpc(
+                            [
+                                (
+                                    v["shard"].worker_idx,
+                                    {
+                                        "cmd": RpcCommand.REDUCE_TO_SHARD,
+                                        "in_id": v["shard"].shard_id,
+                                        "in_view": v["view"],
+                                        "out_id": ov1["shard"].shard_id,
+                                        "out_view": ov1["view"],
+                                        "op": op,
+                                        "dim": norm_dims,
+                                        "keepdim": keepdim,
+                                        "dtype": dt_str,
+                                        "session_id": self.session_id,
+                                        "owner_pid": os.getpid(),
+                                        "start": ov1["start"],
+                                        "end": ov1["end"],
+                                    },
+                                    b"",
+                                )
+                            ],
+                            fire_and_forget=True,
+                        )
+                        return out
 
             resp, raw = self._dispatch_rpc(
                 [
@@ -2554,7 +2740,7 @@ class DensorRuntime:
         Returns:
             Output densor tensor, or ``None`` if CPU fallback is needed.
         """
-        if not (_is_densor(a) and a.ndim == 2 and b.ndim == 2 and a.is_floating_point()):
+        if not (_is_densor(a) and a.ndim == 2 and b.ndim == 2 and a.is_floating_point() and a.dtype not in FP8_DTYPES and b.dtype not in FP8_DTYPES):
             return None
         a_views = self._resolve_shard_views(a)
         out_shape = (int(a.shape[0]), int(b.shape[1]))
@@ -4429,6 +4615,1091 @@ class DensorRuntime:
         self._dispatch_rpc(items, fire_and_forget=True)
         return True
 
+    def _handle_argreduce(
+        self,
+        t: torch.Tensor,
+        op: ReduceOp,
+        dim: int | None = None,
+        keepdim: bool = False,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Execute distributed ``argmax`` or ``argmin`` reductions across worker shards.
+
+        Args:
+            t: Input densor tensor.
+            op: ``ReduceOp.ARGMAX`` or ``ReduceOp.ARGMIN``.
+            dim: Optional dimension index to reduce over (``None`` flattens first).
+            keepdim: Retain reduced dimensions of size 1 when ``True``.
+            out: Optional destination ``out=`` tensor (``int64``).
+
+        Returns:
+            ``int64`` index tensor on ``densor``, or ``None`` if CPU fallback is needed.
+        """
+        if not _is_densor(t) or t.numel() == 0 or t.dtype in FP8_DTYPES or t.dtype == torch.bool:
+            return None
+        views = self._resolve_shard_views(t)
+        if views is None:
+            return None
+        t_entry = self._get_entry(t)
+        t_shape = tuple(int(d) for d in t.shape)
+        norm_dim = (int(dim) % t.ndim) if (dim is not None and t.ndim > 0) else dim
+        if norm_dim is None:
+            out_shape: tuple[int, ...] = tuple(1 for _ in t_shape) if keepdim else ()
+        elif keepdim:
+            out_shape = tuple(1 if i == norm_dim else s for i, s in enumerate(t_shape))
+        else:
+            out_shape = tuple(s for i, s in enumerate(t_shape) if i != norm_dim)
+
+        # Non-dim-0 argmax/argmin: fully worker-local, zero gather!
+        if norm_dim is not None and norm_dim != 0 and len(t_shape) >= 1:
+            if out is not None:
+                out_views_opt = self._resolve_out_views(
+                    views, out, out_shape, torch.int64, input_sids={t_entry.storage_id}
+                )
+                if out_views_opt is None:
+                    return None
+                out_views = out_views_opt
+            else:
+                out_shards = self._make_shards_from_views(views)
+                out_views = self._shards_to_views(out_shards)
+            owner_pid = os.getpid()
+            items = [
+                (
+                    v["shard"].worker_idx,
+                    {
+                        "cmd": RpcCommand.REDUCE_TO_SHARD,
+                        "in_id": v["shard"].shard_id,
+                        "in_view": v["view"],
+                        "out_id": ov["shard"].shard_id,
+                        "out_view": ov["view"],
+                        "op": op,
+                        "dim": norm_dim,
+                        "keepdim": keepdim,
+                        "dtype": None,
+                        "session_id": self.session_id,
+                        "owner_pid": owner_pid,
+                        "start": ov["start"],
+                        "end": ov["end"],
+                    },
+                    b"",
+                )
+                for v, ov in zip(views, out_views, strict=True)
+            ]
+            self._dispatch_rpc(items, fire_and_forget=True)
+            if out is not None:
+                return out
+            return self._wrap_shards(out_shape, torch.int64, [ov["shard"] for ov in out_views])
+
+        # Single-shard dim-0 or full argreduce
+        if len(views) == 1:
+            v = views[0]
+            owner_pid = os.getpid()
+            if out is None:
+                out_sh = ShardSpec(
+                    worker_idx=v["shard"].worker_idx,
+                    shard_id=next(self._shard_counter),
+                    start=0,
+                    end=out_shape[0] if out_shape else 0,
+                )
+                self._dispatch_rpc(
+                    [
+                        (
+                            v["shard"].worker_idx,
+                            {
+                                "cmd": RpcCommand.REDUCE_TO_SHARD,
+                                "in_id": v["shard"].shard_id,
+                                "in_view": v["view"],
+                                "out_id": out_sh.shard_id,
+                                "out_view": None,
+                                "op": op,
+                                "dim": norm_dim,
+                                "keepdim": keepdim,
+                                "dtype": None,
+                                "session_id": self.session_id,
+                                "owner_pid": owner_pid,
+                                "start": out_sh.start,
+                                "end": out_sh.end,
+                            },
+                            b"",
+                        )
+                    ],
+                    fire_and_forget=True,
+                )
+                return self._wrap_shards(out_shape, torch.int64, [out_sh])
+            if not _is_densor(out) or out.dtype != torch.int64:
+                return None
+            out_entry = self._rebind_if_resized(out, self._get_entry(out))
+            if self._is_base_view(out, out_entry):
+                if tuple(int(d) for d in out.shape) != out_shape:
+                    out.resize_(list(out_shape))
+                    new_sh = [
+                        ShardSpec(
+                            worker_idx=v["shard"].worker_idx,
+                            shard_id=next(self._shard_counter),
+                            start=0,
+                            end=out_shape[0] if out_shape else 0,
+                        )
+                    ]
+                    out_entry = self._register_entry(out_entry.storage_id, out_shape, "int64", new_sh)
+                if len(out_entry.shards) == 1 and out_entry.shards[0].worker_idx == v["shard"].worker_idx:
+                    self._dispatch_rpc(
+                        [
+                            (
+                                v["shard"].worker_idx,
+                                {
+                                    "cmd": RpcCommand.REDUCE_TO_SHARD,
+                                    "in_id": v["shard"].shard_id,
+                                    "in_view": v["view"],
+                                    "out_id": out_entry.shards[0].shard_id,
+                                    "out_view": None,
+                                    "op": op,
+                                    "dim": norm_dim,
+                                    "keepdim": keepdim,
+                                    "dtype": None,
+                                    "session_id": self.session_id,
+                                    "owner_pid": owner_pid,
+                                    "start": out_entry.shards[0].start,
+                                    "end": out_entry.shards[0].end,
+                                },
+                                b"",
+                            )
+                        ],
+                        fire_and_forget=True,
+                    )
+                    return out
+            elif tuple(int(d) for d in out.shape) == out_shape and self._is_non_overlapping_strided(out):
+                out_views_1 = self._resolve_shard_views(out)
+                if out_views_1 is not None and len(out_views_1) == 1 and out_views_1[0]["shard"].worker_idx == v["shard"].worker_idx:
+                    ov1 = out_views_1[0]
+                    self._dispatch_rpc(
+                        [
+                            (
+                                v["shard"].worker_idx,
+                                {
+                                    "cmd": RpcCommand.REDUCE_TO_SHARD,
+                                    "in_id": v["shard"].shard_id,
+                                    "in_view": v["view"],
+                                    "out_id": ov1["shard"].shard_id,
+                                    "out_view": ov1["view"],
+                                    "op": op,
+                                    "dim": norm_dim,
+                                    "keepdim": keepdim,
+                                    "dtype": None,
+                                    "session_id": self.session_id,
+                                    "owner_pid": owner_pid,
+                                    "start": ov1["start"],
+                                    "end": ov1["end"],
+                                },
+                                b"",
+                            )
+                        ],
+                        fire_and_forget=True,
+                    )
+                    return out
+
+        # Multi-shard dim-0 or full argreduce: gather per-shard (val, local_idx) pairs
+        non_empty = [v for v in views if int(v["end"]) > int(v["start"])]
+        if not non_empty:
+            return None
+        items = [
+            (
+                v["shard"].worker_idx,
+                {
+                    "cmd": RpcCommand.REDUCE,
+                    "in_id": v["shard"].shard_id,
+                    "in_view": v["view"],
+                    "op": op,
+                    "dim": norm_dim,
+                    "with_values": True,
+                },
+                b"",
+            )
+            for v in non_empty
+        ]
+        results = self._dispatch_rpc(items, fire_and_forget=False)
+        row_elems = _num_elements(t_shape[1:]) if len(t_shape) > 1 else 1
+        val_list: list[torch.Tensor] = []
+        idx_list: list[torch.Tensor] = []
+        for v, (resp, raw) in zip(non_empty, results, strict=True):
+            v_nb = int(resp["val_nbytes"])
+            val_t = unpack_tensor(raw[:v_nb], resp["val_shape"], resp["val_dtype"])
+            idx_t = unpack_tensor(raw[v_nb:], resp["idx_shape"], resp["idx_dtype"])
+            offset = int(v["start"]) if norm_dim == 0 else int(v["start"]) * row_elems
+            val_list.append(val_t)
+            idx_list.append(idx_t + offset)
+
+        vals = torch.stack(val_list, dim=0)
+        idxs = torch.stack(idx_list, dim=0)
+        win = torch.argmax(vals, dim=0) if op == ReduceOp.ARGMAX else torch.argmin(vals, dim=0)
+        res = idxs.gather(0, win.unsqueeze(0)).squeeze(0).reshape(out_shape)
+        if out is not None:
+            return self._copy_cpu_to_out(res, out)
+        return self._wrap_cpu_tensor(res)
+
+    def _handle_arange(
+        self,
+        start: int | float,
+        end: int | float,
+        step: int | float,
+        out: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Execute ``aten::arange.out`` / ``aten::arange.start_out`` directly on worker shards.
+
+        Args:
+            start: Sequence start value.
+            end: Exclusive sequence end value.
+            step: Step size between consecutive elements.
+            out: Preallocated destination ``out=`` densor tensor.
+
+        Returns:
+            Updated ``out`` tensor, or ``None`` if CPU fallback is required.
+        """
+        if not _is_densor(out) or out.ndim > 1:
+            return None
+        if isinstance(start, float) or isinstance(end, float) or isinstance(step, float) or out.is_floating_point():
+            f_start, f_end, f_step = float(start), float(end), float(step)
+            if f_step == 0.0 or (f_step > 0.0 and f_end < f_start) or (f_step < 0.0 and f_end > f_start):
+                return None
+            if f_end == f_start:
+                numel = 0
+            else:
+                numel = int(math.ceil((f_end - f_start) / f_step))
+            start_payload: int | float = f_start
+            step_payload: int | float = f_step
+        else:
+            i_start, i_end, i_step = int(start), int(end), int(step)
+            if i_step == 0 or (i_step > 0 and i_end < i_start) or (i_step < 0 and i_end > i_start):
+                return None
+            if i_end == i_start:
+                numel = 0
+            else:
+                diff = (i_end - i_start) if i_step > 0 else (i_start - i_end)
+                abs_step = abs(i_step)
+                numel = (diff + abs_step - 1) // abs_step
+            start_payload = i_start
+            step_payload = i_step
+
+        expected_shape = (numel,)
+        out_entry = self._rebind_if_resized(out, self._get_entry(out))
+        if self._is_base_view(out, out_entry):
+            if tuple(int(d) for d in out.shape) != expected_shape:
+                out.resize_(list(expected_shape))
+                new_shards = self._plan_shards(expected_shape)
+                out_entry = self._register_entry(
+                    out_entry.storage_id,
+                    expected_shape,
+                    dtype_to_name(out.dtype),
+                    new_shards,
+                )
+            out_views = self._shards_to_views(out_entry.shards)
+        else:
+            if tuple(int(d) for d in out.shape) != expected_shape or not self._is_non_overlapping_strided(out):
+                return None
+            resolved = self._resolve_shard_views(out)
+            if resolved is None:
+                return None
+            out_views = resolved
+
+        dt_name = dtype_to_name(out.dtype)
+        owner_pid = os.getpid()
+        items = [
+            (
+                ov["shard"].worker_idx,
+                {
+                    "cmd": RpcCommand.ARANGE,
+                    "out_id": ov["shard"].shard_id,
+                    "out_view": ov["view"],
+                    "dtype": dt_name,
+                    "start_val": start_payload,
+                    "step": step_payload,
+                    "shard_start": int(ov["start"]),
+                    "shard_end": int(ov["end"]),
+                    "storage_id": out_entry.storage_id,
+                    "session_id": self.session_id,
+                    "owner_pid": owner_pid,
+                    "start": int(ov["start"]),
+                    "end": int(ov["end"]),
+                },
+                b"",
+            )
+            for ov in out_views
+        ]
+        self._dispatch_rpc(items, fire_and_forget=True)
+        return out
+
+    def _handle_cumsum(
+        self,
+        t: torch.Tensor,
+        dim: int,
+        dtype: torch.dtype | int | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Execute distributed ``aten::cumsum`` / ``aten::cumsum.out`` across shards.
+
+        Args:
+            t: Input densor tensor.
+            dim: Dimension along which cumulative sum is computed.
+            dtype: Optional output scalar type override.
+            out: Optional destination ``out=`` densor tensor.
+
+        Returns:
+            Cumulative sum tensor on ``densor``, or ``None`` if CPU fallback is needed.
+        """
+        if not _is_densor(t) or t.dtype in FP8_DTYPES:
+            return None
+        views = self._resolve_shard_views(t)
+        if views is None:
+            return None
+        t_entry = self._get_entry(t)
+        t_shape = tuple(int(d) for d in t.shape)
+        if t.ndim == 0:
+            if int(dim) not in (0, -1):
+                return None
+            norm_dim = 0
+        else:
+            if int(dim) < -t.ndim or int(dim) >= t.ndim:
+                return None
+            norm_dim = int(dim) % t.ndim
+
+        dtype_norm = normalize_dtype(dtype) if dtype is not None else None
+        if dtype_norm is not None:
+            out_dtype = dtype_norm
+        elif t.dtype in (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32):
+            out_dtype = torch.int64
+        else:
+            out_dtype = t.dtype
+        if out_dtype in FP8_DTYPES:
+            return None
+
+        if out is not None:
+            out_views_opt = self._resolve_out_views(
+                views, out, t_shape, out_dtype, input_sids={t_entry.storage_id}
+            )
+            if out_views_opt is None:
+                return None
+            out_views = out_views_opt
+        else:
+            out_shards = self._make_shards_from_views(views)
+            out_views = self._shards_to_views(out_shards)
+
+        dt_str = dtype_to_name(out_dtype)
+        owner_pid = os.getpid()
+        need_prefix_scan = len(views) > 1 and norm_dim == 0 and t.ndim >= 1 and t.numel() > 0
+
+        items = [
+            (
+                v["shard"].worker_idx,
+                {
+                    "cmd": RpcCommand.CUMSUM,
+                    "in_id": v["shard"].shard_id,
+                    "in_view": v["view"],
+                    "out_id": ov["shard"].shard_id,
+                    "out_view": ov["view"],
+                    "dim": norm_dim,
+                    "dtype": dt_str,
+                    "return_tail": need_prefix_scan,
+                    "session_id": self.session_id,
+                    "owner_pid": owner_pid,
+                    "start": ov["start"],
+                    "end": ov["end"],
+                },
+                b"",
+            )
+            for v, ov in zip(views, out_views, strict=True)
+        ]
+
+        if not need_prefix_scan:
+            self._dispatch_rpc(items, fire_and_forget=True)
+            if out is not None:
+                return out
+            return self._wrap_shards(t_shape, out_dtype, [ov["shard"] for ov in out_views])
+
+        results = self._dispatch_rpc(items, fire_and_forget=False)
+        running_offset: torch.Tensor | None = None
+        add_items: list[tuple[int, dict[str, Any], bytes]] = []
+        for idx_sh, (ov, (resp, tail_raw)) in enumerate(zip(out_views, results, strict=True)):
+            if idx_sh > 0 and running_offset is not None and int(ov["end"]) > int(ov["start"]):
+                out_sh = ov["shard"]
+                add_items.append(
+                    (
+                        out_sh.worker_idx,
+                        {
+                            "cmd": RpcCommand.BINARY,
+                            "a_id": out_sh.shard_id,
+                            "b_id": None,
+                            "a_view": ov["view"],
+                            "out_id": out_sh.shard_id,
+                            "out_view": ov["view"],
+                            "op": BinaryOp.ADD,
+                            "inplace": (ov["view"] is None),
+                            "alpha": 1,
+                            "b_shape": list(running_offset.shape),
+                            "b_dtype": dtype_to_name(running_offset.dtype),
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": ov["start"],
+                            "end": ov["end"],
+                        },
+                        pack_tensor(running_offset),
+                    )
+                )
+            tail_shape = resp.get("tail_shape")
+            if tail_shape and int(tail_shape[0]) > 0:
+                tail_t = unpack_tensor(tail_raw, tail_shape, str(resp["tail_dtype"]))
+                running_offset = tail_t if running_offset is None else (running_offset + tail_t)
+
+        if add_items:
+            self._dispatch_rpc(add_items, fire_and_forget=True)
+        if out is not None:
+            return out
+        return self._wrap_shards(t_shape, out_dtype, [ov["shard"] for ov in out_views])
+
+    def _handle_scaled_mm(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        scale_result: torch.Tensor | None = None,
+        out_dtype: torch.dtype | int | None = None,
+        use_fast_accum: bool = False,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Execute distributed ``aten::_scaled_mm`` / ``_scaled_mm.out`` across row shards.
+
+        Args:
+            a: Left-hand 2-D densor tensor ``[M, K]``.
+            b: Right-hand 2-D tensor ``[K, N]`` (densor or CPU).
+            scale_a: Quantization scale for ``a`` (scalar, ``[1, 1]``, or ``[M, 1]``).
+            scale_b: Quantization scale for ``b`` (scalar, ``[1, 1]``, or ``[1, N]``).
+            bias: Optional 1-D bias tensor ``[N]``.
+            scale_result: Optional output re-quantization scale tensor.
+            out_dtype: Optional output scalar type (defaults to ``a.dtype``).
+            use_fast_accum: Fast accumulation flag forwarded to ``torch._scaled_mm``.
+            out: Optional destination ``out=`` densor tensor.
+
+        Returns:
+            Resulting 2-D tensor on ``densor``, or ``None`` if CPU fallback is needed.
+        """
+        if not (_is_densor(a) and a.ndim == 2 and b.ndim == 2 and a.shape[1] == b.shape[0]):
+            return None
+        a_views = self._resolve_shard_views(a)
+        if a_views is None:
+            return None
+        resolved_out_dtype = normalize_dtype(out_dtype) if out_dtype is not None else a.dtype
+        out_shape = (int(a.shape[0]), int(b.shape[1]))
+        a_entry = self._get_entry(a)
+        input_sids = {a_entry.storage_id}
+        for op_t in (b, scale_a, scale_b, bias, scale_result):
+            if op_t is not None and _is_densor(op_t):
+                input_sids.add(self._get_entry(op_t).storage_id)
+
+        if out is not None:
+            out_views_opt = self._resolve_out_views(
+                a_views, out, out_shape, resolved_out_dtype, input_sids=input_sids
+            )
+            if out_views_opt is None:
+                return None
+            out_views = out_views_opt
+        else:
+            out_shards = self._make_shards_from_views(a_views)
+            out_views = self._shards_to_views(out_shards)
+
+        owner_pid = os.getpid()
+        out_dt_name = dtype_to_name(resolved_out_dtype)
+
+        # Single-worker co-located fast path
+        if len(a_views) == 1:
+            va = a_views[0]
+            ov = out_views[0]
+            w_idx = va["shard"].worker_idx
+            req: dict[str, Any] = {
+                "cmd": RpcCommand.SCALED_MM,
+                "a_id": va["shard"].shard_id,
+                "a_view": va["view"],
+                "out_id": ov["shard"].shard_id,
+                "out_view": ov["view"],
+                "out_dtype": out_dt_name,
+                "use_fast_accum": bool(use_fast_accum),
+                "session_id": self.session_id,
+                "owner_pid": owner_pid,
+                "start": ov["start"],
+                "end": ov["end"],
+            }
+            payload_parts: list[bytes] = []
+            for nm, op_t in (
+                ("b", b),
+                ("scale_a", scale_a),
+                ("scale_b", scale_b),
+                ("bias", bias),
+                ("scale_result", scale_result),
+            ):
+                if op_t is None:
+                    continue
+                op_views = self._resolve_shard_views(op_t) if _is_densor(op_t) else None
+                if op_views is not None and len(op_views) == 1 and op_views[0]["shard"].worker_idx == w_idx:
+                    req[f"{nm}_id"] = op_views[0]["shard"].shard_id
+                    req[f"{nm}_view"] = op_views[0]["view"]
+                else:
+                    op_cpu = self._gather_cpu_tensor(op_t) if _is_densor(op_t) else op_t.detach().to(Backend.CPU)
+                    raw = pack_tensor(op_cpu)
+                    req[f"{nm}_shape"] = list(op_cpu.shape)
+                    req[f"{nm}_dtype"] = dtype_to_name(op_cpu.dtype)
+                    req[f"{nm}_nbytes"] = len(raw)
+                    payload_parts.append(raw)
+            self._dispatch_rpc([(w_idx, req, b"".join(payload_parts))], fire_and_forget=True)
+            if out is not None:
+                return out
+            return self._wrap_shards(out_shape, resolved_out_dtype, [ov["shard"] for ov in out_views])
+
+        # Multi-worker row-sharded path
+        b_cpu = self._gather_cpu_tensor(b) if _is_densor(b) else b.detach().to(Backend.CPU)
+        b_raw = pack_tensor(b_cpu)
+        sb_cpu = self._gather_cpu_tensor(scale_b) if _is_densor(scale_b) else scale_b.detach().to(Backend.CPU)
+        sb_raw = pack_tensor(sb_cpu)
+        bias_cpu = (
+            (self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU))
+            if bias is not None
+            else None
+        )
+        bias_raw = pack_tensor(bias_cpu) if bias_cpu is not None else b""
+        sr_cpu = (
+            (self._gather_cpu_tensor(scale_result) if _is_densor(scale_result) else scale_result.detach().to(Backend.CPU))
+            if scale_result is not None
+            else None
+        )
+        sr_raw = pack_tensor(sr_cpu) if sr_cpu is not None else b""
+
+        sa_views = self._resolve_shard_views(scale_a) if _is_densor(scale_a) else None
+        sa_sharded_ok = (
+            sa_views is not None
+            and scale_a.ndim >= 1
+            and int(scale_a.shape[0]) == int(a.shape[0])
+            and self._views_match_split(a_views, sa_views)
+        )
+        sa_cpu_full: torch.Tensor | None = None
+        if not sa_sharded_ok:
+            sa_cpu_full = self._gather_cpu_tensor(scale_a) if _is_densor(scale_a) else scale_a.detach().to(Backend.CPU)
+
+        items: list[tuple[int, dict[str, Any], bytes]] = []
+        for idx_sh, (va, ov) in enumerate(zip(a_views, out_views, strict=True)):
+            req = {
+                "cmd": RpcCommand.SCALED_MM,
+                "a_id": va["shard"].shard_id,
+                "a_view": va["view"],
+                "out_id": ov["shard"].shard_id,
+                "out_view": ov["view"],
+                "out_dtype": out_dt_name,
+                "use_fast_accum": bool(use_fast_accum),
+                "b_shape": list(b_cpu.shape),
+                "b_dtype": dtype_to_name(b_cpu.dtype),
+                "b_nbytes": len(b_raw),
+                "scale_b_shape": list(sb_cpu.shape),
+                "scale_b_dtype": dtype_to_name(sb_cpu.dtype),
+                "scale_b_nbytes": len(sb_raw),
+                "session_id": self.session_id,
+                "owner_pid": owner_pid,
+                "start": ov["start"],
+                "end": ov["end"],
+            }
+            parts: list[bytes] = [b_raw]
+            if sa_sharded_ok:
+                assert sa_views is not None
+                req["scale_a_id"] = sa_views[idx_sh]["shard"].shard_id
+                req["scale_a_view"] = sa_views[idx_sh]["view"]
+            else:
+                assert sa_cpu_full is not None
+                if sa_cpu_full.ndim >= 1 and int(sa_cpu_full.shape[0]) == int(a.shape[0]) and int(a.shape[0]) > 1:
+                    sa_slice = sa_cpu_full[int(va["start"]) : int(va["end"])]
+                else:
+                    sa_slice = sa_cpu_full
+                sa_raw = pack_tensor(sa_slice)
+                req["scale_a_shape"] = list(sa_slice.shape)
+                req["scale_a_dtype"] = dtype_to_name(sa_slice.dtype)
+                req["scale_a_nbytes"] = len(sa_raw)
+                parts.append(sa_raw)
+            parts.append(sb_raw)
+            if bias_cpu is not None:
+                req["bias_shape"] = list(bias_cpu.shape)
+                req["bias_dtype"] = dtype_to_name(bias_cpu.dtype)
+                req["bias_nbytes"] = len(bias_raw)
+                parts.append(bias_raw)
+            if sr_cpu is not None:
+                req["scale_result_shape"] = list(sr_cpu.shape)
+                req["scale_result_dtype"] = dtype_to_name(sr_cpu.dtype)
+                req["scale_result_nbytes"] = len(sr_raw)
+                parts.append(sr_raw)
+            items.append((va["shard"].worker_idx, req, b"".join(parts)))
+
+        self._dispatch_rpc(items, fire_and_forget=True)
+        if out is not None:
+            return out
+        return self._wrap_shards(out_shape, resolved_out_dtype, [ov["shard"] for ov in out_views])
+
+    @staticmethod
+    def _conv_output_shape(
+        input_shape: tuple[int, ...],
+        weight_shape: tuple[int, ...],
+        stride: list[int],
+        padding: list[int],
+        dilation: list[int],
+        transposed: bool,
+        output_padding: list[int],
+        groups: int,
+    ) -> tuple[int, ...]:
+        """Compute the exact PyTorch output shape for 1D/2D/3D (transposed) convolution.
+
+        Args:
+            input_shape: Input tensor shape (batched or unbatched).
+            weight_shape: Convolution weight shape.
+            stride: Spatial strides.
+            padding: Spatial paddings.
+            dilation: Spatial dilations.
+            transposed: Whether convolution is transposed.
+            output_padding: Extra spatial output padding for transposed convolutions.
+            groups: Group count.
+
+        Returns:
+            Output tensor shape tuple.
+        """
+        batched = len(input_shape) == len(weight_shape)
+        in_spatial = input_shape[2:] if batched else input_shape[1:]
+        k_spatial = weight_shape[2:]
+        out_channels = int(weight_shape[1] * groups) if transposed else int(weight_shape[0])
+        out_spatial: list[int] = []
+        for idx, (l_in, k_sz) in enumerate(zip(in_spatial, k_spatial, strict=True)):
+            s = stride[idx] if idx < len(stride) else stride[0]
+            p = padding[idx] if idx < len(padding) else padding[0]
+            d = dilation[idx] if idx < len(dilation) else dilation[0]
+            op = output_padding[idx] if idx < len(output_padding) else output_padding[0]
+            if transposed:
+                l_out = (int(l_in) - 1) * s - 2 * p + d * (int(k_sz) - 1) + op + 1
+            else:
+                l_out = (int(l_in) + 2 * p - d * (int(k_sz) - 1) - 1) // s + 1
+            out_spatial.append(l_out)
+        if batched:
+            return (int(input_shape[0]), out_channels, *out_spatial)
+        return (out_channels, *out_spatial)
+
+    def _handle_convolution_fwd(
+        self,
+        input_t: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        stride: list[int],
+        padding: list[int],
+        dilation: list[int],
+        transposed: bool,
+        output_padding: list[int],
+        groups: int,
+    ) -> torch.Tensor | None:
+        """Execute ``aten::convolution_overrideable`` across batch-sharded ``densor`` tensors.
+
+        Args:
+            input_t: Input activation tensor.
+            weight: Convolution filter weight tensor.
+            bias: Optional 1-D bias tensor.
+            stride: Spatial strides.
+            padding: Spatial paddings.
+            dilation: Spatial dilations.
+            transposed: Transposed convolution flag.
+            output_padding: Transposed output spatial padding.
+            groups: Convolution group count.
+
+        Returns:
+            Output activation tensor on ``densor``, or ``None`` if CPU fallback is needed.
+        """
+        if not (_is_densor(input_t) and weight.ndim >= 3 and input_t.ndim in (weight.ndim, weight.ndim - 1)):
+            return None
+        if input_t.dtype in FP8_DTYPES or weight.dtype in FP8_DTYPES:
+            return None
+        in_views = self._resolve_shard_views(input_t)
+        batched = input_t.ndim == weight.ndim
+        if in_views is None or (not batched and len(in_views) > 1):
+            if int(input_t.shape[0]) == 1 or not batched:
+                x_cpu = self._gather_cpu_tensor(input_t)
+                w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
+                b_cpu = (
+                    (self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU))
+                    if bias is not None
+                    else None
+                )
+                out_cpu = torch.ops.aten.convolution.default(
+                    x_cpu, w_cpu, b_cpu, stride, padding, dilation, transposed, output_padding, groups
+                )
+                return self._wrap_cpu_tensor(out_cpu)
+            return None
+
+        out_shape = self._conv_output_shape(
+            tuple(int(d) for d in input_t.shape),
+            tuple(int(d) for d in weight.shape),
+            stride,
+            padding,
+            dilation,
+            transposed,
+            output_padding,
+            groups,
+        )
+        out_shards = self._make_shards_from_views(in_views) if batched else [
+            ShardSpec(
+                worker_idx=in_views[0]["shard"].worker_idx,
+                shard_id=next(self._shard_counter),
+                start=0,
+                end=out_shape[0],
+            )
+        ]
+
+        owner_pid = os.getpid()
+        w_views = self._resolve_shard_views(weight) if _is_densor(weight) else None
+        b_views = self._resolve_shard_views(bias) if (bias is not None and _is_densor(bias)) else None
+
+        colocated_w = (
+            w_views is not None
+            and len(in_views) == 1
+            and len(w_views) == 1
+            and w_views[0]["shard"].worker_idx == in_views[0]["shard"].worker_idx
+        )
+        colocated_b = bias is None or (
+            b_views is not None
+            and len(in_views) == 1
+            and len(b_views) == 1
+            and b_views[0]["shard"].worker_idx == in_views[0]["shard"].worker_idx
+        )
+
+        w_raw = b""
+        w_shape: list[int] | None = None
+        w_dtype: str | None = None
+        if not colocated_w:
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
+            w_raw = pack_tensor(w_cpu)
+            w_shape = list(w_cpu.shape)
+            w_dtype = dtype_to_name(w_cpu.dtype)
+
+        b_raw = b""
+        b_shape: list[int] | None = None
+        b_dtype: str | None = None
+        if bias is not None and not colocated_b:
+            b_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
+            b_raw = pack_tensor(b_cpu)
+            b_shape = list(b_cpu.shape)
+            b_dtype = dtype_to_name(b_cpu.dtype)
+
+        payload = w_raw + b_raw
+        items: list[tuple[int, dict[str, Any], bytes]] = []
+        for vx, out_sh in zip(in_views, out_shards, strict=True):
+            req: dict[str, Any] = {
+                "cmd": RpcCommand.CONV_FWD,
+                "in_id": vx["shard"].shard_id,
+                "in_view": vx["view"],
+                "out_id": out_sh.shard_id,
+                "stride": stride,
+                "padding": padding,
+                "dilation": dilation,
+                "transposed": transposed,
+                "output_padding": output_padding,
+                "groups": groups,
+                "session_id": self.session_id,
+                "owner_pid": owner_pid,
+                "start": out_sh.start,
+                "end": out_sh.end,
+            }
+            if colocated_w:
+                assert w_views is not None
+                req["weight_id"] = w_views[0]["shard"].shard_id
+                req["weight_view"] = w_views[0]["view"]
+            else:
+                req["w_shape"] = w_shape
+                req["w_dtype"] = w_dtype
+                req["w_nbytes"] = len(w_raw)
+            if bias is not None:
+                if colocated_b:
+                    assert b_views is not None
+                    req["bias_id"] = b_views[0]["shard"].shard_id
+                    req["bias_view"] = b_views[0]["view"]
+                else:
+                    req["b_shape"] = b_shape
+                    req["b_dtype"] = b_dtype
+                    req["b_nbytes"] = len(b_raw)
+            items.append((vx["shard"].worker_idx, req, payload))
+
+        self._dispatch_rpc(items, fire_and_forget=True)
+        return self._wrap_shards(out_shape, input_t.dtype, out_shards)
+
+    def _handle_convolution_bwd(
+        self,
+        grad_output: torch.Tensor,
+        input_t: torch.Tensor,
+        weight: torch.Tensor,
+        bias_sizes: list[int] | None,
+        stride: list[int],
+        padding: list[int],
+        dilation: list[int],
+        transposed: bool,
+        output_padding: list[int],
+        groups: int,
+        output_mask: list[bool],
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None:
+        """Execute ``aten::convolution_backward_overrideable`` across batch-sharded tensors.
+
+        Args:
+            grad_output: Upstream gradient tensor.
+            input_t: Saved forward input tensor.
+            weight: Saved forward weight tensor.
+            bias_sizes: Bias shape list when bias grad is requested, else ``None``.
+            stride: Spatial strides.
+            padding: Spatial paddings.
+            dilation: Spatial dilations.
+            transposed: Transposed convolution flag.
+            output_padding: Transposed output spatial padding.
+            groups: Convolution group count.
+            output_mask: 3-element boolean mask ``[need_input, need_weight, need_bias]``.
+
+        Returns:
+            Tuple ``(grad_input, grad_weight, grad_bias)``, or ``None`` for CPU fallback.
+        """
+        if not (_is_densor(grad_output) and _is_densor(input_t) and weight.ndim >= 3):
+            return None
+        if input_t.dtype in FP8_DTYPES or weight.dtype in FP8_DTYPES or grad_output.dtype in FP8_DTYPES:
+            return None
+        if input_t.ndim not in (weight.ndim, weight.ndim - 1):
+            return None
+        go_views = self._resolve_shard_views(grad_output)
+        in_views = self._resolve_shard_views(input_t)
+        batched = input_t.ndim == weight.ndim
+        if in_views is None or (not batched and len(in_views) > 1):
+            if int(input_t.shape[0]) == 1 or not batched:
+                go_cpu = self._gather_cpu_tensor(grad_output)
+                x_cpu = self._gather_cpu_tensor(input_t)
+                w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
+                gi_c, gw_c, gb_c = torch.ops.aten.convolution_backward.default(
+                    go_cpu, x_cpu, w_cpu, bias_sizes, stride, padding, dilation, transposed, output_padding, groups, output_mask
+                )
+                return (
+                    self._wrap_cpu_tensor(gi_c) if gi_c is not None else None,
+                    self._wrap_cpu_tensor(gw_c) if gw_c is not None else None,
+                    self._wrap_cpu_tensor(gb_c) if gb_c is not None else None,
+                )
+            return None
+
+        go_matched = go_views is not None and (
+            (batched and self._views_match_split(go_views, in_views))
+            or (not batched and len(go_views) == 1 and go_views[0]["shard"].worker_idx == in_views[0]["shard"].worker_idx)
+        )
+        go_cpu_full = None if go_matched else self._gather_cpu_tensor(grad_output)
+
+        need_gi = len(output_mask) > 0 and bool(output_mask[0])
+        need_gw = len(output_mask) > 1 and bool(output_mask[1])
+        need_gb = len(output_mask) > 2 and bool(output_mask[2])
+        owner_pid = os.getpid()
+
+        w_views = self._resolve_shard_views(weight) if _is_densor(weight) else None
+        colocated_w = (
+            w_views is not None
+            and len(in_views) == 1
+            and len(w_views) == 1
+            and w_views[0]["shard"].worker_idx == in_views[0]["shard"].worker_idx
+        )
+        w_raw = b""
+        w_shape: list[int] | None = None
+        w_dtype: str | None = None
+        if not colocated_w:
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
+            w_raw = pack_tensor(w_cpu)
+            w_shape = list(w_cpu.shape)
+            w_dtype = dtype_to_name(w_cpu.dtype)
+
+        gi_shards: list[ShardSpec] | None = None
+        if need_gi:
+            gi_shards = (
+                self._make_shards_from_views(in_views)
+                if batched
+                else [
+                    ShardSpec(
+                        worker_idx=in_views[0]["shard"].worker_idx,
+                        shard_id=next(self._shard_counter),
+                        start=0,
+                        end=int(input_t.shape[0]),
+                    )
+                ]
+            )
+
+        # Single-worker fast path: store all requested gradients directly on the worker (fire-and-forget)
+        if len(in_views) == 1:
+            w_idx = in_views[0]["shard"].worker_idx
+            gw_sh = (
+                ShardSpec(worker_idx=w_idx, shard_id=next(self._shard_counter), start=0, end=int(weight.shape[0]))
+                if need_gw
+                else None
+            )
+            gb_sh = (
+                ShardSpec(worker_idx=w_idx, shard_id=next(self._shard_counter), start=0, end=int(bias_sizes[0]))
+                if (need_gb and bias_sizes)
+                else None
+            )
+            req: dict[str, Any] = {
+                "cmd": RpcCommand.CONV_BWD,
+                "in_id": in_views[0]["shard"].shard_id,
+                "in_view": in_views[0]["view"],
+                "bias_sizes": bias_sizes,
+                "stride": stride,
+                "padding": padding,
+                "dilation": dilation,
+                "transposed": transposed,
+                "output_padding": output_padding,
+                "groups": groups,
+                "output_mask": output_mask,
+                "gi_id": gi_shards[0].shard_id if gi_shards is not None else None,
+                "gw_id": gw_sh.shard_id if gw_sh is not None else None,
+                "gb_id": gb_sh.shard_id if gb_sh is not None else None,
+                "session_id": self.session_id,
+                "owner_pid": owner_pid,
+                "start": 0,
+                "end": int(input_t.shape[0]),
+            }
+            go_raw = b""
+            if go_matched:
+                assert go_views is not None
+                req["go_id"] = go_views[0]["shard"].shard_id
+                req["go_view"] = go_views[0]["view"]
+                req["go_nbytes"] = 0
+            else:
+                assert go_cpu_full is not None
+                go_raw = pack_tensor(go_cpu_full)
+                req["go_id"] = None
+                req["go_shape"] = list(go_cpu_full.shape)
+                req["go_dtype"] = dtype_to_name(go_cpu_full.dtype)
+                req["go_nbytes"] = len(go_raw)
+            if colocated_w:
+                assert w_views is not None
+                req["weight_id"] = w_views[0]["shard"].shard_id
+                req["weight_view"] = w_views[0]["view"]
+            else:
+                req["w_shape"] = w_shape
+                req["w_dtype"] = w_dtype
+            self._dispatch_rpc([(w_idx, req, go_raw + w_raw)], fire_and_forget=True)
+            gi_out = (
+                self._wrap_shards(tuple(int(d) for d in input_t.shape), input_t.dtype, gi_shards)
+                if gi_shards is not None
+                else None
+            )
+            gw_out = (
+                self._wrap_shards(tuple(int(d) for d in weight.shape), weight.dtype, [gw_sh])
+                if gw_sh is not None
+                else None
+            )
+            gb_out = (
+                self._wrap_shards((int(bias_sizes[0]),), grad_output.dtype, [gb_sh])
+                if (gb_sh is not None and bias_sizes)
+                else None
+            )
+            return gi_out, gw_out, gb_out
+
+        # Multi-worker batch-parallel backward: store gi shards locally, reduce gw/gb across workers
+        items: list[tuple[int, dict[str, Any], bytes]] = []
+        active_indices: list[int] = []
+        for idx_sh, vx in enumerate(in_views):
+            if int(vx["end"]) <= int(vx["start"]):
+                continue
+            active_indices.append(idx_sh)
+            req = {
+                "cmd": RpcCommand.CONV_BWD,
+                "in_id": vx["shard"].shard_id,
+                "in_view": vx["view"],
+                "bias_sizes": bias_sizes,
+                "stride": stride,
+                "padding": padding,
+                "dilation": dilation,
+                "transposed": transposed,
+                "output_padding": output_padding,
+                "groups": groups,
+                "output_mask": output_mask,
+                "gi_id": gi_shards[idx_sh].shard_id if gi_shards is not None else None,
+                "gw_id": None,
+                "gb_id": None,
+                "w_shape": w_shape,
+                "w_dtype": w_dtype,
+                "session_id": self.session_id,
+                "owner_pid": owner_pid,
+                "start": int(vx["start"]),
+                "end": int(vx["end"]),
+            }
+            go_raw = b""
+            if go_matched:
+                assert go_views is not None
+                vgo = go_views[idx_sh]
+                req["go_id"] = vgo["shard"].shard_id
+                req["go_view"] = vgo["view"]
+                req["go_nbytes"] = 0
+            else:
+                assert go_cpu_full is not None
+                go_slice = go_cpu_full[int(vx["start"]) : int(vx["end"])].contiguous()
+                go_raw = pack_tensor(go_slice)
+                req["go_id"] = None
+                req["go_shape"] = list(go_slice.shape)
+                req["go_dtype"] = dtype_to_name(go_slice.dtype)
+                req["go_nbytes"] = len(go_raw)
+            items.append((vx["shard"].worker_idx, req, go_raw + w_raw))
+
+        # Provision empty shards if any worker had 0 batch rows and gi is needed
+        if gi_shards is not None:
+            for idx_sh, vx in enumerate(in_views):
+                if int(vx["end"]) <= int(vx["start"]):
+                    sh = gi_shards[idx_sh]
+                    self._dispatch_rpc(
+                        [
+                            (
+                                sh.worker_idx,
+                                {
+                                    "cmd": RpcCommand.ALLOC_EMPTY,
+                                    "shard_id": sh.shard_id,
+                                    "shape": [0, *input_t.shape[1:]],
+                                    "dtype": dtype_to_name(input_t.dtype),
+                                    "session_id": self.session_id,
+                                    "owner_pid": owner_pid,
+                                    "start": sh.start,
+                                    "end": sh.end,
+                                },
+                                b"",
+                            )
+                        ],
+                        fire_and_forget=True,
+                    )
+
+        if not (need_gw or need_gb):
+            if items:
+                self._dispatch_rpc(items, fire_and_forget=True)
+            gi_out = (
+                self._wrap_shards(tuple(int(d) for d in input_t.shape), input_t.dtype, gi_shards)
+                if gi_shards is not None
+                else None
+            )
+            return gi_out, None, None
+
+        results = self._dispatch_rpc(items, fire_and_forget=False) if items else []
+        gw_sum: torch.Tensor | None = None
+        gb_sum: torch.Tensor | None = None
+        for resp, raw in results:
+            off = 0
+            gw_nb = int(resp.get("gw_nbytes", 0))
+            if need_gw and resp.get("gw_shape") is not None:
+                gw_part = unpack_tensor(raw[off : off + gw_nb], resp["gw_shape"], str(resp["gw_dtype"])).float()
+                gw_sum = gw_part if gw_sum is None else (gw_sum + gw_part)
+                off += gw_nb
+            gb_nb = int(resp.get("gb_nbytes", 0))
+            if need_gb and resp.get("gb_shape") is not None:
+                gb_part = unpack_tensor(raw[off : off + gb_nb], resp["gb_shape"], str(resp["gb_dtype"])).float()
+                gb_sum = gb_part if gb_sum is None else (gb_sum + gb_part)
+
+        gi_out = (
+            self._wrap_shards(tuple(int(d) for d in input_t.shape), input_t.dtype, gi_shards)
+            if gi_shards is not None
+            else None
+        )
+        gw_out = self._wrap_cpu_tensor(gw_sum.to(dtype=weight.dtype)) if gw_sum is not None else None
+        gb_out = self._wrap_cpu_tensor(gb_sum.to(dtype=grad_output.dtype)) if gb_sum is not None else None
+        return gi_out, gw_out, gb_out
+
     # ---------- Main boxed fallback & registered-op entrypoints ----------
 
     def run_registered_native_op(
@@ -4736,20 +6007,24 @@ class DensorRuntime:
             res = self._handle_unary(args[0], tri_op, inplace=False, out=out_arg, diagonal=args[1])
             if res is not None:
                 return True, res
-        elif op_name in ("aten::mul", "aten::mul_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], UnaryOp.MUL_SCALAR, inplace=op_name.endswith("_"), scalar=args[1])
+        elif op_name in ("aten::mul", "aten::mul_") and overload_name in ("Scalar", "Scalar_out"):
+            out_arg = args[2] if overload_name == "Scalar_out" else None
+            res = self._handle_unary(args[0], UnaryOp.MUL_SCALAR, inplace=op_name.endswith("_"), out=out_arg, scalar=args[1])
             if res is not None:
                 return True, res
-        elif op_name in ("aten::add", "aten::add_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], UnaryOp.ADD_SCALAR, inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
+        elif op_name in ("aten::add", "aten::add_") and overload_name in ("Scalar", "Scalar_out"):
+            out_arg = args[3] if overload_name == "Scalar_out" else None
+            res = self._handle_unary(args[0], UnaryOp.ADD_SCALAR, inplace=op_name.endswith("_"), out=out_arg, scalar=args[1], alpha=args[2])
             if res is not None:
                 return True, res
-        elif op_name in ("aten::sub", "aten::sub_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], UnaryOp.SUB_SCALAR, inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
+        elif op_name in ("aten::sub", "aten::sub_") and overload_name in ("Scalar", "Scalar_out"):
+            out_arg = args[3] if overload_name == "Scalar_out" else None
+            res = self._handle_unary(args[0], UnaryOp.SUB_SCALAR, inplace=op_name.endswith("_"), out=out_arg, scalar=args[1], alpha=args[2])
             if res is not None:
                 return True, res
-        elif op_name in ("aten::div", "aten::div_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], UnaryOp.DIV_SCALAR, inplace=op_name.endswith("_"), scalar=args[1])
+        elif op_name in ("aten::div", "aten::div_") and overload_name in ("Scalar", "Scalar_out"):
+            out_arg = args[2] if overload_name == "Scalar_out" else None
+            res = self._handle_unary(args[0], UnaryOp.DIV_SCALAR, inplace=op_name.endswith("_"), out=out_arg, scalar=args[1])
             if res is not None:
                 return True, res
         elif op_name == "aten::pow" and overload_name in ("Tensor_Scalar", "Tensor_Scalar_out"):
@@ -4760,6 +6035,34 @@ class DensorRuntime:
         elif op_name == "aten::clamp" and overload_name in ("", "default", "out"):
             out_arg = args[3] if overload_name == "out" else None
             res = self._handle_unary(args[0], UnaryOp.CLAMP, inplace=False, out=out_arg, min=args[1], max=args[2])
+            if res is not None:
+                return True, res
+
+        # Comparisons (Scalar / Tensor & .out overloads)
+        cmp_scalar_map = {
+            "aten::eq": UnaryOp.EQ_SCALAR,
+            "aten::ne": UnaryOp.NE_SCALAR,
+            "aten::lt": UnaryOp.LT_SCALAR,
+            "aten::le": UnaryOp.LE_SCALAR,
+            "aten::gt": UnaryOp.GT_SCALAR,
+            "aten::ge": UnaryOp.GE_SCALAR,
+        }
+        cmp_tensor_map = {
+            "aten::eq": BinaryOp.EQ,
+            "aten::ne": BinaryOp.NE,
+            "aten::lt": BinaryOp.LT,
+            "aten::le": BinaryOp.LE,
+            "aten::gt": BinaryOp.GT,
+            "aten::ge": BinaryOp.GE,
+        }
+        if op_name in cmp_scalar_map and overload_name in ("Scalar", "Scalar_out"):
+            out_arg = args[2] if overload_name == "Scalar_out" else None
+            res = self._handle_unary(args[0], cmp_scalar_map[op_name], inplace=False, out=out_arg, scalar=args[1])
+            if res is not None:
+                return True, res
+        elif op_name in cmp_tensor_map and overload_name in ("Tensor", "Tensor_out"):
+            out_arg = args[2] if overload_name == "Tensor_out" else None
+            res = self._handle_binary(args[0], args[1], cmp_tensor_map[op_name], inplace=False, out=out_arg)
             if res is not None:
                 return True, res
 
@@ -4833,6 +6136,10 @@ class DensorRuntime:
             res = self._handle_reduce(args[0], ReduceOp.SUM, dim=None, keepdim=False, dtype=args[1])
             if res is not None:
                 return True, res
+        elif op_name == "aten::sum" and overload_name == "out":
+            res = self._handle_reduce(args[0], ReduceOp.SUM, dim=None, keepdim=False, dtype=args[1], out=args[2])
+            if res is not None:
+                return True, res
         elif op_name == "aten::sum" and overload_name == "dim_IntList":
             res = self._handle_reduce(args[0], ReduceOp.SUM, dim=args[1], keepdim=args[2], dtype=args[3])
             if res is not None:
@@ -4841,9 +6148,10 @@ class DensorRuntime:
             res = self._handle_reduce(args[0], ReduceOp.SUM, dim=args[1], keepdim=args[2], dtype=args[3], out=args[4])
             if res is not None:
                 return True, res
-        elif op_name == "aten::mean" and overload_name in ("", "default"):
+        elif op_name == "aten::mean" and overload_name in ("", "default", "dtype_out"):
             if args[0].numel() > 0 and (args[0].is_floating_point() or args[1] is not None):
-                res = self._handle_reduce(args[0], ReduceOp.MEAN, dim=None, keepdim=False, dtype=args[1])
+                out_arg = args[2] if overload_name == "dtype_out" else None
+                res = self._handle_reduce(args[0], ReduceOp.MEAN, dim=None, keepdim=False, dtype=args[1], out=out_arg)
                 if res is not None:
                     return True, res
         elif op_name == "aten::mean" and overload_name in ("dim", "out"):
@@ -4863,8 +6171,9 @@ class DensorRuntime:
             if res is not None:
                 return True, res
         elif op_name == "aten::all":
-            if overload_name in ("", "default"):
-                res = self._handle_reduce(args[0], ReduceOp.ALL, dim=None, keepdim=False)
+            if overload_name in ("", "default", "all_out"):
+                out_arg = args[1] if overload_name == "all_out" else None
+                res = self._handle_reduce(args[0], ReduceOp.ALL, dim=None, keepdim=False, out=out_arg)
                 if res is not None:
                     return True, res
             elif overload_name in ("dim", "out", "dims", "dims_out"):
@@ -4872,8 +6181,38 @@ class DensorRuntime:
                 res = self._handle_reduce(args[0], ReduceOp.ALL, dim=args[1], keepdim=args[2], out=out_arg)
                 if res is not None:
                     return True, res
+        elif op_name == "aten::any":
+            if overload_name in ("", "default", "all_out"):
+                out_arg = args[1] if overload_name == "all_out" else None
+                res = self._handle_reduce(args[0], ReduceOp.ANY, dim=None, keepdim=False, out=out_arg)
+                if res is not None:
+                    return True, res
+            elif overload_name in ("dim", "out", "dims", "dims_out"):
+                out_arg = args[3] if overload_name.endswith("out") else None
+                res = self._handle_reduce(args[0], ReduceOp.ANY, dim=args[1], keepdim=args[2], out=out_arg)
+                if res is not None:
+                    return True, res
+        elif op_name in ("aten::argmax", "aten::argmin") and overload_name in ("", "default", "out"):
+            out_arg = args[3] if overload_name == "out" else None
+            arg_op = ReduceOp.ARGMAX if op_name == "aten::argmax" else ReduceOp.ARGMIN
+            res = self._handle_argreduce(args[0], arg_op, dim=args[1], keepdim=args[2], out=out_arg)
+            if res is not None:
+                return True, res
+        elif op_name == "aten::arange" and overload_name == "out":
+            res = self._handle_arange(0, args[0], 1, args[1])
+            if res is not None:
+                return True, res
+        elif op_name == "aten::arange" and overload_name == "start_out":
+            res = self._handle_arange(args[0], args[1], args[2], args[3])
+            if res is not None:
+                return True, res
+        elif op_name == "aten::cumsum" and overload_name in ("", "default", "out"):
+            out_arg = args[3] if overload_name == "out" else None
+            res = self._handle_cumsum(args[0], args[1], dtype=args[2], out=out_arg)
+            if res is not None:
+                return True, res
 
-        # Matmul & BMM
+        # Matmul, Scaled MM & BMM
         if op_name == "aten::mm" and overload_name in ("", "default", "out"):
             out_arg = args[2] if overload_name == "out" else None
             res = self._handle_mm(args[0], args[1], out=out_arg)
@@ -4882,6 +6221,21 @@ class DensorRuntime:
         elif op_name == "aten::addmm" and overload_name in ("", "default", "out"):
             out_arg = args[5] if overload_name == "out" else None
             res = self._handle_mm(args[1], args[2], bias=args[0], beta=args[3], alpha=args[4], out=out_arg)
+            if res is not None:
+                return True, res
+        elif op_name == "aten::_scaled_mm" and overload_name in ("", "default", "out"):
+            out_arg = args[8] if overload_name == "out" else None
+            res = self._handle_scaled_mm(
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                bias=args[4],
+                scale_result=args[5],
+                out_dtype=args[6],
+                use_fast_accum=bool(args[7]),
+                out=out_arg,
+            )
             if res is not None:
                 return True, res
         elif op_name == "aten::bmm" and overload_name in ("", "default", "out"):

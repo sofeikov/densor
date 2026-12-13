@@ -32,6 +32,8 @@ DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "int8": torch.int8,
     "uint8": torch.uint8,
     "bool": torch.bool,
+    "float8_e4m3fn": torch.float8_e4m3fn,
+    "float8_e5m2": torch.float8_e5m2,
 }
 
 NAME_BY_DTYPE: dict[torch.dtype, str] = {
@@ -45,8 +47,11 @@ NAME_BY_DTYPE: dict[torch.dtype, str] = {
     torch.int8: "int8",
     torch.uint8: "uint8",
     torch.bool: "bool",
+    torch.float8_e4m3fn: "float8_e4m3fn",
+    torch.float8_e5m2: "float8_e5m2",
 }
 
+FP8_DTYPES: frozenset[torch.dtype] = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
 
 DTYPE_BY_SCALAR_TYPE_ID: dict[int, torch.dtype] = {
     0: torch.uint8,
@@ -59,6 +64,8 @@ DTYPE_BY_SCALAR_TYPE_ID: dict[int, torch.dtype] = {
     7: torch.float64,
     11: torch.bool,
     15: torch.bfloat16,
+    23: torch.float8_e5m2,
+    24: torch.float8_e4m3fn,
 }
 
 

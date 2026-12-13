@@ -13,6 +13,7 @@ import torch.utils._python_dispatch
 
 from .enums import MemoryTier
 from .profiler import format_bytes
+from .protocol import FP8_DTYPES
 
 if TYPE_CHECKING:
     from .runtime import DensorRuntime, StorageEntry
@@ -318,9 +319,10 @@ def format_densor_tensor(
             if corner_cpu is None or plan.summary_only:
                 tensor_str = "..."
             else:
-                formatter = _tensor_str_mod._Formatter(corner_cpu)
+                fmt_corner = corner_cpu.float() if corner_cpu.dtype in FP8_DTYPES else corner_cpu
+                formatter = _tensor_str_mod._Formatter(fmt_corner)
                 tensor_str = _format_corner_tensor(
-                    corner_cpu,
+                    fmt_corner,
                     tuple(self.shape),
                     indent,
                     plan.effective_edgeitems,

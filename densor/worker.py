@@ -39,9 +39,11 @@ from .enums import (
     UnaryOp,
 )
 from .logging_utils import configure_logging, get_logger
-from .protocol import dtype_to_name, name_to_dtype, pack_tensor, recv_frame, send_frame, unpack_tensor
+from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, pack_tensor, recv_frame, send_frame, unpack_tensor
 
 logger = get_logger(__name__)
+
+_MPS_UNSUPPORTED_DTYPES: frozenset[torch.dtype] = frozenset({torch.float64}) | FP8_DTYPES
 
 _T = TypeVar("_T")
 
@@ -1686,7 +1688,7 @@ class DensorWorker:
                 pass
 
     def _target_device(self, dtype: torch.dtype) -> torch.device:
-        """Select the storage device for ``dtype`` (falling back to CPU for MPS float64).
+        """Select the storage device for ``dtype`` (falling back to CPU for unsupported MPS dtypes).
 
         Args:
             dtype: Tensor scalar dtype to store.
@@ -1694,8 +1696,8 @@ class DensorWorker:
         Returns:
             Target :class:`torch.device`.
         """
-        # Apple MPS does not support float64; fall back transparently to CPU for f64 shards.
-        if self.backend == Backend.MPS and dtype == torch.float64:
+        # Apple MPS does not support float64 or FP8 compute/casts; store those shards on CPU.
+        if self.backend == Backend.MPS and dtype in _MPS_UNSUPPORTED_DTYPES:
             return torch.device(Backend.CPU)
         return self.device
 
@@ -1987,6 +1989,77 @@ class DensorWorker:
         }
         return resp, b""
 
+    def _write_result_to_out_locked(
+        self,
+        out_id: int,
+        res: torch.Tensor,
+        req: dict[str, Any],
+        *,
+        out_view: dict[str, Any] | None,
+        src_sid: int | None,
+        protect: set[int],
+        stats: TierMoveStats,
+        store_tensor: torch.Tensor | None = None,
+        force_tier1: bool = False,
+        count_direct_tier1: bool = False,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Store ``res`` into ``out_id`` directly or through a non-overlapping ``out_view``.
+
+        Args:
+            out_id: Destination shard identifier.
+            res: Computed result tensor for this shard.
+            req: Originating RPC request dictionary.
+            out_view: Optional shard-local view descriptor on ``out_id``.
+            src_sid: Optional source shard ID whose metadata is inherited.
+            protect: Set of protected shard IDs during budget eviction.
+            stats: Accumulated tier movement stats.
+            store_tensor: Optional explicit tensor to store when ``out_view is None``.
+            force_tier1: Place result in Tier-1 even if it fits in Tier-0.
+            count_direct_tier1: Increment ``direct_tier1_allocs`` when placed in Tier-1.
+
+        Returns:
+            Tuple of ``(response_header_dict, b"")``.
+
+        Raises:
+            KeyError: If ``out_view`` is provided for an unknown ``out_id``.
+        """
+        if out_view is None:
+            return self._store_and_resp_locked(
+                out_id,
+                res,
+                req,
+                src_sid=src_sid,
+                protect=protect,
+                stats=stats,
+                store_tensor=store_tensor,
+                force_tier1=force_tier1,
+                count_direct_tier1=count_direct_tier1,
+            )
+        if out_id not in self.shards:
+            raise KeyError(f"out_view destination shard {out_id} not found")
+        out_protect = protect | {out_id}
+        if not force_tier1 and out_id in self.store.tier1 and self.store.fits_in_tier0(self._nbytes(self.shards[out_id])):
+            _, promo_stats = self._ensure_in_tier0_locked(out_id, out_protect)
+            stats = stats + promo_stats
+        base_out = self.shards[out_id]
+        dst = self._materialize_view(base_out, out_view)
+        if dst.dtype in FP8_DTYPES and dst.device.type == Backend.CPU and res.device.type != Backend.CPU:
+            res_cast = res.detach().to(device=dst.device).to(dtype=dst.dtype)
+        else:
+            res_cast = res.to(device=dst.device, dtype=dst.dtype)
+        dst.copy_(res_cast)
+        return self._store_and_resp_locked(
+            out_id,
+            res,
+            req,
+            src_sid=src_sid,
+            protect=out_protect,
+            stats=stats,
+            store_tensor=base_out,
+            force_tier1=(out_id in self.store.tier1),
+            count_direct_tier1=False,
+        )
+
     def _exec_unary_op(
         self,
         op: UnaryOp,
@@ -2060,6 +2133,18 @@ class DensorWorker:
             if target_dev.type == Backend.CPU and x.device.type != Backend.CPU:
                 return x.to(device=target_dev).to(dtype=target_dt)
             return x.to(dtype=target_dt).to(device=target_dev)
+        if op == UnaryOp.EQ_SCALAR:
+            return torch.eq(x, req["scalar"])
+        if op == UnaryOp.NE_SCALAR:
+            return torch.ne(x, req["scalar"])
+        if op == UnaryOp.LT_SCALAR:
+            return torch.lt(x, req["scalar"])
+        if op == UnaryOp.LE_SCALAR:
+            return torch.le(x, req["scalar"])
+        if op == UnaryOp.GT_SCALAR:
+            return torch.gt(x, req["scalar"])
+        if op == UnaryOp.GE_SCALAR:
+            return torch.ge(x, req["scalar"])
         raise ValueError(f"Unknown UNARY op: {op}")
 
     @staticmethod
@@ -2106,6 +2191,18 @@ class DensorWorker:
             return torch.ops.aten.sigmoid_backward.default(a, b)
         if op == BinaryOp.TANH_BACKWARD:
             return torch.ops.aten.tanh_backward.default(a, b)
+        if op == BinaryOp.EQ:
+            return torch.eq(a, b)
+        if op == BinaryOp.NE:
+            return torch.ne(a, b)
+        if op == BinaryOp.LT:
+            return torch.lt(a, b)
+        if op == BinaryOp.LE:
+            return torch.le(a, b)
+        if op == BinaryOp.GT:
+            return torch.gt(a, b)
+        if op == BinaryOp.GE:
+            return torch.ge(a, b)
         raise ValueError(f"Unknown BINARY op: {op}")
 
     def _run_reduce_op(self, x: torch.Tensor, req: dict[str, Any]) -> torch.Tensor:
@@ -2143,6 +2240,17 @@ class DensorWorker:
                 return torch.all(x)
             dim_arg = dim[0] if isinstance(dim, list) and len(dim) == 1 else tuple(dim) if isinstance(dim, list) else int(dim)
             return torch.all(x, dim=dim_arg, keepdim=keepdim)
+        if op == ReduceOp.ANY:
+            if dim is None:
+                return torch.any(x)
+            dim_arg = dim[0] if isinstance(dim, list) and len(dim) == 1 else tuple(dim) if isinstance(dim, list) else int(dim)
+            return torch.any(x, dim=dim_arg, keepdim=keepdim)
+        if op == ReduceOp.ARGMAX:
+            dim_int = (int(dim[0]) if isinstance(dim, list) else int(dim)) if dim is not None else None
+            return torch.argmax(x, dim=dim_int, keepdim=keepdim)
+        if op == ReduceOp.ARGMIN:
+            dim_int = (int(dim[0]) if isinstance(dim, list) else int(dim)) if dim is not None else None
+            return torch.argmin(x, dim=dim_int, keepdim=keepdim)
         raise ValueError(f"Unknown REDUCE op: {op}")
 
     def _run_sdpa_bwd_math(
@@ -2408,8 +2516,12 @@ class DensorWorker:
                         mask = mask & (idx != padding_idx)
                     local_idx = (idx - row_start).clamp(0, local_rows - 1)
                     gathered = x.index_select(0, local_idx)
-                    mask_view = mask.view(-1, *([1] * (x.ndim - 1))).to(dtype=x.dtype)
-                    out = gathered * mask_view
+                    mask_shape = (-1, *([1] * (x.ndim - 1)))
+                    if x.dtype in FP8_DTYPES:
+                        out = torch.where(mask.view(*mask_shape), gathered, torch.zeros_like(gathered))
+                    else:
+                        mask_view = mask.view(*mask_shape).to(dtype=x.dtype)
+                        out = gathered * mask_view
                 out_id = req.get("out_id")
                 if out_id is not None:
                     return self._store_and_resp_locked(int(out_id), out, req, src_sid=in_id, protect=protect, stats=stats)
@@ -3041,6 +3153,584 @@ class DensorWorker:
 
         return None
 
+    def _run_scaled_mm_kernel(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        bias: torch.Tensor | None,
+        scale_result: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        use_fast_accum: bool,
+        *,
+        cpu_only: bool = False,
+    ) -> torch.Tensor:
+        """Execute ``_scaled_mm`` natively on CUDA/CPU or via dequantized GEMM on MPS/fallback.
+
+        Args:
+            a: Left-hand 2-D tensor shard.
+            b: Right-hand 2-D tensor.
+            scale_a: Scale tensor for ``a``.
+            scale_b: Scale tensor for ``b``.
+            bias: Optional 1-D additive bias tensor.
+            scale_result: Optional output quantization scale tensor.
+            out_dtype: Target output dtype.
+            use_fast_accum: Whether fast accumulation is requested for native ``_scaled_mm``.
+            cpu_only: Force CPU execution when operating in Tier-1 host RAM mode.
+
+        Returns:
+            Resulting 2-D matrix on the appropriate worker device and ``out_dtype``.
+        """
+        compute_dev = torch.device(Backend.CPU) if cpu_only else self.device
+        if not cpu_only and self.backend in (Backend.CUDA, Backend.CPU):
+            a_nat = a if a.device == compute_dev else a.to(device=compute_dev)
+            b_nat = b if b.device == compute_dev else b.to(device=compute_dev)
+            sa_nat = scale_a if scale_a.device == compute_dev else scale_a.to(device=compute_dev)
+            sb_nat = scale_b if scale_b.device == compute_dev else scale_b.to(device=compute_dev)
+            bias_nat = (bias if bias.device == compute_dev else bias.to(device=compute_dev)) if bias is not None else None
+            sr_nat = (
+                scale_result if scale_result.device == compute_dev else scale_result.to(device=compute_dev)
+            ) if scale_result is not None else None
+            try:
+                return torch._scaled_mm(
+                    a_nat,
+                    b_nat,
+                    scale_a=sa_nat,
+                    scale_b=sb_nat,
+                    bias=bias_nat,
+                    scale_result=sr_nat,
+                    out_dtype=out_dtype,
+                    use_fast_accum=use_fast_accum,
+                )
+            except (RuntimeError, NotImplementedError, TypeError):
+                pass
+
+        # Dequantize to float32 on compute_dev (CPU -> MPS float32 on Apple Silicon, avoiding MPS FP8 rejection)
+        a_f = (
+            a.to(dtype=torch.float32).to(device=compute_dev)
+            if (a.dtype in FP8_DTYPES and compute_dev.type == Backend.MPS)
+            else a.to(device=compute_dev, dtype=torch.float32)
+        )
+        b_f = (
+            b.to(dtype=torch.float32).to(device=compute_dev)
+            if (b.dtype in FP8_DTYPES and compute_dev.type == Backend.MPS)
+            else b.to(device=compute_dev, dtype=torch.float32)
+        )
+        sa_f = scale_a.to(device=compute_dev, dtype=torch.float32)
+        sb_f = scale_b.to(device=compute_dev, dtype=torch.float32)
+        out_f = torch.mm(a_f * sa_f, b_f * sb_f)
+        if bias is not None:
+            out_f = out_f + bias.to(device=compute_dev, dtype=torch.float32)
+        if scale_result is not None:
+            out_f = out_f / scale_result.to(device=compute_dev, dtype=torch.float32)
+        if out_dtype in FP8_DTYPES:
+            fmax = float(torch.finfo(out_dtype).max)
+            out_f = out_f.clamp(-fmax, fmax)
+        target_dev = torch.device(Backend.CPU) if cpu_only else self._target_device(out_dtype)
+        if target_dev.type == Backend.CPU and out_f.device.type != Backend.CPU:
+            return out_f.detach().to(device=target_dev).to(dtype=out_dtype)
+        return out_f.to(dtype=out_dtype).to(device=target_dev)
+
+    def _handle_conv_fp8_cmd_locked(
+        self,
+        cmd: RpcCommand,
+        req: dict[str, Any],
+        payload: bytes,
+    ) -> tuple[dict[str, Any], bytes] | None:
+        """Handle ``ARANGE``, ``CUMSUM``, ``SCALED_MM``, ``CONV_FWD``, and ``CONV_BWD`` commands.
+
+        Args:
+            cmd: RPC command enum.
+            req: Parsed JSON request dictionary.
+            payload: Accompanying binary payload bytes.
+
+        Returns:
+            Tuple of ``(response_header, response_payload)``, or ``None`` if ``cmd``
+            does not belong to this command group.
+        """
+        if cmd == RpcCommand.ARANGE:
+            out_id = int(req["out_id"])
+            out_view = req.get("out_view")
+            dtype = name_to_dtype(str(req["dtype"]))
+            start_val = req["start_val"]
+            step = req["step"]
+            shard_start = int(req["shard_start"])
+            shard_end = int(req["shard_end"])
+            n = max(0, shard_end - shard_start)
+            op_protect = {out_id} if out_view is not None else set()
+            stats = TierMoveStats()
+
+            def _make_arange(target_dev: torch.device) -> torch.Tensor:
+                if n == 0:
+                    return torch.empty((0,), dtype=dtype, device=target_dev)
+                if dtype.is_floating_point or isinstance(start_val, float) or isinstance(step, float):
+                    acc_dt = torch.float64 if (target_dev.type != Backend.MPS and dtype == torch.float64) else torch.float32
+                    vals = (
+                        torch.arange(shard_start, shard_start + n, dtype=acc_dt, device=target_dev) * float(step)
+                        + float(start_val)
+                    )
+                    if dtype in FP8_DTYPES and target_dev.type != Backend.CPU:
+                        return vals.detach().to(Backend.CPU).to(dtype=dtype)
+                    return vals.to(dtype=dtype)
+                vals = (
+                    torch.arange(shard_start, shard_start + n, dtype=torch.int64, device=target_dev) * int(step)
+                    + int(start_val)
+                )
+                return vals.to(dtype=dtype)
+
+            est_bytes = n * torch.empty((), dtype=dtype).element_size()
+            out_in_tier1 = out_view is not None and out_id in self.store.tier1
+            if out_in_tier1 or (out_view is None and self.store.tier1_enabled and not self.store.fits_in_tier0(est_bytes)):
+                out = _make_arange(torch.device(Backend.CPU))
+                return self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=None,
+                    protect=op_protect,
+                    stats=stats,
+                    force_tier1=True,
+                    count_direct_tier1=(out_view is None),
+                )
+
+            if out_view is None and est_bytes > 0:
+                stats = stats + self.store.evict_for_budget(est_bytes, protect={out_id})
+            dev = self._target_device(dtype)
+            try:
+                out, oom_stats = self._run_with_oom_retry_locked(
+                    lambda: _make_arange(dev),
+                    protect={out_id},
+                )
+                stats = stats + oom_stats
+                return self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=None,
+                    protect=op_protect,
+                    stats=stats,
+                )
+            except Exception as exc:
+                if self.store.tier1_enabled and _is_oom_error(exc):
+                    out = _make_arange(torch.device(Backend.CPU))
+                    return self._write_result_to_out_locked(
+                        out_id,
+                        out,
+                        req,
+                        out_view=out_view,
+                        src_sid=None,
+                        protect=op_protect,
+                        stats=stats,
+                        force_tier1=True,
+                        count_direct_tier1=(out_view is None),
+                    )
+                raise
+
+        if cmd == RpcCommand.CUMSUM:
+            in_id = int(req["in_id"])
+            out_id = int(req["out_id"])
+            in_view = req.get("in_view")
+            out_view = req.get("out_view")
+            dim = int(req["dim"])
+            out_dtype = name_to_dtype(str(req["dtype"])) if req.get("dtype") else None
+            return_tail = bool(req.get("return_tail", False))
+            op_protect = {in_id} | ({out_id} if out_view is not None else set())
+            x, _, stats = self._promote_with_view_locked(in_id, in_view, op_protect)
+            in_tier1 = in_id in self.store.tier1
+            out_elem_sz = torch.empty((), dtype=out_dtype).element_size() if out_dtype is not None else x.element_size()
+            est_out_bytes = 0 if out_view is not None else int(x.numel() * out_elem_sz)
+
+            def _extract_tail(t: torch.Tensor) -> tuple[torch.Tensor, bytes]:
+                tail = (
+                    t[-1:].contiguous()
+                    if (t.ndim >= 1 and t.shape[0] > 0)
+                    else torch.empty((0, *t.shape[1:]), dtype=t.dtype)
+                )
+                if tail.device.type in (Backend.CUDA, Backend.MPS):
+                    self._sync_device()
+                return tail, pack_tensor(tail)
+
+            if in_tier1 or (out_view is None and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
+                base_cpu = self.shards[in_id] if self.shards[in_id].device.type == Backend.CPU else self.shards[in_id].detach().to(Backend.CPU)
+                x_cpu = self._materialize_view(base_cpu, in_view)
+                out = torch.cumsum(x_cpu, dim=dim, dtype=out_dtype)
+                keep_tier1 = self.store.tier1_enabled and (
+                    (out_view is not None and out_id in self.store.tier1)
+                    or (out_view is None and not self.store.fits_in_tier0(self._nbytes(out)))
+                )
+                resp, _ = self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=in_id,
+                    protect=op_protect,
+                    stats=stats,
+                    force_tier1=keep_tier1,
+                    count_direct_tier1=keep_tier1 and out_view is None,
+                )
+                if not return_tail:
+                    return resp, b""
+                tail, tail_raw = _extract_tail(out)
+                resp["tail_shape"] = list(tail.shape)
+                resp["tail_dtype"] = dtype_to_name(tail.dtype)
+                resp["tail_nbytes"] = len(tail_raw)
+                return resp, tail_raw
+
+            if est_out_bytes > 0:
+                stats = stats + self.store.evict_for_budget(est_out_bytes, protect=op_protect | {out_id})
+            try:
+                out, oom_stats = self._run_with_oom_retry_locked(
+                    lambda: torch.cumsum(self._materialize_view(self.store[in_id], in_view), dim=dim, dtype=out_dtype),
+                    protect=op_protect | {out_id},
+                )
+                stats = stats + oom_stats
+                resp, _ = self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=in_id,
+                    protect=op_protect,
+                    stats=stats,
+                )
+            except Exception as exc:
+                if self.store.tier1_enabled and _is_oom_error(exc):
+                    x_cpu = self._materialize_view(self.store[in_id].detach().to(Backend.CPU), in_view)
+                    out = torch.cumsum(x_cpu, dim=dim, dtype=out_dtype)
+                    resp, _ = self._write_result_to_out_locked(
+                        out_id,
+                        out,
+                        req,
+                        out_view=out_view,
+                        src_sid=in_id,
+                        protect=op_protect,
+                        stats=stats,
+                        force_tier1=True,
+                        count_direct_tier1=(out_view is None),
+                    )
+                else:
+                    raise
+            if not return_tail:
+                return resp, b""
+            tail, tail_raw = _extract_tail(out)
+            resp["tail_shape"] = list(tail.shape)
+            resp["tail_dtype"] = dtype_to_name(tail.dtype)
+            resp["tail_nbytes"] = len(tail_raw)
+            return resp, tail_raw
+
+        if cmd == RpcCommand.SCALED_MM:
+            a_id = int(req["a_id"])
+            a_view = req.get("a_view")
+            out_id = int(req["out_id"])
+            out_view = req.get("out_view")
+            out_dtype = name_to_dtype(str(req["out_dtype"]))
+            use_fast_accum = bool(req.get("use_fast_accum", False))
+            operand_names = ("b", "scale_a", "scale_b", "bias", "scale_result")
+            protect: set[int] = {a_id}
+            for nm in operand_names:
+                if req.get(f"{nm}_id") is not None:
+                    protect.add(int(req[f"{nm}_id"]))
+            op_protect = protect | ({out_id} if out_view is not None else set())
+            stats = self._ensure_many_locked(sorted(protect), op_protect)
+            any_tier1 = any(sid in self.store.tier1 for sid in protect)
+
+            def _load_operand(nm: str, offset: int, *, cpu_only: bool) -> tuple[torch.Tensor | None, int]:
+                sid_val = req.get(f"{nm}_id")
+                if sid_val is not None:
+                    raw_t = self.shards[int(sid_val)]
+                    if cpu_only and raw_t.device.type != Backend.CPU:
+                        raw_t = raw_t.detach().to(Backend.CPU)
+                    return self._materialize_view(raw_t, req.get(f"{nm}_view")), offset
+                shape = req.get(f"{nm}_shape")
+                if shape is None:
+                    return None, offset
+                nb = int(req.get(f"{nm}_nbytes", 0))
+                chunk = payload[offset : offset + nb]
+                t_cpu = unpack_tensor(chunk, shape, str(req[f"{nm}_dtype"]))
+                return t_cpu, offset + nb
+
+            a_mat = self._materialize_view(self.shards[a_id], a_view)
+            b_shape = req["b_shape"] if req.get("b_id") is None else self._materialize_view(self.shards[int(req["b_id"])], req.get("b_view")).shape
+            b_cols = int(b_shape[1]) if len(b_shape) >= 2 else 1
+            out_elem_sz = torch.empty((), dtype=out_dtype).element_size()
+            est_out_bytes = 0 if out_view is not None else int(a_mat.shape[0]) * b_cols * out_elem_sz
+            est_need = est_out_bytes + len(payload)
+
+            def _exec_scaled(cpu_only: bool) -> torch.Tensor:
+                a_src = self.shards[a_id]
+                if cpu_only and a_src.device.type != Backend.CPU:
+                    a_src = a_src.detach().to(Backend.CPU)
+                a_cur = self._materialize_view(a_src, a_view)
+                off = 0
+                b_cur, off = _load_operand("b", off, cpu_only=cpu_only)
+                sa_cur, off = _load_operand("scale_a", off, cpu_only=cpu_only)
+                sb_cur, off = _load_operand("scale_b", off, cpu_only=cpu_only)
+                bias_cur, off = _load_operand("bias", off, cpu_only=cpu_only)
+                sr_cur, off = _load_operand("scale_result", off, cpu_only=cpu_only)
+                assert b_cur is not None and sa_cur is not None and sb_cur is not None
+                return self._run_scaled_mm_kernel(
+                    a_cur,
+                    b_cur,
+                    sa_cur,
+                    sb_cur,
+                    bias_cur,
+                    sr_cur,
+                    out_dtype,
+                    use_fast_accum,
+                    cpu_only=cpu_only,
+                )
+
+            if any_tier1 or (out_view is None and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
+                out = _exec_scaled(cpu_only=True)
+                keep_tier1 = self.store.tier1_enabled and (
+                    (out_view is not None and out_id in self.store.tier1)
+                    or (out_view is None and not self.store.fits_in_tier0(self._nbytes(out)))
+                )
+                return self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=a_id,
+                    protect=op_protect,
+                    stats=stats,
+                    force_tier1=keep_tier1,
+                    count_direct_tier1=keep_tier1 and out_view is None,
+                )
+
+            if est_need > 0:
+                stats = stats + self.store.evict_for_budget(est_need, protect=op_protect | {out_id})
+            try:
+                out, oom_stats = self._run_with_oom_retry_locked(
+                    lambda: _exec_scaled(cpu_only=False),
+                    protect=op_protect | {out_id},
+                )
+                stats = stats + oom_stats
+                return self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=a_id,
+                    protect=op_protect,
+                    stats=stats,
+                )
+            except Exception as exc:
+                if self.store.tier1_enabled and _is_oom_error(exc):
+                    out = _exec_scaled(cpu_only=True)
+                    return self._write_result_to_out_locked(
+                        out_id,
+                        out,
+                        req,
+                        out_view=out_view,
+                        src_sid=a_id,
+                        protect=op_protect,
+                        stats=stats,
+                        force_tier1=True,
+                        count_direct_tier1=(out_view is None),
+                    )
+                raise
+
+        if cmd == RpcCommand.CONV_FWD:
+            in_id = int(req["in_id"])
+            in_view = req.get("in_view")
+            weight_id = req.get("weight_id")
+            bias_id = req.get("bias_id")
+            out_id = int(req["out_id"])
+            stride = [int(v) for v in req["stride"]]
+            padding = [int(v) for v in req["padding"]]
+            dilation = [int(v) for v in req["dilation"]]
+            transposed = bool(req["transposed"])
+            output_padding = [int(v) for v in req["output_padding"]]
+            groups = int(req["groups"])
+            protect = (
+                {in_id}
+                | ({int(weight_id)} if weight_id is not None else set())
+                | ({int(bias_id)} if bias_id is not None else set())
+            )
+            stats = self._ensure_many_locked(sorted(protect), protect)
+            any_tier1 = any(sid in self.store.tier1 for sid in protect)
+
+            def _exec_conv_fwd(cpu_only: bool) -> torch.Tensor:
+                x_raw = self.shards[in_id]
+                if cpu_only and x_raw.device.type != Backend.CPU:
+                    x_raw = x_raw.detach().to(Backend.CPU)
+                x = self._materialize_view(x_raw, in_view)
+                w_nbytes = int(req.get("w_nbytes", 0))
+                if weight_id is not None:
+                    w_raw = self.shards[int(weight_id)]
+                    if cpu_only and w_raw.device.type != Backend.CPU:
+                        w_raw = w_raw.detach().to(Backend.CPU)
+                    w = self._materialize_view(w_raw, req.get("weight_view"))
+                    if w.device != x.device:
+                        w = w.to(device=x.device)
+                else:
+                    w = unpack_tensor(payload[:w_nbytes], req["w_shape"], str(req["w_dtype"])).to(device=x.device)
+                b: torch.Tensor | None = None
+                if bias_id is not None:
+                    b_raw = self.shards[int(bias_id)]
+                    if cpu_only and b_raw.device.type != Backend.CPU:
+                        b_raw = b_raw.detach().to(Backend.CPU)
+                    b = self._materialize_view(b_raw, req.get("bias_view"))
+                    if b.device != x.device:
+                        b = b.to(device=x.device)
+                elif req.get("b_shape") is not None:
+                    b_chunk = payload[w_nbytes:]
+                    b = unpack_tensor(b_chunk, req["b_shape"], str(req["b_dtype"])).to(device=x.device)
+                return torch.ops.aten.convolution.default(
+                    x, w, b, stride, padding, dilation, transposed, output_padding, groups
+                )
+
+            if any_tier1:
+                out = _exec_conv_fwd(cpu_only=True)
+                keep_tier1 = self.store.tier1_enabled and not self.store.fits_in_tier0(self._nbytes(out))
+                if not keep_tier1 and out.device.type == Backend.CPU:
+                    target_dev = self._target_device(out.dtype)
+                    if target_dev.type != Backend.CPU:
+                        out = out.to(device=target_dev)
+                return self._store_and_resp_locked(
+                    out_id,
+                    out,
+                    req,
+                    src_sid=in_id,
+                    protect=protect,
+                    stats=stats,
+                    force_tier1=keep_tier1,
+                    count_direct_tier1=keep_tier1,
+                )
+
+            try:
+                out, oom_stats = self._run_with_oom_retry_locked(
+                    lambda: _exec_conv_fwd(cpu_only=False),
+                    protect=protect | {out_id},
+                )
+                stats = stats + oom_stats
+                return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect=protect, stats=stats)
+            except Exception as exc:
+                if self.store.tier1_enabled and _is_oom_error(exc):
+                    out = _exec_conv_fwd(cpu_only=True)
+                    return self._store_and_resp_locked(
+                        out_id,
+                        out,
+                        req,
+                        src_sid=in_id,
+                        protect=protect,
+                        stats=stats,
+                        force_tier1=True,
+                        count_direct_tier1=True,
+                    )
+                raise
+
+        if cmd == RpcCommand.CONV_BWD:
+            go_id = req.get("go_id")
+            in_id = int(req["in_id"])
+            weight_id = req.get("weight_id")
+            go_view = req.get("go_view")
+            in_view = req.get("in_view")
+            weight_view = req.get("weight_view")
+            bias_sizes = [int(v) for v in req["bias_sizes"]] if req.get("bias_sizes") is not None else None
+            stride = [int(v) for v in req["stride"]]
+            padding = [int(v) for v in req["padding"]]
+            dilation = [int(v) for v in req["dilation"]]
+            transposed = bool(req["transposed"])
+            output_padding = [int(v) for v in req["output_padding"]]
+            groups = int(req["groups"])
+            output_mask = [bool(m) for m in req["output_mask"]]
+            gi_id = req.get("gi_id")
+            gw_id = req.get("gw_id")
+            gb_id = req.get("gb_id")
+            protect = {in_id} | ({int(go_id)} if go_id is not None else set()) | ({int(weight_id)} if weight_id is not None else set())
+            stats = self._ensure_many_locked(sorted(protect), protect)
+            any_tier1 = any(sid in self.store.tier1 for sid in protect)
+
+            def _exec_conv_bwd(cpu_only: bool) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+                x_raw = self.shards[in_id]
+                if cpu_only and x_raw.device.type != Backend.CPU:
+                    x_raw = x_raw.detach().to(Backend.CPU)
+                x = self._materialize_view(x_raw, in_view)
+                go_nbytes = int(req.get("go_nbytes", 0))
+                if go_id is not None:
+                    go_raw = self.shards[int(go_id)]
+                    if cpu_only and go_raw.device.type != Backend.CPU:
+                        go_raw = go_raw.detach().to(Backend.CPU)
+                    go = self._materialize_view(go_raw, go_view)
+                    if go.device != x.device:
+                        go = go.to(device=x.device)
+                else:
+                    go = unpack_tensor(payload[:go_nbytes], req["go_shape"], str(req["go_dtype"])).to(device=x.device)
+                if weight_id is not None:
+                    w_raw = self.shards[int(weight_id)]
+                    if cpu_only and w_raw.device.type != Backend.CPU:
+                        w_raw = w_raw.detach().to(Backend.CPU)
+                    w = self._materialize_view(w_raw, weight_view)
+                    if w.device != x.device:
+                        w = w.to(device=x.device)
+                else:
+                    w = unpack_tensor(payload[go_nbytes:], req["w_shape"], str(req["w_dtype"])).to(device=x.device)
+                gi, gw, gb = torch.ops.aten.convolution_backward.default(
+                    go, x, w, bias_sizes, stride, padding, dilation, transposed, output_padding, groups, output_mask
+                )
+                return gi, gw, gb
+
+            if any_tier1:
+                gi, gw, gb = _exec_conv_bwd(cpu_only=True)
+            else:
+                try:
+                    (gi, gw, gb), oom_stats = self._run_with_oom_retry_locked(
+                        lambda: _exec_conv_bwd(cpu_only=False),
+                        protect=protect,
+                    )
+                    stats = stats + oom_stats
+                except Exception as exc:
+                    if self.store.tier1_enabled and _is_oom_error(exc):
+                        gi, gw, gb = _exec_conv_bwd(cpu_only=True)
+                    else:
+                        raise
+
+            out_protect = set(protect)
+            if gi_id is not None and gi is not None:
+                gi_int = int(gi_id)
+                out_protect.add(gi_int)
+                stats = stats + self._store_shard_locked(gi_int, gi, req, src_sid=in_id, protect=out_protect)
+            if gw_id is not None and gw is not None:
+                gw_int = int(gw_id)
+                out_protect.add(gw_int)
+                stats = stats + self._store_shard_locked(gw_int, gw, req, src_sid=in_id, protect=out_protect)
+            if gb_id is not None and gb is not None:
+                gb_int = int(gb_id)
+                out_protect.add(gb_int)
+                stats = stats + self._store_shard_locked(gb_int, gb, req, src_sid=in_id, protect=out_protect)
+
+            ret_parts: list[bytes] = []
+            resp: dict[str, Any] = {"ok": True}
+            need_sync = False
+            if gw_id is None and gw is not None and output_mask[1]:
+                if gw.device.type in (Backend.CUDA, Backend.MPS):
+                    need_sync = True
+                gw_raw = pack_tensor(gw)
+                resp["gw_shape"] = list(gw.shape)
+                resp["gw_dtype"] = dtype_to_name(gw.dtype)
+                resp["gw_nbytes"] = len(gw_raw)
+                ret_parts.append(gw_raw)
+            if gb_id is None and gb is not None and output_mask[2]:
+                if gb.device.type in (Backend.CUDA, Backend.MPS):
+                    need_sync = True
+                gb_raw = pack_tensor(gb)
+                resp["gb_shape"] = list(gb.shape)
+                resp["gb_dtype"] = dtype_to_name(gb.dtype)
+                resp["gb_nbytes"] = len(gb_raw)
+                ret_parts.append(gb_raw)
+            if need_sync:
+                self._sync_device()
+            resp.update(stats.to_rpc_fields())
+            return resp, b"".join(ret_parts)
+
+        return None
+
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Dispatch a single decoded RPC request and return response header and payload.
 
@@ -3438,36 +4128,41 @@ class DensorWorker:
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f"Unknown UNARY op: {req.get('op')}") from exc
                 in_view = req.get("in_view")
+                out_view = req.get("out_view")
                 inplace = bool(req.get("inplace", False))
-                x, base_x, stats = self._promote_with_view_locked(in_id, in_view, {in_id})
+                op_protect = {in_id} | ({out_id} if out_view is not None else set())
+                x, base_x, stats = self._promote_with_view_locked(in_id, in_view, op_protect)
                 if inplace and in_view is not None and not base_x.is_contiguous():
                     raise ValueError("In-place UNARY on a view requires contiguous base shard storage")
                 in_tier1 = in_id in self.store.tier1
                 out_elem_sz = torch.empty((), dtype=name_to_dtype(req["dtype"])).element_size() if unary_op == UnaryOp.CAST else x.element_size()
-                est_out_bytes = 0 if (inplace and out_id == in_id) else int(x.numel() * out_elem_sz)
+                est_out_bytes = 0 if ((inplace and out_id == in_id) or out_view is not None) else int(x.numel() * out_elem_sz)
 
-                if in_tier1 or (not inplace and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
+                if in_tier1 or (not inplace and out_view is None and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
                     base_cpu = base_x if base_x.device.type == Backend.CPU else base_x.detach().to(Backend.CPU)
                     x_cpu = self._materialize_view(base_cpu, in_view)
                     out = self._exec_unary_op(unary_op, x_cpu, req, cpu_target=True)
                     keep_tier1 = self.store.tier1_enabled and (
-                        (in_tier1 and inplace and out_id == in_id) or not self.store.fits_in_tier0(self._nbytes(out))
+                        (in_tier1 and inplace and out_id == in_id)
+                        or (out_view is not None and out_id in self.store.tier1)
+                        or (out_view is None and not self.store.fits_in_tier0(self._nbytes(out)))
                     )
                     store_t = base_cpu if (inplace and in_view is not None and out_id == in_id) else out
-                    if not keep_tier1 and store_t.device.type == Backend.CPU:
+                    if out_view is None and not keep_tier1 and store_t.device.type == Backend.CPU:
                         target_dev = self._target_device(out.dtype)
                         if target_dev.type != Backend.CPU:
                             store_t = store_t.to(device=target_dev)
-                    return self._store_and_resp_locked(
+                    return self._write_result_to_out_locked(
                         out_id,
                         out,
                         req,
+                        out_view=out_view,
                         src_sid=in_id,
-                        protect={in_id},
+                        protect=op_protect,
                         stats=stats,
                         store_tensor=store_t,
                         force_tier1=keep_tier1,
-                        count_direct_tier1=keep_tier1 and not (inplace and out_id == in_id),
+                        count_direct_tier1=keep_tier1 and not (inplace and out_id == in_id) and out_view is None,
                     )
 
                 if est_out_bytes > 0:
@@ -3485,12 +4180,13 @@ class DensorWorker:
                     )
                     stats = stats + oom_stats
                     store_t = cur_base if (inplace and in_view is not None and out_id == in_id) else out
-                    return self._store_and_resp_locked(
+                    return self._write_result_to_out_locked(
                         out_id,
                         out,
                         req,
+                        out_view=out_view,
                         src_sid=in_id,
-                        protect={in_id},
+                        protect=op_protect,
                         stats=stats,
                         store_tensor=store_t,
                     )
@@ -3500,16 +4196,17 @@ class DensorWorker:
                         x_cpu = self._materialize_view(base_cpu, in_view)
                         out = self._exec_unary_op(unary_op, x_cpu, req, cpu_target=True)
                         store_t = base_cpu if (inplace and in_view is not None and out_id == in_id) else out
-                        return self._store_and_resp_locked(
+                        return self._write_result_to_out_locked(
                             out_id,
                             out,
                             req,
+                            out_view=out_view,
                             src_sid=in_id,
-                            protect={in_id},
+                            protect=op_protect,
                             stats=stats,
                             store_tensor=store_t,
                             force_tier1=True,
-                            count_direct_tier1=not (inplace and out_id == in_id),
+                            count_direct_tier1=not (inplace and out_id == in_id) and out_view is None,
                         )
                     raise
 
@@ -3524,8 +4221,10 @@ class DensorWorker:
                 inplace = bool(req.get("inplace", False))
                 a_view = req.get("a_view")
                 b_view = req.get("b_view")
+                out_view = req.get("out_view")
                 protect = ({int(a_id)} if a_id is not None else set()) | ({int(b_id)} if b_id is not None else set())
-                stats = self._ensure_many_locked(sorted(protect), protect)
+                op_protect = protect | ({out_id} if out_view is not None else set())
+                stats = self._ensure_many_locked(sorted(protect), op_protect)
                 any_tier1 = any(sid in self.store.tier1 for sid in protect)
 
                 a_base: torch.Tensor | None = None
@@ -3546,10 +4245,10 @@ class DensorWorker:
                     src_sid = int(b_id)
                 ref_tensor = a_mat if a_mat is not None else b_mat
                 assert ref_tensor is not None
-                est_out_bytes = 0 if (inplace and a_id is not None and out_id == int(a_id)) else self._nbytes(ref_tensor)
+                est_out_bytes = 0 if ((inplace and a_id is not None and out_id == int(a_id)) or out_view is not None) else self._nbytes(ref_tensor)
                 est_need = est_out_bytes + (len(payload) if (a_id is None or b_id is None) else 0)
 
-                if any_tier1 or (not inplace and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
+                if any_tier1 or (not inplace and out_view is None and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
                     a_cpu_base = (
                         a_base if a_base.device.type == Backend.CPU else a_base.detach().to(Backend.CPU)
                     ) if a_base is not None else None
@@ -3567,31 +4266,33 @@ class DensorWorker:
                     out = self._exec_binary_op(bin_op, a_cpu, b_cpu, req)
                     keep_tier1 = self.store.tier1_enabled and (
                         (a_id is not None and (int(a_id) in self.store.tier1) and inplace and out_id == int(a_id))
-                        or not self.store.fits_in_tier0(self._nbytes(out))
+                        or (out_view is not None and out_id in self.store.tier1)
+                        or (out_view is None and not self.store.fits_in_tier0(self._nbytes(out)))
                     )
                     store_t = (
                         a_cpu_base
                         if (inplace and a_view is not None and a_id is not None and out_id == int(a_id) and a_cpu_base is not None)
                         else out
                     )
-                    if not keep_tier1 and store_t.device.type == Backend.CPU:
+                    if out_view is None and not keep_tier1 and store_t.device.type == Backend.CPU:
                         target_dev = self._target_device(out.dtype)
                         if target_dev.type != Backend.CPU:
                             store_t = store_t.to(device=target_dev)
-                    return self._store_and_resp_locked(
+                    return self._write_result_to_out_locked(
                         out_id,
                         out,
                         req,
+                        out_view=out_view,
                         src_sid=src_sid,
-                        protect=protect,
+                        protect=op_protect,
                         stats=stats,
                         store_tensor=store_t,
                         force_tier1=keep_tier1,
-                        count_direct_tier1=keep_tier1 and not (inplace and a_id is not None and out_id == int(a_id)),
+                        count_direct_tier1=keep_tier1 and not (inplace and a_id is not None and out_id == int(a_id)) and out_view is None,
                     )
 
                 if est_need > 0:
-                    stats = stats + self.store.evict_for_budget(est_need, protect=protect | {out_id})
+                    stats = stats + self.store.evict_for_budget(est_need, protect=op_protect | {out_id})
 
                 def _run_binary_gpu() -> tuple[torch.Tensor, torch.Tensor | None]:
                     cur_a_base: torch.Tensor | None = None
@@ -3616,7 +4317,7 @@ class DensorWorker:
                 try:
                     (out, cur_a_base), oom_stats = self._run_with_oom_retry_locked(
                         _run_binary_gpu,
-                        protect=protect | {out_id},
+                        protect=op_protect | {out_id},
                     )
                     stats = stats + oom_stats
                     store_t = (
@@ -3624,12 +4325,13 @@ class DensorWorker:
                         if (inplace and a_view is not None and a_id is not None and out_id == int(a_id) and cur_a_base is not None)
                         else out
                     )
-                    return self._store_and_resp_locked(
+                    return self._write_result_to_out_locked(
                         out_id,
                         out,
                         req,
+                        out_view=out_view,
                         src_sid=src_sid,
-                        protect=protect,
+                        protect=op_protect,
                         stats=stats,
                         store_tensor=store_t,
                     )
@@ -3653,16 +4355,17 @@ class DensorWorker:
                             if (inplace and a_view is not None and a_id is not None and out_id == int(a_id) and a_cpu_base is not None)
                             else out
                         )
-                        return self._store_and_resp_locked(
+                        return self._write_result_to_out_locked(
                             out_id,
                             out,
                             req,
+                            out_view=out_view,
                             src_sid=src_sid,
-                            protect=protect,
+                            protect=op_protect,
                             stats=stats,
                             store_tensor=store_t,
                             force_tier1=True,
-                            count_direct_tier1=not (inplace and a_id is not None and out_id == int(a_id)),
+                            count_direct_tier1=not (inplace and a_id is not None and out_id == int(a_id)) and out_view is None,
                         )
                     raise
 
@@ -3677,8 +4380,10 @@ class DensorWorker:
                     raise ValueError(f"Unknown TERNARY op: {req.get('op')}") from exc
                 inplace = bool(req.get("inplace", False))
                 a_view = req.get("a_view")
+                out_view = req.get("out_view")
                 protect = {int(s) for s in (a_id, b_id, c_id) if s is not None}
-                stats = self._ensure_many_locked(sorted(protect), protect)
+                op_protect = protect | ({out_id} if out_view is not None else set())
+                stats = self._ensure_many_locked(sorted(protect), op_protect)
                 ref_sid = next(iter(protect))
                 ref_dev = self.shards[ref_sid].device
 
@@ -3732,14 +4437,69 @@ class DensorWorker:
 
                 src_sid = int(a_id) if a_id is not None else ref_sid
                 store_t = a_base if (inplace and a_view is not None and a_id is not None and out_id == int(a_id)) else out
-                return self._store_and_resp_locked(
-                    out_id, out, req, src_sid=src_sid, protect=protect, stats=stats, store_tensor=store_t
+                return self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=src_sid,
+                    protect=op_protect,
+                    stats=stats,
+                    store_tensor=store_t,
                 )
 
             if cmd == RpcCommand.REDUCE:
                 in_id = int(req["in_id"])
                 in_view = req.get("in_view")
+                with_values = bool(req.get("with_values", False))
                 _, _, stats = self._promote_with_view_locked(in_id, in_view, {in_id})
+                if with_values:
+                    try:
+                        reduce_op = ReduceOp(req["op"])
+                    except (KeyError, ValueError) as exc:
+                        raise ValueError(f"Unknown REDUCE op: {req.get('op')}") from exc
+                    if reduce_op not in (ReduceOp.ARGMAX, ReduceOp.ARGMIN):
+                        raise ValueError(f"with_values=True only supported for ARGMAX/ARGMIN, got {reduce_op}")
+                    dim = req.get("dim")
+
+                    def _run_arg_with_vals(cur_x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                        if dim is None:
+                            flat = cur_x.reshape(-1)
+                            idx = torch.argmax(flat) if reduce_op == ReduceOp.ARGMAX else torch.argmin(flat)
+                            return flat[idx], idx
+                        dim_int = int(dim[0]) if isinstance(dim, list) else int(dim)
+                        if reduce_op == ReduceOp.ARGMAX:
+                            return torch.max(cur_x, dim=dim_int, keepdim=True)
+                        return torch.min(cur_x, dim=dim_int, keepdim=True)
+
+                    try:
+                        (vals, idxs), oom_stats = self._run_with_oom_retry_locked(
+                            lambda: _run_arg_with_vals(self._materialize_view(self.store[in_id], in_view)),
+                            protect={in_id},
+                        )
+                        stats = stats + oom_stats
+                    except Exception as exc:
+                        if self.store.tier1_enabled and _is_oom_error(exc):
+                            x_cpu = self._materialize_view(self.store[in_id].detach().to(Backend.CPU), in_view)
+                            vals, idxs = _run_arg_with_vals(x_cpu)
+                        else:
+                            raise
+                    if vals.device.type in (Backend.CUDA, Backend.MPS) or idxs.device.type in (Backend.CUDA, Backend.MPS):
+                        self._sync_device()
+                    val_raw = pack_tensor(vals)
+                    idx_raw = pack_tensor(idxs)
+                    resp = {
+                        "ok": True,
+                        "val_shape": list(vals.shape),
+                        "val_dtype": dtype_to_name(vals.dtype),
+                        "val_nbytes": len(val_raw),
+                        "idx_shape": list(idxs.shape),
+                        "idx_dtype": dtype_to_name(idxs.dtype),
+                        "idx_nbytes": len(idx_raw),
+                        **stats.to_rpc_fields(),
+                    }
+                    return resp, val_raw + idx_raw
+
                 try:
                     out, oom_stats = self._run_with_oom_retry_locked(
                         lambda: self._run_reduce_op(self._materialize_view(self.store[in_id], in_view), req),
@@ -3766,9 +4526,19 @@ class DensorWorker:
                 in_id = int(req["in_id"])
                 out_id = int(req["out_id"])
                 in_view = req.get("in_view")
-                x, _, stats = self._promote_with_view_locked(in_id, in_view, {in_id})
+                out_view = req.get("out_view")
+                op_protect = {in_id} | ({out_id} if out_view is not None else set())
+                x, _, stats = self._promote_with_view_locked(in_id, in_view, op_protect)
                 out = self._run_reduce_op(x, req)
-                return self._store_and_resp_locked(out_id, out, req, src_sid=in_id, protect={in_id}, stats=stats)
+                return self._write_result_to_out_locked(
+                    out_id,
+                    out,
+                    req,
+                    out_view=out_view,
+                    src_sid=in_id,
+                    protect=op_protect,
+                    stats=stats,
+                )
 
             if cmd == RpcCommand.MM:
                 a_id = int(req["a_id"])
@@ -3902,6 +4672,7 @@ class DensorWorker:
                 self._handle_shape_index_cmd_locked(cmd, req, payload)
                 or self._handle_norm_softmax_cmd_locked(cmd, req, payload)
                 or self._handle_attention_loss_opt_cmd_locked(cmd, req, payload)
+                or self._handle_conv_fp8_cmd_locked(cmd, req, payload)
             )
             if llm_resp is not None:
                 return llm_resp

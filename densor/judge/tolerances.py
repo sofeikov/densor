@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from densor.enums import Backend
+from densor.protocol import FP8_DTYPES
 
 WRONG_RESULT = "wrong result"
 WRONG_METADATA = "wrong metadata"
@@ -22,6 +23,8 @@ DTYPE_TOLERANCES: dict[torch.dtype, tuple[float, float]] = {
     torch.float32: (1e-4, 1e-4),
     torch.float16: (1e-2, 1e-2),
     torch.bfloat16: (2e-2, 2e-2),
+    torch.float8_e4m3fn: (1.5e-1, 1.5e-1),
+    torch.float8_e5m2: (2.5e-1, 2.5e-1),
 }
 
 
@@ -244,9 +247,11 @@ def compare_tensors(
     r_tol = default_rtol if rtol is None else rtol
     a_tol = default_atol if atol is None else atol
 
-    nan_match = torch.equal(torch.isnan(actual_cpu), torch.isnan(exp_cpu))
-    inf_match = torch.equal(torch.isinf(actual_cpu), torch.isinf(exp_cpu))
-    if nan_match and inf_match and torch.allclose(actual_cpu, exp_cpu, rtol=r_tol, atol=a_tol, equal_nan=True):
+    cmp_actual = actual_cpu.float() if exp_cpu.dtype in FP8_DTYPES else actual_cpu
+    cmp_exp = exp_cpu.float() if exp_cpu.dtype in FP8_DTYPES else exp_cpu
+    nan_match = torch.equal(torch.isnan(cmp_actual), torch.isnan(cmp_exp))
+    inf_match = torch.equal(torch.isinf(cmp_actual), torch.isinf(cmp_exp))
+    if nan_match and inf_match and torch.allclose(cmp_actual, cmp_exp, rtol=r_tol, atol=a_tol, equal_nan=True):
         return None
 
     act_f = actual_cpu.float().reshape(-1)
