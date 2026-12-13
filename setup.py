@@ -3,7 +3,7 @@ import sys
 from setuptools import setup, find_packages
 from torch.utils.cpp_extension import BuildExtension, CppExtension, library_paths
 
-extra_compile_args = ["-O2", "-std=c++17"]
+extra_compile_args = ["-O2", "-std=c++20"]
 extra_link_args = []
 
 if sys.platform == "darwin":
