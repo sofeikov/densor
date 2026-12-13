@@ -69,11 +69,16 @@ export function KpiGrid({ cluster, ops }: KpiGridProps) {
           </div>
           <div
             id={c.id}
-            className="font-mono text-[22px] font-bold mt-1 mb-0.5 tracking-[-0.02em]"
+            className="font-mono text-[22px] font-bold mt-1 mb-0.5 tracking-[-0.02em] tabular-nums truncate"
+            title={c.val}
           >
             {c.val}
           </div>
-          <div id={`${c.id}-sub`} className="text-xs text-muted font-mono">
+          <div
+            id={`${c.id}-sub`}
+            className="text-xs text-muted font-mono tabular-nums truncate"
+            title={c.sub}
+          >
             {c.sub}
           </div>
         </div>

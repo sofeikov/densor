@@ -46,7 +46,7 @@ export function Topbar({
 
       <div
         id="live-status"
-        className="inline-flex items-center gap-1.5 font-mono text-xs px-2.5 py-[3px] rounded-full border border-rule bg-bg-raised"
+        className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums whitespace-nowrap px-2.5 py-[3px] rounded-full border border-rule bg-bg-raised"
       >
         <span id="live-dot" className={`w-2 h-2 rounded-full ${dotCls}`} />
         <span id="live-text">{liveStatus.label}</span>

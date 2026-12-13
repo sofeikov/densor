@@ -20,7 +20,7 @@ export function SessionsPanel({ data, gcSummary, onRunGc }: SessionsPanelProps) 
         <h2 id="heading-sessions" className="m-0 text-[15px] font-bold tracking-[-0.01em]">
           Active Sessions &amp; GC
         </h2>
-        <span id="sessions-meta" className="font-mono text-xs text-muted">
+        <span id="sessions-meta" className="font-mono text-xs text-muted tabular-nums">
           {sessions.length} active
         </span>
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -42,40 +42,92 @@ export function SessionsPanel({ data, gcSummary, onRunGc }: SessionsPanelProps) 
               No active controller sessions.
             </div>
           ) : (
-            sessions.map((s) => (
-              <div
-                key={s.session_id}
-                className="border border-rule rounded-lg px-3 py-[11px] bg-bg mb-2.5 last:mb-0"
-              >
-                <div className="flex justify-between items-center gap-2 mb-1.5">
-                  <strong className="font-mono">{s.session_id}</strong>
-                  <Badge variant={s.is_local ? "cuda" : "hot"}>
-                    {s.is_local ? "Controller" : "Remote Lease"}
-                    {s.ephemeral ? " · Ephemeral" : ""}
-                  </Badge>
-                </div>
+            sessions.map((s) => {
+              const extra = s as Record<string, unknown>;
+              const host = s.hostname || "worker";
+              const pidText =
+                s.pid !== null && s.pid !== undefined
+                  ? String(s.pid)
+                  : extra.owner_pid !== null && extra.owner_pid !== undefined
+                    ? String(extra.owner_pid)
+                    : "--";
+              const uptimeText =
+                s.uptime_s !== null && s.uptime_s !== undefined
+                  ? `${Number(s.uptime_s).toFixed(1)}s`
+                  : "--";
+              const ttlText =
+                s.lease_ttl_s !== null && s.lease_ttl_s !== undefined
+                  ? `${s.lease_ttl_s}s`
+                  : "--";
+              const expiresText =
+                s.expires_in_s !== null && s.expires_in_s !== undefined
+                  ? `${Number(s.expires_in_s).toFixed(1)}s`
+                  : "--";
+              const allocText = fmtBytes(
+                s.allocated_bytes ?? Number(extra.bytes ?? 0),
+              );
 
-                <div className="font-mono text-xs text-muted">
-                  <div>
-                    PID: {s.pid ?? (s as Record<string, unknown>).owner_pid?.toString() ?? "--"} ·
-                    Host: {s.hostname || "worker"}
-                    {s.uptime_s !== undefined && s.uptime_s !== null ? ` · Up ${s.uptime_s}s` : ""}
-                    {s.lease_ttl_s !== undefined && s.lease_ttl_s !== null
-                      ? ` · TTL: ${s.lease_ttl_s}s`
-                      : ""}
-                    {s.expires_in_s !== undefined && s.expires_in_s !== null
-                      ? ` · Expires: ${s.expires_in_s}s`
-                      : ""}
+              return (
+                <div
+                  key={s.session_id}
+                  className="border border-rule rounded-lg px-3 py-[11px] bg-bg mb-2.5 last:mb-0"
+                >
+                  <div className="flex justify-between items-center gap-2 mb-2">
+                    <strong
+                      className="font-mono min-w-0 truncate"
+                      title={s.session_id}
+                    >
+                      {s.session_id}
+                    </strong>
+                    <div className="shrink-0">
+                      <Badge variant={s.is_local ? "cuda" : "hot"}>
+                        {s.is_local ? "Controller" : "Remote Lease"}
+                        {s.ephemeral ? " · Ephemeral" : ""}
+                      </Badge>
+                    </div>
                   </div>
-                  <div>
-                    Storages: {s.num_storages ?? "--"} · Shards: {s.num_shards ?? 0} · Alloc:{" "}
-                    {fmtBytes(
-                      s.allocated_bytes ?? Number((s as Record<string, unknown>).bytes ?? 0),
-                    )}
+
+                  <div className="grid grid-cols-3 gap-x-3 gap-y-2 pt-2 border-t border-rule font-mono text-[11px] tabular-nums">
+                    <div className="col-span-2 min-w-0">
+                      <span className="block text-muted text-[10px] uppercase">Host</span>
+                      <span className="block truncate text-ink-soft" title={host}>
+                        {host}
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-muted text-[10px] uppercase">PID</span>
+                      <span className="block truncate text-ink-soft">{pidText}</span>
+                    </div>
+
+                    <div className="whitespace-nowrap">
+                      <span className="block text-muted text-[10px] uppercase">Uptime</span>
+                      <span className="text-ink-soft">{uptimeText}</span>
+                    </div>
+                    <div className="whitespace-nowrap">
+                      <span className="block text-muted text-[10px] uppercase">Lease TTL</span>
+                      <span className="text-ink-soft">{ttlText}</span>
+                    </div>
+                    <div className="whitespace-nowrap">
+                      <span className="block text-muted text-[10px] uppercase">Expires</span>
+                      <span className="text-ink-soft">{expiresText}</span>
+                    </div>
+
+                    <div className="whitespace-nowrap">
+                      <span className="block text-muted text-[10px] uppercase">Storages</span>
+                      <span className="text-ink-soft">{s.num_storages ?? "--"}</span>
+                    </div>
+                    <div className="whitespace-nowrap">
+                      <span className="block text-muted text-[10px] uppercase">Shards</span>
+                      <span className="text-ink-soft">{s.num_shards ?? 0}</span>
+                    </div>
+                    <div className="whitespace-nowrap">
+                      <span className="block text-muted text-[10px] uppercase">Alloc</span>
+                      <span className="text-ink-soft">{allocText}</span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 

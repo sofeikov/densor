@@ -77,7 +77,7 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
                 </div>
               </div>
 
-              <div className="text-right font-mono text-xs">
+              <div className="text-right font-mono text-xs shrink-0 whitespace-nowrap tabular-nums">
                 <div>
                   RTT: <strong>{rttText}</strong>
                 </div>
@@ -92,11 +92,11 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
             ) : (
               <>
                 <div className="flex flex-col gap-[5px]">
-                  <div className="flex justify-between font-mono text-xs">
-                    <span>
+                  <div className="flex justify-between gap-2 font-mono text-xs tabular-nums">
+                    <span className="whitespace-nowrap">
                       Tier-0 VRAM: <strong>{fmtBytes(t0Used)}</strong> / {fmtBytes(t0Tot)}
                     </span>
-                    <span>
+                    <span className="whitespace-nowrap">
                       Util: <strong>{wk.util_gpu ?? 0}%</strong>
                     </span>
                   </div>
@@ -130,7 +130,7 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-rule font-mono text-[11px]">
+                <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-rule font-mono text-[11px] tabular-nums">
                   <div>
                     <span className="block text-muted text-[10px] uppercase">Torch Alloc</span>
                     {fmtBytes(wk.torch_allocated_bytes ?? 0)}

@@ -145,7 +145,7 @@ export function OpFeed({
                     key={op.seq}
                     className={isFb ? "bg-bad-soft/38 hover:bg-bad-soft/55" : undefined}
                   >
-                    <td className="font-mono text-muted px-2.5 py-2 border-b border-rule align-top">
+                    <td className="font-mono tabular-nums whitespace-nowrap text-muted px-2.5 py-2 border-b border-rule align-top">
                       #{op.seq}
                     </td>
                     <td className="px-2.5 py-2 border-b border-rule align-top">
@@ -165,13 +165,13 @@ export function OpFeed({
                       {inStr} → {outStr}
                       {op.dtype && <span className="text-muted"> ({op.dtype})</span>}
                     </td>
-                    <td className="font-mono px-2.5 py-2 border-b border-rule align-top">
+                    <td className="font-mono tabular-nums whitespace-nowrap px-2.5 py-2 border-b border-rule align-top">
                       {op.latency_ms} ms
                     </td>
-                    <td className="font-mono px-2.5 py-2 border-b border-rule align-top">
+                    <td className="font-mono tabular-nums whitespace-nowrap px-2.5 py-2 border-b border-rule align-top">
                       {fmtBytes(op.wire_bytes ?? 0)}
                     </td>
-                    <td className="font-mono px-2.5 py-2 border-b border-rule align-top">
+                    <td className="font-mono tabular-nums whitespace-nowrap px-2.5 py-2 border-b border-rule align-top">
                       {op.evictions ?? 0}
                     </td>
                   </tr>

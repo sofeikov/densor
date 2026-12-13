@@ -122,13 +122,13 @@ export function ShardsTable({
                       onClick={() => toggleExpanded(sid)}
                       className="cursor-pointer hover:bg-panel/50"
                     >
-                      <td className="font-mono px-2.5 py-2 border-b border-rule align-top">
+                      <td className="font-mono tabular-nums whitespace-nowrap px-2.5 py-2 border-b border-rule align-top">
                         <strong>#{sid}</strong>
                       </td>
                       <td className="font-mono px-2.5 py-2 border-b border-rule align-top">
                         [{(r.shape ?? []).join(", ")}] · {r.dtype}
                       </td>
-                      <td className="font-mono px-2.5 py-2 border-b border-rule align-top">
+                      <td className="font-mono tabular-nums whitespace-nowrap px-2.5 py-2 border-b border-rule align-top">
                         {fmtBytes(r.nbytes ?? 0)}
                       </td>
                       <td className="font-mono px-2.5 py-2 border-b border-rule align-top">
