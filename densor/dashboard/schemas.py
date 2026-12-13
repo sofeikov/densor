@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+if __package__:
+    from ..enums import Backend, MemoryTier
+else:
+    _enums_path = Path(__file__).resolve().parent.parent / "enums.py"
+    _enums_spec = importlib.util.spec_from_file_location("_densor_enums_isolated", _enums_path)
+    if _enums_spec is None or _enums_spec.loader is None:
+        raise RuntimeError(f"Failed to load enums module from {_enums_path}")
+    _enums_mod = importlib.util.module_from_spec(_enums_spec)
+    _enums_spec.loader.exec_module(_enums_mod)
+    Backend = _enums_mod.Backend
+    MemoryTier = _enums_mod.MemoryTier
 
 
 class _ExtensibleModel(BaseModel):
@@ -82,7 +96,7 @@ class WorkerInfo(_ExtensibleModel):
     bandwidth_mb_s: float | None = None
     tx_bytes_total: int = 0
     rx_bytes_total: int = 0
-    telemetry_source: str = "unknown"
+    telemetry_source: str = Backend.UNKNOWN
 
 
 class TopologyNode(_ExtensibleModel):
@@ -92,7 +106,7 @@ class TopologyNode(_ExtensibleModel):
     kind: Literal["controller", "worker"]
     label: str
     subtitle: str = ""
-    backend: str = "controller"
+    backend: str = Backend.CONTROLLER
     status: str = "online"
     endpoint: str | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
@@ -146,7 +160,7 @@ class ShardPlacement(_ExtensibleModel):
     rows: int = 0
     shape: list[int] = Field(default_factory=list)
     nbytes: int = 0
-    tier: str = "tier0"
+    tier: str = MemoryTier.TIER0
 
 
 class StorageShardEntry(_ExtensibleModel):

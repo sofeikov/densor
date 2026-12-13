@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from typing import Any, TextIO
 
 import densor
+from densor.enums import Backend
 from densor.logging_utils import ensure_logging, get_logger
 
 from .autograd import run_autograd_suite
@@ -47,7 +48,7 @@ def run_judge(
     endpoints: list[dict[str, Any]] | None = None,
     force_local: bool = False,
     num_workers: int = 2,
-    device: str = "auto",
+    device: str = Backend.AUTO,
     seed: int | None = None,
     fuzz_cases: int = 40,
     quick: bool = False,

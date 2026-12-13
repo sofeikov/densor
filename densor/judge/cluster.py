@@ -13,6 +13,7 @@ import torch
 
 import densor
 from densor.client import WorkerClient
+from densor.enums import Backend
 from densor.runtime import discover_endpoints
 from densor.worker import DensorWorker, _select_device, _serve_client
 
@@ -27,7 +28,7 @@ def _pick_worker_devices(num_workers: int, requested: str) -> list[torch.device]
     Returns:
         List of ``torch.device`` instances assigned to each worker.
     """
-    if requested != "auto":
+    if requested != Backend.AUTO:
         dev = _select_device(requested)
         return [dev for _ in range(num_workers)]
 
@@ -36,17 +37,17 @@ def _pick_worker_devices(num_workers: int, requested: str) -> list[torch.device]
     if torch.cuda.is_available():
         gpu_dev = torch.device("cuda:0")
     elif torch.backends.mps.is_available():
-        gpu_dev = torch.device("mps")
+        gpu_dev = torch.device(Backend.MPS)
     else:
-        gpu_dev = torch.device("cpu")
+        gpu_dev = torch.device(Backend.CPU)
 
     if num_workers == 1:
         return [gpu_dev]
-    if gpu_dev.type == "cpu":
-        return [torch.device("cpu") for _ in range(num_workers)]
+    if gpu_dev.type == Backend.CPU:
+        return [torch.device(Backend.CPU) for _ in range(num_workers)]
     devices = [gpu_dev]
     for _ in range(1, num_workers):
-        devices.append(torch.device("cpu"))
+        devices.append(torch.device(Backend.CPU))
     return devices
 
 
@@ -57,7 +58,7 @@ class LocalCluster:
         self,
         *,
         num_workers: int = 2,
-        device: str = "auto",
+        device: str = Backend.AUTO,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
         name_prefix: str = "judge",
@@ -197,7 +198,7 @@ def resolve_cluster(
     endpoints: list[dict[str, Any]] | None = None,
     force_local: bool = False,
     num_workers: int = 2,
-    device: str = "auto",
+    device: str = Backend.AUTO,
 ) -> Generator[tuple[list[dict[str, Any]], str], None, None]:
     """Connect to an explicit/discovered cluster or spin up a :class:`LocalCluster` fallback.
 

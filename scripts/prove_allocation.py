@@ -18,6 +18,7 @@ import typer
 
 import densor
 from densor.cli_utils import run_typer_cli
+from densor.enums import Backend
 from densor.logging_utils import configure_logging, get_logger
 
 logger = get_logger("densor.prove_allocation")
@@ -57,7 +58,7 @@ def _snapshot(label: str) -> dict[str, Any]:
     logger.info("=== [%s] Cluster VRAM Snapshot ===", label)
     for idx, w in enumerate(infos):
         extra = ""
-        if w["backend"] == "mps":
+        if w["backend"] == Backend.MPS:
             extra = (
                 f" | driver_vram={_mib(w['driver_vram']):.1f} MiB"
                 f" | ioreg_in_use={_mib(w['ioreg_in_use']):.1f} MiB"

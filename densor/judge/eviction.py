@@ -14,6 +14,7 @@ from unittest.mock import patch
 import torch
 
 import densor
+from densor.enums import Backend
 from densor.worker import parse_byte_size
 
 from .cluster import LocalCluster
@@ -270,7 +271,7 @@ def run_eviction_suite(
     case_filter: str | None = None,
     fail_fast: bool = False,
     num_workers: int = 2,
-    device: str = "auto",
+    device: str = Backend.AUTO,
     on_case_done: Callable[[CaseResult], None] | None = None,
 ) -> list[CaseResult]:
     """Run forced Tier-0 -> Tier-1 eviction stress tests and assert zero leaks.

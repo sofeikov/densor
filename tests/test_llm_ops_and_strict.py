@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import densor
+from densor.enums import Backend, RpcCommand, StrictMode
 from densor.worker import DensorWorker, _serve_client
 
 
@@ -57,7 +58,7 @@ def _start_spy_worker(name: str) -> tuple[_SpyWorker, socket.socket, int]:
     Returns:
         Tuple of ``(worker, listening_socket, port)``.
     """
-    worker = _SpyWorker(name=name, device=torch.device("cpu"))
+    worker = _SpyWorker(name=name, device=torch.device(Backend.CPU))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -185,17 +186,17 @@ class TestLLMOpsAndStrict(unittest.TestCase):
 
     def setUp(self) -> None:
         """Reset strict mode and spy RPC history before each test."""
-        densor.strict("off")
+        densor.strict(StrictMode.OFF)
         for w in self._workers:
             w.clear_recorded()
 
     def tearDown(self) -> None:
         """Restore ``densor.strict('off')`` after each test."""
-        densor.strict("off")
+        densor.strict(StrictMode.OFF)
 
     def test_strict_modes_context_manager_and_errors(self) -> None:
         """Verify ``off``, ``warn``, ``error``, nesting, and ``StrictFallbackError``."""
-        self.assertEqual(densor.get_strict_mode(), "off")
+        self.assertEqual(densor.get_strict_mode(), StrictMode.OFF)
         with self.assertRaises(ValueError):
             densor.strict("invalid")
 
@@ -206,8 +207,8 @@ class TestLLMOpsAndStrict(unittest.TestCase):
         self.assertEqual(vals.device.type, "densor")
 
         # "warn" emits structured warning with exact op_name.overload
-        with densor.strict("warn"):
-            self.assertEqual(densor.get_strict_mode(), "warn")
+        with densor.strict(StrictMode.WARN):
+            self.assertEqual(densor.get_strict_mode(), StrictMode.WARN)
             with self.assertLogs("densor", level=logging.WARNING) as cm:
                 _ = torch.sort(x, dim=-1)
             self.assertTrue(any("aten::sort" in msg for msg in cm.output), cm.output)
@@ -216,16 +217,16 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             for w in self._workers:
                 w.clear_recorded()
             with densor.strict():
-                self.assertEqual(densor.get_strict_mode(), "error")
+                self.assertEqual(densor.get_strict_mode(), StrictMode.ERROR)
                 with self.assertRaises(densor.StrictFallbackError) as err_ctx:
                     _ = torch.sort(x, dim=-1)
                 self.assertEqual(err_ctx.exception.op_name, "aten::sort")
                 self.assertIn("aten::sort.", err_ctx.exception.full_op)
                 for w in self._workers:
-                    self.assertNotIn("GET", w.recorded_cmds)
-            self.assertEqual(densor.get_strict_mode(), "warn")
+                    self.assertNotIn(RpcCommand.GET, w.recorded_cmds)
+            self.assertEqual(densor.get_strict_mode(), StrictMode.WARN)
 
-        self.assertEqual(densor.get_strict_mode(), "off")
+        self.assertEqual(densor.get_strict_mode(), StrictMode.OFF)
 
     def test_embedding_forward_backward_sharded_vocab(self) -> None:
         """Verify sharded-vocab ``nn.Embedding`` forward + backward under ``strict('error')``."""
@@ -241,7 +242,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             out_c = emb_c(idx_c)
             out_c.backward(grad_c)
 
-            with densor.strict("error"):
+            with densor.strict(StrictMode.ERROR):
                 out_d = emb_d(idx_d)
                 out_d.backward(grad_d)
 
@@ -263,7 +264,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             y_c = ln_c(x_c)
             y_c.backward(go_c)
 
-            with densor.strict("error"):
+            with densor.strict(StrictMode.ERROR):
                 y_d = ln_d(x_d)
                 y_d.backward(go_d)
 
@@ -290,7 +291,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             y_c = F.rms_norm(x_c, (16,), w_c, 1e-6)
             y_c.backward(go_c)
 
-            with densor.strict("error"):
+            with densor.strict(StrictMode.ERROR):
                 y_d = F.rms_norm(x_d, (16,), w_d, 1e-6)
                 y_d.backward(go_d)
                 with torch.no_grad():
@@ -320,7 +321,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
                 y_c = fn(x_c, dim=dim)
                 y_c.backward(go_c)
 
-                with densor.strict("error"):
+                with densor.strict(StrictMode.ERROR):
                     y_d = fn(x_d, dim=dim)
                     y_d.backward(go_d)
 
@@ -346,12 +347,12 @@ class TestLLMOpsAndStrict(unittest.TestCase):
 
         for w in self._workers:
             w.clear_recorded()
-        with densor.strict("error"):
+        with densor.strict(StrictMode.ERROR):
             out_d = F.scaled_dot_product_attention(q_d, k_d, v_d, is_causal=True, scale=0.25, enable_gqa=True)
             out_d.backward(go_d)
 
         for w in self._workers:
-            self.assertNotIn("GET", w.recorded_cmds)
+            self.assertNotIn(RpcCommand.GET, w.recorded_cmds)
         self.assertTrue(torch.allclose(out_d.cpu(), out_c, atol=1e-5, rtol=1e-5))
         for gd, gc_t in zip((q_d.grad, k_d.grad, v_d.grad), (q_c.grad, k_c.grad, v_c.grad), strict=True):
             assert gd is not None and gc_t is not None
@@ -374,19 +375,19 @@ class TestLLMOpsAndStrict(unittest.TestCase):
 
         for w in self._workers:
             w.clear_recorded()
-        with densor.strict("error"):
+        with densor.strict(StrictMode.ERROR):
             out3_d = F.scaled_dot_product_attention(q3_d, k3_d, v3_d, attn_mask=mask3_d)
             out3_d.backward(go3_d)
 
         for w in self._workers:
-            self.assertNotIn("GET", w.recorded_cmds)
+            self.assertNotIn(RpcCommand.GET, w.recorded_cmds)
         self.assertTrue(torch.allclose(out3_d.cpu(), out3_c, atol=1e-5, rtol=1e-5))
         assert q3_d.grad is not None and q3_c.grad is not None
         self.assertTrue(torch.allclose(q3_d.grad.cpu(), q3_c.grad, atol=1e-5, rtol=1e-5))
 
         # Broadcast [S, S] mask also runs natively under strict("error")
         mask2_c = torch.triu(torch.full((8, 8), -1e9), diagonal=1)
-        with densor.strict("error"):
+        with densor.strict(StrictMode.ERROR):
             out3_bcast_d = F.scaled_dot_product_attention(q3_d, k3_d, v3_d, attn_mask=mask2_c.to("densor:0"))
         out3_bcast_c = F.scaled_dot_product_attention(q3_c, k3_c, v3_c, attn_mask=mask2_c)
         self.assertTrue(torch.allclose(out3_bcast_d.cpu(), out3_bcast_c, atol=1e-5, rtol=1e-5))
@@ -398,7 +399,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
         q1_d = q1_c.detach().to("densor:0").requires_grad_(True)
         k1_d = k1_c.detach().to("densor:0").requires_grad_(True)
         v1_d = v1_c.detach().to("densor:0").requires_grad_(True)
-        with densor.strict("error"):
+        with densor.strict(StrictMode.ERROR):
             out1_d = F.scaled_dot_product_attention(q1_d, k1_d, v1_d, is_causal=True)
             out1_d.sum().backward()
         out1_c = F.scaled_dot_product_attention(q1_c, k1_c, v1_c, is_causal=True)
@@ -418,7 +419,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
         c_c = torch.bmm(a_c, b_c)
         c_c.sum().backward()
 
-        with densor.strict("error"):
+        with densor.strict(StrictMode.ERROR):
             c_d = torch.bmm(a_d, b_d)
             c_d.sum().backward()
         self.assertTrue(torch.allclose(c_d.cpu(), c_c, atol=1e-5, rtol=1e-5))
@@ -434,7 +435,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
         idx_last = torch.tensor([1, 5, 2], dtype=torch.int64)
         idx_dim0 = torch.tensor([3, 0, 2], dtype=torch.int64)
 
-        with densor.strict("error"):
+        with densor.strict(StrictMode.ERROR):
             sl_d = x_d[:, 1:4, ::2].contiguous()
             sel_d = x_d.select(1, 2).clone()
             perm_d = x_d.permute(0, 2, 1).contiguous()
@@ -468,7 +469,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             go_c = torch.ones_like(loss_c) if reduction != "none" else torch.randn_like(loss_c)
             loss_c.backward(go_c)
 
-            with densor.strict("error"):
+            with densor.strict(StrictMode.ERROR):
                 loss_d = F.cross_entropy(logits_d, targets_d, weight=weight_d, ignore_index=-100, reduction=reduction)
                 loss_d.backward(go_c.to("densor:0"))
 
@@ -494,7 +495,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             opt_d = torch.optim.AdamW([p1_d, p2_d], lr=1e-2, weight_decay=0.01, foreach=foreach_opt, fused=fused_opt)
             opt_c.step()
 
-            with densor.strict("error"):
+            with densor.strict(StrictMode.ERROR):
                 opt_d.step()
 
             self.assertTrue(torch.allclose(p1_d.detach().cpu(), p1_c.detach(), atol=1e-6, rtol=1e-5))
@@ -539,7 +540,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
         grads_c = [p.grad.detach().clone() for p in params_c if p.grad is not None]
         opt_c.step()
 
-        with densor.strict("error"), densor.profile(print_summary=False) as prof:
+        with densor.strict(StrictMode.ERROR), densor.profile(print_summary=False) as prof:
             logits_d = head_d(norm_f_d(blocks_d(emb_d(idx_d))))
             loss_d = F.cross_entropy(logits_d.view(-1, 64), targets_d.view(-1))
             loss_d.backward()

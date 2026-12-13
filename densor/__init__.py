@@ -11,6 +11,19 @@ import torch
 
 from . import _C, device_module
 from .client import WorkerError
+from .enums import (
+    Backend,
+    BinaryOp,
+    IndexSelectMode,
+    InplaceInitOp,
+    MatmulOp,
+    MemoryTier,
+    ReduceOp,
+    RpcCommand,
+    StrictMode,
+    TernaryOp,
+    UnaryOp,
+)
 from .formatting import install_tensor_str_hook
 from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
@@ -101,7 +114,7 @@ def print_status() -> None:
     device_module.print_status()
 
 
-def strict(mode: str = "error") -> _StrictModeGuard:
+def strict(mode: str | StrictMode = StrictMode.ERROR) -> _StrictModeGuard:
     """Set the CPU-fallback guard mode (``'off'``, ``'warn'``, or ``'error'``).
 
     Can be called directly (``densor.strict("error")``) or used as a context
@@ -109,7 +122,7 @@ def strict(mode: str = "error") -> _StrictModeGuard:
     that restores the previous mode on exit.
 
     Args:
-        mode: Guard behavior when an op hits ``_cpu_fallback`` (defaults to ``"error"``).
+        mode: Guard behavior when an op hits ``_cpu_fallback`` (defaults to ``StrictMode.ERROR``).
 
     Returns:
         A :class:`_StrictModeGuard` context manager restoring the prior mode on exit.
@@ -120,11 +133,11 @@ def strict(mode: str = "error") -> _StrictModeGuard:
     return _StrictModeGuard(RUNTIME, mode)
 
 
-def get_strict_mode() -> str:
+def get_strict_mode() -> StrictMode:
     """Return the active CPU-fallback strict mode (``'off'``, ``'warn'``, or ``'error'``).
 
     Returns:
-        Active strict mode string.
+        Active :class:`StrictMode` value.
     """
     return RUNTIME.get_strict_mode()
 
@@ -182,6 +195,17 @@ def default(device: str = "densor:0") -> Generator[None, None, None]:
 
 
 __all__ = [
+    "Backend",
+    "BinaryOp",
+    "IndexSelectMode",
+    "InplaceInitOp",
+    "MatmulOp",
+    "MemoryTier",
+    "ReduceOp",
+    "RpcCommand",
+    "StrictMode",
+    "TernaryOp",
+    "UnaryOp",
     "connect",
     "cluster_info",
     "synchronize",

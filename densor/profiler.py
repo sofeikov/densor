@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TextIO
 
+from .enums import SESSION_COMMANDS
 from .logging_utils import ensure_logging, get_logger
 
 if TYPE_CHECKING:
@@ -378,7 +379,7 @@ class DensorProfiler:
             resp: Parsed JSON response header dictionary.
         """
         del worker_name
-        if cmd in ("REGISTER_SESSION", "HEARTBEAT", "UNREGISTER_SESSION"):
+        if cmd in SESSION_COMMANDS:
             return
         with self._lock:
             self.result.rpc_count += 1

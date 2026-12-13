@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 
 import torch
 
+from .enums import SESSION_LIFECYCLE_COMMANDS, RpcCommand
 from .protocol import recv_frame_counted, send_frame_counted
 
 T = TypeVar("T")
@@ -482,7 +483,7 @@ class WorkerClient:
         if self.session_id is None or not self._session_supported:
             return
         reg_req: dict[str, Any] = {
-            "cmd": "REGISTER_SESSION",
+            "cmd": RpcCommand.REGISTER_SESSION,
             "session_id": self.session_id,
             "lease_ttl_s": self.lease_ttl_s,
             "ephemeral": self.ephemeral,
@@ -502,7 +503,7 @@ class WorkerClient:
             self._session_registered = True
             observer = self.rpc_observer
             if observer is not None:
-                observer(self.name, "REGISTER_SESSION", 0, len(resp_payload), resp)
+                observer(self.name, RpcCommand.REGISTER_SESSION, 0, len(resp_payload), resp)
             return
         err_msg = str(resp.get("error", "unknown error"))
         if "Unknown RPC command" in err_msg:
@@ -550,7 +551,7 @@ class WorkerClient:
                         if (
                             self.session_id is not None
                             and self._session_supported
-                            and req.get("cmd") not in ("REGISTER_SESSION", "UNREGISTER_SESSION")
+                            and req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
                         ):
                             self._register_session_on_sock(new_sock)
                     except Exception:
@@ -576,7 +577,7 @@ class WorkerClient:
                     if payload_total >= 4096 and elapsed_s > 0.0:
                         self.last_bandwidth_mb_s = round((tx_bytes + rx_bytes) / (1024.0 * 1024.0) / elapsed_s, 2)
                     ev = resp.get("evicted", resp.get("evictions", 0))
-                    if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and req.get("cmd") != "INFO":
+                    if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and req.get("cmd") != RpcCommand.INFO:
                         self.evictions_observed += ev
                 if not resp.get("ok", False):
                     raise WorkerError(
@@ -586,7 +587,7 @@ class WorkerClient:
                         op_name=op_name,
                         call_site=call_site,
                     )
-                if req.get("cmd") == "REGISTER_SESSION":
+                if req.get("cmd") == RpcCommand.REGISTER_SESSION:
                     self._session_registered = True
                 observer = self.rpc_observer
                 if observer is not None:
@@ -736,7 +737,7 @@ class WorkerClient:
                     if (
                         self.session_id is not None
                         and self._session_supported
-                        and first_cmd.req.get("cmd") not in ("REGISTER_SESSION", "UNREGISTER_SESSION")
+                        and first_cmd.req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
                     ):
                         self._register_session_on_sock(new_sock)
                 except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
@@ -794,7 +795,7 @@ class WorkerClient:
             is_batch = len(cmds) > 1 and batch_ok
             if is_batch:
                 wire_req: dict[str, Any] = {
-                    "cmd": "BATCH",
+                    "cmd": RpcCommand.BATCH,
                     "seq": wire_seq,
                     "commands": [c.req for c in cmds],
                 }
@@ -897,7 +898,7 @@ class WorkerClient:
             elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
             ok = bool(resp.get("ok", False))
             observer: RpcObserver | None = None
-            primary_cmd_name = "BATCH" if frame.is_batch else str(frame.cmds[0].req.get("cmd", ""))
+            primary_cmd_name = RpcCommand.BATCH if frame.is_batch else str(frame.cmds[0].req.get("cmd", ""))
             legacy_batch_fallback = (
                 frame.is_batch
                 and not ok
@@ -930,9 +931,9 @@ class WorkerClient:
                         2,
                     )
                 ev = resp.get("evicted", resp.get("evictions", 0))
-                if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and primary_cmd_name != "INFO":
+                if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and primary_cmd_name != RpcCommand.INFO:
                     self.evictions_observed += ev
-                if not frame.is_batch and frame.cmds[0].req.get("cmd") == "REGISTER_SESSION" and ok:
+                if not frame.is_batch and frame.cmds[0].req.get("cmd") == RpcCommand.REGISTER_SESSION and ok:
                     self._session_registered = True
                 if frame.is_batch:
                     self._batch_confirmed = True
@@ -1100,7 +1101,7 @@ class WorkerClient:
         if self.session_id is None or not self._session_supported:
             return None
         req: dict[str, Any] = {
-            "cmd": "REGISTER_SESSION",
+            "cmd": RpcCommand.REGISTER_SESSION,
             "session_id": self.session_id,
             "lease_ttl_s": self.lease_ttl_s,
             "ephemeral": self.ephemeral,
@@ -1136,7 +1137,7 @@ class WorkerClient:
         if self.session_id is None or not self._session_supported:
             return None
         req: dict[str, Any] = {
-            "cmd": "HEARTBEAT",
+            "cmd": RpcCommand.HEARTBEAT,
             "session_id": self.session_id,
             "lease_ttl_s": self.lease_ttl_s,
             "ephemeral": self.ephemeral,
@@ -1173,7 +1174,7 @@ class WorkerClient:
             return None
         try:
             resp, _ = self._call_direct_or_pipeline(
-                {"cmd": "UNREGISTER_SESSION", "session_id": self.session_id},
+                {"cmd": RpcCommand.UNREGISTER_SESSION, "session_id": self.session_id},
                 op_name="densor::unregister_session",
                 flush_first=False,
             )
@@ -1189,7 +1190,7 @@ class WorkerClient:
             Round-trip duration in milliseconds.
         """
         t0 = time.perf_counter()
-        self.call({"cmd": "PING"})
+        self.call({"cmd": RpcCommand.PING})
         return round((time.perf_counter() - t0) * 1000.0, 2)
 
     def wire_stats(self) -> dict[str, Any]:
@@ -1325,7 +1326,7 @@ class WorkerClient:
         Returns:
             Worker telemetry dictionary augmented with ``"endpoint"``.
         """
-        resp, _ = self.call({"cmd": "INFO"})
+        resp, _ = self.call({"cmd": RpcCommand.INFO})
         resp["endpoint"] = f"{self.host}:{self.port}"
         return resp
 
@@ -1607,7 +1608,7 @@ class ClusterClient:
     def synchronize(self) -> None:
         """Flush async queues and issue ``SYNC`` barriers on all workers."""
         self.flush()
-        self.map_workers(lambda _idx, w: w.call({"cmd": "SYNC"}))
+        self.map_workers(lambda _idx, w: w.call({"cmd": RpcCommand.SYNC}))
 
     def close(self) -> None:
         """Close all worker clients and shut down the cluster thread pool."""

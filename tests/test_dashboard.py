@@ -24,12 +24,13 @@ import torch
 
 import densor
 from densor import dashboard
+from densor.enums import Backend, MemoryTier, RpcCommand
 from densor.worker import DensorWorker, _serve_client
 
 
 def _start_cpu_worker(name: str) -> tuple[DensorWorker, socket.socket, int, threading.Thread, threading.Event]:
     """Start an in-process CPU worker thread and return it alongside server handles."""
-    worker = DensorWorker(name=name, device=torch.device("cpu"))
+    worker = DensorWorker(name=name, device=torch.device(Backend.CPU))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -216,7 +217,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertEqual(x_entry["shape"], [16, 8])
                 self.assertEqual(x_entry["dtype"], "float32")
                 self.assertEqual(x_entry["placement"], "Shard(dim=0)")
-                self.assertEqual(x_entry["tier"], "tier0")
+                self.assertEqual(x_entry["tier"], MemoryTier.TIER0)
                 self.assertEqual(x_entry["owner_pid"], os.getpid())
                 self.assertEqual(len(x_entry["shards"]), 2)
                 self.assertEqual((x_entry["shards"][0]["start"], x_entry["shards"][0]["end"]), (0, 8))
@@ -225,7 +226,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 # Simulate Tier-1 offload eviction on worker 0 for one of x's shards
                 w0_shard_id = x_entry["shards"][0]["shard_id"]
                 with self.w0.lock:
-                    self.w0.shard_meta[w0_shard_id]["tier"] = "tier1"
+                    self.w0.shard_meta[w0_shard_id]["tier"] = MemoryTier.TIER1
                     self.w0.evictions = 3
 
                 code, cluster_ev = _http_json(f"{srv.url}/api/cluster")
@@ -336,11 +337,11 @@ class DashboardIntegrationTests(unittest.TestCase):
 
     def test_legacy_worker_without_list_shards_or_gc_degrades_gracefully(self) -> None:
         """Verify dashboard endpoints tolerate workers lacking ``LIST_SHARDS`` or ``GC``."""
-        legacy_worker = DensorWorker(name="legacy-cpu", device=torch.device("cpu"))
+        legacy_worker = DensorWorker(name="legacy-cpu", device=torch.device(Backend.CPU))
         orig_handle = legacy_worker.handle
 
         def _legacy_handle(req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
-            if req["cmd"] in ("LIST_SHARDS", "GC"):
+            if req["cmd"] in (RpcCommand.LIST_SHARDS, RpcCommand.GC):
                 raise ValueError(f"Unknown RPC command: {req['cmd']}")
             return orig_handle(req, payload)
 

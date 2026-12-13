@@ -10,6 +10,8 @@ from typing import Any
 
 import torch
 
+from densor.enums import Backend, BinaryOp, ReduceOp, UnaryOp
+
 from .leaks import assert_no_leaks
 from .tolerances import ALIAS_VIOLATION, EXCEPTION, WRONG_RESULT, CaseResult, Failure, compare_tensors
 
@@ -110,7 +112,7 @@ def _make_cpu_tensor(
     Returns:
         Generated CPU tensor.
     """
-    gen = torch.Generator(device="cpu").manual_seed(rng.randrange(0, 2**31 - 1))
+    gen = torch.Generator(device=Backend.CPU).manual_seed(rng.randrange(0, 2**31 - 1))
     if dtype == torch.bool:
         if mode == "nonzero":
             return torch.ones(shape, dtype=torch.bool)
@@ -367,20 +369,20 @@ def _unary_specs() -> list[tuple[str, str, bool, Callable[[torch.Tensor], torch.
         List of unary operator specification tuples.
     """
     return [
-        ("relu", "general", False, torch.relu, lambda t: t.relu_(), lambda t, o: torch.ops.aten.relu.out(t, out=o)),
-        ("neg", "general", False, torch.neg, lambda t: t.neg_(), lambda t, o: torch.neg(t, out=o)),
-        ("abs", "general", False, torch.abs, lambda t: t.abs_(), lambda t, o: torch.abs(t, out=o)),
-        ("exp", "bounded", True, torch.exp, lambda t: t.exp_(), lambda t, o: torch.exp(t, out=o)),
-        ("log", "positive", True, torch.log, lambda t: t.log_(), lambda t, o: torch.log(t, out=o)),
-        ("sin", "general", True, torch.sin, lambda t: t.sin_(), lambda t, o: torch.sin(t, out=o)),
-        ("cos", "general", True, torch.cos, lambda t: t.cos_(), lambda t, o: torch.cos(t, out=o)),
-        ("tanh", "general", True, torch.tanh, lambda t: t.tanh_(), lambda t, o: torch.tanh(t, out=o)),
-        ("sigmoid", "general", True, torch.sigmoid, lambda t: t.sigmoid_(), lambda t, o: torch.sigmoid(t, out=o)),
-        ("sqrt", "positive", True, torch.sqrt, lambda t: t.sqrt_(), lambda t, o: torch.sqrt(t, out=o)),
+        (UnaryOp.RELU, "general", False, torch.relu, lambda t: t.relu_(), lambda t, o: torch.ops.aten.relu.out(t, out=o)),
+        (UnaryOp.NEG, "general", False, torch.neg, lambda t: t.neg_(), lambda t, o: torch.neg(t, out=o)),
+        (UnaryOp.ABS, "general", False, torch.abs, lambda t: t.abs_(), lambda t, o: torch.abs(t, out=o)),
+        (UnaryOp.EXP, "bounded", True, torch.exp, lambda t: t.exp_(), lambda t, o: torch.exp(t, out=o)),
+        (UnaryOp.LOG, "positive", True, torch.log, lambda t: t.log_(), lambda t, o: torch.log(t, out=o)),
+        (UnaryOp.SIN, "general", True, torch.sin, lambda t: t.sin_(), lambda t, o: torch.sin(t, out=o)),
+        (UnaryOp.COS, "general", True, torch.cos, lambda t: t.cos_(), lambda t, o: torch.cos(t, out=o)),
+        (UnaryOp.TANH, "general", True, torch.tanh, lambda t: t.tanh_(), lambda t, o: torch.tanh(t, out=o)),
+        (UnaryOp.SIGMOID, "general", True, torch.sigmoid, lambda t: t.sigmoid_(), lambda t, o: torch.sigmoid(t, out=o)),
+        (UnaryOp.SQRT, "positive", True, torch.sqrt, lambda t: t.sqrt_(), lambda t, o: torch.sqrt(t, out=o)),
         ("gelu_none", "general", True, lambda t: torch.nn.functional.gelu(t, approximate="none"), None, None),
         ("gelu_tanh", "general", True, lambda t: torch.nn.functional.gelu(t, approximate="tanh"), None, None),
-        ("silu", "general", True, torch.nn.functional.silu, None, None),
-        ("clamp", "general", False, lambda t: torch.clamp(t, min=-1, max=1), None, lambda t, o: torch.clamp(t, min=-1, max=1, out=o)),
+        (UnaryOp.SILU, "general", True, torch.nn.functional.silu, None, None),
+        (UnaryOp.CLAMP, "general", False, lambda t: torch.clamp(t, min=-1, max=1), None, lambda t, o: torch.clamp(t, min=-1, max=1, out=o)),
         ("add_scalar_i", "general", False, lambda t: t + 2, lambda t: t.add_(2), None),
         ("add_scalar_f", "general", True, lambda t: t + 1.5, lambda t: t.add_(1.5), None),
         ("sub_scalar_i", "general", False, lambda t: t - 1, lambda t: t.sub_(1), None),
@@ -406,7 +408,7 @@ def _unary_compatible_dtypes(op_name: str, float_only: bool, all_dtypes: tuple[t
         return [dt for dt in all_dtypes if dt in FLOAT_DTYPES]
     out: list[torch.dtype] = []
     for dt in all_dtypes:
-        if dt == torch.bool and op_name in {"relu", "neg", "abs", "sub_scalar_i", "clamp", "pow_scalar_2"}:
+        if dt == torch.bool and op_name in {UnaryOp.RELU, UnaryOp.NEG, UnaryOp.ABS, "sub_scalar_i", UnaryOp.CLAMP, "pow_scalar_2"}:
             continue
         out.append(dt)
     return out
@@ -474,7 +476,7 @@ def _case_unary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, Ca
                             if err:
                                 return err
 
-                    if _inplace_fn is not None and (dt != torch.bool or _op in {"relu"}):
+                    if _inplace_fn is not None and (dt != torch.bool or _op in {UnaryOp.RELU}):
                         # In-place only when dtype won't reject float into int
                         if not (dt == torch.int64 and _op == "add_scalar_f"):
                             c_in = c_v.clone()
@@ -522,20 +524,20 @@ def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, C
     cases: list[tuple[str, Callable[[], Failure | None]]] = []
 
     bin_ops: list[tuple[str, str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor], Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None, Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]]] = [
-        ("add", "general", lambda a, b: torch.add(a, b, alpha=1), lambda a, b: a.add_(b), lambda a, b, o: torch.add(a, b, out=o)),
+        (BinaryOp.ADD, "general", lambda a, b: torch.add(a, b, alpha=1), lambda a, b: a.add_(b), lambda a, b, o: torch.add(a, b, out=o)),
         ("add_alpha2", "general", lambda a, b: torch.add(a, b, alpha=2), lambda a, b: a.add_(b, alpha=2), lambda a, b, o: torch.add(a, b, alpha=2, out=o)),
-        ("sub", "general", lambda a, b: torch.sub(a, b, alpha=1), lambda a, b: a.sub_(b), lambda a, b, o: torch.sub(a, b, out=o)),
-        ("mul", "general", torch.mul, lambda a, b: a.mul_(b), lambda a, b, o: torch.mul(a, b, out=o)),
-        ("div", "nonzero", torch.div, lambda a, b: a.div_(b), lambda a, b, o: torch.div(a, b, out=o)),
-        ("threshold_backward", "general", lambda a, b: torch.ops.aten.threshold_backward(a, b, 0.2), None, lambda a, b, o: torch.ops.aten.threshold_backward(a, b, 0.2, grad_input=o)),
+        (BinaryOp.SUB, "general", lambda a, b: torch.sub(a, b, alpha=1), lambda a, b: a.sub_(b), lambda a, b, o: torch.sub(a, b, out=o)),
+        (BinaryOp.MUL, "general", torch.mul, lambda a, b: a.mul_(b), lambda a, b, o: torch.mul(a, b, out=o)),
+        (BinaryOp.DIV, "nonzero", torch.div, lambda a, b: a.div_(b), lambda a, b, o: torch.div(a, b, out=o)),
+        (BinaryOp.THRESHOLD_BACKWARD, "general", lambda a, b: torch.ops.aten.threshold_backward(a, b, 0.2), None, lambda a, b, o: torch.ops.aten.threshold_backward(a, b, 0.2, grad_input=o)),
     ]
 
     for op_name, b_mode, fn, inplace_fn, out_fn in bin_ops:
-        if op_name == "div":
+        if op_name == BinaryOp.DIV:
             dts = FLOAT_DTYPES + (torch.int64,)
-        elif op_name == "threshold_backward":
+        elif op_name == BinaryOp.THRESHOLD_BACKWARD:
             dts = FLOAT_DTYPES
-        elif op_name in {"sub", "add_alpha2"}:
+        elif op_name in {BinaryOp.SUB, "add_alpha2"}:
             dts = FLOAT_DTYPES + (torch.int64,)
         else:
             dts = ALL_DTYPES
@@ -588,7 +590,7 @@ def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, C
                             return err
 
                     # in-place overload (skip int64 div in-place which PyTorch forbids)
-                    if _inplace_fn is not None and not (dt == torch.int64 and _op == "div") and dt != torch.bool:
+                    if _inplace_fn is not None and not (dt == torch.int64 and _op == BinaryOp.DIV) and dt != torch.bool:
                         ca_ip = ca.clone()
                         da_ip = ca_ip.to("densor:0")
                         _inplace_fn(ca_ip, cb)
@@ -603,7 +605,7 @@ def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, C
                     continue
 
                 # 0-D scalar densor broadcast & higher-rank (1,1,1) broadcast
-                if _op != "threshold_backward":
+                if _op != BinaryOp.THRESHOLD_BACKWARD:
                     ca2 = _make_cpu_tensor(rng, (7, 5), dt, mode="general")
                     da2 = ca2.to("densor:0")
                     sc_c = _make_cpu_tensor(rng, (), dt, mode=_b_mode)
@@ -625,7 +627,7 @@ def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, C
                     err = compare_tensors(_fn(da_v, db_v), _fn(ca_v, cb_v), label=f"{_op}[{_dtype_label(dt)},view={vk}]")
                     if err:
                         return err
-                    if _inplace_fn is not None and not (dt == torch.int64 and _op == "div") and dt != torch.bool:
+                    if _inplace_fn is not None and not (dt == torch.int64 and _op == BinaryOp.DIV) and dt != torch.bool:
                         _inplace_fn(ca_v, cb_v)
                         _inplace_fn(da_v, db_v)
                         err = compare_tensors(da_b, ca_b, label=f"{_op}_[view={vk},base]")
@@ -913,7 +915,7 @@ def _case_random_fuzz(rng: random.Random, count: int) -> list[tuple[str, Callabl
     unary_specs = _unary_specs()
     fuzz_shapes = ((1,), (5,), (7, 5), (6, 4), (5, 3, 4), (3, 2, 3, 2))
     views = ("base", "transpose", "slice", "as_strided")
-    bin_choices = ("add", "sub", "mul", "div")
+    bin_choices = (BinaryOp.ADD, BinaryOp.SUB, BinaryOp.MUL, BinaryOp.DIV)
 
     for i in range(count):
         case_seed = rng.randrange(0, 2**31 - 1)
@@ -965,13 +967,13 @@ def _case_random_fuzz(rng: random.Random, count: int) -> list[tuple[str, Callabl
 
             if _kind == "binary":
                 op = r.choice(bin_choices)
-                dts = FLOAT_DTYPES + (torch.int64,) if op != "add" else ALL_DTYPES
+                dts = FLOAT_DTYPES + (torch.int64,) if op != BinaryOp.ADD else ALL_DTYPES
                 dt = r.choice(dts)
-                b_mode = "nonzero" if op == "div" else "general"
+                b_mode = "nonzero" if op == BinaryOp.DIV else "general"
                 c_ab, d_ab, c_av, d_av = _to_densor_and_view(r, _shape, dt, mode="general", view_kind=_vk)
                 c_bb, d_bb, c_bv, d_bv = _to_densor_and_view(r, _shape, dt, mode=b_mode, view_kind=_vk)
-                fn = {"add": torch.add, "sub": torch.sub, "mul": torch.mul, "div": torch.div}[op]
-                if r.random() < 0.3 and dt != torch.bool and not (dt == torch.int64 and op == "div"):
+                fn = {BinaryOp.ADD: torch.add, BinaryOp.SUB: torch.sub, BinaryOp.MUL: torch.mul, BinaryOp.DIV: torch.div}[op]
+                if r.random() < 0.3 and dt != torch.bool and not (dt == torch.int64 and op == BinaryOp.DIV):
                     ip_name = f"{op}_"
                     getattr(c_av, ip_name)(c_bv)
                     getattr(d_av, ip_name)(d_bv)
@@ -981,21 +983,21 @@ def _case_random_fuzz(rng: random.Random, count: int) -> list[tuple[str, Callabl
             if _kind == "reduce":
                 dt = r.choice(ALL_DTYPES)
                 c_b, d_b, c_v, d_v = _to_densor_and_view(r, _shape, dt, mode="general", view_kind=_vk)
-                op = r.choice(["sum", "amax", "amin", "mean"])
-                if op == "mean" and dt not in FLOAT_DTYPES:
-                    op = "sum"
+                op = r.choice([ReduceOp.SUM, ReduceOp.AMAX, ReduceOp.AMIN, ReduceOp.MEAN])
+                if op == ReduceOp.MEAN and dt not in FLOAT_DTYPES:
+                    op = ReduceOp.SUM
                 dim_choices: list[Any] = [None] + list(range(c_v.ndim))
                 if c_v.ndim >= 2:
                     dim_choices.append([0, c_v.ndim - 1])
                 dim_arg = r.choice(dim_choices)
                 keepdim = r.choice([False, True]) if dim_arg is not None else False
-                if op == "sum":
+                if op == ReduceOp.SUM:
                     c_r = c_v.sum() if dim_arg is None else c_v.sum(dim=dim_arg, keepdim=keepdim)
                     d_r = d_v.sum() if dim_arg is None else d_v.sum(dim=dim_arg, keepdim=keepdim)
-                elif op == "mean":
+                elif op == ReduceOp.MEAN:
                     c_r = c_v.mean() if dim_arg is None else c_v.mean(dim=dim_arg, keepdim=keepdim)
                     d_r = d_v.mean() if dim_arg is None else d_v.mean(dim=dim_arg, keepdim=keepdim)
-                elif op == "amax":
+                elif op == ReduceOp.AMAX:
                     c_r = c_v.amax() if dim_arg is None else c_v.amax(dim=dim_arg, keepdim=keepdim)
                     d_r = d_v.amax() if dim_arg is None else d_v.amax(dim=dim_arg, keepdim=keepdim)
                 else:

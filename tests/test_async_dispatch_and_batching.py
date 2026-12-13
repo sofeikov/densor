@@ -16,6 +16,13 @@ import torch
 
 import densor
 from densor.client import ClusterClient
+from densor.enums import (
+    CONTROL_NO_DELAY_COMMANDS,
+    Backend,
+    InplaceInitOp,
+    RpcCommand,
+    UnaryOp,
+)
 from densor.sync_barriers import (
     check_shaperules_static_shape,
     is_data_dependent_op,
@@ -82,13 +89,13 @@ class _InstrumentedWorker(DensorWorker):
         is_top_level = not self._inside_batch
         if is_top_level:
             self.top_level_cmds.append(cmd)
-            if self.frame_delay_s > 0.0 and cmd not in ("REGISTER_SESSION", "UNREGISTER_SESSION", "HEARTBEAT", "INFO"):
+            if self.frame_delay_s > 0.0 and cmd not in CONTROL_NO_DELAY_COMMANDS:
                 time.sleep(self.frame_delay_s)
 
-        if cmd == "BATCH" and self.reject_batch:
+        if cmd == RpcCommand.BATCH and self.reject_batch:
             raise ValueError("Unknown RPC command: BATCH")
 
-        if cmd == "BATCH":
+        if cmd == RpcCommand.BATCH:
             self._inside_batch = True
             try:
                 return super().handle(req, payload)
@@ -120,7 +127,7 @@ def _start_worker(
     Returns:
         Tuple of ``(worker, server_sock, port, accept_thread, stop_event)``.
     """
-    worker = _InstrumentedWorker(name=name, device=torch.device("cpu"), vram_budget=vram_budget, frame_delay_s=frame_delay_s)
+    worker = _InstrumentedWorker(name=name, device=torch.device(Backend.CPU), vram_budget=vram_budget, frame_delay_s=frame_delay_s)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -340,7 +347,7 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
                 for label, trigger in barriers:
                     with self.subTest(barrier=label):
                         w1.reset_stats()
-                        w1.fail_cmd = "UNARY"
+                        w1.fail_cmd = RpcCommand.UNARY
                         w1.fail_on_call_num = 2  # Fail at non-zero failed_index inside BATCH
                         w1.fail_message = f"boom-{label}"
 
@@ -444,15 +451,15 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
             cc = ClusterClient([ep], session_id="hb-sess", lease_ttl_s=10.0)
             try:
                 for i in range(40):
-                    cc.workers[0].enqueue({"cmd": "ALLOC_EMPTY", "shard_id": 5000 + i, "shape": [4, 4], "dtype": "float32"})
+                    cc.workers[0].enqueue({"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 5000 + i, "shape": [4, 4], "dtype": "float32"})
                     if i % 10 == 0:
                         self.assertEqual(cc.heartbeat(), 1)
                 cc.synchronize()
 
                 # Heartbeat must not consume or clear a pending async error
-                w0.fail_cmd = "UNARY"
+                w0.fail_cmd = RpcCommand.UNARY
                 cc.workers[0].enqueue(
-                    {"cmd": "UNARY", "in_id": 5000, "out_id": 6000, "op": "relu", "inplace": False},
+                    {"cmd": RpcCommand.UNARY, "in_id": 5000, "out_id": 6000, "op": UnaryOp.RELU, "inplace": False},
                     op_name="aten::relu",
                 )
                 time.sleep(0.02)
@@ -466,16 +473,16 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
 
     def test_worker_batch_stop_on_error_and_eviction_aggregation(self) -> None:
         """Verify ``DensorWorker`` ``BATCH`` stop-on-error semantics and eviction count summation."""
-        w = DensorWorker(name="unit-batch", device=torch.device("cpu"), vram_budget=1024)
+        w = DensorWorker(name="unit-batch", device=torch.device(Backend.CPU), vram_budget=1024)
         try:
             # 1. Eviction aggregation across sub-commands (each [16, 16] float32 = 1024 B)
             resp, _ = w.handle(
                 {
-                    "cmd": "BATCH",
+                    "cmd": RpcCommand.BATCH,
                     "commands": [
-                        {"cmd": "ALLOC_EMPTY", "shard_id": 1, "shape": [16, 16], "dtype": "float32"},
-                        {"cmd": "ALLOC_EMPTY", "shard_id": 2, "shape": [16, 16], "dtype": "float32"},
-                        {"cmd": "ALLOC_EMPTY", "shard_id": 3, "shape": [16, 16], "dtype": "float32"},
+                        {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 1, "shape": [16, 16], "dtype": "float32"},
+                        {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 2, "shape": [16, 16], "dtype": "float32"},
+                        {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 3, "shape": [16, 16], "dtype": "float32"},
                     ],
                 },
                 b"",
@@ -487,11 +494,11 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
             # 2. Stop-on-error halts before executing trailing commands
             err_resp, _ = w.handle(
                 {
-                    "cmd": "BATCH",
+                    "cmd": RpcCommand.BATCH,
                     "commands": [
-                        {"cmd": "ALLOC_EMPTY", "shard_id": 10, "shape": [4, 4], "dtype": "float32"},
-                        {"cmd": "INPLACE_INIT", "shard_id": 99999, "op": "zero_"},
-                        {"cmd": "ALLOC_EMPTY", "shard_id": 11, "shape": [4, 4], "dtype": "float32"},
+                        {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 10, "shape": [4, 4], "dtype": "float32"},
+                        {"cmd": RpcCommand.INPLACE_INIT, "shard_id": 99999, "op": InplaceInitOp.ZERO},
+                        {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 11, "shape": [4, 4], "dtype": "float32"},
                     ],
                 },
                 b"",

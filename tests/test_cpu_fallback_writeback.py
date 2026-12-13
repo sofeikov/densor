@@ -13,12 +13,13 @@ import torch
 
 import densor
 import densor.runtime as runtime_mod
+from densor.enums import Backend
 from densor.worker import DensorWorker, _serve_client
 
 
 def _start_cpu_worker(name: str) -> tuple[socket.socket, int]:
     """Start an in-process CPU worker listening on an ephemeral localhost port."""
-    worker = DensorWorker(name=name, device=torch.device("cpu"))
+    worker = DensorWorker(name=name, device=torch.device(Backend.CPU))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))

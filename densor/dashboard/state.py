@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from ..client import WorkerClient, WorkerError
+from ..enums import Backend, MemoryTier, RpcCommand
 from ..runtime import RUNTIME, DensorRuntime, discover_endpoints
 from ..smi import ClusterPoller, collect_snapshot
 
@@ -41,14 +42,14 @@ def _telemetry_source(backend: str, status: str) -> str:
     Returns:
         Telemetry source label string.
     """
-    if status == "offline":
-        return "offline"
+    if status == Backend.OFFLINE:
+        return Backend.OFFLINE
     b = backend.lower()
-    if b == "cuda":
+    if b == Backend.CUDA:
         return "nvidia-smi"
-    if b == "mps":
+    if b == Backend.MPS:
         return "ioreg+mps"
-    return "cpu"
+    return Backend.CPU
 
 
 class DashboardState:
@@ -224,10 +225,10 @@ class DashboardState:
         ctrl_id = f"controller:{self.runtime.session_id}"
         ctrl_node = {
             "id": ctrl_id,
-            "kind": "controller",
+            "kind": Backend.CONTROLLER,
             "label": f"Controller ({self.runtime._hostname})",
             "subtitle": f"densor:0 · PID {os.getpid()}",
-            "backend": "controller",
+            "backend": Backend.CONTROLLER,
             "status": "online",
             "endpoint": None,
             "metrics": {
@@ -243,7 +244,7 @@ class DashboardState:
         for idx, w in enumerate(workers):
             w_name = str(w.get("name") or f"worker-{idx}")
             w_id = f"worker:{idx}:{w_name}"
-            w_status = str(w.get("status") or "offline")
+            w_status = str(w.get("status") or Backend.OFFLINE)
             host = str(w.get("host") or "")
             endpoint = str(w.get("endpoint") or "")
             transport = "loopback" if (_is_loopback(host) or endpoint == "local") else "tcp"
@@ -254,7 +255,7 @@ class DashboardState:
                     "kind": "worker",
                     "label": w_name,
                     "subtitle": str(w.get("device_name") or w.get("backend") or "Unknown"),
-                    "backend": str(w.get("backend") or "unknown").lower(),
+                    "backend": str(w.get("backend") or Backend.UNKNOWN).lower(),
                     "status": w_status,
                     "endpoint": endpoint or None,
                     "metrics": {
@@ -275,7 +276,7 @@ class DashboardState:
                     "target": w_id,
                     "kind": "control",
                     "bidirectional": True,
-                    "status": "offline" if w_status == "offline" else "online",
+                    "status": Backend.OFFLINE if w_status == Backend.OFFLINE else "online",
                     "rtt_ms": w.get("rtt_ms"),
                     "bandwidth_mb_s": w.get("bandwidth_mb_s"),
                     "transport": transport,
@@ -310,7 +311,7 @@ class DashboardState:
             client: WorkerClient = poller.clients[idx]
             ep_meta = poller.endpoints[idx]
             try:
-                resp, _ = client.call({"cmd": "LIST_SHARDS"})
+                resp, _ = client.call({"cmd": RpcCommand.LIST_SHARDS})
                 resp.setdefault("worker", ep_meta["name"])
                 resp["endpoint"] = f"{client.host}:{client.port}"
                 return resp
@@ -393,13 +394,13 @@ class DashboardState:
 
                 w_sh = by_ep_sid.get((ep, sid)) or by_name_sid.get((w_name, sid))
                 if w_sh is not None:
-                    sh["tier"] = str(w_sh.get("tier") or sh.get("tier") or "tier0")
+                    sh["tier"] = str(w_sh.get("tier") or sh.get("tier") or MemoryTier.TIER0)
                     sh["backend"] = w_sh.get("backend")
                     if w_sh.get("nbytes") is not None:
                         sh["nbytes"] = int(w_sh["nbytes"])
                 else:
                     sh["backend"] = backend_by_ep.get(ep) or backend_by_name.get(w_name)
-                tiers.add(str(sh.get("tier") or "tier0"))
+                tiers.add(str(sh.get("tier") or MemoryTier.TIER0))
 
             if tiers:
                 entry["tiers"] = sorted(tiers)
@@ -438,13 +439,13 @@ class DashboardState:
                     "rows": rows,
                     "shape": sh_shape,
                     "nbytes": int(sh.get("nbytes") or 0),
-                    "tier": str(sh.get("tier") or "tier0"),
+                    "tier": str(sh.get("tier") or MemoryTier.TIER0),
                 }
                 if grp is None:
                     grp = {
                         "storage_id": raw_storage_id if raw_storage_id is not None else f"shard:{sid}",
                         "shape": sh_shape,
-                        "dtype": str(sh.get("dtype") or "unknown"),
+                        "dtype": str(sh.get("dtype") or Backend.UNKNOWN),
                         "nbytes": int(sh.get("nbytes") or 0),
                         "placement": "Remote",
                         "tier": sh_row["tier"],
@@ -493,7 +494,7 @@ class DashboardState:
         tier1_shards = 0
         for e in all_entries:
             for sh in e.get("shards", []):
-                if sh.get("tier") == "tier1":
+                if sh.get("tier") == MemoryTier.TIER1:
                     tier1_bytes += int(sh.get("nbytes") or 0)
                     tier1_shards += 1
                 else:
@@ -648,7 +649,7 @@ class DashboardState:
         worker_freed_bytes = 0
 
         if poller is not None:
-            req: dict[str, Any] = {"cmd": "GC", "empty_cache": bool(empty_cache)}
+            req: dict[str, Any] = {"cmd": RpcCommand.GC, "empty_cache": bool(empty_cache)}
             if session_id is not None:
                 req["session_id"] = session_id
 
@@ -673,7 +674,7 @@ class DashboardState:
                     }
                 except WorkerError:
                     try:
-                        resp, _ = client.call({"cmd": "FREE", "shard_ids": []})
+                        resp, _ = client.call({"cmd": RpcCommand.FREE, "shard_ids": []})
                         return {
                             "worker": ep_name,
                             "ok": True,

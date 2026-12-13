@@ -19,6 +19,19 @@ from typing import Any
 import torch
 
 from .client import CallSite, ClusterClient, capture_call_site, is_debug_enabled
+from .enums import (
+    Backend,
+    BinaryOp,
+    IndexSelectMode,
+    InplaceInitOp,
+    MatmulOp,
+    MemoryTier,
+    ReduceOp,
+    RpcCommand,
+    StrictMode,
+    TernaryOp,
+    UnaryOp,
+)
 from .formatting import compute_corner_plan
 from .logging_utils import ensure_logging, get_logger
 from .protocol import dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor, unpack_tensor
@@ -26,26 +39,68 @@ from .sync_barriers import is_data_dependent_op
 
 logger = get_logger(__name__)
 
-VALID_STRICT_MODES: frozenset[str] = frozenset({"off", "warn", "error"})
+VALID_STRICT_MODES: frozenset[StrictMode] = frozenset(StrictMode)
+
+_FLOAT_ONLY_UNARY_OPS: frozenset[UnaryOp] = frozenset(
+    {
+        UnaryOp.EXP,
+        UnaryOp.LOG,
+        UnaryOp.SIN,
+        UnaryOp.COS,
+        UnaryOp.TANH,
+        UnaryOp.SIGMOID,
+        UnaryOp.SQRT,
+        UnaryOp.RSQRT,
+        UnaryOp.GELU,
+        UnaryOp.SILU,
+        UnaryOp.DIV_SCALAR,
+    }
+)
+_SCALAR_UNARY_OPS: frozenset[UnaryOp] = frozenset(
+    {
+        UnaryOp.ADD_SCALAR,
+        UnaryOp.SUB_SCALAR,
+        UnaryOp.MUL_SCALAR,
+        UnaryOp.POW_SCALAR,
+    }
+)
+_BINARY_TO_SCALAR_UNARY: dict[BinaryOp, UnaryOp] = {
+    BinaryOp.ADD: UnaryOp.ADD_SCALAR,
+    BinaryOp.SUB: UnaryOp.SUB_SCALAR,
+    BinaryOp.MUL: UnaryOp.MUL_SCALAR,
+    BinaryOp.DIV: UnaryOp.DIV_SCALAR,
+}
+_BINARY_DTYPE_ALIGN_OPS: frozenset[BinaryOp] = frozenset(
+    {
+        BinaryOp.ADD,
+        BinaryOp.SUB,
+        BinaryOp.MUL,
+        BinaryOp.DIV,
+        BinaryOp.LERP_SCALAR,
+    }
+)
 
 
-def _resolve_strict_mode(explicit: str | None = None) -> str:
+def _resolve_strict_mode(explicit: str | StrictMode | None = None) -> StrictMode:
     """Resolve and validate the CPU-fallback strict mode from argument or environment.
 
     Args:
-        explicit: Optional explicit mode string (``"off"``, ``"warn"``, or ``"error"``).
+        explicit: Optional explicit mode (``StrictMode.OFF``, ``WARN``, or ``ERROR``).
 
     Returns:
-        Normalized strict mode string.
+        Normalized :class:`StrictMode` value.
 
     Raises:
-        ValueError: If the resolved mode is not one of ``"off"``, ``"warn"``, or ``"error"``.
+        ValueError: If the resolved mode is not a valid :class:`StrictMode`.
     """
-    raw = explicit if explicit is not None else os.environ.get("DENSOR_STRICT", "off")
-    mode = str(raw).strip().lower() or "off"
-    if mode not in VALID_STRICT_MODES:
-        raise ValueError(f"Invalid densor strict mode {raw!r}; expected one of 'off', 'warn', or 'error'")
-    return mode
+    raw = explicit if explicit is not None else os.environ.get("DENSOR_STRICT", StrictMode.OFF)
+    mode_str = str(raw).strip().lower() or StrictMode.OFF.value
+    try:
+        return StrictMode(mode_str)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid densor strict mode {raw!r}; expected one of 'off', 'warn', or 'error'"
+        ) from exc
 
 
 class StrictFallbackError(RuntimeError):
@@ -77,16 +132,16 @@ class StrictFallbackError(RuntimeError):
 class _StrictModeGuard:
     """Guard returned by ``densor.strict(mode)`` supporting both setter and context-manager use."""
 
-    def __init__(self, runtime: DensorRuntime, mode: str = "error") -> None:
+    def __init__(self, runtime: DensorRuntime, mode: str | StrictMode = StrictMode.ERROR) -> None:
         """Apply ``mode`` to ``runtime`` and remember the previous mode for context exit.
 
         Args:
             runtime: Target :class:`DensorRuntime` instance.
-            mode: Strict fallback mode (``"off"``, ``"warn"``, or ``"error"``).
+            mode: Strict fallback mode (``StrictMode.OFF``, ``WARN``, or ``ERROR``).
         """
         self._runtime: DensorRuntime = runtime
-        self._mode: str = _resolve_strict_mode(mode)
-        self._prev_mode: str = runtime.set_strict_mode(self._mode)
+        self._mode: StrictMode = _resolve_strict_mode(mode)
+        self._prev_mode: StrictMode = runtime.set_strict_mode(self._mode)
         self._active: bool = True
 
     def __enter__(self) -> _StrictModeGuard:
@@ -190,7 +245,7 @@ class ShardSpec:
     shard_id: int
     start: int
     end: int
-    tier: str = "tier0"
+    tier: str = MemoryTier.TIER0
 
 
 @dataclass
@@ -454,24 +509,24 @@ class DensorRuntime:
         self._profiler_lock: threading.Lock = threading.Lock()
         self._profilers: list[Any] = []
         self._tls: threading.local = threading.local()
-        self._strict_mode: str = _resolve_strict_mode()
+        self._strict_mode: StrictMode = _resolve_strict_mode()
 
-    def get_strict_mode(self) -> str:
+    def get_strict_mode(self) -> StrictMode:
         """Return the current CPU-fallback strict mode (``'off'``, ``'warn'``, or ``'error'``).
 
         Returns:
-            Active strict mode string.
+            Active :class:`StrictMode` value.
         """
         return self._strict_mode
 
-    def set_strict_mode(self, mode: str) -> str:
+    def set_strict_mode(self, mode: str | StrictMode) -> StrictMode:
         """Set the runtime CPU-fallback strict mode and return the previous mode.
 
         Args:
-            mode: Target strict mode (``"off"``, ``"warn"``, or ``"error"``).
+            mode: Target strict mode (``StrictMode.OFF``, ``WARN``, or ``ERROR``).
 
         Returns:
-            Previous strict mode string.
+            Previous :class:`StrictMode` value.
 
         Raises:
             ValueError: If ``mode`` is not one of ``"off"``, ``"warn"``, or ``"error"``.
@@ -743,7 +798,7 @@ class DensorRuntime:
         cluster = self._get_cluster()
         n_workers = len(cluster.workers)
         items = [
-            (w_idx, {"cmd": "FREE", "shard_ids": shard_ids}, b"")
+            (w_idx, {"cmd": RpcCommand.FREE, "shard_ids": shard_ids}, b"")
             for w_idx, shard_ids in by_worker.items()
             if 0 <= w_idx < n_workers
         ]
@@ -840,7 +895,7 @@ class DensorRuntime:
             for sh in old_entry.shards:
                 by_worker.setdefault(sh.worker_idx, []).append(sh.shard_id)
             items = [
-                (w_idx, {"cmd": "FREE", "shard_ids": sids}, b"")
+                (w_idx, {"cmd": RpcCommand.FREE, "shard_ids": sids}, b"")
                 for w_idx, sids in by_worker.items()
             ]
             self._dispatch_rpc(items, fire_and_forget=True, op_name="densor::rebind_free")
@@ -979,7 +1034,7 @@ class DensorRuntime:
                     (
                         sh.worker_idx,
                         {
-                            "cmd": "ALLOC_EMPTY",
+                            "cmd": RpcCommand.ALLOC_EMPTY,
                             "shard_id": sh.shard_id,
                             "shape": sh_shape,
                             "dtype": dtype_name,
@@ -1058,7 +1113,7 @@ class DensorRuntime:
             Contiguous CPU tensor containing the full storage contents.
         """
         items = [
-            (sh.worker_idx, {"cmd": "GET", "shard_id": sh.shard_id}, b"")
+            (sh.worker_idx, {"cmd": RpcCommand.GET, "shard_id": sh.shard_id}, b"")
             for sh in entry.shards
         ]
         results = self._dispatch_rpc(items, fire_and_forget=False)
@@ -1112,7 +1167,7 @@ class DensorRuntime:
                         (
                             sh.worker_idx,
                             {
-                                "cmd": "GET_SLICE",
+                                "cmd": RpcCommand.GET_SLICE,
                                 "shard_id": sh.shard_id,
                                 "ranges": [local_spans] + tail_ranges,
                             },
@@ -1186,7 +1241,7 @@ class DensorRuntime:
         items = []
         for sh, unique_offs, _ in shard_list:
             req: dict[str, Any] = {
-                "cmd": "GET_SLICE",
+                "cmd": RpcCommand.GET_SLICE,
                 "shard_id": sh.shard_id,
                 "flat_offsets": unique_offs,
             }
@@ -1235,7 +1290,7 @@ class DensorRuntime:
             entry: Destination :class:`StorageEntry`.
             cpu_tensor: Source CPU tensor matching ``entry.base_shape``.
         """
-        src = cpu_tensor.detach().to("cpu").contiguous()
+        src = cpu_tensor.detach().to(Backend.CPU).contiguous()
         owner_pid = os.getpid()
         if len(entry.shards) == 1:
             sh = entry.shards[0]
@@ -1245,7 +1300,7 @@ class DensorRuntime:
                     (
                         sh.worker_idx,
                         {
-                            "cmd": "PUT",
+                            "cmd": RpcCommand.PUT,
                             "shard_id": sh.shard_id,
                             "shape": list(src.shape),
                             "dtype": dtype_to_name(src.dtype),
@@ -1270,7 +1325,7 @@ class DensorRuntime:
                 (
                     sh.worker_idx,
                     {
-                        "cmd": "PUT",
+                        "cmd": RpcCommand.PUT,
                         "shard_id": sh.shard_id,
                         "shape": list(sl.shape),
                         "dtype": dtype_to_name(sl.dtype),
@@ -1310,7 +1365,7 @@ class DensorRuntime:
         Returns:
             Newly provisioned ``densor`` tensor.
         """
-        src = cpu_tensor.detach().to("cpu").contiguous()
+        src = cpu_tensor.detach().to(Backend.CPU).contiguous()
         shape_t = tuple(int(d) for d in src.shape)
         shards = self._plan_shards(shape_t)
         t = self._wrap_shards(shape_t, src.dtype, shards)
@@ -1661,7 +1716,7 @@ class DensorRuntime:
 
         if not src_is_d and dst_is_d:
             dst_entry = self._rebind_if_resized(dst, self._get_entry(dst))
-            src_cpu = src.detach().to("cpu")
+            src_cpu = src.detach().to(Backend.CPU)
             if self._is_base_view(dst, dst_entry):
                 self._scatter_base_cpu(dst_entry, src_cpu.to(dtype=dst.dtype))
             else:
@@ -1689,7 +1744,7 @@ class DensorRuntime:
                             (
                                 s_sh.worker_idx,
                                 {
-                                    "cmd": "COPY_SHARD",
+                                    "cmd": RpcCommand.COPY_SHARD,
                                     "src_id": s_sh.shard_id,
                                     "dst_id": d_sh.shard_id,
                                     "storage_id": dst_entry.storage_id,
@@ -1706,7 +1761,7 @@ class DensorRuntime:
                             (
                                 s_sh.worker_idx,
                                 {
-                                    "cmd": "COPY_VIEW",
+                                    "cmd": RpcCommand.COPY_VIEW,
                                     "src_id": s_sh.shard_id,
                                     "dst_id": d_sh.shard_id,
                                     "in_view": sv["view"],
@@ -1763,7 +1818,7 @@ class DensorRuntime:
                 (
                     v["shard"].worker_idx,
                     {
-                        "cmd": "COPY_VIEW",
+                        "cmd": RpcCommand.COPY_VIEW,
                         "src_id": v["shard"].shard_id,
                         "dst_id": out_sh.shard_id,
                         "in_view": v["view"],
@@ -1785,12 +1840,12 @@ class DensorRuntime:
             cpu_val = cpu_val.to(dtype=target_dt)
         return self._wrap_cpu_tensor(cpu_val)
 
-    def _handle_inplace_init(self, t: torch.Tensor, op: str, **kwargs: Any) -> torch.Tensor | None:
+    def _handle_inplace_init(self, t: torch.Tensor, op: InplaceInitOp, **kwargs: Any) -> torch.Tensor | None:
         """Execute an in-place initialization op (``zero_``, ``fill_``, etc.) on shards.
 
         Args:
             t: Target densor tensor.
-            op: Worker ``INPLACE_INIT`` operation name.
+            op: Worker ``INPLACE_INIT`` operation enum.
             **kwargs: Extra parameters forwarded in the worker RPC payload.
 
         Returns:
@@ -1803,7 +1858,7 @@ class DensorRuntime:
         items = [
             (
                 sh.worker_idx,
-                {"cmd": "INPLACE_INIT", "shard_id": sh.shard_id, "op": op, **kwargs},
+                {"cmd": RpcCommand.INPLACE_INIT, "shard_id": sh.shard_id, "op": op, **kwargs},
                 b"",
             )
             for sh in entry.shards
@@ -1814,7 +1869,7 @@ class DensorRuntime:
     def _handle_unary(
         self,
         t: torch.Tensor,
-        op: str,
+        op: UnaryOp,
         inplace: bool = False,
         out: torch.Tensor | None = None,
         **kwargs: Any,
@@ -1823,7 +1878,7 @@ class DensorRuntime:
 
         Args:
             t: Input densor tensor.
-            op: Worker ``UNARY`` operation name.
+            op: Worker ``UNARY`` operation enum.
             inplace: Modify ``t`` in place when ``True``.
             out: Optional destination ``out=`` tensor.
             **kwargs: Additional scalar/keyword parameters for the op.
@@ -1835,25 +1890,25 @@ class DensorRuntime:
         if views is None:
             return None
         entry = self._get_entry(t)
-        if op in {"exp", "log", "sin", "cos", "tanh", "sigmoid", "sqrt", "rsqrt", "gelu", "silu", "div_scalar"} and not t.is_floating_point():
+        if op in _FLOAT_ONLY_UNARY_OPS and not t.is_floating_point():
             return None
-        if op == "neg" and t.dtype == torch.bool:
+        if op == UnaryOp.NEG and t.dtype == torch.bool:
             return None
-        if op in {"add_scalar", "sub_scalar", "mul_scalar", "pow_scalar"}:
+        if op in _SCALAR_UNARY_OPS:
             scalar = kwargs["scalar"]
             if torch.result_type(t, scalar) != t.dtype:
                 return None
             if "alpha" in kwargs and torch.result_type(t, kwargs["alpha"]) != t.dtype:
                 return None
-            if op == "pow_scalar" and t.dtype == torch.int64 and isinstance(scalar, int) and scalar < 0:
+            if op == UnaryOp.POW_SCALAR and t.dtype == torch.int64 and isinstance(scalar, int) and scalar < 0:
                 return None
-        if op == "clamp" and not t.is_floating_point():
+        if op == UnaryOp.CLAMP and not t.is_floating_point():
             if isinstance(kwargs.get("min"), float) or isinstance(kwargs.get("max"), float):
                 return None
-        if op in {"tril", "triu"} and t.ndim < 2:
+        if op in (UnaryOp.TRIL, UnaryOp.TRIU) and t.ndim < 2:
             return None
 
-        out_dtype = torch.bool if op == "isneginf" else t.dtype
+        out_dtype = torch.bool if op == UnaryOp.ISNEGINF else t.dtype
         shape_t = tuple(int(d) for d in t.shape)
         if inplace:
             if not self._is_base_view(t, entry):
@@ -1870,7 +1925,7 @@ class DensorRuntime:
             (
                 v["shard"].worker_idx,
                 {
-                    "cmd": "UNARY",
+                    "cmd": RpcCommand.UNARY,
                     "in_id": v["shard"].shard_id,
                     "out_id": out_sh.shard_id,
                     "in_view": v["view"],
@@ -1897,7 +1952,7 @@ class DensorRuntime:
         self,
         a: Any,
         b: Any,
-        op: str,
+        op: BinaryOp,
         inplace: bool = False,
         alpha: Any = 1,
         threshold: Any = None,
@@ -1910,7 +1965,7 @@ class DensorRuntime:
         Args:
             a: Left-hand operand tensor.
             b: Right-hand operand tensor.
-            op: Worker ``BINARY`` operation name.
+            op: Worker ``BINARY`` operation enum.
             inplace: Modify ``a`` in place when ``True``.
             alpha: Optional scaling multiplier for ``add``/``sub``.
             threshold: Optional threshold scalar for ``threshold_backward``.
@@ -1927,15 +1982,15 @@ class DensorRuntime:
             return None
 
         if a_is_d and isinstance(b, (int, float, bool)):
-            if op in ("add", "sub"):
-                return self._handle_unary(a, f"{op}_scalar", inplace=inplace, out=out, scalar=b, alpha=alpha)
-            if op in ("mul", "div"):
-                return self._handle_unary(a, f"{op}_scalar", inplace=inplace, out=out, scalar=b)
+            if op in (BinaryOp.ADD, BinaryOp.SUB):
+                return self._handle_unary(a, _BINARY_TO_SCALAR_UNARY[op], inplace=inplace, out=out, scalar=b, alpha=alpha)
+            if op in (BinaryOp.MUL, BinaryOp.DIV):
+                return self._handle_unary(a, _BINARY_TO_SCALAR_UNARY[op], inplace=inplace, out=out, scalar=b)
         if not inplace and b_is_d and isinstance(a, (int, float, bool)):
-            if op == "add":
-                return self._handle_unary(b, "add_scalar", inplace=False, out=out, scalar=a, alpha=alpha)
-            if op == "mul":
-                return self._handle_unary(b, "mul_scalar", inplace=False, out=out, scalar=a)
+            if op == BinaryOp.ADD:
+                return self._handle_unary(b, UnaryOp.ADD_SCALAR, inplace=False, out=out, scalar=a, alpha=alpha)
+            if op == BinaryOp.MUL:
+                return self._handle_unary(b, UnaryOp.MUL_SCALAR, inplace=False, out=out, scalar=a)
 
         if isinstance(a, torch.Tensor):
             a_dtype = a.dtype
@@ -1947,19 +2002,19 @@ class DensorRuntime:
         else:
             return None
 
-        if op == "div" and not inplace and not (a.is_floating_point() or b.is_floating_point()):
+        if op == BinaryOp.DIV and not inplace and not (a.is_floating_point() or b.is_floating_point()):
             return None
-        if op in ("add", "sub") and isinstance(alpha, float) and not (a.is_floating_point() or b.is_floating_point()):
+        if op in (BinaryOp.ADD, BinaryOp.SUB) and isinstance(alpha, float) and not (a.is_floating_point() or b.is_floating_point()):
             return None
-        if op == "sub" and a_dtype == torch.bool:
+        if op == BinaryOp.SUB and a_dtype == torch.bool:
             return None
 
-        res_dtype = torch.result_type(a, b) if op != "div" else (
+        res_dtype = torch.result_type(a, b) if op != BinaryOp.DIV else (
             torch.promote_types(a_dtype, b_dtype) if (a.is_floating_point() or b.is_floating_point()) else torch.float32
         )
         if inplace and res_dtype != a_dtype:
             return None
-        if op == "div" and res_dtype != a_dtype and not (a_is_d and not b_is_d and b.numel() == 1):
+        if op == BinaryOp.DIV and res_dtype != a_dtype and not (a_is_d and not b_is_d and b.numel() == 1):
             # Allow scalar int tensor promotion if sharded tensor is float; otherwise check equality
             if res_dtype != (a_dtype if a_is_d else b_dtype):
                 return None
@@ -1990,7 +2045,7 @@ class DensorRuntime:
                 (
                     va["shard"].worker_idx,
                     {
-                        "cmd": "BINARY",
+                        "cmd": RpcCommand.BINARY,
                         "a_id": va["shard"].shard_id,
                         "b_id": vb["shard"].shard_id,
                         "a_view": va["view"],
@@ -2019,7 +2074,7 @@ class DensorRuntime:
             return self._wrap_shards(a_shape, res_dtype, out_shards)
 
         # Case 2: `a` is sharded and `b` is a CPU tensor or small broadcastable tensor
-        if a_views is not None and self._can_broadcast_small(a_shape, b) and (res_dtype == a_dtype or (op == "div" and a.is_floating_point())):
+        if a_views is not None and self._can_broadcast_small(a_shape, b) and (res_dtype == a_dtype or (op == BinaryOp.DIV and a.is_floating_point())):
             a_entry = self._get_entry(a)
             if inplace:
                 if not self._is_base_view(a, a_entry):
@@ -2033,8 +2088,8 @@ class DensorRuntime:
             else:
                 out_shards = self._make_shards_from_views(a_views)
 
-            b_cpu = self._gather_cpu_tensor(b) if b_is_d else b.detach().to("cpu")
-            if b_cpu.dtype != a_dtype and op in ("add", "sub", "mul", "div", "lerp_scalar"):
+            b_cpu = self._gather_cpu_tensor(b) if b_is_d else b.detach().to(Backend.CPU)
+            if b_cpu.dtype != a_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
                 if b_cpu.numel() == 1 or b_cpu.dtype == a_dtype or torch.result_type(a, b_cpu) == a_dtype:
                     b_cpu = b_cpu.to(dtype=a_dtype)
             b_raw = pack_tensor(b_cpu)
@@ -2042,7 +2097,7 @@ class DensorRuntime:
                 (
                     va["shard"].worker_idx,
                     {
-                        "cmd": "BINARY",
+                        "cmd": RpcCommand.BINARY,
                         "a_id": va["shard"].shard_id,
                         "b_id": None,
                         "a_view": va["view"],
@@ -2072,7 +2127,7 @@ class DensorRuntime:
             return self._wrap_shards(a_shape, a_dtype, out_shards)
 
         # Case 3: `b` is sharded and `a` is a CPU tensor or small broadcastable tensor
-        if not inplace and b_views is not None and self._can_broadcast_small(b_shape, a) and (res_dtype == b_dtype or (op == "div" and b.is_floating_point())):
+        if not inplace and b_views is not None and self._can_broadcast_small(b_shape, a) and (res_dtype == b_dtype or (op == BinaryOp.DIV and b.is_floating_point())):
             b_entry = self._get_entry(b)
             if out is not None:
                 sids = {b_entry.storage_id} | ({self._get_entry(a).storage_id} if a_is_d else set())
@@ -2082,8 +2137,8 @@ class DensorRuntime:
             else:
                 out_shards = self._make_shards_from_views(b_views)
 
-            a_cpu = self._gather_cpu_tensor(a) if a_is_d else a.detach().to("cpu")
-            if a_cpu.dtype != b_dtype and op in ("add", "sub", "mul", "div", "lerp_scalar"):
+            a_cpu = self._gather_cpu_tensor(a) if a_is_d else a.detach().to(Backend.CPU)
+            if a_cpu.dtype != b_dtype and op in _BINARY_DTYPE_ALIGN_OPS:
                 if a_cpu.numel() == 1 or torch.result_type(a_cpu, b) == b_dtype:
                     a_cpu = a_cpu.to(dtype=b_dtype)
             a_raw = pack_tensor(a_cpu)
@@ -2091,7 +2146,7 @@ class DensorRuntime:
                 (
                     vb["shard"].worker_idx,
                     {
-                        "cmd": "BINARY",
+                        "cmd": RpcCommand.BINARY,
                         "a_id": None,
                         "b_id": vb["shard"].shard_id,
                         "b_view": vb["view"],
@@ -2125,7 +2180,7 @@ class DensorRuntime:
         a: Any,
         b: Any,
         c: Any,
-        op: str,
+        op: TernaryOp,
         *,
         inplace: bool = False,
         value: Any = 1,
@@ -2137,7 +2192,7 @@ class DensorRuntime:
             a: First operand (or condition for ``where``).
             b: Second operand (or ``self`` branch for ``where``).
             c: Third operand (or ``other`` branch for ``where``).
-            op: Worker ``TERNARY`` operation name.
+            op: Worker ``TERNARY`` operation enum.
             inplace: Mutate ``a`` in place when ``True``.
             value: Scalar multiplier for ``addcmul``/``addcdiv``.
             out: Optional destination ``out=`` tensor.
@@ -2154,7 +2209,7 @@ class DensorRuntime:
         target_shape = tuple(int(d) for d in torch.broadcast_shapes(a.shape, b.shape, c.shape))
         res_dtype = (
             torch.result_type(b, c)
-            if op == "where"
+            if op == TernaryOp.WHERE
             else torch.promote_types(a.dtype, torch.result_type(b, c))
         )
         if inplace and res_dtype != a.dtype:
@@ -2187,10 +2242,10 @@ class DensorRuntime:
             if vx is not None and x_shape == target_shape:
                 per_op_payloads.append((True, vx, b"", None, None))
             elif self._can_broadcast_small(target_shape, x):
-                x_cpu = self._gather_cpu_tensor(x) if _is_densor(x) else x.detach().to("cpu")
-                if op == "where" and idx_op > 0 and x_cpu.dtype != res_dtype:
+                x_cpu = self._gather_cpu_tensor(x) if _is_densor(x) else x.detach().to(Backend.CPU)
+                if op == TernaryOp.WHERE and idx_op > 0 and x_cpu.dtype != res_dtype:
                     x_cpu = x_cpu.to(dtype=res_dtype)
-                elif op in ("addcmul", "addcdiv") and x_cpu.dtype != res_dtype:
+                elif op in (TernaryOp.ADDCMUL, TernaryOp.ADDCDIV) and x_cpu.dtype != res_dtype:
                     x_cpu = x_cpu.to(dtype=res_dtype)
                 raw = pack_tensor(x_cpu)
                 per_op_payloads.append((False, None, raw, list(x_cpu.shape), dtype_to_name(x_cpu.dtype)))
@@ -2212,7 +2267,7 @@ class DensorRuntime:
         items = []
         for w_idx, out_sh in enumerate(out_shards):
             req: dict[str, Any] = {
-                "cmd": "TERNARY",
+                "cmd": RpcCommand.TERNARY,
                 "op": op,
                 "out_id": out_sh.shard_id,
                 "inplace": inplace,
@@ -2244,7 +2299,7 @@ class DensorRuntime:
     def _handle_reduce(
         self,
         t: torch.Tensor,
-        op: str,
+        op: ReduceOp,
         dim: list[int] | int | None = None,
         keepdim: bool = False,
         dtype: torch.dtype | int | None = None,
@@ -2254,7 +2309,7 @@ class DensorRuntime:
 
         Args:
             t: Input densor tensor.
-            op: Worker ``REDUCE`` operation name (``"sum"``, ``"mean"``, ``"amax"``, ``"amin"``, ``"all"``).
+            op: Worker ``REDUCE`` operation enum.
             dim: Dimension(s) to reduce, or ``None`` for full reduction.
             keepdim: Retain reduced dimensions of size 1 when ``True``.
             dtype: Optional output dtype override.
@@ -2283,7 +2338,7 @@ class DensorRuntime:
                 out_shape = tuple(1 if i in norm_dims else s for i, s in enumerate(t_shape))
             else:
                 out_shape = tuple(s for i, s in enumerate(t_shape) if i not in norm_dims)
-            out_dtype = torch.bool if op == "all" else (dtype_norm if dtype_norm is not None else t.dtype)
+            out_dtype = torch.bool if op == ReduceOp.ALL else (dtype_norm if dtype_norm is not None else t.dtype)
             if out is not None:
                 out_shards = self._resolve_out_shards(
                     views, out, out_shape, out_dtype, input_sids={t_entry.storage_id}
@@ -2297,7 +2352,7 @@ class DensorRuntime:
                 (
                     v["shard"].worker_idx,
                     {
-                        "cmd": "REDUCE_TO_SHARD",
+                        "cmd": RpcCommand.REDUCE_TO_SHARD,
                         "in_id": v["shard"].shard_id,
                         "in_view": v["view"],
                         "out_id": out_sh.shard_id,
@@ -2332,7 +2387,7 @@ class DensorRuntime:
                     exp_shape = tuple(1 if i in norm_dims else s for i, s in enumerate(t_shape))
                 else:
                     exp_shape = tuple(s for i, s in enumerate(t_shape) if i not in norm_dims)
-                exp_dtype = torch.bool if op == "all" else (dtype_norm if dtype_norm is not None else t.dtype)
+                exp_dtype = torch.bool if op == ReduceOp.ALL else (dtype_norm if dtype_norm is not None else t.dtype)
                 out_entry = self._rebind_if_resized(out, self._get_entry(out))
                 if not _is_densor(out) or out.dtype != exp_dtype or not self._is_base_view(out, out_entry):
                     return None
@@ -2346,7 +2401,7 @@ class DensorRuntime:
                             (
                                 v["shard"].worker_idx,
                                 {
-                                    "cmd": "REDUCE_TO_SHARD",
+                                    "cmd": RpcCommand.REDUCE_TO_SHARD,
                                     "in_id": v["shard"].shard_id,
                                     "in_view": v["view"],
                                     "out_id": out_entry.shards[0].shard_id,
@@ -2371,7 +2426,7 @@ class DensorRuntime:
                     (
                         v["shard"].worker_idx,
                         {
-                            "cmd": "REDUCE",
+                            "cmd": RpcCommand.REDUCE,
                             "in_id": v["shard"].shard_id,
                             "in_view": v["view"],
                             "op": op,
@@ -2390,14 +2445,14 @@ class DensorRuntime:
             return self._wrap_cpu_tensor(res)
 
         # Multi-shard full reduction or reduction touching dim 0
-        worker_op = "sum" if op == "mean" else op
+        worker_op = ReduceOp.SUM if op == ReduceOp.MEAN else op
         worker_dim = norm_dims
         worker_keepdim = True if norm_dims is not None else False
         items = [
             (
                 v["shard"].worker_idx,
                 {
-                    "cmd": "REDUCE",
+                    "cmd": RpcCommand.REDUCE,
                     "in_id": v["shard"].shard_id,
                     "in_view": v["view"],
                     "op": worker_op,
@@ -2413,27 +2468,27 @@ class DensorRuntime:
         partials = [unpack_tensor(raw, resp["shape"], resp["dtype"]) for resp, raw in results]
         if norm_dims is None:
             stacked = torch.stack(partials)
-            if worker_op == "sum":
+            if worker_op == ReduceOp.SUM:
                 res = stacked.sum(dtype=dtype_norm)
-            elif worker_op == "amax":
+            elif worker_op == ReduceOp.AMAX:
                 res = stacked.amax()
-            elif worker_op == "amin":
+            elif worker_op == ReduceOp.AMIN:
                 res = stacked.amin()
             else:
                 res = stacked.all()
-            if op == "mean":
+            if op == ReduceOp.MEAN:
                 res = res / t.numel()
         else:
             cat = torch.cat(partials, dim=0)
-            if worker_op == "sum":
+            if worker_op == ReduceOp.SUM:
                 res = cat.sum(dim=0, keepdim=True, dtype=dtype_norm)
-            elif worker_op == "amax":
+            elif worker_op == ReduceOp.AMAX:
                 res = cat.amax(dim=0, keepdim=True)
-            elif worker_op == "amin":
+            elif worker_op == ReduceOp.AMIN:
                 res = cat.amin(dim=0, keepdim=True)
             else:
                 res = cat.all(dim=0, keepdim=True)
-            if op == "mean":
+            if op == ReduceOp.MEAN:
                 denom = 1
                 for d in norm_dims:
                     denom *= int(t.shape[d])
@@ -2509,7 +2564,7 @@ class DensorRuntime:
                     (
                         va["shard"].worker_idx,
                         {
-                            "cmd": "MM_PARTIAL",
+                            "cmd": RpcCommand.MM_PARTIAL,
                             "a_id": va["shard"].shard_id,
                             "b_id": vb["shard"].shard_id,
                             "a_view": va["view"],
@@ -2528,7 +2583,7 @@ class DensorRuntime:
                 if alpha != 1:
                     total = total * alpha
                 if bias is not None:
-                    bias_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to("cpu")
+                    bias_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
                     if bias_cpu.dtype != a.dtype:
                         bias_cpu = bias_cpu.to(a.dtype)
                     total = total + (bias_cpu * beta if beta != 1 else bias_cpu)
@@ -2570,8 +2625,8 @@ class DensorRuntime:
             vb = b_views[0]
             out_sh = out_shards[0]
             mm_req: dict[str, Any] = {
-                "cmd": "MM",
-                "op": "addmm" if bias is not None else "mm",
+                "cmd": RpcCommand.MM,
+                "op": MatmulOp.ADDMM if bias is not None else MatmulOp.MM,
                 "a_id": va["shard"].shard_id,
                 "b_id": vb["shard"].shard_id,
                 "a_view": va["view"],
@@ -2597,7 +2652,7 @@ class DensorRuntime:
                 return out
             return self._wrap_shards(out_shape, a.dtype, out_shards)
 
-        b_cpu = self._gather_cpu_tensor(b) if _is_densor(b) else b.detach().to("cpu")
+        b_cpu = self._gather_cpu_tensor(b) if _is_densor(b) else b.detach().to(Backend.CPU)
         if b_cpu.dtype != a.dtype:
             b_cpu = b_cpu.to(a.dtype)
         b_raw = pack_tensor(b_cpu)
@@ -2605,10 +2660,10 @@ class DensorRuntime:
         bias_raw = b""
         bias_shape: list[int] | None = None
         bias_dtype: str | None = None
-        op_kind = "mm"
+        op_kind = MatmulOp.MM
         if bias is not None:
-            op_kind = "addmm"
-            bias_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to("cpu")
+            op_kind = MatmulOp.ADDMM
+            bias_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
             if bias_cpu.dtype != a.dtype:
                 bias_cpu = bias_cpu.to(a.dtype)
             # If bias is 2D with rows > 1, fall back to CPU so row-broadcasting stays exact
@@ -2623,7 +2678,7 @@ class DensorRuntime:
             (
                 va["shard"].worker_idx,
                 {
-                    "cmd": "MM",
+                    "cmd": RpcCommand.MM,
                     "op": op_kind,
                     "a_id": va["shard"].shard_id,
                     "a_view": va["view"],
@@ -2691,7 +2746,7 @@ class DensorRuntime:
                     (
                         v0[w_idx]["shard"].worker_idx,
                         {
-                            "cmd": "CAT",
+                            "cmd": RpcCommand.CAT,
                             "in_ids": [v[w_idx]["shard"].shard_id for v in resolved_list if v is not None],
                             "in_views": [v[w_idx]["view"] for v in resolved_list if v is not None],
                             "out_id": out_sh.shard_id,
@@ -2734,7 +2789,7 @@ class DensorRuntime:
                         (
                             w0,
                             {
-                                "cmd": "CAT",
+                                "cmd": RpcCommand.CAT,
                                 "in_ids": [v[0]["shard"].shard_id for v in resolved_list if v is not None],
                                 "in_views": [v[0]["view"] for v in resolved_list if v is not None],
                                 "out_id": out_shards[0].shard_id,
@@ -2788,7 +2843,7 @@ class DensorRuntime:
         out_shape_l = list(t_shape)
         out_shape_l[norm_dim] = int(index.numel())
         out_shape = tuple(out_shape_l)
-        idx_cpu = self._gather_cpu_tensor(index) if _is_densor(index) else index.detach().to("cpu")
+        idx_cpu = self._gather_cpu_tensor(index) if _is_densor(index) else index.detach().to(Backend.CPU)
         if idx_cpu.dtype not in (torch.int64, torch.int32):
             return None
         idx_raw = pack_tensor(idx_cpu)
@@ -2810,8 +2865,8 @@ class DensorRuntime:
                 (
                     v["shard"].worker_idx,
                     {
-                        "cmd": "INDEX_SELECT",
-                        "mode": "local",
+                        "cmd": RpcCommand.INDEX_SELECT,
+                        "mode": IndexSelectMode.LOCAL,
                         "in_id": v["shard"].shard_id,
                         "in_view": v["view"],
                         "out_id": out_sh.shard_id,
@@ -2840,8 +2895,8 @@ class DensorRuntime:
             (
                 v["shard"].worker_idx,
                 {
-                    "cmd": "INDEX_SELECT",
-                    "mode": "vocab_partial",
+                    "cmd": RpcCommand.INDEX_SELECT,
+                    "mode": IndexSelectMode.VOCAB_PARTIAL,
                     "in_id": v["shard"].shard_id,
                     "row_start": v["start"],
                     "row_end": v["end"],
@@ -2892,7 +2947,7 @@ class DensorRuntime:
 
         idx_shape = tuple(int(d) for d in indices.shape)
         out_shape = (*idx_shape, int(weight.shape[1]))
-        idx_cpu = self._gather_cpu_tensor(indices) if _is_densor(indices) else indices.detach().to("cpu")
+        idx_cpu = self._gather_cpu_tensor(indices) if _is_densor(indices) else indices.detach().to(Backend.CPU)
         if idx_cpu.dtype not in (torch.int64, torch.int32):
             idx_cpu = idx_cpu.to(torch.int64)
         idx_flat = idx_cpu.reshape(-1)
@@ -2915,8 +2970,8 @@ class DensorRuntime:
                     (
                         sh.worker_idx,
                         {
-                            "cmd": "INDEX_SELECT",
-                            "mode": "local",
+                            "cmd": RpcCommand.INDEX_SELECT,
+                            "mode": IndexSelectMode.LOCAL,
                             "is_embedding": True,
                             "padding_idx": int(padding_idx),
                             "in_id": sh.shard_id,
@@ -2940,8 +2995,8 @@ class DensorRuntime:
             (
                 v["shard"].worker_idx,
                 {
-                    "cmd": "INDEX_SELECT",
-                    "mode": "vocab_partial",
+                    "cmd": RpcCommand.INDEX_SELECT,
+                    "mode": IndexSelectMode.VOCAB_PARTIAL,
                     "in_id": v["shard"].shard_id,
                     "row_start": v["start"],
                     "row_end": v["end"],
@@ -2989,7 +3044,7 @@ class DensorRuntime:
 
         v_size = int(num_weights)
         d_size = int(grad_output.shape[-1])
-        idx_cpu = self._gather_cpu_tensor(indices) if _is_densor(indices) else indices.detach().to("cpu")
+        idx_cpu = self._gather_cpu_tensor(indices) if _is_densor(indices) else indices.detach().to(Backend.CPU)
         if idx_cpu.dtype not in (torch.int64, torch.int32):
             idx_cpu = idx_cpu.to(torch.int64)
 
@@ -3013,7 +3068,7 @@ class DensorRuntime:
                     (
                         osh.worker_idx,
                         {
-                            "cmd": "EMBEDDING_BWD",
+                            "cmd": RpcCommand.EMBEDDING_BWD,
                             "direct_local": True,
                             "grad_id": gv["shard"].shard_id,
                             "grad_view": gv["view"],
@@ -3064,7 +3119,7 @@ class DensorRuntime:
                     (
                         gv["shard"].worker_idx,
                         {
-                            "cmd": "EMBEDDING_BWD",
+                            "cmd": RpcCommand.EMBEDDING_BWD,
                             "direct_local": False,
                             "grad_id": gv["shard"].shard_id,
                             "grad_view": gv["view"],
@@ -3106,7 +3161,7 @@ class DensorRuntime:
                 (
                     osh.worker_idx,
                     {
-                        "cmd": "PUT",
+                        "cmd": RpcCommand.PUT,
                         "shard_id": osh.shard_id,
                         "shape": list(part.shape),
                         "dtype": dtype_to_name(part.dtype),
@@ -3158,7 +3213,7 @@ class DensorRuntime:
         w_shape: list[int] | None = None
         w_dtype: str | None = None
         if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to("cpu")
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
             w_raw = pack_tensor(w_cpu)
             w_shape = list(w_cpu.shape)
             w_dtype = dtype_to_name(w_cpu.dtype)
@@ -3166,7 +3221,7 @@ class DensorRuntime:
         b_shape: list[int] | None = None
         b_dtype: str | None = None
         if bias is not None:
-            b_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to("cpu")
+            b_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
             b_raw = pack_tensor(b_cpu)
             b_shape = list(b_cpu.shape)
             b_dtype = dtype_to_name(b_cpu.dtype)
@@ -3180,7 +3235,7 @@ class DensorRuntime:
             (
                 v["shard"].worker_idx,
                 {
-                    "cmd": "LAYER_NORM_FWD",
+                    "cmd": RpcCommand.LAYER_NORM_FWD,
                     "in_id": v["shard"].shard_id,
                     "in_view": v["view"],
                     "out_id": osh.shard_id,
@@ -3265,7 +3320,7 @@ class DensorRuntime:
         w_shape: list[int] | None = None
         w_dtype: str | None = None
         if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to("cpu")
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
             w_raw = pack_tensor(w_cpu)
             w_shape = list(w_cpu.shape)
             w_dtype = dtype_to_name(w_cpu.dtype)
@@ -3273,7 +3328,7 @@ class DensorRuntime:
         b_shape: list[int] | None = None
         b_dtype: str | None = None
         if bias is not None:
-            b_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to("cpu")
+            b_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
             b_raw = pack_tensor(b_cpu)
             b_shape = list(b_cpu.shape)
             b_dtype = dtype_to_name(b_cpu.dtype)
@@ -3285,7 +3340,7 @@ class DensorRuntime:
             (
                 vx["shard"].worker_idx,
                 {
-                    "cmd": "LAYER_NORM_BWD",
+                    "cmd": RpcCommand.LAYER_NORM_BWD,
                     "grad_id": vg["shard"].shard_id,
                     "grad_view": vg["view"],
                     "in_id": vx["shard"].shard_id,
@@ -3377,7 +3432,7 @@ class DensorRuntime:
         w_shape: list[int] | None = None
         w_dtype: str | None = None
         if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to("cpu")
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
             w_raw = pack_tensor(w_cpu)
             w_shape = list(w_cpu.shape)
             w_dtype = dtype_to_name(w_cpu.dtype)
@@ -3390,7 +3445,7 @@ class DensorRuntime:
             (
                 v["shard"].worker_idx,
                 {
-                    "cmd": "RMS_NORM_FWD",
+                    "cmd": RpcCommand.RMS_NORM_FWD,
                     "in_id": v["shard"].shard_id,
                     "in_view": v["view"],
                     "out_id": out_shards[idx].shard_id,
@@ -3454,7 +3509,7 @@ class DensorRuntime:
         w_shape: list[int] | None = None
         w_dtype: str | None = None
         if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to("cpu")
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
             w_raw = pack_tensor(w_cpu)
             w_shape = list(w_cpu.shape)
             w_dtype = dtype_to_name(w_cpu.dtype)
@@ -3466,7 +3521,7 @@ class DensorRuntime:
             (
                 vx["shard"].worker_idx,
                 {
-                    "cmd": "RMS_NORM_BWD",
+                    "cmd": RpcCommand.RMS_NORM_BWD,
                     "grad_id": vg["shard"].shard_id,
                     "grad_view": vg["view"],
                     "in_id": vx["shard"].shard_id,
@@ -3544,7 +3599,7 @@ class DensorRuntime:
                 (
                     v["shard"].worker_idx,
                     {
-                        "cmd": "SOFTMAX",
+                        "cmd": RpcCommand.SOFTMAX,
                         "in_id": v["shard"].shard_id,
                         "in_view": v["view"],
                         "out_id": out_sh.shard_id,
@@ -3567,7 +3622,7 @@ class DensorRuntime:
 
         # Distributed 2-pass softmax along dim == 0
         x_op = self_t.to(torch.float32) if out_dtype != self_t.dtype else self_t
-        max_val = self._handle_reduce(x_op, "amax", dim=[0], keepdim=True)
+        max_val = self._handle_reduce(x_op, ReduceOp.AMAX, dim=[0], keepdim=True)
         if max_val is None:
             return None
         shifted = x_op - max_val
@@ -3625,7 +3680,7 @@ class DensorRuntime:
                 (
                     vg["shard"].worker_idx,
                     {
-                        "cmd": "SOFTMAX_BWD",
+                        "cmd": RpcCommand.SOFTMAX_BWD,
                         "grad_id": vg["shard"].shard_id,
                         "grad_view": vg["view"],
                         "out_in_id": vo["shard"].shard_id,
@@ -3754,7 +3809,7 @@ class DensorRuntime:
                     mask_shape = list(m_cpu.shape)
                     mask_dtype = dtype_to_name(m_cpu.dtype)
             else:
-                m_cpu = attn_mask.detach().to("cpu")
+                m_cpu = attn_mask.detach().to(Backend.CPU)
                 mask_raw = pack_tensor(m_cpu)
                 mask_shape = list(m_cpu.shape)
                 mask_dtype = dtype_to_name(m_cpu.dtype)
@@ -3766,7 +3821,7 @@ class DensorRuntime:
             (
                 vq["shard"].worker_idx,
                 {
-                    "cmd": "SDPA_FWD",
+                    "cmd": RpcCommand.SDPA_FWD,
                     "q_id": vq["shard"].shard_id,
                     "k_id": vk["shard"].shard_id,
                     "v_id": v_sh["shard"].shard_id,
@@ -3859,7 +3914,7 @@ class DensorRuntime:
                     mask_shape = list(m_cpu.shape)
                     mask_dtype = dtype_to_name(m_cpu.dtype)
             else:
-                m_cpu = attn_mask.detach().to("cpu")
+                m_cpu = attn_mask.detach().to(Backend.CPU)
                 mask_raw = pack_tensor(m_cpu)
                 mask_shape = list(m_cpu.shape)
                 mask_dtype = dtype_to_name(m_cpu.dtype)
@@ -3872,7 +3927,7 @@ class DensorRuntime:
             (
                 vq["shard"].worker_idx,
                 {
-                    "cmd": "SDPA_BWD",
+                    "cmd": RpcCommand.SDPA_BWD,
                     "grad_id": vg["shard"].shard_id,
                     "q_id": vq["shard"].shard_id,
                     "k_id": vk["shard"].shard_id,
@@ -3942,7 +3997,7 @@ class DensorRuntime:
                 (
                     va["shard"].worker_idx,
                     {
-                        "cmd": "BMM",
+                        "cmd": RpcCommand.BMM,
                         "a_id": va["shard"].shard_id,
                         "b_id": vb["shard"].shard_id,
                         "a_view": va["view"],
@@ -3972,7 +4027,7 @@ class DensorRuntime:
                     (
                         va["shard"].worker_idx,
                         {
-                            "cmd": "BMM",
+                            "cmd": RpcCommand.BMM,
                             "a_id": va["shard"].shard_id,
                             "b_id": None,
                             "a_view": va["view"],
@@ -4002,7 +4057,7 @@ class DensorRuntime:
                     (
                         vb["shard"].worker_idx,
                         {
-                            "cmd": "BMM",
+                            "cmd": RpcCommand.BMM,
                             "a_id": None,
                             "b_id": vb["shard"].shard_id,
                             "b_view": vb["view"],
@@ -4063,7 +4118,7 @@ class DensorRuntime:
         w_shape: list[int] | None = None
         w_dtype: str | None = None
         if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to("cpu")
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
             w_raw = pack_tensor(w_cpu)
             w_shape = list(w_cpu.shape)
             w_dtype = dtype_to_name(w_cpu.dtype)
@@ -4085,7 +4140,7 @@ class DensorRuntime:
             (
                 vx["shard"].worker_idx,
                 {
-                    "cmd": "NLL_LOSS_FWD",
+                    "cmd": RpcCommand.NLL_LOSS_FWD,
                     "in_id": vx["shard"].shard_id,
                     "in_view": vx["view"],
                     "target_id": vt["shard"].shard_id,
@@ -4186,7 +4241,7 @@ class DensorRuntime:
             if gv is None or not self._views_match_split(xv, gv):
                 return None
         else:
-            g_cpu = self._gather_cpu_tensor(grad_out) if _is_densor(grad_out) else grad_out.detach().to("cpu")
+            g_cpu = self._gather_cpu_tensor(grad_out) if _is_densor(grad_out) else grad_out.detach().to(Backend.CPU)
             grad_raw = pack_tensor(g_cpu)
             grad_shape = list(g_cpu.shape)
             grad_dtype = dtype_to_name(g_cpu.dtype)
@@ -4195,12 +4250,12 @@ class DensorRuntime:
         w_shape: list[int] | None = None
         w_dtype: str | None = None
         if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to("cpu")
+            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
             w_raw = pack_tensor(w_cpu)
             w_shape = list(w_cpu.shape)
             w_dtype = dtype_to_name(w_cpu.dtype)
 
-        tw_cpu = self._gather_cpu_tensor(total_weight) if _is_densor(total_weight) else total_weight.detach().to("cpu")
+        tw_cpu = self._gather_cpu_tensor(total_weight) if _is_densor(total_weight) else total_weight.detach().to(Backend.CPU)
         tw_raw = pack_tensor(tw_cpu)
 
         in_shape = tuple(int(d) for d in input_t.shape)
@@ -4220,7 +4275,7 @@ class DensorRuntime:
             (
                 vx["shard"].worker_idx,
                 {
-                    "cmd": "NLL_LOSS_BWD",
+                    "cmd": RpcCommand.NLL_LOSS_BWD,
                     "in_id": vx["shard"].shard_id,
                     "in_view": vx["view"],
                     "target_id": vt["shard"].shard_id,
@@ -4331,7 +4386,7 @@ class DensorRuntime:
                 if not (self._is_base_view(mv, mve) and self._shards_match_split(pe.shards, mve.shards)):
                     return False
 
-            st_cpu = self._gather_cpu_tensor(st) if _is_densor(st) else st.detach().to("cpu")
+            st_cpu = self._gather_cpu_tensor(st) if _is_densor(st) else st.detach().to(Backend.CPU)
             step_val = float(st_cpu.item())
             step_dt = dtype_to_name(st_cpu.dtype)
             for s_idx, (ps, gs, ms, vs) in enumerate(zip(pe.shards, ge.shards, me.shards, ve.shards, strict=True)):
@@ -4351,7 +4406,7 @@ class DensorRuntime:
             (
                 w_idx,
                 {
-                    "cmd": "FUSED_ADAMW",
+                    "cmd": RpcCommand.FUSED_ADAMW,
                     "entries": entries,
                     "lr": lr_val,
                     "beta1": float(beta1),
@@ -4429,9 +4484,9 @@ class DensorRuntime:
 
             path = "cpu_fallback"
             strict_mode = self._strict_mode
-            if strict_mode == "error":
+            if strict_mode == StrictMode.ERROR:
                 raise StrictFallbackError(op_name, overload_name or "default", in_shapes)
-            if strict_mode == "warn":
+            if strict_mode == StrictMode.WARN:
                 ensure_logging()
                 qualified = f"{op_name}.{overload_name or 'default'}"
                 logger.warning(
@@ -4522,9 +4577,9 @@ class DensorRuntime:
 
             path = "cpu_fallback"
             strict_mode = self._strict_mode
-            if strict_mode == "error":
+            if strict_mode == StrictMode.ERROR:
                 raise StrictFallbackError(op_name, overload_name or "default", in_shapes)
-            if strict_mode == "warn":
+            if strict_mode == StrictMode.WARN:
                 ensure_logging()
                 qualified = f"{op_name}.{overload_name or 'default'}"
                 logger.warning(
@@ -4616,49 +4671,49 @@ class DensorRuntime:
 
         # In-place initializers
         if op_name == "aten::zero_":
-            res = self._handle_inplace_init(args[0], "zero_")
+            res = self._handle_inplace_init(args[0], InplaceInitOp.ZERO)
             if res is not None:
                 return True, res
         elif op_name == "aten::fill_" and overload_name == "Scalar":
-            res = self._handle_inplace_init(args[0], "fill_", value=args[1])
+            res = self._handle_inplace_init(args[0], InplaceInitOp.FILL, value=args[1])
             if res is not None:
                 return True, res
         elif op_name == "aten::normal_":
-            res = self._handle_inplace_init(args[0], "normal_", mean=args[1], std=args[2])
+            res = self._handle_inplace_init(args[0], InplaceInitOp.NORMAL, mean=args[1], std=args[2])
             if res is not None:
                 return True, res
         elif op_name == "aten::uniform_":
-            res = self._handle_inplace_init(args[0], "uniform_", a=args[1], b=args[2])
+            res = self._handle_inplace_init(args[0], InplaceInitOp.UNIFORM, a=args[1], b=args[2])
             if res is not None:
                 return True, res
 
         # Unary distributed ops
         unary_map = {
-            "aten::relu": ("relu", False),
-            "aten::relu_": ("relu", True),
-            "aten::neg": ("neg", False),
-            "aten::neg_": ("neg", True),
-            "aten::abs": ("abs", False),
-            "aten::abs_": ("abs", True),
-            "aten::exp": ("exp", False),
-            "aten::exp_": ("exp", True),
-            "aten::log": ("log", False),
-            "aten::log_": ("log", True),
-            "aten::sin": ("sin", False),
-            "aten::sin_": ("sin", True),
-            "aten::cos": ("cos", False),
-            "aten::cos_": ("cos", True),
-            "aten::tanh": ("tanh", False),
-            "aten::tanh_": ("tanh", True),
-            "aten::sigmoid": ("sigmoid", False),
-            "aten::sigmoid_": ("sigmoid", True),
-            "aten::sqrt": ("sqrt", False),
-            "aten::sqrt_": ("sqrt", True),
-            "aten::rsqrt": ("rsqrt", False),
-            "aten::rsqrt_": ("rsqrt", True),
-            "aten::silu": ("silu", False),
-            "aten::silu_": ("silu", True),
-            "aten::isneginf": ("isneginf", False),
+            "aten::relu": (UnaryOp.RELU, False),
+            "aten::relu_": (UnaryOp.RELU, True),
+            "aten::neg": (UnaryOp.NEG, False),
+            "aten::neg_": (UnaryOp.NEG, True),
+            "aten::abs": (UnaryOp.ABS, False),
+            "aten::abs_": (UnaryOp.ABS, True),
+            "aten::exp": (UnaryOp.EXP, False),
+            "aten::exp_": (UnaryOp.EXP, True),
+            "aten::log": (UnaryOp.LOG, False),
+            "aten::log_": (UnaryOp.LOG, True),
+            "aten::sin": (UnaryOp.SIN, False),
+            "aten::sin_": (UnaryOp.SIN, True),
+            "aten::cos": (UnaryOp.COS, False),
+            "aten::cos_": (UnaryOp.COS, True),
+            "aten::tanh": (UnaryOp.TANH, False),
+            "aten::tanh_": (UnaryOp.TANH, True),
+            "aten::sigmoid": (UnaryOp.SIGMOID, False),
+            "aten::sigmoid_": (UnaryOp.SIGMOID, True),
+            "aten::sqrt": (UnaryOp.SQRT, False),
+            "aten::sqrt_": (UnaryOp.SQRT, True),
+            "aten::rsqrt": (UnaryOp.RSQRT, False),
+            "aten::rsqrt_": (UnaryOp.RSQRT, True),
+            "aten::silu": (UnaryOp.SILU, False),
+            "aten::silu_": (UnaryOp.SILU, True),
+            "aten::isneginf": (UnaryOp.ISNEGINF, False),
         }
         if op_name in unary_map and overload_name in ("", "default", "out"):
             u_op, inplace = unary_map[op_name]
@@ -4668,147 +4723,149 @@ class DensorRuntime:
                 return True, res
         elif op_name == "aten::gelu" and overload_name in ("", "default", "out"):
             out_arg = args[2] if overload_name == "out" else None
-            res = self._handle_unary(args[0], "gelu", inplace=False, out=out_arg, approximate=args[1])
+            res = self._handle_unary(args[0], UnaryOp.GELU, inplace=False, out=out_arg, approximate=args[1])
             if res is not None:
                 return True, res
         elif op_name in ("aten::tril", "aten::triu") and overload_name in ("", "default", "out"):
             out_arg = args[2] if overload_name == "out" else None
-            res = self._handle_unary(args[0], op_name.split("::", 1)[1], inplace=False, out=out_arg, diagonal=args[1])
+            tri_op = UnaryOp.TRIL if op_name == "aten::tril" else UnaryOp.TRIU
+            res = self._handle_unary(args[0], tri_op, inplace=False, out=out_arg, diagonal=args[1])
             if res is not None:
                 return True, res
         elif op_name in ("aten::mul", "aten::mul_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], "mul_scalar", inplace=op_name.endswith("_"), scalar=args[1])
+            res = self._handle_unary(args[0], UnaryOp.MUL_SCALAR, inplace=op_name.endswith("_"), scalar=args[1])
             if res is not None:
                 return True, res
         elif op_name in ("aten::add", "aten::add_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], "add_scalar", inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
+            res = self._handle_unary(args[0], UnaryOp.ADD_SCALAR, inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
             if res is not None:
                 return True, res
         elif op_name in ("aten::sub", "aten::sub_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], "sub_scalar", inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
+            res = self._handle_unary(args[0], UnaryOp.SUB_SCALAR, inplace=op_name.endswith("_"), scalar=args[1], alpha=args[2])
             if res is not None:
                 return True, res
         elif op_name in ("aten::div", "aten::div_") and overload_name == "Scalar":
-            res = self._handle_unary(args[0], "div_scalar", inplace=op_name.endswith("_"), scalar=args[1])
+            res = self._handle_unary(args[0], UnaryOp.DIV_SCALAR, inplace=op_name.endswith("_"), scalar=args[1])
             if res is not None:
                 return True, res
         elif op_name == "aten::pow" and overload_name in ("Tensor_Scalar", "Tensor_Scalar_out"):
             out_arg = args[2] if overload_name == "Tensor_Scalar_out" else None
-            res = self._handle_unary(args[0], "pow_scalar", inplace=False, out=out_arg, scalar=args[1])
+            res = self._handle_unary(args[0], UnaryOp.POW_SCALAR, inplace=False, out=out_arg, scalar=args[1])
             if res is not None:
                 return True, res
         elif op_name == "aten::clamp" and overload_name in ("", "default", "out"):
             out_arg = args[3] if overload_name == "out" else None
-            res = self._handle_unary(args[0], "clamp", inplace=False, out=out_arg, min=args[1], max=args[2])
+            res = self._handle_unary(args[0], UnaryOp.CLAMP, inplace=False, out=out_arg, min=args[1], max=args[2])
             if res is not None:
                 return True, res
 
         # Binary distributed ops
         if op_name in ("aten::add", "aten::add_") and overload_name in ("Tensor", "out"):
             out_arg = args[3] if overload_name == "out" else None
-            res = self._handle_binary(args[0], args[1], "add", inplace=op_name.endswith("_"), alpha=args[2], out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.ADD, inplace=op_name.endswith("_"), alpha=args[2], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name in ("aten::sub", "aten::sub_") and overload_name in ("Tensor", "out"):
             out_arg = args[3] if overload_name == "out" else None
-            res = self._handle_binary(args[0], args[1], "sub", inplace=op_name.endswith("_"), alpha=args[2], out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.SUB, inplace=op_name.endswith("_"), alpha=args[2], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name in ("aten::mul", "aten::mul_") and overload_name in ("Tensor", "out"):
             out_arg = args[2] if overload_name == "out" else None
-            res = self._handle_binary(args[0], args[1], "mul", inplace=op_name.endswith("_"), out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.MUL, inplace=op_name.endswith("_"), out=out_arg)
             if res is not None:
                 return True, res
         elif op_name in ("aten::div", "aten::div_") and overload_name in ("Tensor", "out"):
             out_arg = args[2] if overload_name == "out" else None
-            res = self._handle_binary(args[0], args[1], "div", inplace=op_name.endswith("_"), out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.DIV, inplace=op_name.endswith("_"), out=out_arg)
             if res is not None:
                 return True, res
         elif op_name in ("aten::lerp", "aten::lerp_") and overload_name in ("Scalar", "Scalar_out"):
             out_arg = args[3] if overload_name == "Scalar_out" else None
-            res = self._handle_binary(args[0], args[1], "lerp_scalar", inplace=op_name.endswith("_"), weight=args[2], out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.LERP_SCALAR, inplace=op_name.endswith("_"), weight=args[2], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name == "aten::threshold_backward" and overload_name in ("", "default", "grad_input"):
             out_arg = args[3] if overload_name == "grad_input" else None
-            res = self._handle_binary(args[0], args[1], "threshold_backward", inplace=False, threshold=args[2], out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.THRESHOLD_BACKWARD, inplace=False, threshold=args[2], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name == "aten::silu_backward" and overload_name in ("", "default", "grad_input"):
             out_arg = args[2] if overload_name == "grad_input" else None
-            res = self._handle_binary(args[0], args[1], "silu_backward", inplace=False, out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.SILU_BACKWARD, inplace=False, out=out_arg)
             if res is not None:
                 return True, res
         elif op_name == "aten::gelu_backward" and overload_name in ("", "default", "grad_input"):
             out_arg = args[3] if overload_name == "grad_input" else None
-            res = self._handle_binary(args[0], args[1], "gelu_backward", inplace=False, approximate=args[2], out=out_arg)
+            res = self._handle_binary(args[0], args[1], BinaryOp.GELU_BACKWARD, inplace=False, approximate=args[2], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name in ("aten::sigmoid_backward", "aten::tanh_backward") and overload_name in ("", "default", "grad_input"):
             out_arg = args[2] if overload_name == "grad_input" else None
-            res = self._handle_binary(args[0], args[1], op_name.split("::", 1)[1], inplace=False, out=out_arg)
+            bwd_op = BinaryOp.SIGMOID_BACKWARD if op_name == "aten::sigmoid_backward" else BinaryOp.TANH_BACKWARD
+            res = self._handle_binary(args[0], args[1], bwd_op, inplace=False, out=out_arg)
             if res is not None:
                 return True, res
 
         # Ternary distributed ops
         if op_name in ("aten::addcmul", "aten::addcmul_") and overload_name in ("", "default", "out"):
             out_arg = args[4] if overload_name == "out" else None
-            res = self._handle_ternary(args[0], args[1], args[2], "addcmul", inplace=op_name.endswith("_"), value=args[3], out=out_arg)
+            res = self._handle_ternary(args[0], args[1], args[2], TernaryOp.ADDCMUL, inplace=op_name.endswith("_"), value=args[3], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name in ("aten::addcdiv", "aten::addcdiv_") and overload_name in ("", "default", "out"):
             out_arg = args[4] if overload_name == "out" else None
-            res = self._handle_ternary(args[0], args[1], args[2], "addcdiv", inplace=op_name.endswith("_"), value=args[3], out=out_arg)
+            res = self._handle_ternary(args[0], args[1], args[2], TernaryOp.ADDCDIV, inplace=op_name.endswith("_"), value=args[3], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name == "aten::where" and overload_name in ("self", "self_out"):
             out_arg = args[3] if overload_name == "self_out" else None
-            res = self._handle_ternary(args[0], args[1], args[2], "where", inplace=False, out=out_arg)
+            res = self._handle_ternary(args[0], args[1], args[2], TernaryOp.WHERE, inplace=False, out=out_arg)
             if res is not None:
                 return True, res
 
         # Reductions
         if op_name == "aten::sum" and overload_name in ("", "default"):
-            res = self._handle_reduce(args[0], "sum", dim=None, keepdim=False, dtype=args[1])
+            res = self._handle_reduce(args[0], ReduceOp.SUM, dim=None, keepdim=False, dtype=args[1])
             if res is not None:
                 return True, res
         elif op_name == "aten::sum" and overload_name == "dim_IntList":
-            res = self._handle_reduce(args[0], "sum", dim=args[1], keepdim=args[2], dtype=args[3])
+            res = self._handle_reduce(args[0], ReduceOp.SUM, dim=args[1], keepdim=args[2], dtype=args[3])
             if res is not None:
                 return True, res
         elif op_name == "aten::sum" and overload_name == "IntList_out":
-            res = self._handle_reduce(args[0], "sum", dim=args[1], keepdim=args[2], dtype=args[3], out=args[4])
+            res = self._handle_reduce(args[0], ReduceOp.SUM, dim=args[1], keepdim=args[2], dtype=args[3], out=args[4])
             if res is not None:
                 return True, res
         elif op_name == "aten::mean" and overload_name in ("", "default"):
             if args[0].numel() > 0 and (args[0].is_floating_point() or args[1] is not None):
-                res = self._handle_reduce(args[0], "mean", dim=None, keepdim=False, dtype=args[1])
+                res = self._handle_reduce(args[0], ReduceOp.MEAN, dim=None, keepdim=False, dtype=args[1])
                 if res is not None:
                     return True, res
         elif op_name == "aten::mean" and overload_name in ("dim", "out"):
             if args[0].numel() > 0 and (args[0].is_floating_point() or args[3] is not None):
                 out_arg = args[4] if overload_name == "out" else None
-                res = self._handle_reduce(args[0], "mean", dim=args[1], keepdim=args[2], dtype=args[3], out=out_arg)
+                res = self._handle_reduce(args[0], ReduceOp.MEAN, dim=args[1], keepdim=args[2], dtype=args[3], out=out_arg)
                 if res is not None:
                     return True, res
         elif op_name == "aten::amax" and overload_name in ("", "default", "out"):
             out_arg = args[3] if overload_name == "out" else None
-            res = self._handle_reduce(args[0], "amax", dim=args[1], keepdim=args[2], out=out_arg)
+            res = self._handle_reduce(args[0], ReduceOp.AMAX, dim=args[1], keepdim=args[2], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name == "aten::amin" and overload_name in ("", "default", "out"):
             out_arg = args[3] if overload_name == "out" else None
-            res = self._handle_reduce(args[0], "amin", dim=args[1], keepdim=args[2], out=out_arg)
+            res = self._handle_reduce(args[0], ReduceOp.AMIN, dim=args[1], keepdim=args[2], out=out_arg)
             if res is not None:
                 return True, res
         elif op_name == "aten::all":
             if overload_name in ("", "default"):
-                res = self._handle_reduce(args[0], "all", dim=None, keepdim=False)
+                res = self._handle_reduce(args[0], ReduceOp.ALL, dim=None, keepdim=False)
                 if res is not None:
                     return True, res
             elif overload_name in ("dim", "out", "dims", "dims_out"):
                 out_arg = args[3] if overload_name.endswith("out") else None
-                res = self._handle_reduce(args[0], "all", dim=args[1], keepdim=args[2], out=out_arg)
+                res = self._handle_reduce(args[0], ReduceOp.ALL, dim=args[1], keepdim=args[2], out=out_arg)
                 if res is not None:
                     return True, res
 
@@ -5046,7 +5103,7 @@ class DensorRuntime:
             aliased = written_by_cpu_id.get(id(t))
             if aliased is not None:
                 return aliased
-            if t.device.type == "cpu":
+            if t.device.type == Backend.CPU:
                 if stats_out is not None:
                     stats_out["scatter_bytes"] += t.numel() * t.element_size()
                 return self._wrap_cpu_tensor(t)
@@ -5094,7 +5151,7 @@ class DensorRuntime:
         self.sweep_freed()
         cluster = self._get_cluster()
         cluster.flush()
-        cluster.map_workers(lambda _idx, w: w.call({"cmd": "FREE", "shard_ids": []}))
+        cluster.map_workers(lambda _idx, w: w.call({"cmd": RpcCommand.FREE, "shard_ids": []}))
 
     def snapshot_shards(self) -> list[dict[str, Any]]:
         """Return a lock-free snapshot of all active ``StorageEntry`` objects and shard placements.
@@ -5139,7 +5196,7 @@ class DensorRuntime:
                 sh_shape = list(self._shard_shape(entry.base_shape, sh))
                 sh_nbytes = _num_elements(tuple(sh_shape)) * elem_size
                 w_info = worker_meta[sh.worker_idx] if sh.worker_idx < len(worker_meta) else {}
-                tier = sh.tier or "tier0"
+                tier = sh.tier or MemoryTier.TIER0
                 tiers.add(tier)
                 shard_rows.append(
                     {
@@ -5157,7 +5214,7 @@ class DensorRuntime:
                     }
                 )
             if not tiers:
-                tier_summary = "tier0"
+                tier_summary = MemoryTier.TIER0
             elif len(tiers) == 1:
                 tier_summary = next(iter(tiers))
             else:

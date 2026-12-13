@@ -18,6 +18,7 @@ import typer
 
 from .cli_utils import run_typer_cli
 from .client import WorkerClient
+from .enums import Backend
 from .logging_utils import configure_logging, get_logger
 from .runtime import discover_endpoints
 
@@ -173,7 +174,7 @@ def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str,
         "host": host,
         "port": port,
         "status": "online",
-        "backend": str(raw.get("backend") or "unknown").lower(),
+        "backend": str(raw.get("backend") or Backend.UNKNOWN).lower(),
         "device_name": str(raw.get("device_name") or raw.get("backend") or "Unknown"),
         "pid": raw.get("pid"),
         "total_vram_bytes": total_vram,
@@ -229,8 +230,8 @@ def _offline_worker_info(ep: dict[str, Any], error: str) -> dict[str, Any]:
         "endpoint": endpoint,
         "host": host,
         "port": port,
-        "status": "offline",
-        "backend": "offline",
+        "status": Backend.OFFLINE,
+        "backend": Backend.OFFLINE,
         "device_name": "Worker Offline",
         "pid": None,
         "total_vram_bytes": 0,
@@ -564,7 +565,7 @@ def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
                 "host": "state-file",
                 "port": 0,
                 "status": "online",
-                "backend": str(w.get("backend") or "unknown").lower(),
+                "backend": str(w.get("backend") or Backend.UNKNOWN).lower(),
                 "device_name": str(w.get("device_name") or w.get("backend") or "Unknown"),
                 "pid": w.get("pid"),
                 "total_vram_bytes": total_vram,
@@ -671,7 +672,7 @@ def collect_snapshot(
 
     if local_host is not None:
         for w in workers:
-            if w["status"] == "online" and w["backend"] == "mps" and _is_local_host(w.get("host", "")):
+            if w["status"] == "online" and w["backend"] == Backend.MPS and _is_local_host(w.get("host", "")):
                 if w["host_ram_total_bytes"] == 0:
                     w["host_ram_total_bytes"] = local_host["host_ram_total_bytes"]
                     w["host_ram_used_bytes"] = local_host["host_ram_used_bytes"]
@@ -704,7 +705,7 @@ def collect_snapshot(
             "host": "127.0.0.1",
             "port": 0,
             "status": "local",
-            "backend": "mps",
+            "backend": Backend.MPS,
             "device_name": dev_name,
             "pid": None,
             "total_vram_bytes": tier0_total,
@@ -876,8 +877,8 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
     ]
 
     for idx, w in enumerate(workers):
-        status = str(w.get("status") or "offline")
-        backend = str(w.get("backend") or "unknown").lower()
+        status = str(w.get("status") or Backend.OFFLINE)
+        backend = str(w.get("backend") or Backend.UNKNOWN).lower()
         tag = _trunc(backend.upper(), 7)
         dev_name = str(w.get("device_name") or "Unknown")
         col1_l1 = f"{idx:>3d}  {_trunc(dev_name, 26):<26} {tag:>7}"
@@ -886,7 +887,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
         endpoint = str(w.get("endpoint") or "")
         shards = _as_int(w.get("num_shards"))
 
-        if status == "offline":
+        if status == Backend.OFFLINE:
             col1_l2 = f"     {_trunc(f'{w_name} ({endpoint})', 34)}"
             col2_l1 = "N/A"
             col2_l2 = _trunc(str(w.get("error") or "unreachable"), 22)
@@ -903,7 +904,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
             col2_l1 = _fmt_pair(t0_used, t0_total, 22)
 
             pt_alloc = _as_int(w.get("torch_allocated_bytes"))
-            if backend == "mps":
+            if backend == Backend.MPS:
                 io_use = _as_int(w.get("ioreg_in_use_bytes"))
                 col2_l2 = f"mps:{_fmt_short(pt_alloc)} io:{_fmt_short(io_use)}"
             else:
@@ -912,7 +913,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
 
             t1_used = _as_int(w.get("tier1_used_bytes"))
             t1_total = _as_int(w.get("tier1_total_bytes"))
-            if backend == "mps" and t1_total == 0 and t1_used == 0:
+            if backend == Backend.MPS and t1_total == 0 and t1_used == 0:
                 col3_l1 = "Unified (MPS)"
             else:
                 col3_l1 = _fmt_pair(t1_used, t1_total, 20)

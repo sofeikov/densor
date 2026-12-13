@@ -82,3 +82,7 @@ All Python modules across `densor/`, `nvml_shim/`, `scripts/`, and `tests/` must
 - Never use bare `print(...)` calls in `densor/`, `nvml_shim/`, or `scripts/`.
 - Use `densor.logging_utils.get_logger(__name__)` (or standard-library `logging` for zero-dependency build scripts like `nvml_shim/generate_shim.py`) with appropriate severity levels (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
 - Reserve `typer.echo` / `sys.stdout.write` strictly for primary structured or formatted CLI stdout output (e.g. `--json`, `densor-smi` tables, `densor-judge` reports), and write directly to user-supplied `TextIO` streams when provided.
+
+### 4. Typed Enums for Backends, Commands, Ops, and Modes (No Magic String Literals)
+- Define and import canonical `StrEnum` types from `densor.enums` (`Backend`, `RpcCommand`, `InplaceInitOp`, `UnaryOp`, `BinaryOp`, `TernaryOp`, `ReduceOp`, `MatmulOp`, `IndexSelectMode`, `MemoryTier`, `StrictMode`, and command sets such as `SESSION_COMMANDS`, `SESSION_LIFECYCLE_COMMANDS`, and `CONTROL_NO_DELAY_COMMANDS`) rather than repeating raw string literals across `densor/`, `scripts/`, and `tests/`.
+- Whenever a new backend, RPC command, worker op, memory tier, or execution mode is added, add its member to `densor/enums.py` and reference the enum member in all comparisons, dispatch tables, RPC payloads, and tests.

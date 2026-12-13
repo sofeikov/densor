@@ -22,6 +22,7 @@ import typer
 import densor
 from densor import cli_utils, device_module, logging_utils, smi
 from densor.dashboard import app as dashboard_app
+from densor.enums import Backend, RpcCommand
 from densor.judge import cli as judge_cli
 from densor.worker import DensorWorker
 from densor.worker import main as worker_main
@@ -217,7 +218,7 @@ def test_print_status_and_profiler_use_logging_and_custom_stream(caplog: pytest.
     fake_infos = [
         {
             "name": "node-0",
-            "backend": "cpu",
+            "backend": Backend.CPU,
             "device_name": "CPU",
             "used_vram": 1024 * 1024,
             "total_vram": 8 * 1024 * 1024,
@@ -249,14 +250,14 @@ def test_print_status_and_profiler_use_logging_and_custom_stream(caplog: pytest.
 
 def test_worker_reap_logs_at_info(caplog: pytest.LogCaptureFixture) -> None:
     """Verify ``DensorWorker.reap_expired_sessions`` emits an ``INFO`` log record."""
-    worker = DensorWorker(name="log-test-worker", device=torch.device("cpu"))
+    worker = DensorWorker(name="log-test-worker", device=torch.device(Backend.CPU))
     try:
         worker.handle(
-            {"cmd": "REGISTER_SESSION", "session_id": "sess-1", "lease_ttl_s": 5.0},
+            {"cmd": RpcCommand.REGISTER_SESSION, "session_id": "sess-1", "lease_ttl_s": 5.0},
             b"",
         )
         worker.handle(
-            {"cmd": "ALLOC_EMPTY", "shard_id": 1, "shape": [4, 4], "dtype": "float32", "session_id": "sess-1"},
+            {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 1, "shape": [4, 4], "dtype": "float32", "session_id": "sess-1"},
             b"",
         )
         with caplog.at_level(logging.INFO, logger="densor.worker"):

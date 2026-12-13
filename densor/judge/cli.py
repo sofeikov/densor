@@ -11,6 +11,7 @@ from typing import Annotated, Any
 import typer
 
 from densor.cli_utils import run_typer_cli
+from densor.enums import Backend
 from densor.logging_utils import configure_logging, get_logger
 from densor.smi import parse_workers_spec
 
@@ -135,7 +136,7 @@ def judge_cli(
     device: Annotated[
         str,
         typer.Option("--device", help="Device for local workers: auto, cpu, mps, cuda."),
-    ] = "auto",
+    ] = Backend.AUTO,
     eviction_budget: Annotated[
         str,
         typer.Option("--eviction-budget", help="Simulated Tier-0 VRAM budget for forced eviction suite."),

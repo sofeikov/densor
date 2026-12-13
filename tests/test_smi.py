@@ -20,6 +20,7 @@ import torch
 
 from densor import smi
 from densor.client import WorkerClient
+from densor.enums import Backend, RpcCommand
 from densor.worker import DensorWorker, _serve_client
 
 _GIB = 1024 * 1024 * 1024
@@ -76,7 +77,7 @@ class RenderTableTests(unittest.TestCase):
                     "name": "ubuntu-rtx5070ti",
                     "endpoint": "100.68.165.35:7701",
                     "status": "online",
-                    "backend": "cuda",
+                    "backend": Backend.CUDA,
                     "device_name": "NVIDIA GeForce RTX 5070 Ti",
                     "tier0_total_bytes": 16 * _GIB,
                     "tier0_used_bytes": 4 * _GIB,
@@ -93,7 +94,7 @@ class RenderTableTests(unittest.TestCase):
                     "name": "mac-mps",
                     "endpoint": "127.0.0.1:7702",
                     "status": "online",
-                    "backend": "mps",
+                    "backend": Backend.MPS,
                     "device_name": "Apple M1 Pro (MPS)",
                     "tier0_total_bytes": 25 * _GIB,
                     "tier0_used_bytes": 2 * _GIB,
@@ -149,7 +150,7 @@ class RenderTableTests(unittest.TestCase):
                     "name": "very-long-super-node-hostname-in-datacenter-rack-42",
                     "endpoint": "192.168.100.200:7701",
                     "status": "online",
-                    "backend": "cuda",
+                    "backend": Backend.CUDA,
                     "device_name": "NVIDIA H200 SXM 141GB Ultra Long Name Edition",
                     "tier0_total_bytes": 4 * _TIB,
                     "tier0_used_bytes": 2 * _TIB,
@@ -166,7 +167,7 @@ class RenderTableTests(unittest.TestCase):
                     "name": "unreachable-mac-worker-with-really-long-name",
                     "endpoint": "10.0.0.99:7702",
                     "status": "offline",
-                    "backend": "offline",
+                    "backend": Backend.OFFLINE,
                     "device_name": "Worker Offline",
                     "error": "ConnectionRefusedError: [Errno 61] Connection refused after very long details",
                 },
@@ -209,7 +210,7 @@ class LiveWorkerAndCliTests(unittest.TestCase):
 
     def _start_cpu_worker(self) -> tuple[DensorWorker, socket.socket, int, threading.Thread, threading.Event]:
         """Start an in-process CPU worker and return handles plus stop event."""
-        worker = DensorWorker(name="test-cpu-worker", device=torch.device("cpu"))
+        worker = DensorWorker(name="test-cpu-worker", device=torch.device(Backend.CPU))
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
@@ -262,7 +263,7 @@ class LiveWorkerAndCliTests(unittest.TestCase):
             self.assertEqual(before["unified"]["tier0_used_bytes"], 0)
 
             # Allocate a 16 MiB float32 shard on the worker
-            client.call({"cmd": "ALLOC_EMPTY", "shard_id": 101, "shape": [2048, 2048], "dtype": "float32"})
+            client.call({"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 101, "shape": [2048, 2048], "dtype": "float32"})
             during = json.loads(_run_cli(["--workers", workers_arg, "--json"]))
             expected_bytes = 2048 * 2048 * 4
             self.assertEqual(during["workers"][0]["num_shards"], 1)
@@ -272,7 +273,7 @@ class LiveWorkerAndCliTests(unittest.TestCase):
             # Test live loop (-l 0.05 --count 3 --json) captures FREE mid-stream
             def _free_soon() -> None:
                 time.sleep(0.06)
-                client.call({"cmd": "FREE", "shard_ids": [101]})
+                client.call({"cmd": RpcCommand.FREE, "shard_ids": [101]})
 
             t_free = threading.Thread(target=_free_soon, daemon=True)
             t_free.start()
@@ -391,7 +392,7 @@ class LinuxDelegationAndStateFileTests(unittest.TestCase):
         infos = [
             {
                 "name": "ubuntu-rtx5070ti",
-                "backend": "cuda",
+                "backend": Backend.CUDA,
                 "device_name": "NVIDIA GeForce RTX 5070 Ti",
                 "total_vram": 16 * _GIB,
                 "used_vram": 2 * _GIB,
@@ -407,7 +408,7 @@ class LinuxDelegationAndStateFileTests(unittest.TestCase):
             {
                 # Legacy v0.1 worker without tier0_*/tier1_* keys
                 "name": "mac-mps",
-                "backend": "mps",
+                "backend": Backend.MPS,
                 "device_name": "Apple M1 Pro (MPS)",
                 "total_vram": 25 * _GIB,
                 "used_vram": 1 * _GIB,
