@@ -133,11 +133,30 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
           </table>
         </div>
 
+        <h2 id="debugging">Profiling &amp; debugging</h2>
+        <p>
+          Densor ships three built-in developer-experience guardrails for multi-GPU and tiered-memory workloads:
+        </p>
+        <pre class="code"><code>import torch, densor
+
+# 1. Corner-only print(): fetches only edge slices for numel &gt; 1024 (safe on 20+ GiB tensors)
+x = torch.randn(16384, 16384, device="densor:0")
+print(x)  # shows size=(16384, 16384), placement='2 shards: ...@tier0 (1.0 GiB)'
+
+# 2. Profile native GPU % vs _cpu_fallback ops, Tier-1 DMA spills, and network payload
+with densor.profile() as prof:
+    y = torch.relu(x)
+    vals, _ = torch.sort(y, dim=-1)  # flags fallback time &amp; gather/scatter bytes
+
+# 3. Capture originating Python lines across async or remote worker failures:
+#    DENSOR_ASYNC=1 DENSOR_DEBUG=1 python train.py
+#    -&gt; WorkerError on mac-mps during aten::mm (enqueued at train.py:42 -&gt; "y = x @ w")</code></pre>
+
         <h2 id="api">Python API reference</h2>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Symbol</th><th>Description</th></tr>
+              <tr><th>Symbol / Env Var</th><th>Description</th></tr>
             </thead>
             <tbody>
               <tr><td class="mono">torch.device("densor:0")</td><td>First-class PyTorch accelerator backed by all connected workers.</td></tr>
@@ -145,7 +164,11 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
               <tr><td class="mono">densor.connect(endpoints=None)</td><td>Connect explicitly to <code>[{"name", "host", "port"}, ...]</code>.</td></tr>
               <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, <code>torch_allocated</code>, shard count, and OS telemetry per node.</td></tr>
               <tr><td class="mono">densor.print_status()</td><td>Prints unified pool totals and per-worker breakdown.</td></tr>
-              <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and synchronizes CUDA + MPS.</td></tr>
+              <tr><td class="mono">densor.profile(print_summary=True, top_k=10, stream=None, sync=True)</td><td>Context manager reporting native GPU %, top <code>_cpu_fallback</code> ops, Tier-1 DMA bytes, and network payload.</td></tr>
+              <tr><td class="mono">print(tensor) / repr(tensor)</td><td>Corner-only <code>GET_SLICE</code> summarization for <code>numel &gt; 1024</code> with shard &amp; tier placement summary.</td></tr>
+              <tr><td class="mono">DENSOR_DEBUG=1</td><td>Captures originating <code>(file, lineno, line)</code> on RPCs so <code>WorkerError</code> reports exact call sites.</td></tr>
+              <tr><td class="mono">DENSOR_ASYNC=1</td><td>Enables per-worker FIFO fire-and-forget RPC pipelining flushed at sync barriers.</td></tr>
+              <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and async queues, then synchronizes CUDA + MPS.</td></tr>
               <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached driver memory back to CUDA and Metal.</td></tr>
               <tr><td class="mono">torch.densor.*</td><td>Registered PyTorch device module (<code>is_available</code>, <code>device_count</code>, <code>memory_allocated</code>, <code>synchronize</code>).</td></tr>
             </tbody>
@@ -167,6 +190,7 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
         <li><a href="#cluster">Launch cluster &amp; proof</a></li>
         <li><a href="#discovery">Worker discovery</a></li>
         <li><a href="#cli">densor-smi CLI</a></li>
+        <li><a href="#debugging">Profiling &amp; debugging</a></li>
         <li><a href="#api">Python API reference</a></li>
       </ul>
     </aside>

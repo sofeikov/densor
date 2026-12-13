@@ -165,12 +165,22 @@ class DensorWorker:
         self.backend = device.type
         self.shards: dict[int, torch.Tensor] = {}
         self.lock = threading.Lock()
+        self.tier0_to_tier1_bytes: int = 0
+        self.tier1_to_tier0_bytes: int = 0
+        self.evictions: int = 0
+        self.promotions: int = 0
         if self.backend == "cuda":
             self.device_name = torch.cuda.get_device_name(self.device)
         elif self.backend == "mps":
             self.device_name = _get_mac_chip_name()
         else:
             self.device_name = "CPU"
+
+    def _shard_tier(self, sid: int) -> str:
+        tier1_shards = getattr(self, "tier1_shards", None)
+        if tier1_shards is not None and sid in tier1_shards:
+            return "tier1"
+        return "tier0"
 
     def _target_device(self, dtype: torch.dtype) -> torch.device:
         # Apple MPS does not support float64; fall back transparently to CPU for f64 shards.
@@ -194,6 +204,10 @@ class DensorWorker:
         with self.lock:
             num_shards = len(self.shards)
             shard_bytes = sum(t.numel() * t.element_size() for t in self.shards.values())
+            evictions = self.evictions
+            promotions = self.promotions
+            t0_to_t1 = self.tier0_to_tier1_bytes
+            t1_to_t0 = self.tier1_to_tier0_bytes
             if self.backend == "cuda":
                 free_b, total_b = torch.cuda.mem_get_info(self.device)
                 torch_alloc = int(torch.cuda.memory_allocated(self.device))
@@ -241,7 +255,11 @@ class DensorWorker:
             "tier0_used": used_vram,
             "tier1_total": 0,
             "tier1_used": 0,
-            "evictions": 0,
+            "evictions": evictions,
+            "promotions": promotions,
+            "tier0_to_tier1_bytes": t0_to_t1,
+            "tier1_to_tier0_bytes": t1_to_t0,
+            "tier1_dma_bytes": t0_to_t1 + t1_to_t0,
             "host_ram_total": host_ram_total,
             "host_ram_used": host_ram_used,
             "driver_vram": driver_vram,
@@ -292,7 +310,61 @@ class DensorWorker:
                     "ok": True,
                     "shape": list(t.shape),
                     "dtype": dtype_to_name(t.dtype),
+                    "tier": self._shard_tier(sid),
                 }, raw
+
+            if cmd == "GET_SLICE":
+                sid = int(req["shard_id"])
+                t = self.shards[sid]
+                if "ranges" in req:
+                    sub = t
+                    for dim_idx, spans in enumerate(req["ranges"]):
+                        if not spans:
+                            sub = sub.narrow(dim_idx, 0, 0)
+                        elif len(spans) == 1:
+                            start, length = int(spans[0][0]), int(spans[0][1])
+                            sub = sub.narrow(dim_idx, start, length)
+                        else:
+                            parts = [sub.narrow(dim_idx, int(s), int(l)) for s, l in spans]
+                            sub = torch.cat(parts, dim=dim_idx)
+                elif "flat_offsets" in req:
+                    offsets = [int(o) for o in req["flat_offsets"]]
+                    view_dtype_name = req.get("view_dtype")
+                    target_dtype = name_to_dtype(view_dtype_name) if view_dtype_name else t.dtype
+                    if not offsets:
+                        sub = torch.empty((0,), dtype=target_dtype)
+                    elif t.is_contiguous():
+                        flat = t.reshape(-1)
+                        if target_dtype != t.dtype:
+                            flat = flat.view(target_dtype)
+                        idx = torch.tensor(offsets, dtype=torch.long, device=t.device)
+                        sub = flat.index_select(0, idx)
+                    elif target_dtype == t.dtype:
+                        shape = tuple(t.shape)
+                        vals = []
+                        for off in offsets:
+                            rem = off
+                            coords: list[int] = []
+                            for d in reversed(shape):
+                                coords.append(rem % d)
+                                rem //= d
+                            coords.reverse()
+                            elem = t[tuple(coords)] if coords else t
+                            vals.append(elem.item())
+                        sub = torch.tensor(vals, dtype=t.dtype)
+                    else:
+                        flat = t.contiguous().reshape(-1).view(target_dtype)
+                        idx = torch.tensor(offsets, dtype=torch.long, device=t.device)
+                        sub = flat.index_select(0, idx)
+                else:
+                    raise ValueError("GET_SLICE requires 'ranges' or 'flat_offsets'")
+
+                return {
+                    "ok": True,
+                    "shape": list(sub.shape),
+                    "dtype": dtype_to_name(sub.dtype),
+                    "tier": self._shard_tier(sid),
+                }, pack_tensor(sub)
 
             if cmd == "FREE":
                 freed = 0

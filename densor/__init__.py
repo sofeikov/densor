@@ -11,6 +11,9 @@ import torch
 
 from . import _C
 from . import device_module
+from .client import WorkerError
+from .formatting import install_tensor_str_hook
+from .profiler import ProfileResult, profile
 from .runtime import RUNTIME
 
 _REGISTERED = False
@@ -32,6 +35,7 @@ def _register_backend() -> None:
 
     RUNTIME.bind_c_module(_C)
     _C.set_callbacks(RUNTIME.on_alloc, RUNTIME.on_fallback)
+    install_tensor_str_hook()
 
     def _cleanup() -> None:
         RUNTIME.shutdown()
@@ -86,5 +90,8 @@ __all__ = [
     "empty_cache",
     "print_status",
     "default",
+    "profile",
+    "ProfileResult",
+    "WorkerError",
     "device_module",
 ]
