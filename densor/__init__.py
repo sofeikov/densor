@@ -47,9 +47,20 @@ def _register_backend() -> None:
 _register_backend()
 
 
-def connect(endpoints: list[dict[str, Any]] | None = None) -> None:
+def connect(
+    endpoints: list[dict[str, Any]] | None = None,
+    *,
+    lease_ttl_s: float | None = None,
+    heartbeat_interval_s: float | None = None,
+    ephemeral: bool | None = None,
+) -> None:
     """Connect explicitly to the given worker endpoints (or auto-discover)."""
-    RUNTIME.connect(endpoints)
+    RUNTIME.connect(
+        endpoints,
+        lease_ttl_s=lease_ttl_s,
+        heartbeat_interval_s=heartbeat_interval_s,
+        ephemeral=ephemeral,
+    )
 
 
 def cluster_info() -> list[dict[str, Any]]:

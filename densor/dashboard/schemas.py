@@ -215,6 +215,10 @@ class SessionInfo(_ExtensibleModel):
     allocated_bytes: int = 0
     op_count: int | None = None
     lease_ttl_s: float | None = None
+    heartbeat_interval_s: float | None = None
+    ephemeral: bool | None = None
+    expires_in_s: float | None = None
+    last_heartbeat_at: float | None = None
     workers: list[str] = Field(default_factory=list)
 
 

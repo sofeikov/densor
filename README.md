@@ -64,7 +64,7 @@ Densor flips the constraint: **what if you stop caring about network bandwidth a
 - **True Heterogeneous Bridging:** Runs simultaneously across `macOS arm64` (`torch 2.8.0` + Metal MPS) and `Ubuntu x86_64` (`torch 2.9.1+cu128` + NVIDIA CUDA) — different OSes, CPU architectures, GPU vendors, and PyTorch minor versions.
 - **First-Class PyTorch Device (`PrivateUse1`):** Not a fragile Python `Tensor` subclass wrapper. `x.device` is literally `device(type='densor', index=0)`, `model.to("densor")` works natively, and PyTorch's C++ autograd engine records and dispatches `backward()` automatically.
 - **100% Op Coverage on Day One:** Core ops (`normal_`, elementwise math, reductions, `mm`, `addmm`, `threshold_backward`) run natively in parallel across CUDA & MPS VRAM. All other ~1,900 ATen ops transparently route through a schema-aware CPU fallback.
-- **Zero-Leak C++ Deleter GC:** `DensorAllocator` returns opaque `DensorStorageMeta*` handles; when Python or autograd drops a tensor, the C++ deleter queues its ID for batched `FREE` + `empty_cache()` RPCs across every GPU.
+- **Zero-Leak C++ Deleter & Crash-Safe Session Leases:** `DensorAllocator` returns opaque `DensorStorageMeta*` handles; when Python or autograd drops a tensor, the C++ deleter queues its ID for batched `FREE` + `empty_cache()` RPCs across every GPU. If a controller is `SIGKILL`ed or disconnects, a 3s `HEARTBEAT` session-lease GC (`REGISTER_SESSION` with 15s default TTL, or immediate `ephemeral=True` TCP disconnect reaping) automatically frees orphaned shards and empties VRAM caches.
 - **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU live with `EXIT=0`.
 
 ---
@@ -98,6 +98,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
          ▼
   Python Runtime & Shard Table (densor/runtime.py)
   ├─ Dim-0 shard splitter + 50 ms C++ deleter GC sweeper
+  ├─ 3s session-lease HEARTBEAT + crash-safe worker reaper
   └─ Native distributed kernels + schema-aware CPU fallback
          │
          ▼  Raw TCP (!QQ + JSON + uint8 bytes, zero pickle)

@@ -167,7 +167,7 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
               <tr><td class="mono">GET /api/cluster</td><td>Live per-worker VRAM, Tier-1 RAM, <code>nvidia-smi</code>/<code>ioreg</code> telemetry, RTT, and bandwidth.</td></tr>
               <tr><td class="mono">GET /api/shards</td><td>All live <code>StorageEntry</code> tensors, shapes, dtypes, worker slice ranges, tier residency, and owner PID.</td></tr>
               <tr><td class="mono">GET /api/ops/recent</td><td>Ring buffer of recent ATen ops (native vs <code>cpu_fallback</code>, latency, wire bytes, evictions).</td></tr>
-              <tr><td class="mono">GET /api/sessions</td><td>Active controller session PIDs, uptime, and live allocated bytes.</td></tr>
+              <tr><td class="mono">GET /api/sessions</td><td>Active controller session PIDs, uptime, lease TTL / expiry countdown, and live allocated bytes.</td></tr>
               <tr><td class="mono">POST /api/gc</td><td>Flushes Python GC, pending C++ deleter frees, and worker VRAM caches.</td></tr>
               <tr><td class="mono">--workers / --no-probe</td><td>Override worker endpoints or disable loopback <code>POST /api/probe</code> controls.</td></tr>
             </tbody>
@@ -202,7 +202,9 @@ with densor.profile() as prof:
             <tbody>
               <tr><td class="mono">torch.device("densor:0")</td><td>First-class PyTorch accelerator backed by all connected workers.</td></tr>
               <tr><td class="mono">densor.default(device="densor:0")</td><td>Context manager setting PyTorch's default device to <code>densor:0</code>.</td></tr>
-              <tr><td class="mono">densor.connect(endpoints=None)</td><td>Connect explicitly to <code>[{"name", "host", "port"}, ...]</code>.</td></tr>
+              <tr><td class="mono">densor.connect(endpoints=None, lease_ttl_s=15.0, heartbeat_interval_s=3.0, ephemeral=False)</td><td>Connect explicitly to <code>[{"name", "host", "port"}, ...]</code> and configure session-lease TTL, heartbeat cadence, and TCP-disconnect reaping.</td></tr>
+              <tr><td class="mono">DENSOR_LEASE_TTL_S / DENSOR_HEARTBEAT_INTERVAL_S / DENSOR_EPHEMERAL_SESSION</td><td>Override session lease TTL (default <code>15.0s</code>), heartbeat period (default <code>3.0s</code>), or immediate disconnect reaping (<code>1</code>).</td></tr>
+              <tr><td class="mono">python -m densor.worker --default-lease-ttl 15 --reap-interval 0.5</td><td>Configure worker-side default lease TTL and background reaper polling cadence.</td></tr>
               <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, <code>torch_allocated</code>, shard count, and OS telemetry per node.</td></tr>
               <tr><td class="mono">densor.print_status()</td><td>Prints unified pool totals and per-worker breakdown.</td></tr>
               <tr><td class="mono">densor.profile(print_summary=True, top_k=10, stream=None, sync=True)</td><td>Context manager reporting native GPU %, top <code>_cpu_fallback</code> ops, Tier-1 DMA bytes, and network payload.</td></tr>

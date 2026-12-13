@@ -265,7 +265,9 @@ class DensorProfiler:
         rx_bytes: int,
         resp: dict[str, Any],
     ) -> None:
-        del worker_name, cmd
+        del worker_name
+        if cmd in ("REGISTER_SESSION", "HEARTBEAT", "UNREGISTER_SESSION"):
+            return
         with self._lock:
             self.result.rpc_count += 1
             self.result.network_tx_bytes += tx_bytes

@@ -154,12 +154,25 @@ class WorkerClient:
         name: str | None = None,
         timeout: float = 60.0,
         rpc_observer: RpcObserver | None = None,
+        *,
+        session_id: str | None = None,
+        lease_ttl_s: float = 15.0,
+        ephemeral: bool = False,
+        owner_pid: int | None = None,
+        hostname: str | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
         self.name = name or f"{host}:{port}"
         self.timeout = timeout
         self.rpc_observer = rpc_observer
+        self.session_id = session_id
+        self.lease_ttl_s = max(0.05, float(lease_ttl_s))
+        self.ephemeral = bool(ephemeral)
+        self.owner_pid = owner_pid
+        self.hostname = hostname
+        self._session_supported = True
+        self._session_registered = False
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
         self._pending_lock = threading.Lock()
@@ -189,10 +202,48 @@ class WorkerClient:
                 except OSError:
                     pass
                 self._sock = None
+            self._session_registered = False
         with self._pending_lock:
             if self._async_pool is not None:
                 self._async_pool.shutdown(wait=False)
                 self._async_pool = None
+
+    def _register_session_on_sock_locked(self) -> None:
+        """Register the active controller session lease on a newly opened socket."""
+        assert self._sock is not None
+        if self.session_id is None or not self._session_supported:
+            return
+        reg_req: dict[str, Any] = {
+            "cmd": "REGISTER_SESSION",
+            "session_id": self.session_id,
+            "lease_ttl_s": self.lease_ttl_s,
+            "ephemeral": self.ephemeral,
+        }
+        if self.owner_pid is not None:
+            reg_req["owner_pid"] = self.owner_pid
+        if self.hostname is not None:
+            reg_req["hostname"] = self.hostname
+        tx_bytes = send_frame_counted(self._sock, reg_req, b"")
+        resp, resp_payload, rx_bytes = recv_frame_counted(self._sock)
+        self.tx_bytes_total += tx_bytes
+        self.rx_bytes_total += rx_bytes
+        self.rpc_count += 1
+        if resp.get("ok", False):
+            self._session_registered = True
+            observer = self.rpc_observer
+            if observer is not None:
+                observer(self.name, "REGISTER_SESSION", 0, len(resp_payload), resp)
+            return
+        err_msg = str(resp.get("error", "unknown error"))
+        if "Unknown RPC command" in err_msg:
+            self._session_supported = False
+            return
+        raise WorkerError(
+            self.name,
+            err_msg,
+            str(resp.get("traceback", "")),
+            op_name="densor::register_session",
+        )
 
     def _send_and_recv(
         self,
@@ -208,6 +259,13 @@ class WorkerClient:
                 try:
                     if self._sock is None:
                         self._sock = self._connect()
+                        self._session_registered = False
+                        if (
+                            self.session_id is not None
+                            and self._session_supported
+                            and req.get("cmd") not in ("REGISTER_SESSION", "UNREGISTER_SESSION")
+                        ):
+                            self._register_session_on_sock_locked()
                     t0 = time.perf_counter()
                     tx_bytes = send_frame_counted(self._sock, req, payload)
                     resp, resp_payload, rx_bytes = recv_frame_counted(self._sock)
@@ -230,6 +288,8 @@ class WorkerClient:
                             op_name=op_name,
                             call_site=call_site,
                         )
+                    if req.get("cmd") == "REGISTER_SESSION":
+                        self._session_registered = True
                     observer = self.rpc_observer
                     if observer is not None:
                         observer(
@@ -248,11 +308,87 @@ class WorkerClient:
                         except OSError:
                             pass
                         self._sock = None
+                    self._session_registered = False
                     if attempt == 1:
                         raise ConnectionError(
                             f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {last_exc}"
                         ) from exc
             raise ConnectionError(f"Failed to reach densor worker {self.name}")
+
+    def register_session(
+        self,
+        session_id: str | None = None,
+        lease_ttl_s: float | None = None,
+        ephemeral: bool | None = None,
+    ) -> dict[str, Any] | None:
+        if session_id is not None:
+            self.session_id = session_id
+        if lease_ttl_s is not None:
+            self.lease_ttl_s = max(0.05, float(lease_ttl_s))
+        if ephemeral is not None:
+            self.ephemeral = bool(ephemeral)
+        if self.session_id is None or not self._session_supported:
+            return None
+        req: dict[str, Any] = {
+            "cmd": "REGISTER_SESSION",
+            "session_id": self.session_id,
+            "lease_ttl_s": self.lease_ttl_s,
+            "ephemeral": self.ephemeral,
+        }
+        if self.owner_pid is not None:
+            req["owner_pid"] = self.owner_pid
+        if self.hostname is not None:
+            req["hostname"] = self.hostname
+        try:
+            resp, _ = self._send_and_recv(req, op_name="densor::register_session")
+            self._session_registered = True
+            return resp
+        except WorkerError as exc:
+            if "Unknown RPC command" in exc.remote_error:
+                self._session_supported = False
+                return None
+            raise
+
+    def heartbeat(self) -> dict[str, Any] | None:
+        """Send a lightweight lease heartbeat without draining pending async RPCs."""
+        if self.session_id is None or not self._session_supported:
+            return None
+        req: dict[str, Any] = {
+            "cmd": "HEARTBEAT",
+            "session_id": self.session_id,
+            "lease_ttl_s": self.lease_ttl_s,
+            "ephemeral": self.ephemeral,
+        }
+        if self.owner_pid is not None:
+            req["owner_pid"] = self.owner_pid
+        if self.hostname is not None:
+            req["hostname"] = self.hostname
+        try:
+            resp, _ = self._send_and_recv(req, op_name="densor::heartbeat")
+            return resp
+        except WorkerError as exc:
+            if "Unknown RPC command" in exc.remote_error:
+                self._session_supported = False
+                return None
+            raise
+
+    def unregister_session(self) -> dict[str, Any] | None:
+        """Best-effort unregister the current session lease on graceful shutdown."""
+        if self.session_id is None or not self._session_supported:
+            return None
+        with self._lock:
+            has_conn = self._sock is not None or self._session_registered
+        if not has_conn:
+            return None
+        try:
+            resp, _ = self._send_and_recv(
+                {"cmd": "UNREGISTER_SESSION", "session_id": self.session_id},
+                op_name="densor::unregister_session",
+            )
+            self._session_registered = False
+            return resp
+        except (ConnectionError, OSError, WorkerError):
+            return None
 
     def ping(self) -> float:
         t0 = time.perf_counter()
@@ -341,16 +477,33 @@ class ClusterClient:
         self,
         endpoints: list[dict[str, Any]],
         rpc_observer: RpcObserver | None = None,
+        *,
+        session_id: str | None = None,
+        lease_ttl_s: float = 15.0,
+        ephemeral: bool = False,
+        owner_pid: int | None = None,
+        hostname: str | None = None,
+        auto_register: bool = True,
     ) -> None:
         if not endpoints:
             raise ValueError("ClusterClient requires at least one worker endpoint")
         self._rpc_observer = rpc_observer
+        self.session_id = session_id
+        self.lease_ttl_s = max(0.05, float(lease_ttl_s))
+        self.ephemeral = bool(ephemeral)
+        self.owner_pid = owner_pid
+        self.hostname = hostname
         self.workers = [
             WorkerClient(
                 ep["host"],
                 ep["port"],
                 name=ep.get("name"),
                 rpc_observer=rpc_observer,
+                session_id=session_id,
+                lease_ttl_s=self.lease_ttl_s,
+                ephemeral=self.ephemeral,
+                owner_pid=owner_pid,
+                hostname=hostname,
             )
             for ep in endpoints
         ]
@@ -358,6 +511,38 @@ class ClusterClient:
             max_workers=max(2, len(self.workers) * 2),
             thread_name_prefix="densor-rpc",
         )
+        if self.session_id is not None and auto_register:
+            self.register_session(best_effort=True)
+
+    def register_session(self, *, best_effort: bool = False) -> list[dict[str, Any] | None]:
+        def _reg(_idx: int, w: WorkerClient) -> dict[str, Any] | None:
+            try:
+                return w.register_session()
+            except (ConnectionError, OSError):
+                if best_effort:
+                    return None
+                raise
+
+        return self.map_workers(_reg)
+
+    def heartbeat(self) -> int:
+        def _hb(_idx: int, w: WorkerClient) -> int:
+            try:
+                resp = w.heartbeat()
+                return 1 if resp is not None else 0
+            except (ConnectionError, OSError, WorkerError):
+                return 0
+
+        return sum(self.map_workers(_hb))
+
+    def unregister_session(self) -> None:
+        def _unreg(_idx: int, w: WorkerClient) -> None:
+            w.unregister_session()
+
+        try:
+            self.map_workers(_unreg)
+        except Exception:
+            pass
 
     def set_rpc_observer(self, observer: RpcObserver | None) -> None:
         self._rpc_observer = observer
