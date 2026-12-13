@@ -103,6 +103,9 @@ loss.backward()</code></pre>
 |   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
 | N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
 +-----------------------------------------+------------------------+----------------------+</code></pre>
+      <p>
+        Need the same live view on Apple Silicon? <code>densor-smi</code> works identically on both Ubuntu (delegating to unmodified <code>nvidia-smi</code>) and macOS (rendering a matching 91-column <code>IOAccelerator</code> + <code>torch.mps</code> + Tier-1 RAM table with <code>-l 1</code>, <code>watch</code>, and <code>--json</code>, zero SIP changes). See <a href="nvml-shim.html#cross-platform">Cross-platform densor-smi</a> and the <a href="quickstart.html#cli">CLI reference</a>.
+      </p>
     </section>
 
     <section class="home-section">
