@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch._tensor_str as _tensor_str_mod
+import torch.utils._python_dispatch
 
 from .profiler import format_bytes
 
@@ -33,7 +35,16 @@ class CornerPlan:
 
 
 def compute_corner_plan(shape: tuple[int, ...], edgeitems: int) -> CornerPlan:
-    """Compute minimal corner slice spans bounded by MAX_CORNER_ELEMENTS."""
+    """Compute minimal corner slice spans bounded by ``MAX_CORNER_ELEMENTS``.
+
+    Args:
+        shape: Full logical tensor shape.
+        edgeitems: Requested number of leading/trailing items per summarized axis.
+
+    Returns:
+        :class:`CornerPlan` describing corner spans, effective edgeitems, and
+        whether only an ellipsis summary should be rendered.
+    """
     if len(shape) == 0:
         return CornerPlan(
             dim_spans=[],
@@ -95,6 +106,18 @@ def _format_corner_vector(
     edgeitems: int,
     formatter: Any,
 ) -> str:
+    """Format a 1-D corner-gathered tensor slice with optional ellipsis.
+
+    Args:
+        vec: 1-D CPU corner tensor slice.
+        orig_len: Original full tensor length along this dimension.
+        indent: Current indentation width in spaces.
+        edgeitems: Effective edge item count per side.
+        formatter: PyTorch internal scalar formatter instance.
+
+    Returns:
+        Formatted 1-D tensor string representation.
+    """
     element_length = formatter.width() + 2
     elements_per_line = max(
         1,
@@ -122,6 +145,18 @@ def _format_corner_tensor(
     edgeitems: int,
     formatter: Any,
 ) -> str:
+    """Recursively format an N-D corner-gathered CPU tensor with ellipses.
+
+    Args:
+        corner: Corner-gathered CPU tensor.
+        orig_shape: Original logical shape of the densor tensor.
+        indent: Current column indentation depth.
+        edgeitems: Effective edge item count per summarized dimension.
+        formatter: PyTorch internal scalar formatter instance.
+
+    Returns:
+        Formatted multi-line tensor string body.
+    """
     dim = corner.dim()
     if dim == 0:
         return _tensor_str_mod._scalar_str(corner, formatter)
@@ -162,11 +197,29 @@ def _format_placement_summary(
     runtime: DensorRuntime,
     fetched_tiers: dict[int, str],
 ) -> str:
+    """Summarize worker shard placement and memory tier residency for display.
+
+    Args:
+        entry: Storage metadata entry for the formatted tensor.
+        runtime: Active :class:`DensorRuntime` providing worker display names.
+        fetched_tiers: Mapping from shard ID to observed residency tier.
+
+    Returns:
+        Compact placement summary string (including shard count, tiers, and size).
+    """
     worker_names: list[str] = []
     if runtime._cluster is not None:
         worker_names = [w.name for w in runtime._cluster.workers]
 
     def _wname(idx: int) -> str:
+        """Resolve a worker display name from its index.
+
+        Args:
+            idx: Zero-based worker index.
+
+        Returns:
+            Worker name string.
+        """
         if 0 <= idx < len(worker_names):
             return worker_names[idx]
         return f"worker{idx}"
@@ -202,7 +255,16 @@ def format_densor_tensor(
     orig_str_fn: Callable[..., str],
     tensor_contents: str | None = None,
 ) -> str:
-    """Format a densor tensor without gathering huge tensors to the controller."""
+    """Format a densor tensor without gathering large tensors to the controller.
+
+    Args:
+        inp: Tensor passed to ``repr()`` or ``str()``.
+        orig_str_fn: Original ``torch._tensor_str._str`` fallback function.
+        tensor_contents: Optional pre-formatted tensor body string.
+
+    Returns:
+        Human-readable tensor representation string.
+    """
     if (
         tensor_contents is not None
         or inp.device.type != "densor"
@@ -301,13 +363,22 @@ def format_densor_tensor(
 
 
 def install_tensor_str_hook() -> None:
-    """Install the corner-only densor tensor formatter onto torch._tensor_str._str."""
+    """Install the corner-only densor tensor formatter onto ``torch._tensor_str._str``."""
     global _HOOK_INSTALLED, _ORIG_STR
     if _HOOK_INSTALLED:
         return
     _ORIG_STR = _tensor_str_mod._str
 
     def _densor_str(self: torch.Tensor, *, tensor_contents: str | None = None) -> str:
+        """Dispatch ``densor`` tensors to :func:`format_densor_tensor`.
+
+        Args:
+            self: Tensor being formatted.
+            tensor_contents: Optional pre-formatted tensor body string.
+
+        Returns:
+            Formatted string representation.
+        """
         assert _ORIG_STR is not None
         if isinstance(self, torch.Tensor) and self.device.type == "densor":
             return format_densor_tensor(
@@ -317,5 +388,6 @@ def install_tensor_str_hook() -> None:
             )
         return _ORIG_STR(self, tensor_contents=tensor_contents)
 
-    _tensor_str_mod._str = _densor_str
+    tensor_str_mod: Any = _tensor_str_mod
+    tensor_str_mod._str = _densor_str
     _HOOK_INSTALLED = True

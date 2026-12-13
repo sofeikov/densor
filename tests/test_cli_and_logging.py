@@ -9,9 +9,10 @@ import io
 import json
 import logging
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import ModuleType
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -22,7 +23,8 @@ import densor
 from densor import cli_utils, device_module, logging_utils, smi
 from densor.dashboard import app as dashboard_app
 from densor.judge import cli as judge_cli
-from densor.worker import DensorWorker, main as worker_main
+from densor.worker import DensorWorker
+from densor.worker import main as worker_main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -72,6 +74,87 @@ def test_no_argparse_imports_in_repo_sources() -> None:
                 if node.module and (node.module == "argparse" or node.module.startswith("argparse.")):
                     offenders.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
     assert not offenders, f"Found forbidden argparse imports: {offenders}"
+
+
+def test_all_functions_and_methods_have_docstrings_and_annotations() -> None:
+    """Ensure every function, method, and helper under ``densor/``, ``nvml_shim/``, and ``scripts/`` has docstrings and full annotations."""
+    missing_docs: list[str] = []
+    missing_anns: list[str] = []
+
+    def _visit(node: ast.AST, rel: Path, *, is_class_body: bool = False) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                if ast.get_docstring(child) is None:
+                    missing_docs.append(f"{rel}:{child.lineno} class {child.name}")
+                _visit(child, rel, is_class_body=True)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if ast.get_docstring(child) is None:
+                    missing_docs.append(f"{rel}:{child.lineno} def {child.name}")
+                pos_args = list(child.args.posonlyargs) + list(child.args.args)
+                for idx, arg in enumerate(pos_args):
+                    if is_class_body and idx == 0 and arg.arg in ("self", "cls"):
+                        continue
+                    if arg.annotation is None:
+                        missing_anns.append(f"{rel}:{child.lineno} {child.name} param {arg.arg}")
+                for arg in child.args.kwonlyargs:
+                    if arg.annotation is None:
+                        missing_anns.append(f"{rel}:{child.lineno} {child.name} kwarg {arg.arg}")
+                if child.args.vararg is not None and child.args.vararg.annotation is None:
+                    missing_anns.append(f"{rel}:{child.lineno} {child.name} *{child.args.vararg.arg}")
+                if child.args.kwarg is not None and child.args.kwarg.annotation is None:
+                    missing_anns.append(f"{rel}:{child.lineno} {child.name} **{child.args.kwarg.arg}")
+                if child.returns is None:
+                    missing_anns.append(f"{rel}:{child.lineno} {child.name} -> return")
+                _visit(child, rel, is_class_body=False)
+
+    for path in _iter_source_files():
+        rel = path.relative_to(REPO_ROOT)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        _visit(tree, rel)
+
+    assert not missing_docs, f"Missing docstrings: {missing_docs}"
+    assert not missing_anns, f"Missing annotations: {missing_anns}"
+
+
+def test_all_class_init_attributes_are_annotated() -> None:
+    """Ensure every ``self.<attr>`` assigned inside ``__init__`` is explicitly type-annotated."""
+    unannotated: list[str] = []
+
+    for path in _iter_source_files():
+        rel = path.relative_to(REPO_ROOT)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for cls_node in ast.walk(tree):
+            if not isinstance(cls_node, ast.ClassDef):
+                continue
+            class_annotated: set[str] = {
+                stmt.target.id
+                for stmt in cls_node.body
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+            }
+            for stmt in cls_node.body:
+                if not (isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "__init__"):
+                    continue
+                init_annotated: set[str] = set(class_annotated)
+                for node in ast.walk(stmt):
+                    if (
+                        isinstance(node, ast.AnnAssign)
+                        and isinstance(node.target, ast.Attribute)
+                        and isinstance(node.target.value, ast.Name)
+                        and node.target.value.id == "self"
+                    ):
+                        init_annotated.add(node.target.attr)
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Assign):
+                        for target in node.targets:
+                            if (
+                                isinstance(target, ast.Attribute)
+                                and isinstance(target.value, ast.Name)
+                                and target.value.id == "self"
+                                and target.attr not in init_annotated
+                            ):
+                                unannotated.append(f"{rel}:{node.lineno} {cls_node.name}.{target.attr}")
+
+    assert not unannotated, f"Unannotated __init__ attributes: {unannotated}"
 
 
 def test_no_bare_print_calls_in_repo_sources() -> None:
@@ -269,8 +352,8 @@ def test_dashboard_enable_probe_tristate_and_judge_json_normalization() -> None:
         def stop(self) -> None:
             """Return immediately in tests."""
 
-    def _fake_serve(**kwargs: object) -> _FakeServer:
-        captured.append(kwargs.get("enable_probe"))  # type: ignore[arg-type]
+    def _fake_serve(**kwargs: Any) -> _FakeServer:
+        captured.append(kwargs.get("enable_probe"))
         return _FakeServer()
 
     with mock.patch.object(dashboard_app, "serve_dashboard", side_effect=_fake_serve):

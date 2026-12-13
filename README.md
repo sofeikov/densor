@@ -122,8 +122,10 @@ uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer setup
 .venv/bin/python setup.py build_ext --inplace
 DENSOR_SKIP_EXT_BUILD=1 uv pip install --python .venv/bin/python --no-deps --no-build-isolation --config-settings editable_mode=compat -e .
 
-# Run the test suite in parallel:
+# Run lint, type checks, and the test suite in parallel:
 uv pip install --python .venv/bin/python pytest pytest-xdist
+uvx ruff check densor nvml_shim scripts tests
+uvx ty check --python .venv/bin/python densor nvml_shim scripts tests
 .venv/bin/pytest -n auto tests
 ```
 

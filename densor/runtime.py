@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import atexit
-from collections import deque
-from dataclasses import dataclass
 import gc
 import itertools
 import json
 import os
-from pathlib import Path
 import socket
 import threading
 import time
-from typing import Any
 import uuid
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -24,11 +23,24 @@ from .protocol import dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor
 
 
 def _is_async_enabled() -> bool:
+    """Return ``True`` when ``DENSOR_ASYNC`` enables FIFO RPC pipelining.
+
+    Returns:
+        ``True`` if ``DENSOR_ASYNC`` is set to a truthy string.
+    """
     val = os.environ.get("DENSOR_ASYNC", "").strip().lower()
     return val in ("1", "true", "yes", "on")
 
 
 def _resolve_lease_ttl_s(explicit: float | None = None) -> float:
+    """Resolve the session lease TTL in seconds from argument or environment.
+
+    Args:
+        explicit: Optional explicit lease TTL in seconds.
+
+    Returns:
+        Clamped lease TTL in seconds (at least ``0.05``).
+    """
     if explicit is not None:
         val = float(explicit)
     else:
@@ -38,6 +50,15 @@ def _resolve_lease_ttl_s(explicit: float | None = None) -> float:
 
 
 def _resolve_heartbeat_interval_s(lease_ttl_s: float, explicit: float | None = None) -> float:
+    """Resolve the background lease heartbeat interval in seconds.
+
+    Args:
+        lease_ttl_s: Active session lease TTL in seconds.
+        explicit: Optional explicit heartbeat interval override.
+
+    Returns:
+        Clamped heartbeat interval in seconds (at least ``0.02``).
+    """
     if explicit is not None:
         val = float(explicit)
     else:
@@ -47,6 +68,14 @@ def _resolve_heartbeat_interval_s(lease_ttl_s: float, explicit: float | None = N
 
 
 def _resolve_ephemeral_session(explicit: bool | None = None) -> bool:
+    """Resolve whether disconnect reaping is enabled for the runtime session.
+
+    Args:
+        explicit: Optional explicit boolean override.
+
+    Returns:
+        ``True`` if ephemeral TCP-disconnect reaping should be enabled.
+    """
     if explicit is not None:
         return bool(explicit)
     raw = os.environ.get("DENSOR_EPHEMERAL_SESSION", "").strip().lower()
@@ -55,6 +84,8 @@ def _resolve_ephemeral_session(explicit: bool | None = None) -> bool:
 
 @dataclass
 class ShardSpec:
+    """Metadata describing a single worker slice of a sharded densor storage."""
+
     worker_idx: int
     shard_id: int
     start: int
@@ -64,6 +95,8 @@ class ShardSpec:
 
 @dataclass
 class StorageEntry:
+    """Registry record tracking a logical densor storage and its worker shards."""
+
     storage_id: int
     base_shape: tuple[int, ...]
     dtype_name: str
@@ -75,6 +108,14 @@ class StorageEntry:
 
 
 def _num_elements(shape: tuple[int, ...]) -> int:
+    """Compute the total element count for a tensor shape tuple.
+
+    Args:
+        shape: Tensor dimension sizes.
+
+    Returns:
+        Product of all dimensions in ``shape``.
+    """
     n = 1
     for d in shape:
         n *= d
@@ -82,10 +123,27 @@ def _num_elements(shape: tuple[int, ...]) -> int:
 
 
 def _dtype_nbytes(dtype_name: str) -> int:
+    """Return the element byte size for a wire dtype name.
+
+    Args:
+        dtype_name: Canonical wire dtype string.
+
+    Returns:
+        Element size in bytes.
+    """
     return torch.empty((), dtype=name_to_dtype(dtype_name)).element_size()
 
 
 def _normalize_dims(dim: list[int] | tuple[int, ...] | int | None, ndim: int) -> list[int] | None:
+    """Normalize negative reduction dimension indices against ``ndim``.
+
+    Args:
+        dim: Single dimension, sequence of dimensions, or ``None``.
+        ndim: Tensor rank.
+
+    Returns:
+        List of non-negative dimension indices, or ``None`` if ``dim is None``.
+    """
     if dim is None:
         return None
     if isinstance(dim, int):
@@ -96,7 +154,11 @@ def _normalize_dims(dim: list[int] | tuple[int, ...] | int | None, ndim: int) ->
 
 
 def discover_endpoints() -> list[dict[str, Any]]:
-    """Discover worker endpoints from DENSOR_WORKERS env var or ~/.densor/cluster.json."""
+    """Discover worker endpoints from ``DENSOR_WORKERS`` or ``~/.densor/cluster.json``.
+
+    Returns:
+        List of ``{"name", "host", "port"}`` worker endpoint dictionaries.
+    """
     env_val = os.environ.get("DENSOR_WORKERS", "").strip()
     if env_val:
         if env_val.startswith("["):
@@ -130,6 +192,15 @@ def discover_endpoints() -> list[dict[str, Any]]:
 
 
 def _resolve_cpu_op(op_name: str, overload_name: str) -> Any:
+    """Resolve a PyTorch ATen ``OpOverload`` packet on CPU from its schema name.
+
+    Args:
+        op_name: Qualified operator name (such as ``"aten::add"``).
+        overload_name: Overload suffix (or empty/``"default"``).
+
+    Returns:
+        Callable ``torch._ops.OpOverload`` object.
+    """
     if "::" in op_name:
         ns, fn = op_name.split("::", 1)
     else:
@@ -141,10 +212,27 @@ def _resolve_cpu_op(op_name: str, overload_name: str) -> Any:
 
 
 def _is_densor(obj: Any) -> bool:
+    """Return whether ``obj`` is a tensor residing on the ``densor`` device.
+
+    Args:
+        obj: Arbitrary Python object.
+
+    Returns:
+        ``True`` if ``obj`` is a ``torch.Tensor`` on ``densor``.
+    """
     return isinstance(obj, torch.Tensor) and obj.device.type == "densor"
 
 
 def _map_nested(obj: Any, fn: Any) -> Any:
+    """Recursively transform ``torch.Tensor`` leaves inside tuples/lists using ``fn``.
+
+    Args:
+        obj: Input value or nested tuple/list structure.
+        fn: Transformation function applied to tensor leaves.
+
+    Returns:
+        Transformed structure matching the container types of ``obj``.
+    """
     if isinstance(obj, torch.Tensor):
         return fn(obj)
     if isinstance(obj, tuple):
@@ -159,20 +247,39 @@ def _collect_written_pairs(
     cpu_val: Any,
     pairs: list[tuple[torch.Tensor, torch.Tensor]],
 ) -> None:
-    """Collect (densor_tensor, cpu_tensor) pairs recursively across list/tuple args."""
+    """Collect ``(densor_tensor, cpu_tensor)`` pairs recursively across list/tuple args.
+
+    Args:
+        orig_val: Original ATen argument containing potential densor tensors.
+        cpu_val: Corresponding gathered CPU argument structure.
+        pairs: Accumulator list receiving matched ``(densor, cpu)`` tensor pairs.
+    """
     if _is_densor(orig_val) and isinstance(cpu_val, torch.Tensor):
         pairs.append((orig_val, cpu_val))
     elif isinstance(orig_val, (list, tuple)) and isinstance(cpu_val, (list, tuple)):
-        for orig_item, cpu_item in zip(orig_val, cpu_val):
+        for orig_item, cpu_item in zip(orig_val, cpu_val, strict=True):
             _collect_written_pairs(orig_item, cpu_item, pairs)
 
 
 def _summarize_tensor_meta(obj: Any, *, max_items: int = 4) -> tuple[list[str], str | None]:
-    """Safely extract tensor shape strings and primary dtype without triggering ATen dispatch."""
+    """Safely extract tensor shape strings and primary dtype without triggering ATen dispatch.
+
+    Args:
+        obj: Nested ATen argument or return value.
+        max_items: Maximum number of tensor shape summaries to collect.
+
+    Returns:
+        Tuple of ``(shape_tags, primary_dtype_name)``.
+    """
     shapes: list[str] = []
     primary_dtype: str | None = None
 
     def _visit(val: Any) -> None:
+        """Traverse nested containers and append shape/device tags.
+
+        Args:
+            val: Current element or nested container.
+        """
         nonlocal primary_dtype
         if len(shapes) >= max_items:
             return
@@ -196,6 +303,15 @@ def _summarize_tensor_meta(obj: Any, *, max_items: int = 4) -> tuple[list[str], 
 
 
 def _find_shard_for_row(shards: list[ShardSpec], row: int) -> ShardSpec:
+    """Locate the shard owning dim-0 index ``row``.
+
+    Args:
+        shards: Ordered list of :class:`ShardSpec` slices.
+        row: Global row index along dimension 0.
+
+    Returns:
+        Matching :class:`ShardSpec` (falling back to the last shard).
+    """
     for sh in shards:
         if sh.start <= row < sh.end:
             return sh
@@ -206,27 +322,28 @@ class DensorRuntime:
     """Manages distributed storage shards, GC sweeping, and ATen execution."""
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        """Initialize the global Densor runtime state, locks, and telemetry buffers."""
+        self._lock: threading.RLock = threading.RLock()
         self._storages: dict[int, StorageEntry] = {}
-        self._shard_counter = itertools.count(1)
+        self._shard_counter: itertools.count[int] = itertools.count(1)
         self._cluster: ClusterClient | None = None
         self._endpoints: list[dict[str, Any]] | None = None
-        self._current_device = 0
-        self._closed = False
-        self._sweeper_started = False
-        self._sweeper_wakeup = threading.Event()
+        self._current_device: int = 0
+        self._closed: bool = False
+        self._sweeper_started: bool = False
+        self._sweeper_wakeup: threading.Event = threading.Event()
         self._c_mod: Any = None
-        self.session_id = f"ctrl-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        self.lease_ttl_s = _resolve_lease_ttl_s()
-        self.heartbeat_interval_s = _resolve_heartbeat_interval_s(self.lease_ttl_s)
-        self.ephemeral = _resolve_ephemeral_session()
-        self._started_at = time.time()
-        self._last_heartbeat_mono = time.monotonic()
+        self.session_id: str = f"ctrl-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.lease_ttl_s: float = _resolve_lease_ttl_s()
+        self.heartbeat_interval_s: float = _resolve_heartbeat_interval_s(self.lease_ttl_s)
+        self.ephemeral: bool = _resolve_ephemeral_session()
+        self._started_at: float = time.time()
+        self._last_heartbeat_mono: float = time.monotonic()
         self._last_heartbeat_at: float | None = None
-        self._hostname = socket.gethostname()
-        self._op_lock = threading.Lock()
+        self._hostname: str = socket.gethostname()
+        self._op_lock: threading.Lock = threading.Lock()
         self._op_history: deque[dict[str, Any]] = deque(maxlen=500)
-        self._op_seq = itertools.count(1)
+        self._op_seq: itertools.count[int] = itertools.count(1)
         self._op_stats: dict[str, int] = {
             "total": 0,
             "native": 0,
@@ -234,22 +351,42 @@ class DensorRuntime:
             "wire_bytes_total": 0,
             "evictions_total": 0,
         }
-        self._profiler_lock = threading.Lock()
+        self._profiler_lock: threading.Lock = threading.Lock()
         self._profilers: list[Any] = []
-        self._tls = threading.local()
+        self._tls: threading.local = threading.local()
 
     def bind_c_module(self, c_mod: Any) -> None:
+        """Attach the compiled ``densor._C`` PyBind11 extension module.
+
+        Args:
+            c_mod: Imported ``densor._C`` module object.
+        """
         self._c_mod = c_mod
 
     def register_profiler(self, profiler: Any) -> None:
+        """Register an active :class:`DensorProfiler` to receive op and RPC events.
+
+        Args:
+            profiler: Profiler instance entering its context block.
+        """
         with self._profiler_lock:
             self._profilers.append(profiler)
 
     def unregister_profiler(self, profiler: Any) -> None:
+        """Unregister a :class:`DensorProfiler` upon context exit.
+
+        Args:
+            profiler: Profiler instance leaving its context block.
+        """
         with self._profiler_lock:
             self._profilers = [p for p in self._profilers if p is not profiler]
 
     def _active_profilers(self) -> list[Any]:
+        """Return a snapshot list of currently registered profilers.
+
+        Returns:
+            List of active profiler objects.
+        """
         with self._profiler_lock:
             return list(self._profilers)
 
@@ -261,10 +398,24 @@ class DensorRuntime:
         rx_bytes: int,
         resp: dict[str, Any],
     ) -> None:
+        """Forward completed RPC metrics to all active profilers.
+
+        Args:
+            worker_name: Target worker name.
+            cmd: RPC command name.
+            tx_bytes: Request payload byte count.
+            rx_bytes: Response payload byte count.
+            resp: Parsed worker response dictionary.
+        """
         for prof in self._active_profilers():
             prof.record_rpc(worker_name, cmd, tx_bytes, rx_bytes, resp)
 
     def _snapshot_tier_stats(self) -> dict[str, dict[str, int]]:
+        """Poll per-worker Tier-0/Tier-1 DMA counters across the connected cluster.
+
+        Returns:
+            Mapping from worker name to cumulative eviction and promotion counters.
+        """
         if self._cluster is None:
             return {}
         infos = self._cluster.info()
@@ -288,6 +439,17 @@ class DensorRuntime:
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> list[tuple[dict[str, Any], bytes]]:
+        """Dispatch targeted worker RPCs either synchronously or via async enqueue.
+
+        Args:
+            items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
+            fire_and_forget: Enqueue asynchronously when ``DENSOR_ASYNC=1`` if ``True``.
+            op_name: Optional ATen op name override for error attribution.
+            call_site: Optional originating Python call site override.
+
+        Returns:
+            List of ``(resp, payload)`` pairs when synchronous, or ``[]`` when queued.
+        """
         cluster = self._get_cluster()
         resolved_op = op_name if op_name is not None else getattr(self._tls, "current_op", None)
         resolved_site = call_site if call_site is not None else getattr(self._tls, "current_call_site", None)
@@ -304,6 +466,17 @@ class DensorRuntime:
         heartbeat_interval_s: float | None = None,
         ephemeral: bool | None = None,
     ) -> ClusterClient:
+        """Connect to worker endpoints, register session lease, and start the GC sweeper.
+
+        Args:
+            endpoints: Optional explicit list of ``{"name", "host", "port"}`` dicts.
+            lease_ttl_s: Optional session lease TTL in seconds.
+            heartbeat_interval_s: Optional background heartbeat interval in seconds.
+            ephemeral: Optional flag enabling immediate disconnect reaping.
+
+        Returns:
+            Active :class:`ClusterClient` bound to the runtime.
+        """
         with self._lock:
             self._closed = False
             if endpoints is not None or lease_ttl_s is not None or self._cluster is None:
@@ -368,11 +541,21 @@ class DensorRuntime:
             return self._cluster
 
     def _get_cluster(self) -> ClusterClient:
+        """Return the active :class:`ClusterClient`, connecting automatically if needed.
+
+        Returns:
+            Connected :class:`ClusterClient` instance.
+        """
         if self._cluster is None:
             return self.connect()
         return self._cluster
 
     def send_heartbeat(self) -> int:
+        """Send a session lease heartbeat to all connected workers.
+
+        Returns:
+            Number of workers acknowledging the heartbeat.
+        """
         cluster = self._cluster
         if self._closed or cluster is None:
             return 0
@@ -382,6 +565,7 @@ class DensorRuntime:
         return acked
 
     def _gc_sweeper_loop(self) -> None:
+        """Background daemon loop draining freed C++ storage IDs and sending heartbeats."""
         while not self._closed:
             self._sweeper_wakeup.wait(timeout=0.05)
             self._sweeper_wakeup.clear()
@@ -401,6 +585,11 @@ class DensorRuntime:
                 pass
 
     def sweep_freed(self) -> int:
+        """Drain freed storage IDs from C++ and enqueue worker ``FREE`` RPCs.
+
+        Returns:
+            Total number of worker shards scheduled for freeing.
+        """
         if self._closed or self._c_mod is None or self._cluster is None:
             return 0
         freed_ids = self._c_mod.drain_freed_storage_ids()
@@ -432,6 +621,7 @@ class DensorRuntime:
         return sum(len(req["shard_ids"]) for _, req, _ in items)
 
     def shutdown(self) -> None:
+        """Flush pending frees, stop the background sweeper, and close worker connections."""
         try:
             self.sweep_freed()
         except Exception:
@@ -446,6 +636,14 @@ class DensorRuntime:
             pass
 
     def _plan_shards(self, shape: tuple[int, ...]) -> list[ShardSpec]:
+        """Partition a tensor shape along dimension 0 across available workers.
+
+        Args:
+            shape: Logical tensor shape dimensions.
+
+        Returns:
+            List of :class:`ShardSpec` descriptors assigned to workers.
+        """
         cluster = self._get_cluster()
         n_workers = len(cluster.workers)
         if len(shape) >= 1 and shape[0] >= n_workers and n_workers > 1:
@@ -477,6 +675,17 @@ class DensorRuntime:
         ]
 
     def _register_entry(self, storage_id: int, shape: tuple[int, ...], dtype_name: str, shards: list[ShardSpec]) -> StorageEntry:
+        """Register or replace a :class:`StorageEntry`, freeing any previous shards.
+
+        Args:
+            storage_id: Unique C++ ``DensorStorageMeta`` identifier.
+            shape: Base tensor shape.
+            dtype_name: Wire dtype name string.
+            shards: Planned list of worker shards.
+
+        Returns:
+            Registered :class:`StorageEntry` record.
+        """
         nbytes = _num_elements(shape) * _dtype_nbytes(dtype_name)
         placement = "Shard(dim=0)" if len(shards) > 1 else "Single"
         entry = StorageEntry(
@@ -507,17 +716,36 @@ class DensorRuntime:
         return entry
 
     def _shard_shape(self, base_shape: tuple[int, ...], shard: ShardSpec) -> tuple[int, ...]:
+        """Compute the local tensor shape for a single worker shard.
+
+        Args:
+            base_shape: Full logical storage shape.
+            shard: Target :class:`ShardSpec`.
+
+        Returns:
+            Shard-local shape tuple.
+        """
         if len(base_shape) == 0:
             return ()
         return (shard.end - shard.start,) + base_shape[1:]
 
     def _wire_bytes_snapshot(self) -> tuple[int, int]:
+        """Snapshot cumulative ``(tx_bytes, rx_bytes)`` from the active cluster client.
+
+        Returns:
+            Tuple of transmitted and received byte totals.
+        """
         cluster = self._cluster
         if cluster is None:
             return 0, 0
         return cluster.wire_bytes_total()
 
     def _evictions_snapshot(self) -> int:
+        """Snapshot cumulative client-observed worker eviction count.
+
+        Returns:
+            Sum of ``evictions_observed`` across connected workers.
+        """
         cluster = self._cluster
         if cluster is None:
             return 0
@@ -538,6 +766,21 @@ class DensorRuntime:
         dtype_name: str | None,
         error: str | None = None,
     ) -> None:
+        """Append a completed ATen operation record to the dashboard ring buffer.
+
+        Args:
+            op_name: Base ATen operation name.
+            overload_name: Overload name string.
+            path: Execution path (``"native"`` or ``"cpu_fallback"``).
+            t0: Monotonic start timestamp from ``time.perf_counter()``.
+            tx0: Baseline transmitted bytes before the op.
+            rx0: Baseline received bytes before the op.
+            ev0: Baseline observed eviction count before the op.
+            input_shapes: Summarized input tensor shape/device strings.
+            output_shape: Summarized output tensor shape/device strings.
+            dtype_name: Primary wire dtype name if known.
+            error: Optional formatted error string when the op raised.
+        """
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         tx1, rx1 = self._wire_bytes_snapshot()
         ev1 = self._evictions_snapshot()
@@ -575,6 +818,13 @@ class DensorRuntime:
             self._op_stats["evictions_total"] += ev_delta
 
     def on_alloc(self, storage_id: int, shape: list[int], dtype_name: str) -> None:
+        """Handle C++ PrivateUse1 tensor allocation callbacks by provisioning shards.
+
+        Args:
+            storage_id: Unique storage identifier assigned by ``csrc/densor_backend.cpp``.
+            shape: Requested tensor shape dimensions.
+            dtype_name: Requested wire dtype name.
+        """
         t0 = time.perf_counter()
         tx0, rx0 = self._wire_bytes_snapshot()
         ev0 = self._evictions_snapshot()
@@ -631,6 +881,17 @@ class DensorRuntime:
             )
 
     def _get_entry(self, t: torch.Tensor) -> StorageEntry:
+        """Look up the :class:`StorageEntry` backing densor tensor ``t``.
+
+        Args:
+            t: Densor tensor to resolve.
+
+        Returns:
+            Registered :class:`StorageEntry`.
+
+        Raises:
+            KeyError: If ``t``'s storage ID is unknown to this runtime.
+        """
         sid = int(self._c_mod.storage_id(t))
         with self._lock:
             entry = self._storages.get(sid)
@@ -639,20 +900,37 @@ class DensorRuntime:
         return entry
 
     def _is_base_view(self, t: torch.Tensor, entry: StorageEntry) -> bool:
-        return (
+        """Return whether ``t`` is an un-strided, full-storage view of ``entry``.
+
+        Args:
+            t: Densor tensor to inspect.
+            entry: Backing :class:`StorageEntry`.
+
+        Returns:
+            ``True`` when ``t`` matches ``entry``'s shape, offset 0, contiguity, and dtype.
+        """
+        return bool(
             tuple(t.shape) == entry.base_shape
-            and t.storage_offset() == 0
+            and int(t.storage_offset()) == 0
             and t.is_contiguous()
             and dtype_to_name(t.dtype) == entry.dtype_name
         )
 
     def _gather_base_cpu(self, entry: StorageEntry) -> torch.Tensor:
+        """Fetch all shards of ``entry`` from workers and concatenate on CPU.
+
+        Args:
+            entry: Storage entry to gather.
+
+        Returns:
+            Contiguous CPU tensor containing the full storage contents.
+        """
         items = [
             (sh.worker_idx, {"cmd": "GET", "shard_id": sh.shard_id}, b"")
             for sh in entry.shards
         ]
         results = self._dispatch_rpc(items, fire_and_forget=False)
-        for sh, (resp, _) in zip(entry.shards, results):
+        for sh, (resp, _) in zip(entry.shards, results, strict=True):
             if "tier" in resp:
                 sh.tier = str(resp["tier"])
         if len(results) == 1:
@@ -666,6 +944,15 @@ class DensorRuntime:
         t: torch.Tensor,
         edgeitems: int,
     ) -> tuple[torch.Tensor | None, Any, StorageEntry, dict[int, str]]:
+        """Fetch only edge/corner elements of ``t`` for fast ``print()`` formatting.
+
+        Args:
+            t: Target densor tensor.
+            edgeitems: Requested number of edge items per summarized axis.
+
+        Returns:
+            Tuple of ``(corner_cpu_tensor_or_none, corner_plan, entry, fetched_tiers)``.
+        """
         entry = self._get_entry(t)
         plan = compute_corner_plan(tuple(t.shape), edgeitems)
         if plan.summary_only:
@@ -702,7 +989,7 @@ class DensorRuntime:
             results = self._dispatch_rpc(items, fire_and_forget=False, op_name="densor::print_slice")
             fetched_tiers: dict[int, str] = {}
             parts: list[torch.Tensor] = []
-            for sh, (resp, raw) in zip(touched_shards, results):
+            for sh, (resp, raw) in zip(touched_shards, results, strict=True):
                 tier = str(resp.get("tier", sh.tier))
                 sh.tier = tier
                 fetched_tiers[sh.shard_id] = tier
@@ -726,7 +1013,7 @@ class DensorRuntime:
         ordered_refs: list[tuple[int, int]] = []
         can_use_flat = True
         for coords in itertools.product(*dim_indices):
-            storage_off = base_off + sum(c * s for c, s in zip(coords, strides))
+            storage_off = base_off + sum(c * s for c, s in zip(coords, strides, strict=True))
             if same_dtype:
                 global_row = 0 if len(entry.base_shape) == 0 else storage_off // row_elems
                 target_sh = _find_shard_for_row(entry.shards, global_row)
@@ -759,7 +1046,7 @@ class DensorRuntime:
                 if len(spans) == 1:
                     sub = sub.narrow(d, spans[0][0], spans[0][1])
                 else:
-                    sub = torch.cat([sub.narrow(d, s, l) for s, l in spans], dim=d)
+                    sub = torch.cat([sub.narrow(d, s, span_len) for s, span_len in spans], dim=d)
             return sub, plan, entry, {sh.shard_id: sh.tier for sh in entry.shards}
 
         shard_list = list(by_shard.values())
@@ -777,7 +1064,7 @@ class DensorRuntime:
         results = self._dispatch_rpc(items, fire_and_forget=False, op_name="densor::print_slice")
         fetched_tiers = {}
         shard_vecs: dict[int, list[Any]] = {}
-        for (sh, _, _), (resp, raw) in zip(shard_list, results):
+        for (sh, _, _), (resp, raw) in zip(shard_list, results, strict=True):
             tier = str(resp.get("tier", sh.tier))
             sh.tier = tier
             fetched_tiers[sh.shard_id] = tier
@@ -789,6 +1076,14 @@ class DensorRuntime:
         return corner, plan, entry, fetched_tiers
 
     def _gather_cpu_tensor(self, t: torch.Tensor) -> torch.Tensor:
+        """Gather a densor tensor (including strided/cast views) onto controller CPU.
+
+        Args:
+            t: Densor tensor or view to materialize on CPU.
+
+        Returns:
+            CPU tensor matching ``t``'s shape, strides, and dtype.
+        """
         entry = self._get_entry(t)
         base_cpu = self._gather_base_cpu(entry)
         if self._is_base_view(t, entry):
@@ -800,6 +1095,12 @@ class DensorRuntime:
         return base_cpu.as_strided(tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
 
     def _scatter_base_cpu(self, entry: StorageEntry, cpu_tensor: torch.Tensor) -> None:
+        """Upload slices of a contiguous CPU tensor to all shards of ``entry``.
+
+        Args:
+            entry: Destination :class:`StorageEntry`.
+            cpu_tensor: Source CPU tensor matching ``entry.base_shape``.
+        """
         src = cpu_tensor.detach().to("cpu").contiguous()
         owner_pid = os.getpid()
         if len(entry.shards) == 1:
@@ -851,12 +1152,30 @@ class DensorRuntime:
         self._dispatch_rpc(items, fire_and_forget=False)
 
     def _wrap_shards(self, shape: tuple[int, ...], dtype: torch.dtype, shards: list[ShardSpec]) -> torch.Tensor:
+        """Create a Python densor tensor bound to existing worker ``shards``.
+
+        Args:
+            shape: Logical tensor shape.
+            dtype: Tensor scalar dtype.
+            shards: Worker shard descriptors backing the new tensor.
+
+        Returns:
+            Newly created ``densor`` tensor.
+        """
         t = self._c_mod.make_empty_unmaterialized(list(shape), dtype)
         sid = int(self._c_mod.storage_id(t))
         self._register_entry(sid, shape, dtype_to_name(dtype), shards)
         return t
 
     def _wrap_cpu_tensor(self, cpu_tensor: torch.Tensor) -> torch.Tensor:
+        """Allocate shards for a CPU tensor and scatter its contents to workers.
+
+        Args:
+            cpu_tensor: Source CPU tensor to upload.
+
+        Returns:
+            Newly provisioned ``densor`` tensor.
+        """
         src = cpu_tensor.detach().to("cpu").contiguous()
         shape_t = tuple(int(d) for d in src.shape)
         shards = self._plan_shards(shape_t)
@@ -866,6 +1185,14 @@ class DensorRuntime:
         return t
 
     def _make_matching_shards(self, ref_entry: StorageEntry) -> list[ShardSpec]:
+        """Create fresh shard IDs mirroring the worker partitioning of ``ref_entry``.
+
+        Args:
+            ref_entry: Reference :class:`StorageEntry` whose row split is copied.
+
+        Returns:
+            List of new :class:`ShardSpec` objects with unique shard IDs.
+        """
         return [
             ShardSpec(
                 worker_idx=sh.worker_idx,
@@ -877,13 +1204,30 @@ class DensorRuntime:
         ]
 
     def _shards_match_split(self, a_shards: list[ShardSpec], b_shards: list[ShardSpec]) -> bool:
+        """Return whether two shard plans cover identical worker indices and row ranges.
+
+        Args:
+            a_shards: First shard plan.
+            b_shards: Second shard plan.
+
+        Returns:
+            ``True`` if every shard pair matches in worker index and ``[start, end)``.
+        """
         return len(a_shards) == len(b_shards) and all(
             sa.worker_idx == sb.worker_idx and sa.start == sb.start and sa.end == sb.end
-            for sa, sb in zip(a_shards, b_shards)
+            for sa, sb in zip(a_shards, b_shards, strict=True)
         )
 
     def _rebind_if_resized(self, t: torch.Tensor, entry: StorageEntry) -> StorageEntry:
-        """Sync StorageEntry metadata/shards when C++ densor_resize_ grew a contiguous base tensor."""
+        """Sync ``StorageEntry`` metadata/shards when C++ ``densor_resize_`` grew a contiguous base tensor.
+
+        Args:
+            t: Densor tensor that may have been resized in C++.
+            entry: Existing :class:`StorageEntry` for ``t``.
+
+        Returns:
+            Updated or original :class:`StorageEntry`.
+        """
         if (
             t.storage_offset() == 0
             and t.is_contiguous()
@@ -902,6 +1246,17 @@ class DensorRuntime:
         expected_shape: tuple[int, ...],
         expected_dtype: torch.dtype,
     ) -> list[ShardSpec] | None:
+        """Validate and optionally resize an ``out=`` tensor for native shard execution.
+
+        Args:
+            ref_entry: Reference input storage entry whose shard split must match.
+            out: Caller-supplied ``out=`` tensor.
+            expected_shape: Required output tensor shape.
+            expected_dtype: Required output tensor dtype.
+
+        Returns:
+            Matching output :class:`ShardSpec` list, or ``None`` to fall back to CPU.
+        """
         if not _is_densor(out) or out.dtype != expected_dtype:
             return None
         out_entry = self._rebind_if_resized(out, self._get_entry(out))
@@ -925,6 +1280,15 @@ class DensorRuntime:
     # ---------- Native distributed ATen handlers ----------
 
     def _handle_copy_from(self, src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+        """Execute ``aten::_copy_from`` across CPU and densor tensors.
+
+        Args:
+            src: Source tensor (CPU or densor).
+            dst: Destination tensor (CPU or densor).
+
+        Returns:
+            Destination tensor ``dst``.
+        """
         src_is_d = _is_densor(src)
         dst_is_d = _is_densor(dst)
 
@@ -953,7 +1317,10 @@ class DensorRuntime:
                 and src_entry.base_shape == dst_entry.base_shape
                 and src_entry.dtype_name == dst_entry.dtype_name
                 and len(src_entry.shards) == len(dst_entry.shards)
-                and all(a.worker_idx == b.worker_idx and a.start == b.start and a.end == b.end for a, b in zip(src_entry.shards, dst_entry.shards))
+                and all(
+                    a.worker_idx == b.worker_idx and a.start == b.start and a.end == b.end
+                    for a, b in zip(src_entry.shards, dst_entry.shards, strict=True)
+                )
             ):
                 owner_pid = os.getpid()
                 items = [
@@ -971,7 +1338,7 @@ class DensorRuntime:
                         },
                         b"",
                     )
-                    for s_sh, d_sh in zip(src_entry.shards, dst_entry.shards)
+                    for s_sh, d_sh in zip(src_entry.shards, dst_entry.shards, strict=True)
                 ]
                 self._dispatch_rpc(items, fire_and_forget=True)
                 return dst
@@ -989,6 +1356,14 @@ class DensorRuntime:
         return dst
 
     def _handle_to_copy(self, args: tuple[Any, ...]) -> torch.Tensor | None:
+        """Execute ``aten::_to_copy`` natively for device transfers and base casts.
+
+        Args:
+            args: Boxed argument tuple matching ``aten::_to_copy``.
+
+        Returns:
+            Converted tensor, or ``None`` if CPU fallback is needed.
+        """
         self_t, dtype, _layout, device, _pin_memory, _non_blocking, _mem_fmt = args
         target_dev = device if device is not None else self_t.device
         target_dt = normalize_dtype(dtype) if dtype is not None else self_t.dtype
@@ -1018,13 +1393,23 @@ class DensorRuntime:
                     },
                     b"",
                 )
-                for in_sh, out_sh in zip(entry.shards, out_shards)
+                for in_sh, out_sh in zip(entry.shards, out_shards, strict=True)
             ]
             self._dispatch_rpc(items, fire_and_forget=True)
             return self._wrap_shards(entry.base_shape, target_dt, out_shards)
         return None
 
     def _handle_inplace_init(self, t: torch.Tensor, op: str, **kwargs: Any) -> torch.Tensor | None:
+        """Execute an in-place initialization op (``zero_``, ``fill_``, etc.) on shards.
+
+        Args:
+            t: Target densor tensor.
+            op: Worker ``INPLACE_INIT`` operation name.
+            **kwargs: Extra parameters forwarded in the worker RPC payload.
+
+        Returns:
+            Modified tensor ``t``, or ``None`` if ``t`` is a non-base view.
+        """
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
@@ -1047,6 +1432,18 @@ class DensorRuntime:
         out: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor | None:
+        """Execute a distributed elementwise unary or scalar-argument op on shards.
+
+        Args:
+            t: Input densor tensor.
+            op: Worker ``UNARY`` operation name.
+            inplace: Modify ``t`` in place when ``True``.
+            out: Optional destination ``out=`` tensor.
+            **kwargs: Additional scalar/keyword parameters for the op.
+
+        Returns:
+            Output densor tensor, or ``None`` when preconditions require CPU fallback.
+        """
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
@@ -1091,7 +1488,7 @@ class DensorRuntime:
                 },
                 b"",
             )
-            for in_sh, out_sh in zip(entry.shards, out_shards)
+            for in_sh, out_sh in zip(entry.shards, out_shards, strict=True)
         ]
         self._dispatch_rpc(items, fire_and_forget=True)
         if inplace:
@@ -1110,6 +1507,20 @@ class DensorRuntime:
         threshold: Any = None,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        """Execute a distributed elementwise binary operation on matching or scalar shards.
+
+        Args:
+            a: Left-hand operand tensor.
+            b: Right-hand operand tensor.
+            op: Worker ``BINARY`` operation name.
+            inplace: Modify ``a`` in place when ``True``.
+            alpha: Optional scaling multiplier for ``add``/``sub``.
+            threshold: Optional threshold scalar for ``threshold_backward``.
+            out: Optional destination ``out=`` tensor.
+
+        Returns:
+            Output densor tensor, or ``None`` when CPU fallback is required.
+        """
         if not _is_densor(a):
             return None
         a_entry = self._get_entry(a)
@@ -1123,6 +1534,11 @@ class DensorRuntime:
             return None
 
         def _pick_out_shards() -> list[ShardSpec] | None:
+            """Resolve destination shard descriptors for the binary operation.
+
+            Returns:
+                Destination shard list or ``None`` if ``out=`` is incompatible.
+            """
             if inplace:
                 return a_entry.shards
             if out is not None:
@@ -1161,7 +1577,7 @@ class DensorRuntime:
                         },
                         b"",
                     )
-                    for sa, sb, so in zip(a_entry.shards, b_entry.shards, out_shards)
+                    for sa, sb, so in zip(a_entry.shards, b_entry.shards, out_shards, strict=True)
                 ]
                 self._dispatch_rpc(items, fire_and_forget=True)
                 if inplace:
@@ -1198,7 +1614,7 @@ class DensorRuntime:
                         },
                         b_raw,
                     )
-                    for sa, so in zip(a_entry.shards, out_shards)
+                    for sa, so in zip(a_entry.shards, out_shards, strict=True)
                 ]
                 self._dispatch_rpc(items, fire_and_forget=True)
                 if inplace:
@@ -1217,6 +1633,18 @@ class DensorRuntime:
         keepdim: bool = False,
         dtype: torch.dtype | int | None = None,
     ) -> torch.Tensor | None:
+        """Execute distributed reductions across dimension 0 or the full tensor.
+
+        Args:
+            t: Input densor tensor.
+            op: Worker ``REDUCE`` operation name (``"sum"``, ``"amax"``, ``"amin"``).
+            dim: Dimension(s) to reduce, or ``None`` for full reduction.
+            keepdim: Retain reduced dimensions of size 1 when ``True``.
+            dtype: Optional output dtype override.
+
+        Returns:
+            Reduced densor tensor, or ``None`` when CPU fallback is required.
+        """
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
@@ -1295,6 +1723,19 @@ class DensorRuntime:
         alpha: Any = 1,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        """Execute distributed row-sharded ``mm`` / ``addmm`` across workers.
+
+        Args:
+            a: Left-hand 2-D floating-point densor matrix.
+            b: Right-hand 2-D matrix (densor or CPU).
+            bias: Optional additive bias tensor for ``addmm``.
+            beta: Bias scale factor for ``addmm``.
+            alpha: Matrix product scale factor.
+            out: Optional preallocated output tensor.
+
+        Returns:
+            Output densor tensor, or ``None`` if CPU fallback is needed.
+        """
         if not (_is_densor(a) and a.ndim == 2 and b.ndim == 2 and a.is_floating_point()):
             return None
         a_entry = self._get_entry(a)
@@ -1355,7 +1796,7 @@ class DensorRuntime:
                 },
                 payload,
             )
-            for in_sh, out_sh in zip(a_entry.shards, out_shards)
+            for in_sh, out_sh in zip(a_entry.shards, out_shards, strict=True)
         ]
         self._dispatch_rpc(items, fire_and_forget=True)
         if out is not None:
@@ -1365,6 +1806,16 @@ class DensorRuntime:
     # ---------- Main boxed fallback entrypoint ----------
 
     def on_fallback(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> Any:
+        """Dispatch an ATen PrivateUse1 operation through native shards or CPU fallback.
+
+        Args:
+            op_name: Qualified ATen operator name.
+            overload_name: Overload name string.
+            args: Boxed positional/keyword arguments from ``csrc/densor_backend.cpp``.
+
+        Returns:
+            Operation return value(s) mapped back onto ``densor`` when applicable.
+        """
         t0 = time.perf_counter()
         tx0, rx0 = self._wire_bytes_snapshot()
         ev0 = self._evictions_snapshot()
@@ -1435,6 +1886,17 @@ class DensorRuntime:
             )
 
     def _dispatch_native(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> tuple[bool, Any]:
+        """Attempt native distributed execution for supported ATen operators.
+
+        Args:
+            op_name: Qualified ATen operator name.
+            overload_name: Overload name string.
+            args: Boxed operator arguments.
+
+        Returns:
+            Tuple of ``(handled, result)``. When ``handled`` is ``False``, the
+            caller falls back to :meth:`_cpu_fallback`.
+        """
         # Copy operations
         if op_name == "aten::_copy_from":
             return True, self._handle_copy_from(args[0], args[1])
@@ -1632,6 +2094,13 @@ class DensorRuntime:
         cpu_val: torch.Tensor,
         stats_out: dict[str, int] | None = None,
     ) -> None:
+        """Write mutated CPU fallback results back into a destination densor tensor.
+
+        Args:
+            dst: Destination densor tensor or view.
+            cpu_val: Updated CPU tensor matching ``dst``.
+            stats_out: Optional dictionary accumulating gather/scatter byte totals.
+        """
         dst_entry = self._rebind_if_resized(dst, self._get_entry(dst))
         if tuple(dst.shape) != tuple(cpu_val.shape) and dst.storage_offset() == 0:
             dst.resize_(list(cpu_val.shape))
@@ -1662,11 +2131,31 @@ class DensorRuntime:
         args: tuple[Any, ...],
         stats_out: dict[str, int] | None = None,
     ) -> Any:
+        """Execute an arbitrary ATen operator on controller CPU and re-shard outputs.
+
+        Args:
+            op_name: Qualified ATen operator name.
+            overload_name: Overload name string.
+            args: Boxed operator arguments.
+            stats_out: Optional dictionary accumulating ``gather_bytes`` and
+                ``scatter_bytes`` for profiling.
+
+        Returns:
+            Operator output(s) wrapped onto the ``densor`` device.
+        """
         cpu_fn = _resolve_cpu_op(op_name, overload_name)
         base_cache: dict[int, torch.Tensor] = {}
         tensor_cache: dict[int, torch.Tensor] = {}
 
         def _to_cpu(t: torch.Tensor) -> torch.Tensor:
+            """Materialize ``t`` on controller CPU while preserving storage aliasing.
+
+            Args:
+                t: Input densor tensor or view.
+
+            Returns:
+                Corresponding CPU tensor sharing storage with cached peers.
+            """
             tid = id(t)
             cached = tensor_cache.get(tid)
             if cached is not None:
@@ -1680,7 +2169,7 @@ class DensorRuntime:
                 if stats_out is not None:
                     stats_out["gather_bytes"] += base_cpu.numel() * base_cpu.element_size()
             if self._is_base_view(t, entry):
-                cpu_t = base_cpu.alias() if was_cached else base_cpu
+                cpu_t = torch.ops.aten.alias(base_cpu) if was_cached else base_cpu
             else:
                 view_base = base_cpu.view(t.dtype) if dtype_to_name(t.dtype) != entry.dtype_name else base_cpu
                 cpu_t = view_base.as_strided(tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
@@ -1693,7 +2182,7 @@ class DensorRuntime:
         pos_args: list[Any] = []
         kw_args: dict[str, Any] = {}
         written_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for s_arg, orig_val, cpu_val in zip(schema.arguments, args, cpu_args):
+        for s_arg, orig_val, cpu_val in zip(schema.arguments, args, cpu_args, strict=False):
             if s_arg.kwarg_only:
                 kw_args[s_arg.name] = cpu_val
             else:
@@ -1715,6 +2204,14 @@ class DensorRuntime:
 
         # Map any returned CPU tensors that alias written inputs back to their densor tensors
         def _map_out(t: torch.Tensor) -> torch.Tensor:
+            """Map CPU output tensors back to their aliased or newly scattered densor tensors.
+
+            Args:
+                t: Returned CPU tensor leaf.
+
+            Returns:
+                Corresponding ``densor`` tensor.
+            """
             aliased = written_by_cpu_id.get(id(t))
             if aliased is not None:
                 return aliased
@@ -1729,26 +2226,51 @@ class DensorRuntime:
     # ---------- Introspection & memory stats ----------
 
     def memory_allocated(self, device: Any = None) -> int:
+        """Return total logical bytes allocated across active storages.
+
+        Args:
+            device: Optional virtual device selector (unused; single ``densor:0`` pool).
+
+        Returns:
+            Total allocated storage bytes.
+        """
+        del device
         self.sweep_freed()
         with self._lock:
             return sum(e.nbytes for e in self._storages.values())
 
     def cluster_info(self) -> list[dict[str, Any]]:
+        """Flush pending frees and query live telemetry from all connected workers.
+
+        Returns:
+            List of per-worker telemetry dictionaries.
+        """
         self.sweep_freed()
         return self._get_cluster().info()
 
     def synchronize(self, device: Any = None) -> None:
+        """Flush pending frees and synchronize all GPU workers.
+
+        Args:
+            device: Optional virtual device selector (unused; single ``densor:0`` pool).
+        """
+        del device
         self.sweep_freed()
         self._get_cluster().synchronize()
 
     def empty_cache(self) -> None:
+        """Flush pending frees and trigger ``empty_cache()`` on all workers."""
         self.sweep_freed()
         cluster = self._get_cluster()
         cluster.flush()
         cluster.map_workers(lambda _idx, w: w.call({"cmd": "FREE", "shard_ids": []}))
 
     def snapshot_shards(self) -> list[dict[str, Any]]:
-        """Return a lock-free snapshot of all active StorageEntry objects and shard placements."""
+        """Return a lock-free snapshot of all active ``StorageEntry`` objects and shard placements.
+
+        Returns:
+            Sorted list of per-storage snapshot dictionaries.
+        """
         with self._lock:
             entries = list(self._storages.values())
             endpoints = list(self._endpoints or [])
@@ -1833,7 +2355,16 @@ class DensorRuntime:
         path: str | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
-        """Return newest-first ring-buffer ATen ops and aggregate dispatch stats."""
+        """Return newest-first ring-buffer ATen ops and aggregate dispatch stats.
+
+        Args:
+            limit: Maximum number of op records to return (``< 0`` for all).
+            path: Optional filter (``"native"`` or ``"cpu_fallback"``).
+            query: Optional case-insensitive substring filter over op/dtype/shapes.
+
+        Returns:
+            Dictionary with ``timestamp``, ``stats``, and ``ops`` entries.
+        """
         with self._op_lock:
             items = list(self._op_history)
             stats = dict(self._op_stats)
@@ -1884,7 +2415,11 @@ class DensorRuntime:
         }
 
     def session_info(self) -> dict[str, Any]:
-        """Return metadata and live allocation totals for this controller session."""
+        """Return metadata and live allocation totals for this controller session.
+
+        Returns:
+            Session metadata and memory usage dictionary.
+        """
         with self._lock:
             num_storages = len(self._storages)
             num_shards = sum(len(e.shards) for e in self._storages.values())
@@ -1911,7 +2446,14 @@ class DensorRuntime:
         }
 
     def trigger_gc(self, empty_cache: bool = True) -> dict[str, Any]:
-        """Run Python GC, flush C++ deleter frees, and optionally empty worker caches."""
+        """Run Python GC, flush C++ deleter frees, and optionally empty worker caches.
+
+        Args:
+            empty_cache: Also call :meth:`empty_cache` when a cluster is connected.
+
+        Returns:
+            Dictionary reporting freed shards, remaining storages, and allocated bytes.
+        """
         gc.collect()
         freed = self.sweep_freed()
         if empty_cache and self._cluster is not None:

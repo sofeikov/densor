@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Callable, Sequence, TextIO
+from collections.abc import Sequence
+from typing import Any, TextIO
 
 import densor
 from densor.logging_utils import ensure_logging, get_logger
@@ -22,6 +23,14 @@ ALL_SUITES: tuple[str, ...] = ("ops", "autograd", "eviction")
 
 
 def _format_bytes(n: int) -> str:
+    """Format a byte count using binary IEC units.
+
+    Args:
+        n: Size in bytes.
+
+    Returns:
+        Human-readable byte string.
+    """
     val = float(n)
     for unit in ("B", "KiB", "MiB", "GiB"):
         if val < 1024.0 or unit == "GiB":
@@ -48,7 +57,29 @@ def run_judge(
     verbose: bool = False,
     stream: TextIO | None = None,
 ) -> JudgeReport:
-    """Execute requested densor.judge suites and return a structured JudgeReport."""
+    """Execute requested ``densor.judge`` suites and return a structured :class:`JudgeReport`.
+
+    Args:
+        suites: Sequence of suite names to execute (from ``ALL_SUITES``).
+        endpoints: Optional explicit list of worker endpoint dictionaries.
+        force_local: Always launch ephemeral local workers when ``True``.
+        num_workers: Number of ephemeral workers if launching locally.
+        device: Device selector string for local workers.
+        seed: Optional deterministic PRNG seed.
+        fuzz_cases: Number of randomized differential fuzz cases in the ``ops`` suite.
+        quick: Run a fast smoke subset across selected suites when ``True``.
+        case_filter: Optional case name substring or glob pattern.
+        fail_fast: Abort remaining cases/suites on the first failure when ``True``.
+        eviction_budget: Simulated Tier-0 VRAM cap string for forced eviction checks.
+        verbose: Emit per-case pass/fail progress lines as cases complete.
+        stream: Optional explicit output stream for progress lines.
+
+    Returns:
+        Aggregated :class:`JudgeReport`.
+
+    Raises:
+        ValueError: If any entry in ``suites`` is not in ``ALL_SUITES``.
+    """
     resolved_seed = int.from_bytes(os.urandom(4), "little") if seed is None else int(seed)
     suite_list = list(suites)
     for s in suite_list:
@@ -190,7 +221,14 @@ def run_judge(
 
 
 def format_report(report: JudgeReport) -> str:
-    """Render a JudgeReport into a concise CLI summary."""
+    """Render a :class:`JudgeReport` into a concise CLI summary.
+
+    Args:
+        report: Completed :class:`JudgeReport` instance.
+
+    Returns:
+        Formatted multi-line CLI summary string.
+    """
     lines: list[str] = []
     nodes = ", ".join(
         f"{w.get('name')} ({str(w.get('backend', '?')).upper()}: {w.get('device_name', '?')})"

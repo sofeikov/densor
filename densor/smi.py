@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 import json
 import os
-from pathlib import Path
 import re
 import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 import typer
@@ -54,7 +54,11 @@ _NON_DELEGATING_PREFIXES = (
 
 
 def find_nvml_shim_dir() -> Path | None:
-    """Locate a built nvml_shim directory containing densor-smi and libnvidia-ml.so.1."""
+    """Locate a built ``nvml_shim`` directory containing ``densor-smi`` and ``libnvidia-ml.so.1``.
+
+    Returns:
+        Path to the shim directory if found, otherwise ``None``.
+    """
     candidates: list[Path] = []
     env_dir = os.environ.get("DENSOR_NVML_SHIM_DIR", "").strip()
     if env_dir:
@@ -69,7 +73,14 @@ def find_nvml_shim_dir() -> Path | None:
 
 
 def can_use_nvml_shim(platform_name: str | None = None) -> Path | None:
-    """Return nvml_shim/densor-smi path when running on Linux with NVIDIA + built shim."""
+    """Return ``nvml_shim/densor-smi`` path when running on Linux with NVIDIA + built shim.
+
+    Args:
+        platform_name: Optional platform string override (defaults to ``sys.platform``).
+
+    Returns:
+        Path to the NVML shim launcher binary, or ``None`` if unavailable.
+    """
     plat = platform_name if platform_name is not None else sys.platform
     if not plat.startswith("linux"):
         return None
@@ -84,7 +95,14 @@ def can_use_nvml_shim(platform_name: str | None = None) -> Path | None:
 
 
 def parse_workers_spec(spec: str) -> list[dict[str, Any]]:
-    """Parse DENSOR_WORKERS-style JSON array or comma-separated [name=]host:port spec."""
+    """Parse a ``DENSOR_WORKERS`` JSON array or comma-separated ``[name=]host:port`` string.
+
+    Args:
+        spec: Worker specification string.
+
+    Returns:
+        List of normalized ``{"name", "host", "port"}`` endpoint dictionaries.
+    """
     raw = spec.strip()
     if not raw:
         return []
@@ -113,6 +131,15 @@ def parse_workers_spec(spec: str) -> list[dict[str, Any]]:
 
 
 def _as_int(val: Any, default: int = 0) -> int:
+    """Safely coerce an arbitrary value to ``int`` with a fallback default.
+
+    Args:
+        val: Input value to convert.
+        default: Fallback integer returned when ``val`` is ``None`` or invalid.
+
+    Returns:
+        Converted integer value.
+    """
     if val is None:
         return default
     try:
@@ -122,6 +149,15 @@ def _as_int(val: Any, default: int = 0) -> int:
 
 
 def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a worker ``INFO`` response into the unified ``densor-smi`` schema.
+
+    Args:
+        ep: Configured endpoint dictionary (``name``, ``host``, ``port``).
+        raw: Raw telemetry response dictionary from ``WorkerClient.info()``.
+
+    Returns:
+        Normalized online worker telemetry row dictionary.
+    """
     total_vram = _as_int(raw.get("total_vram"))
     used_vram = _as_int(raw.get("used_vram"))
     tier0_total = _as_int(raw.get("tier0_total"), total_vram)
@@ -164,6 +200,15 @@ def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str,
 
 
 def _offline_worker_info(ep: dict[str, Any], error: str) -> dict[str, Any]:
+    """Construct an offline worker telemetry row when polling fails.
+
+    Args:
+        ep: Configured endpoint dictionary (``name``, ``host``, ``port``).
+        error: Exception or error message captured during polling.
+
+    Returns:
+        Normalized offline worker telemetry row dictionary.
+    """
     host = ep["host"]
     port = int(ep["port"])
     endpoint = f"{host}:{port}"
@@ -206,25 +251,44 @@ class ClusterPoller:
     """Maintains persistent TCP connections and polls all densor workers concurrently."""
 
     def __init__(self, endpoints: list[dict[str, Any]], timeout: float = 2.0) -> None:
-        self.endpoints = [
+        """Initialize persistent worker clients and a polling thread pool.
+
+        Args:
+            endpoints: List of ``{"name", "host", "port"}`` endpoint dictionaries.
+            timeout: Per-worker TCP RPC timeout in seconds.
+        """
+        self.endpoints: list[dict[str, Any]] = [
             {
-                "name": ep.get("name", f"{ep['host']}:{ep['port']}"),
-                "host": ep["host"],
+                "name": str(ep.get("name", f"{ep['host']}:{ep['port']}")),
+                "host": str(ep["host"]),
                 "port": int(ep["port"]),
             }
             for ep in endpoints
         ]
-        self.timeout = float(timeout)
-        self.clients = [
-            WorkerClient(ep["host"], ep["port"], name=ep.get("name"), timeout=self.timeout)
+        self.timeout: float = float(timeout)
+        self.clients: list[WorkerClient] = [
+            WorkerClient(
+                str(ep["host"]),
+                int(ep["port"]),
+                name=str(ep["name"]) if ep.get("name") is not None else None,
+                timeout=self.timeout,
+            )
             for ep in self.endpoints
         ]
-        self._pool = ThreadPoolExecutor(
+        self._pool: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=max(1, len(self.clients)),
             thread_name_prefix="densor-smi",
         )
 
     def _poll_one(self, idx: int) -> dict[str, Any]:
+        """Poll a single worker by index and return a normalized status row.
+
+        Args:
+            idx: Index into ``self.endpoints`` and ``self.clients``.
+
+        Returns:
+            Normalized online or offline worker telemetry dictionary.
+        """
         ep = self.endpoints[idx]
         client = self.clients[idx]
         t0 = time.perf_counter()
@@ -240,6 +304,11 @@ class ClusterPoller:
             return row
 
     def poll(self) -> list[dict[str, Any]]:
+        """Poll all configured workers concurrently and return their telemetry rows.
+
+        Returns:
+            List of normalized worker telemetry dictionaries.
+        """
         if not self.clients:
             return []
         if len(self.clients) == 1:
@@ -248,19 +317,37 @@ class ClusterPoller:
         return [f.result() for f in futures]
 
     def close(self) -> None:
+        """Close all worker sockets and shut down the polling thread pool."""
         for client in self.clients:
             client.close()
         self._pool.shutdown(wait=False)
 
     def __enter__(self) -> ClusterPoller:
+        """Enter the context manager and return ``self``.
+
+        Returns:
+            Active :class:`ClusterPoller` instance.
+        """
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        """Exit the context manager and release worker connections.
+
+        Args:
+            *_exc: Exception tuple ignored during cleanup.
+        """
         self.close()
 
 
 def probe_host_ram(platform_name: str | None = None) -> tuple[int, int]:
-    """Return (used_bytes, total_bytes) of host RAM using OS probes."""
+    """Return ``(used_bytes, total_bytes)`` of host RAM using OS probes.
+
+    Args:
+        platform_name: Optional platform string override (defaults to ``sys.platform``).
+
+    Returns:
+        Tuple of ``(used_bytes, total_bytes)``, or ``(0, 0)`` if probing fails.
+    """
     plat = platform_name if platform_name is not None else sys.platform
     try:
         if plat == "darwin":
@@ -297,7 +384,7 @@ def probe_host_ram(platform_name: str | None = None) -> tuple[int, int]:
 
         if plat.startswith("linux"):
             meminfo: dict[str, int] = {}
-            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
                 for line in fh:
                     if ":" not in line:
                         continue
@@ -323,7 +410,11 @@ def probe_host_ram(platform_name: str | None = None) -> tuple[int, int]:
 
 
 def probe_local_macos_gpu() -> dict[str, Any] | None:
-    """Query local Apple Silicon IOAccelerator, torch.mps, and host RAM telemetry."""
+    """Query local Apple Silicon ``IOAccelerator``, ``torch.mps``, and host RAM telemetry.
+
+    Returns:
+        Dictionary of macOS GPU and host memory telemetry, or ``None`` on non-macOS hosts.
+    """
     if sys.platform != "darwin":
         return None
 
@@ -397,6 +488,15 @@ def probe_local_macos_gpu() -> dict[str, Any] | None:
 
 
 def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[str, ...]) -> dict[str, Any]:
+    """Aggregate unified ``densor:0`` totals across worker rows matching ``active_statuses``.
+
+    Args:
+        rows: List of worker telemetry row dictionaries.
+        active_statuses: Worker ``status`` values included in totals.
+
+    Returns:
+        Aggregated unified device summary dictionary.
+    """
     active = [r for r in rows if r.get("status") in active_statuses]
     tier0_total = sum(_as_int(r.get("tier0_total_bytes")) for r in active)
     tier0_used = sum(_as_int(r.get("tier0_used_bytes")) for r in active)
@@ -422,7 +522,14 @@ def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[s
 
 
 def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
-    """Load an nvml_shim cluster state JSON file into the standard densor-smi snapshot schema."""
+    """Load an ``nvml_shim`` cluster state JSON file into the standard ``densor-smi`` schema.
+
+    Args:
+        state_path: Path to the cluster state JSON file.
+
+    Returns:
+        Normalized ``densor-smi`` snapshot dictionary.
+    """
     p = Path(state_path)
     raw = json.loads(p.read_text(encoding="utf-8"))
     workers: list[dict[str, Any]] = []
@@ -499,6 +606,14 @@ def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
 
 
 def _is_local_host(host: str) -> bool:
+    """Return whether ``host`` resolves to the local machine.
+
+    Args:
+        host: Hostname or IP string.
+
+    Returns:
+        ``True`` if ``host`` refers to loopback or the local hostname.
+    """
     h = host.strip().lower()
     if h in {"127.0.0.1", "localhost", "::1"}:
         return True
@@ -511,7 +626,16 @@ def collect_snapshot(
     state_file: str | Path | None = None,
     include_local_probe: bool = True,
 ) -> dict[str, Any]:
-    """Collect live telemetry from densor workers and local Apple Silicon host."""
+    """Collect live telemetry from densor workers and local Apple Silicon host.
+
+    Args:
+        poller: Optional active :class:`ClusterPoller` used to query workers.
+        state_file: Optional NVML cluster state JSON file path bypassing TCP polling.
+        include_local_probe: When ``True``, probe local macOS GPU telemetry on Darwin.
+
+    Returns:
+        Normalized ``densor-smi`` snapshot dictionary.
+    """
     if state_file is not None:
         return load_snapshot_from_state_file(state_file)
 
@@ -593,6 +717,15 @@ def collect_snapshot(
 
 
 def _trunc(text: str, width: int) -> str:
+    """Truncate ``text`` with an ellipsis so its length does not exceed ``width``.
+
+    Args:
+        text: Input string to truncate.
+        width: Maximum character width.
+
+    Returns:
+        Truncated string fitting within ``width`` characters.
+    """
     if width <= 0:
         return ""
     if len(text) <= width:
@@ -603,6 +736,14 @@ def _trunc(text: str, width: int) -> str:
 
 
 def _fmt_short(nbytes: int) -> str:
+    """Format a byte count compactly for narrow terminal table cells.
+
+    Args:
+        nbytes: Size in bytes.
+
+    Returns:
+        Compact size string using ``M``, ``G``, or ``T`` suffixes.
+    """
     val = max(0, int(nbytes))
     if val >= _TIB:
         return f"{val / _TIB:.1f}T"
@@ -615,6 +756,16 @@ def _fmt_short(nbytes: int) -> str:
 
 
 def _fmt_pair(used_b: int, total_b: int, width: int) -> str:
+    """Format a ``used / total`` memory pair choosing the highest-precision unit fitting ``width``.
+
+    Args:
+        used_b: Used memory in bytes.
+        total_b: Total memory capacity in bytes.
+        width: Target maximum column width.
+
+    Returns:
+        Formatted ``used / total`` string.
+    """
     u = max(0, int(used_b))
     t = max(0, int(total_b))
     candidates = [
@@ -630,15 +781,41 @@ def _fmt_pair(used_b: int, total_b: int, width: int) -> str:
 
 
 def _format_row(col1: str, col2: str, col3: str) -> str:
+    """Format a three-column 91-character table row.
+
+    Args:
+        col1: Left column text (39 chars).
+        col2: Middle column text (22 chars, right-aligned).
+        col3: Right column text (20 chars, right-aligned).
+
+    Returns:
+        Formatted 91-column table row string.
+    """
     return f"| {_trunc(col1, 39):<39} | {_trunc(col2, 22):>22} | {_trunc(col3, 20):>20} |"
 
 
 def _format_full(text: str) -> str:
+    """Format a full-width 91-character table banner row.
+
+    Args:
+        text: Row content string (truncated to 87 characters).
+
+    Returns:
+        Formatted 91-column full-width table row.
+    """
     return f"| {_trunc(text, 87):<87} |"
 
 
 def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
-    """Render a 91-column nvidia-smi-style terminal table for densor-smi."""
+    """Render a 91-column ``nvidia-smi``-style terminal table for ``densor-smi``.
+
+    Args:
+        snapshot: Snapshot dictionary produced by :func:`collect_snapshot`.
+        now_str: Optional timestamp string override for deterministic testing.
+
+    Returns:
+        Multi-line 91-column ASCII table string.
+    """
     outer = "+" + ("-" * 89) + "+"
     split = "+" + ("-" * 41) + "+" + ("-" * 24) + "+" + ("-" * 22) + "+"
     thick = "+" + ("=" * 41) + "+" + ("=" * 24) + "+" + ("=" * 22) + "+"
@@ -780,7 +957,13 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
 def maybe_refresh_nvml_state_file(
     state_path: Path, max_age_sec: float = 5.0, timeout: float = 1.5
 ) -> None:
-    """Best-effort refresh of /tmp/densor_cluster_state.json when missing or stale."""
+    """Best-effort refresh of ``/tmp/densor_cluster_state.json`` when missing or stale.
+
+    Args:
+        state_path: Destination JSON file path read by ``libnvidia-ml.so.1``.
+        max_age_sec: Maximum file age in seconds before refreshing.
+        timeout: Per-worker polling timeout in seconds.
+    """
     try:
         if state_path.exists():
             age = time.time() - state_path.stat().st_mtime
@@ -836,6 +1019,14 @@ def maybe_refresh_nvml_state_file(
 
 
 def _should_skip_nvml_delegation(argv: list[str]) -> bool:
+    """Return whether CLI flags require Python-side handling instead of NVML delegation.
+
+    Args:
+        argv: Raw CLI argument list.
+
+    Returns:
+        ``True`` if delegation to ``nvml_shim/densor-smi`` should be skipped.
+    """
     for arg in argv:
         if arg in _NON_DELEGATING_FLAGS or any(arg.startswith(p) for p in _NON_DELEGATING_PREFIXES):
             return True
@@ -843,7 +1034,14 @@ def _should_skip_nvml_delegation(argv: list[str]) -> bool:
 
 
 def _extract_loop_interval(argv: list[str]) -> tuple[str | None, list[str]]:
-    """Extract -l / --loop value and remaining args, if present."""
+    """Extract ``-l`` / ``--loop`` value and remaining args, if present.
+
+    Args:
+        argv: Raw CLI argument list.
+
+    Returns:
+        Tuple of ``(interval_string_or_none, remaining_args)``.
+    """
     remaining: list[str] = []
     loop_val: str | None = None
     i = 0
@@ -867,7 +1065,14 @@ def _extract_loop_interval(argv: list[str]) -> tuple[str | None, list[str]]:
 
 
 def _parse_watch_interval(watch_args: list[str]) -> float | None:
-    """Parse interval for `densor-smi watch [interval]` delegation on Linux."""
+    """Parse interval for ``densor-smi watch [interval]`` delegation on Linux.
+
+    Args:
+        watch_args: Arguments following the ``watch`` subcommand.
+
+    Returns:
+        Positive float interval in seconds, or ``None`` if parsing fails.
+    """
     interval = 1.0
     i = 0
     positional_seen = False
@@ -901,6 +1106,17 @@ def _parse_watch_interval(watch_args: list[str]) -> float | None:
 
 
 def _run_nvml_loop(shim_bin: Path, extra_args: list[str], interval: float, state_path: Path) -> int:
+    """Run ``nvml_shim/densor-smi`` repeatedly at ``interval`` seconds.
+
+    Args:
+        shim_bin: Path to the ``nvml_shim/densor-smi`` executable.
+        extra_args: Additional CLI flags forwarded to the shim binary.
+        interval: Refresh period in seconds.
+        state_path: Path to the NVML cluster state JSON file.
+
+    Returns:
+        Process exit code (``0`` on interrupt or first non-zero shim exit code).
+    """
     env = {**os.environ, "DENSOR_SMI_DELEGATED": "1"}
     is_tty = sys.stdout.isatty()
     try:
@@ -929,6 +1145,14 @@ def _run_nvml_loop(shim_bin: Path, extra_args: list[str], interval: float, state
 
 
 def _try_delegate_linux_nvml(argv: list[str]) -> int | None:
+    """Delegate execution to ``nvml_shim/densor-smi`` on Linux when eligible.
+
+    Args:
+        argv: Raw CLI argument list.
+
+    Returns:
+        Subprocess exit code when delegated, or ``None`` to run the Python CLI.
+    """
     if os.environ.get("DENSOR_SMI_DELEGATED", "").strip():
         return None
     if _should_skip_nvml_delegation(argv):
@@ -1004,6 +1228,7 @@ def _execute_smi(
 
     Raises:
         typer.BadParameter: If ``interval <= 0`` or ``count < 1``.
+        typer.Exit: Raised with exit code ``rc`` if ``_execute_smi`` returns non-zero.
     """
     del table, no_nvml
     configure_logging(level=log_level)

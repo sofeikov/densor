@@ -3,24 +3,27 @@
 from __future__ import annotations
 
 import atexit
+from collections.abc import Generator
 from contextlib import contextmanager
-import os
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from . import _C
-from . import device_module
+from . import _C, device_module
 from .client import WorkerError
 from .formatting import install_tensor_str_hook
 from .logging_utils import configure_logging, get_logger
 from .profiler import ProfileResult, profile
 from .runtime import RUNTIME
 
+if TYPE_CHECKING:
+    from .dashboard import DashboardServer
+
 _REGISTERED = False
 
 
 def _register_backend() -> None:
+    """Register the ``densor`` PrivateUse1 backend and install runtime/formatting hooks."""
     global _REGISTERED
     if _REGISTERED:
         return
@@ -39,6 +42,7 @@ def _register_backend() -> None:
     install_tensor_str_hook()
 
     def _cleanup() -> None:
+        """Flush runtime state and detach C++ callbacks on interpreter exit."""
         RUNTIME.shutdown()
         _C.clear_callbacks()
 
@@ -55,7 +59,14 @@ def connect(
     heartbeat_interval_s: float | None = None,
     ephemeral: bool | None = None,
 ) -> None:
-    """Connect explicitly to the given worker endpoints (or auto-discover)."""
+    """Connect explicitly to the given worker endpoints or auto-discover a cluster.
+
+    Args:
+        endpoints: Optional list of ``{"name", "host", "port"}`` worker dicts.
+        lease_ttl_s: Optional session lease TTL override in seconds.
+        heartbeat_interval_s: Optional lease heartbeat period in seconds.
+        ephemeral: When ``True``, reap shards immediately when TCP sockets close.
+    """
     RUNTIME.connect(
         endpoints,
         lease_ttl_s=lease_ttl_s,
@@ -65,7 +76,11 @@ def connect(
 
 
 def cluster_info() -> list[dict[str, Any]]:
-    """Return live VRAM and shard telemetry from all connected GPU workers."""
+    """Return live VRAM and shard telemetry from all connected GPU workers.
+
+    Returns:
+        List of per-worker telemetry dictionaries.
+    """
     return RUNTIME.cluster_info()
 
 
@@ -84,14 +99,33 @@ def print_status() -> None:
     device_module.print_status()
 
 
-def serve_dashboard(*args: Any, **kwargs: Any) -> Any:
-    """Start the embedded Densor debug dashboard HTTP server."""
+def serve_dashboard(*args: Any, **kwargs: Any) -> DashboardServer:
+    """Start the embedded Densor debug dashboard HTTP server.
+
+    Args:
+        *args: Positional arguments forwarded to :func:`densor.dashboard.serve_dashboard`.
+        **kwargs: Keyword arguments forwarded to :func:`densor.dashboard.serve_dashboard`.
+
+    Returns:
+        Running :class:`densor.dashboard.DashboardServer` instance.
+    """
     from .dashboard import serve_dashboard as _serve_dashboard
 
     return _serve_dashboard(*args, **kwargs)
 
 
 def __getattr__(name: str) -> Any:
+    """Lazily resolve heavy optional top-level exports such as ``DashboardServer``.
+
+    Args:
+        name: Requested module attribute name.
+
+    Returns:
+        Resolved attribute object.
+
+    Raises:
+        AttributeError: If ``name`` is not a supported lazy export.
+    """
     if name == "DashboardServer":
         from .dashboard import DashboardServer
 
@@ -100,8 +134,15 @@ def __getattr__(name: str) -> Any:
 
 
 @contextmanager
-def default(device: str = "densor:0") -> Iterator[None]:
-    """Context manager setting PyTorch's default device to densor."""
+def default(device: str = "densor:0") -> Generator[None, None, None]:
+    """Context manager temporarily setting PyTorch's default device to ``device``.
+
+    Args:
+        device: Target default device string (defaults to ``"densor:0"``).
+
+    Yields:
+        ``None`` while the context manager is active.
+    """
     prev = torch.get_default_device()
     torch.set_default_device(device)
     try:

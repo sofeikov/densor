@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import fnmatch
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import torch
 
-import densor
-
 from .leaks import assert_no_leaks
-from .tolerances import EXCEPTION, WRONG_GRAD, WRONG_RESULT, CaseResult, Failure, compare_tensors
+from .tolerances import EXCEPTION, WRONG_GRAD, CaseResult, Failure, compare_tensors
 
 
 def _run_isolated(
@@ -19,6 +18,16 @@ def _run_isolated(
     fn: Callable[[], Failure | None],
     baseline: dict[str, dict[str, int]],
 ) -> CaseResult:
+    """Execute one autograd check case and enforce zero shard leaks afterward.
+
+    Args:
+        name: Case identifier string.
+        fn: Zero-argument check function returning ``Failure`` or ``None``.
+        baseline: Pre-suite baseline allocation dictionary.
+
+    Returns:
+        Recorded :class:`CaseResult`.
+    """
     t0 = time.perf_counter()
     failure: Failure | None = None
     try:
@@ -44,6 +53,15 @@ def _clone_params_to_densor(
     cpu_model: torch.nn.Module,
     dtype: torch.dtype,
 ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+    """Copy parameters of a CPU module onto ``densor:0`` with target ``dtype``.
+
+    Args:
+        cpu_model: Source CPU PyTorch module.
+        dtype: Target parameter dtype on ``densor:0``.
+
+    Returns:
+        Tuple of ``(cpu_params, densor_params)``.
+    """
     cpu_params = list(cpu_model.parameters())
     d_params: list[torch.nn.Parameter] = []
     for p in cpu_params:
@@ -53,7 +71,20 @@ def _clone_params_to_densor(
 
 
 def _case_mlp_odd_batch(dtype: torch.dtype) -> Callable[[], Failure | None]:
+    """Build an odd-batch multi-layer MLP forward/backward parity test for ``dtype``.
+
+    Args:
+        dtype: Floating-point dtype under test.
+
+    Returns:
+        Zero-argument callable running the parity check.
+    """
     def _run() -> Failure | None:
+        """Execute odd-batch MLP forward/backward comparison against CPU.
+
+        Returns:
+            :class:`Failure` on mismatch, else ``None``.
+        """
         torch.manual_seed(101)
         x_cpu = (torch.randn(13, 16, dtype=torch.float32) * 0.5).to(dtype=dtype).requires_grad_(True)
         w1_cpu = (torch.randn(16, 12, dtype=torch.float32) * 0.25).to(dtype=dtype).requires_grad_(True)
@@ -63,6 +94,19 @@ def _case_mlp_odd_batch(dtype: torch.dtype) -> Callable[[], Failure | None]:
         w3_cpu = (torch.randn(10, 6, dtype=torch.float32) * 0.25).to(dtype=dtype).requires_grad_(True)
 
         def _forward(x: torch.Tensor, w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor, b2: torch.Tensor, w3: torch.Tensor) -> torch.Tensor:
+            """Compute 3-layer MLP scalar loss.
+
+            Args:
+                x: Input batch tensor.
+                w1: Layer-1 weight matrix.
+                b1: Layer-1 bias vector.
+                w2: Layer-2 weight matrix.
+                b2: Layer-2 bias vector.
+                w3: Layer-3 projection matrix.
+
+            Returns:
+                Scalar loss tensor.
+            """
             h1 = torch.relu(torch.addmm(b1, x, w1))
             h2 = torch.nn.functional.gelu(torch.addmm(b2, h1, w2))
             return torch.mm(h2, w3).sum()
@@ -106,11 +150,25 @@ def _case_mlp_odd_batch(dtype: torch.dtype) -> Callable[[], Failure | None]:
 
 
 def _case_elementwise_and_reduce() -> Failure | None:
+    """Verify backward gradients across composed elementwise and reduction ops.
+
+    Returns:
+        :class:`Failure` on mismatch, else ``None``.
+    """
     torch.manual_seed(202)
     a_c = (torch.rand(7, 5, dtype=torch.float32) * 1.2 + 0.4).requires_grad_(True)
     b_c = (torch.rand(7, 5, dtype=torch.float32) * 1.2 + 0.4).requires_grad_(True)
 
     def _expr(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Evaluate composite differentiable expression on ``a`` and ``b``.
+
+        Args:
+            a: Positive input tensor.
+            b: Positive input tensor.
+
+        Returns:
+            Scalar loss tensor.
+        """
         u = torch.relu(a - 0.5) + torch.sigmoid(a) - torch.tanh(b)
         v = torch.nn.functional.silu(u) + torch.nn.functional.gelu(b)
         w = torch.exp(torch.clamp(v * 0.25, min=-1.0, max=1.0)) + torch.log(a)
@@ -139,11 +197,25 @@ def _case_elementwise_and_reduce() -> Failure | None:
 
 
 def _case_views_and_shared_weights() -> Failure | None:
+    """Verify gradient accumulation through strided views and reused weights.
+
+    Returns:
+        :class:`Failure` on mismatch, else ``None``.
+    """
     torch.manual_seed(303)
     x_c = torch.randn(8, 6, dtype=torch.float32, requires_grad=True)
     w_c = torch.randn(6, 6, dtype=torch.float32, requires_grad=True)
 
     def _expr(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        """Evaluate strided view and shared-weight matmul expression.
+
+        Args:
+            x: Input activation matrix.
+            w: Shared weight matrix.
+
+        Returns:
+            Scalar loss tensor.
+        """
         xs = x[::2, 1::2]  # (4, 3)
         ws = w[:3, :3]     # (3, 3)
         h1 = torch.mm(xs, ws.t())
@@ -173,6 +245,11 @@ def _case_views_and_shared_weights() -> Failure | None:
 
 
 def _case_native_fallback_bridge() -> Failure | None:
+    """Verify autograd across mixed native GPU ops and ``_cpu_fallback`` layers.
+
+    Returns:
+        :class:`Failure` on mismatch, else ``None``.
+    """
     torch.manual_seed(404)
     x_c = torch.randn(7, 8, dtype=torch.float32, requires_grad=True)
     lin1_c = torch.nn.Linear(8, 12)
@@ -181,6 +258,18 @@ def _case_native_fallback_bridge() -> Failure | None:
     target_c = torch.tensor([0, 2, 4, 1, 3, 2, 0], dtype=torch.long)
 
     def _forward(x: torch.Tensor, l1: torch.nn.Linear, ln: torch.nn.LayerNorm, l2: torch.nn.Linear, tgt: torch.Tensor) -> torch.Tensor:
+        """Compute cross-entropy plus softmax regularization loss.
+
+        Args:
+            x: Input batch tensor.
+            l1: First linear layer.
+            ln: LayerNorm layer routed through CPU fallback.
+            l2: Output linear projection layer.
+            tgt: Ground-truth class indices.
+
+        Returns:
+            Scalar loss tensor.
+        """
         h = torch.nn.functional.gelu(l1(x))
         h = ln(h)  # CPU fallback
         logits = l2(h)
@@ -231,6 +320,14 @@ def _case_native_fallback_bridge() -> Failure | None:
 
 
 def _case_optimizer_parity(*, quick: bool = False) -> Failure | None:
+    """Verify multi-step AdamW and SGD training parity with gradient clipping.
+
+    Args:
+        quick: Run fewer optimizer configurations and steps when ``True``.
+
+    Returns:
+        :class:`Failure` on mismatch, else ``None``.
+    """
     configs: list[tuple[str, Callable[[Any], torch.optim.Optimizer]]] = [
         ("adamw_default", lambda params: torch.optim.AdamW(params, lr=1e-3)),
         ("sgd_momentum", lambda params: torch.optim.SGD(params, lr=1e-2, momentum=0.9)),
@@ -278,7 +375,7 @@ def _case_optimizer_parity(*, quick: bool = False) -> Failure | None:
             if err:
                 return err
 
-        for idx, (pc, pd) in enumerate(zip(m_c.parameters(), m_d.parameters())):
+        for idx, (pc, pd) in enumerate(zip(m_c.parameters(), m_d.parameters(), strict=True)):
             err = compare_tensors(pd, pc, scale=2.0, label=f"{opt_name}_param_{idx}")
             if err:
                 return err
@@ -293,7 +390,18 @@ def run_autograd_suite(
     baseline: dict[str, dict[str, int]] | None = None,
     on_case_done: Callable[[CaseResult], None] | None = None,
 ) -> list[CaseResult]:
-    """Run autograd forward and backward gradient checks against CPU PyTorch."""
+    """Run autograd forward and backward gradient checks against CPU PyTorch.
+
+    Args:
+        quick: Run a fast subset of dtypes and optimizer variants when ``True``.
+        case_filter: Optional case substring or glob pattern.
+        fail_fast: Stop immediately on the first failed case when ``True``.
+        baseline: Baseline allocation metrics for leak detection.
+        on_case_done: Optional callback invoked after each case completes.
+
+    Returns:
+        List of :class:`CaseResult` outcomes for executed autograd cases.
+    """
     dtypes = (torch.float32, torch.float16) if quick else (torch.float32, torch.float64, torch.float16, torch.bfloat16)
     all_cases: list[tuple[str, Callable[[], Failure | None]]] = [
         (f"autograd/mlp_odd_batch_{str(dt).replace('torch.', '')}", _case_mlp_odd_batch(dt))

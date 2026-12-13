@@ -14,6 +14,8 @@ class _ExtensibleModel(BaseModel):
 
 
 class HealthResponse(BaseModel):
+    """Server health, uptime, and probe configuration summary."""
+
     ok: bool
     framework: Literal["fastapi"] = "fastapi"
     host: str
@@ -24,6 +26,8 @@ class HealthResponse(BaseModel):
 
 
 class UnifiedPoolInfo(_ExtensibleModel):
+    """Aggregated unified ``densor:0`` memory pool and wire telemetry."""
+
     device: str = "densor:0"
     name: str = "Densor Unified (CUDA+MPS)"
     tier0_total_bytes: int = 0
@@ -46,6 +50,8 @@ class UnifiedPoolInfo(_ExtensibleModel):
 
 
 class WorkerInfo(_ExtensibleModel):
+    """Per-worker GPU/CPU memory, tiering, and network link telemetry."""
+
     name: str
     endpoint: str
     host: str
@@ -80,6 +86,8 @@ class WorkerInfo(_ExtensibleModel):
 
 
 class TopologyNode(_ExtensibleModel):
+    """Controller or worker node rendered in the cluster topology graph."""
+
     id: str
     kind: Literal["controller", "worker"]
     label: str
@@ -91,6 +99,8 @@ class TopologyNode(_ExtensibleModel):
 
 
 class TopologyEdge(_ExtensibleModel):
+    """Control or transport link connecting topology graph nodes."""
+
     id: str
     source: str
     target: str
@@ -103,12 +113,16 @@ class TopologyEdge(_ExtensibleModel):
 
 
 class TopologyGraph(_ExtensibleModel):
+    """Cluster topology graph layout, nodes, and edges."""
+
     layout: Literal["hub-and-spoke", "mesh", "dag"] = "hub-and-spoke"
     nodes: list[TopologyNode] = Field(default_factory=list)
     edges: list[TopologyEdge] = Field(default_factory=list)
 
 
 class ClusterResponse(_ExtensibleModel):
+    """Full ``/api/cluster`` snapshot payload."""
+
     timestamp: float
     platform: str
     mode: str
@@ -120,6 +134,8 @@ class ClusterResponse(_ExtensibleModel):
 
 
 class ShardPlacement(_ExtensibleModel):
+    """Per-worker slice placement metadata for a single tensor shard."""
+
     worker_idx: int | None = None
     worker_name: str
     endpoint: str = ""
@@ -134,6 +150,8 @@ class ShardPlacement(_ExtensibleModel):
 
 
 class StorageShardEntry(_ExtensibleModel):
+    """Logical tensor storage record and its constituent worker shards."""
+
     storage_id: int | str
     shape: list[int]
     dtype: str
@@ -149,6 +167,8 @@ class StorageShardEntry(_ExtensibleModel):
 
 
 class TierSummary(BaseModel):
+    """Aggregate byte and shard counts split by Tier-0 VRAM vs Tier-1 RAM."""
+
     tier0_bytes: int = 0
     tier0_shards: int = 0
     tier1_bytes: int = 0
@@ -156,6 +176,8 @@ class TierSummary(BaseModel):
 
 
 class ShardsResponse(BaseModel):
+    """Response payload for ``GET /api/shards``."""
+
     timestamp: float
     count: int
     tier_summary: TierSummary
@@ -164,6 +186,8 @@ class ShardsResponse(BaseModel):
 
 
 class OpStats(BaseModel):
+    """Aggregate native-vs-fallback dispatch counts and latency percentiles."""
+
     total: int
     native: int
     cpu_fallback: int
@@ -178,6 +202,8 @@ class OpStats(BaseModel):
 
 
 class OpRecord(_ExtensibleModel):
+    """Single ATen dispatch entry from the runtime ring buffer."""
+
     seq: int
     timestamp: float
     op: str
@@ -197,12 +223,16 @@ class OpRecord(_ExtensibleModel):
 
 
 class OpsRecentResponse(BaseModel):
+    """Response payload for ``GET /api/ops/recent``."""
+
     timestamp: float
     stats: OpStats
     ops: list[OpRecord]
 
 
 class SessionInfo(_ExtensibleModel):
+    """Controller or worker-tracked session lease and allocation summary."""
+
     session_id: str
     pid: int | None = None
     hostname: str = "unknown"
@@ -223,6 +253,8 @@ class SessionInfo(_ExtensibleModel):
 
 
 class SessionsResponse(BaseModel):
+    """Response payload for ``GET /api/sessions``."""
+
     timestamp: float
     count: int
     sessions: list[SessionInfo]
@@ -237,6 +269,8 @@ class GcRequest(BaseModel):
 
 
 class WorkerGcResult(BaseModel):
+    """Per-worker garbage-collection execution result."""
+
     worker: str
     ok: bool
     freed: int = 0
@@ -245,6 +279,8 @@ class WorkerGcResult(BaseModel):
 
 
 class GcResponse(BaseModel):
+    """Response payload for ``POST /api/gc``."""
+
     ok: bool
     released_probe_tensors: int
     freed_shards: int
@@ -264,6 +300,8 @@ class ProbeRequest(BaseModel):
 
 
 class ProbeResponse(_ExtensibleModel):
+    """Response payload for ``POST /api/probe``."""
+
     ok: bool
     action: str
     message: str = ""

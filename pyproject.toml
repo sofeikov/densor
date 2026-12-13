@@ -18,6 +18,8 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-xdist>=3.6",
+    "ruff>=0.11",
+    "ty",
 ]
 
 [project.scripts]
@@ -30,3 +32,20 @@ include = ["densor*"]
 
 [tool.setuptools.package-data]
 "densor.dashboard" = ["static/*", "static/**/*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "D", "ANN", "T20"]
+ignore = [
+    "E501",    # Do not enforce 80-char / strict line-length limit
+    "ANN401",  # Allow typing.Any for dynamic PyTorch ATen ops and JSON/RPC payloads
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ty.environment]
+python-version = "3.11"

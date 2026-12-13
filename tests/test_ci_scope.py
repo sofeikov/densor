@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import subprocess
 import unittest
+from pathlib import Path
 
 SCOPE_SCRIPT = Path(__file__).resolve().parent.parent / ".github" / "scripts" / "ci-scope.sh"
 
@@ -34,7 +34,10 @@ def _run_scope(paths: list[str]) -> dict[str, str]:
 
 
 class CiScopeTests(unittest.TestCase):
+    """Tests covering docs-only skip, Python/C++ scoping, and frontend CI triggers."""
+
     def test_docs_only_changes_skip_tests_and_frontend(self) -> None:
+        """Verify documentation and workflow page edits skip both test and frontend jobs."""
         out = _run_scope([
             "README.md",
             "AGENTS.md",
@@ -47,6 +50,7 @@ class CiScopeTests(unittest.TestCase):
         self.assertEqual(out, {"tests": "false", "frontend": "false"})
 
     def test_python_and_cpp_changes_skip_frontend(self) -> None:
+        """Verify backend Python and C++ edits trigger tests while skipping frontend jobs."""
         self.assertEqual(
             _run_scope(["README.md", "densor/runtime.py"]),
             {"tests": "true", "frontend": "false"},
@@ -57,6 +61,7 @@ class CiScopeTests(unittest.TestCase):
         )
 
     def test_frontend_and_schema_changes_run_frontend(self) -> None:
+        """Verify frontend, schema, static bundle, and CI workflow changes trigger frontend jobs."""
         self.assertEqual(
             _run_scope(["frontend/src/App.tsx"]),
             {"tests": "true", "frontend": "true"},
@@ -79,6 +84,7 @@ class CiScopeTests(unittest.TestCase):
         )
 
     def test_empty_input_runs_all(self) -> None:
+        """Verify empty changed-file input triggers both tests and frontend CI jobs."""
         self.assertEqual(_run_scope([]), {"tests": "true", "frontend": "true"})
 
 

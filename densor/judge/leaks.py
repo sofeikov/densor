@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-from typing import Any
 
 import densor
 
@@ -29,7 +28,11 @@ def flush_and_sync() -> None:
 
 
 def capture_leak_baseline() -> dict[str, dict[str, int]]:
-    """Capture clean per-worker baseline allocation metrics before running cases."""
+    """Capture clean per-worker baseline allocation metrics before running cases.
+
+    Returns:
+        Mapping from worker endpoint/name to baseline allocation counters.
+    """
     flush_and_sync()
     baseline: dict[str, dict[str, int]] = {}
     for w in densor.cluster_info():
@@ -47,7 +50,15 @@ def assert_no_leaks(
     *,
     strict_tier0_used: bool | None = None,
 ) -> Failure | None:
-    """Verify zero leaked storages, zero shards, and zero Tier-0/Tier-1 shard bytes."""
+    """Verify zero leaked storages, zero shards, and zero Tier-0/Tier-1 shard bytes.
+
+    Args:
+        baseline: Optional baseline allocation metrics from :func:`capture_leak_baseline`.
+        strict_tier0_used: Override whether ``tier0_used == 0`` is strictly enforced.
+
+    Returns:
+        :class:`Failure` with category ``SHARD_LEAK`` if leaks exist, else ``None``.
+    """
     flush_and_sync()
 
     with densor.RUNTIME._lock:

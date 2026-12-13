@@ -24,7 +24,15 @@ DTYPE_TOLERANCES: dict[torch.dtype, tuple[float, float]] = {
 
 
 def tolerance_for_dtype(dtype: torch.dtype, *, scale: float = 1.0) -> tuple[float, float]:
-    """Return (rtol, atol) for a floating dtype, optionally scaled."""
+    """Return ``(rtol, atol)`` for a floating dtype, optionally scaled.
+
+    Args:
+        dtype: PyTorch scalar dtype.
+        scale: Multiplier applied to both relative and absolute tolerances.
+
+    Returns:
+        Tuple of ``(rtol, atol)``.
+    """
     rtol, atol = DTYPE_TOLERANCES.get(dtype, (1e-4, 1e-4))
     return rtol * scale, atol * scale
 
@@ -39,6 +47,11 @@ class Failure:
     case: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this failure record to a JSON-compatible dictionary.
+
+        Returns:
+            Failure dictionary representation.
+        """
         return {
             "category": self.category,
             "message": self.message,
@@ -59,6 +72,11 @@ class CaseResult:
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this test case outcome to a JSON-compatible dictionary.
+
+        Returns:
+            Case result dictionary representation.
+        """
         return {
             "name": self.name,
             "suite": self.suite,
@@ -81,6 +99,11 @@ class SuiteSummary:
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this suite summary to a JSON-compatible dictionary.
+
+        Returns:
+            Suite summary dictionary representation.
+        """
         return {
             "name": self.name,
             "total": self.total,
@@ -103,6 +126,11 @@ class JudgeReport:
     elapsed_s: float
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the full judge report into a JSON-compatible dictionary.
+
+        Returns:
+            Complete report dictionary with cluster info, suites, and failures.
+        """
         return {
             "ok": self.ok,
             "seed": self.seed,
@@ -126,6 +154,15 @@ class JudgeReport:
 
 
 def _flat_to_coords(flat_idx: int, shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Convert a linear flat element index into N-D tensor coordinates.
+
+    Args:
+        flat_idx: Zero-based linear index into a flattened C-order tensor.
+        shape: Target N-D tensor shape.
+
+    Returns:
+        Coordinate tuple matching ``shape``.
+    """
     if not shape:
         return ()
     coords: list[int] = []
@@ -148,7 +185,21 @@ def compare_tensors(
     category: str = WRONG_RESULT,
     require_densor_device: bool = True,
 ) -> Failure | None:
-    """Compare a densor tensor against a CPU reference tensor."""
+    """Compare a densor tensor against a CPU reference tensor.
+
+    Args:
+        actual: Output tensor under test.
+        expected_cpu: Ground-truth CPU reference tensor.
+        label: Diagnostic label identifying the tensor in failure messages.
+        rtol: Optional relative tolerance override.
+        atol: Optional absolute tolerance override.
+        scale: Tolerance multiplier applied when ``rtol``/``atol`` are omitted.
+        category: Failure category constant used when values differ.
+        require_densor_device: Require ``actual.device.type == "densor"`` when ``True``.
+
+    Returns:
+        :class:`Failure` describing any mismatch, or ``None`` if equal within tolerance.
+    """
     if require_densor_device and actual.device.type != "densor":
         return Failure(
             WRONG_METADATA,

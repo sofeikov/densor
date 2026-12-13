@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from typing import Any
 
 import torch
 
-import densor
 from densor.judge import (
     EXIT_FAILED,
     EXIT_OK,
@@ -23,19 +22,21 @@ from densor.judge import (
     LocalCluster,
     assert_no_leaks,
     capture_leak_baseline,
-    main as judge_main,
     run_judge,
 )
+from densor.judge import main as judge_main
 from densor.judge.eviction import run_eviction_suite
 
 
 def _free_port() -> int:
+    """Return an available ephemeral TCP port on loopback."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
 
 
 def _wait_tcp(host: str, port: int, timeout: float = 10.0) -> None:
+    """Poll until a TCP connection succeeds or ``timeout`` expires."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -47,7 +48,10 @@ def _wait_tcp(host: str, port: int, timeout: float = 10.0) -> None:
 
 
 class JudgeSuiteTests(unittest.TestCase):
+    """Integration tests covering ``densor.judge`` suites, leak checks, and CLI outputs."""
+
     def test_single_worker_judge_passes_with_zero_leaks(self) -> None:
+        """Verify quick judge run on 1 worker passes without leaks."""
         report = run_judge(
             suites=("ops", "autograd", "eviction"),
             force_local=True,
@@ -63,6 +67,7 @@ class JudgeSuiteTests(unittest.TestCase):
         self.assertEqual(len(report.cluster_info), 1)
 
     def test_two_worker_heterogeneous_judge_passes_with_zero_leaks(self) -> None:
+        """Verify quick judge run on 2 workers passes without leaks."""
         report = run_judge(
             suites=("ops", "autograd", "eviction"),
             force_local=True,
@@ -77,6 +82,7 @@ class JudgeSuiteTests(unittest.TestCase):
         self.assertEqual(len(report.cluster_info), 2)
 
     def test_forced_eviction_triggers_dma_and_frees_all_tiers(self) -> None:
+        """Verify constrained VRAM budget forces Tier-1 eviction and cleans up shards."""
         with LocalCluster(num_workers=2, device="cpu", vram_budget=1024 * 1024) as lc:
             results = run_eviction_suite(budget_spec="1MiB", quick=True)
             self.assertEqual(len(results), 3)
@@ -99,6 +105,7 @@ class JudgeSuiteTests(unittest.TestCase):
                 self.assertEqual(info["tier1_used"], 0)
 
     def test_subprocess_worker_vram_budget_and_cli_json_end_to_end(self) -> None:
+        """Verify ``densor.judge`` CLI connects to subprocess workers and emits valid JSON."""
         port0 = _free_port()
         port1 = _free_port()
         procs = [
@@ -176,6 +183,7 @@ class JudgeSuiteTests(unittest.TestCase):
                     p.kill()
 
     def test_fails_loudly_on_numerical_mismatch(self) -> None:
+        """Verify judge flags numerical output mismatches as ``WRONG_RESULT``."""
         with LocalCluster(num_workers=1, device="cpu") as lc:
             orig_handle = lc.workers[0].handle
 
@@ -206,6 +214,7 @@ class JudgeSuiteTests(unittest.TestCase):
             self.assertEqual(report.results[0].failure.category, WRONG_RESULT)
 
     def test_fails_loudly_on_shard_leak(self) -> None:
+        """Verify judge flags lingering shards as ``SHARD_LEAK`` and fails CLI exit code."""
         with LocalCluster(num_workers=1, device="cpu") as lc:
             baseline = capture_leak_baseline()
             leaked_tensor = torch.ones((4, 4), device="densor:0")
@@ -232,6 +241,7 @@ class JudgeSuiteTests(unittest.TestCase):
             self.assertEqual(rc, EXIT_FAILED)
 
     def test_cli_help_and_json_file_output(self) -> None:
+        """Verify ``--help`` output and ``--json <path>`` report file creation."""
         help_proc = subprocess.run(
             [sys.executable, "-m", "densor.judge", "--help"],
             capture_output=True,
@@ -268,6 +278,7 @@ class JudgeSuiteTests(unittest.TestCase):
             self.assertEqual(data["passed"], 1)
 
     def test_runtime_edge_case_regressions(self) -> None:
+        """Verify reduction, dtype promotion, scalar resize, and integer matmul edge cases."""
         with LocalCluster(num_workers=2, device="auto"):
             baseline = capture_leak_baseline()
 

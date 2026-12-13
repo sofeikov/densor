@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import asynccontextmanager
-from pathlib import Path
 import signal
 import socket
 import threading
 import time
-from typing import Annotated, Any, AsyncIterator, Callable
 import webbrowser
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Any
 
-from fastapi import FastAPI, Request
-from fastapi.staticfiles import StaticFiles
 import typer
 import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.staticfiles import StaticFiles
 
 from ..cli_utils import run_typer_cli
 from ..logging_utils import configure_logging, get_logger
@@ -33,12 +33,29 @@ def create_app(
     host_ref: Callable[[], tuple[str, int]] | None = None,
     manage_state_lifecycle: bool | None = None,
 ) -> FastAPI:
-    """Create the FastAPI application serving static UI assets, JSON API, SSE, and OpenAPI."""
+    """Create the FastAPI application serving static UI assets, JSON API, SSE, and OpenAPI.
+
+    Args:
+        state: Optional pre-built :class:`DashboardState` instance.
+        host_ref: Optional callable returning ``(host, port)`` of the bound socket.
+        manage_state_lifecycle: Override whether the FastAPI lifespan closes ``state``.
+
+    Returns:
+        Configured :class:`FastAPI` application instance.
+    """
     dash_state = state if state is not None else DashboardState()
     owns_state = (state is None) if manage_state_lifecycle is None else bool(manage_state_lifecycle)
 
     @asynccontextmanager
-    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        """Manage FastAPI startup/shutdown lifecycle and close owned dashboard state.
+
+        Args:
+            _app: FastAPI application instance.
+
+        Yields:
+            ``None`` for the active application lifetime.
+        """
         try:
             yield
         finally:
@@ -60,6 +77,15 @@ def create_app(
 
     @app.middleware("http")
     async def _no_store_headers(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        """Disable browser/proxy caching for HTML UI and live JSON API routes.
+
+        Args:
+            request: Incoming Starlette/FastAPI request.
+            call_next: Next ASGI middleware or route handler.
+
+        Returns:
+            HTTP response with ``Cache-Control: no-store`` when applicable.
+        """
         response = await call_next(request)
         path = request.url.path
         if path in ("/", "/index.html") or (path.startswith("/api/") and path != "/api/events"):
@@ -83,15 +109,25 @@ class DashboardServer:
         state: DashboardState,
         quiet: bool = True,
     ) -> None:
-        self.state = state
+        """Bind the listening socket and configure the embedded Uvicorn server.
+
+        Args:
+            host: Bind address (IPv4, IPv6, or hostname).
+            port: TCP port (``0`` selects an ephemeral free port).
+            state: Shared :class:`DashboardState` backing the API routes.
+            quiet: Suppress Uvicorn access logs and lower log verbosity when ``True``.
+        """
+        self.state: DashboardState = state
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        self._sock = socket.socket(family, socket.SOCK_STREAM)
+        self._sock: socket.socket = socket.socket(family, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, int(port)))
         self._sock.listen(128)
-        self.host, self.port = self._sock.getsockname()[:2]
+        sockname = self._sock.getsockname()
+        self.host: str = str(sockname[0])
+        self.port: int = int(sockname[1])
 
-        self.app = create_app(
+        self.app: FastAPI = create_app(
             state,
             host_ref=lambda: (self.host, self.port),
             manage_state_lifecycle=False,
@@ -103,17 +139,26 @@ class DashboardServer:
             log_level="warning" if quiet else "info",
             access_log=not quiet,
         )
-        self._server = uvicorn.Server(config)
-        self._server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        self._server: uvicorn.Server = uvicorn.Server(config)
         self._thread: threading.Thread | None = None
-        self._stopped = threading.Event()
+        self._stopped: threading.Event = threading.Event()
 
     @property
     def url(self) -> str:
+        """Return the base HTTP URL for connecting to this dashboard server.
+
+        Returns:
+            Base HTTP URL string.
+        """
         disp_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
         return f"http://{disp_host}:{self.port}"
 
     def start(self) -> DashboardServer:
+        """Start serving HTTP requests in a background daemon thread.
+
+        Returns:
+            ``self`` once Uvicorn reports readiness (or timeout elapses).
+        """
         if self._thread is not None:
             return self
         self._thread = threading.Thread(
@@ -129,10 +174,12 @@ class DashboardServer:
         return self
 
     def wait(self) -> None:
+        """Block until :meth:`stop` is called."""
         while not self._stopped.is_set():
             self._stopped.wait(0.5)
 
     def stop(self) -> None:
+        """Signal shutdown, join the Uvicorn thread, close the socket, and release state."""
         if self._stopped.is_set():
             return
         self._stopped.set()
@@ -147,9 +194,19 @@ class DashboardServer:
         self.state.close()
 
     def __enter__(self) -> DashboardServer:
+        """Start the dashboard server when entering a context manager block.
+
+        Returns:
+            Started :class:`DashboardServer` instance.
+        """
         return self.start()
 
     def __exit__(self, *_exc: object) -> None:
+        """Stop the dashboard server upon exiting the context manager block.
+
+        Args:
+            *_exc: Exception tuple ignored during cleanup.
+        """
         self.stop()
 
 
@@ -166,7 +223,23 @@ def serve_dashboard(
     enable_probe: bool | None = None,
     quiet: bool = True,
 ) -> DashboardServer:
-    """Start the embedded Densor FastAPI debug dashboard server."""
+    """Start the embedded Densor FastAPI debug dashboard server.
+
+    Args:
+        host: Bind address (defaults to ``"127.0.0.1"``).
+        port: HTTP port (defaults to ``7700``; ``0`` selects an ephemeral port).
+        endpoints: Optional explicit list of worker endpoint dictionaries.
+        runtime: Optional :class:`DensorRuntime` instance to inspect.
+        state_file: Optional NVML cluster state JSON file path.
+        timeout: Per-worker RPC timeout in seconds.
+        open_browser: Open the dashboard URL in the system browser when ``True``.
+        block: Block the calling thread until interrupted when ``True``.
+        enable_probe: Override ``POST /api/probe`` policy (defaults to loopback-only).
+        quiet: Suppress Uvicorn access logs when ``True``.
+
+    Returns:
+        Started :class:`DashboardServer` instance.
+    """
     if enable_probe is None:
         enable_probe = _is_loopback(host)
 

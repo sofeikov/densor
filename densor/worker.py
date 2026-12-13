@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Sequence
-from dataclasses import dataclass, field
 import gc
 import itertools
 import os
@@ -15,6 +12,9 @@ import sys
 import threading
 import time
 import traceback
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -30,6 +30,15 @@ logger = get_logger(__name__)
 
 
 def _select_device(requested: str) -> torch.device:
+    """Resolve a requested device string into a concrete :class:`torch.device`.
+
+    Args:
+        requested: Device specification string (``"auto"``, ``"cpu"``, ``"mps"``,
+            or ``"cuda:N"``).
+
+    Returns:
+        Selected PyTorch execution device.
+    """
     if requested != "auto":
         return torch.device(requested)
     if torch.cuda.is_available():
@@ -39,7 +48,13 @@ def _select_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
-def _query_nvidia_smi() -> dict[str, int] | None:
+def _query_nvidia_smi() -> dict[str, Any] | None:
+    """Query local NVIDIA GPU name, memory usage, and utilization via ``nvidia-smi``.
+
+    Returns:
+        Dictionary with ``smi_name``, ``smi_used_bytes``, ``smi_total_bytes``,
+        and ``util_gpu`` keys, or ``None`` if ``nvidia-smi`` is unavailable.
+    """
     try:
         out = subprocess.check_output(
             [
@@ -67,6 +82,12 @@ def _query_nvidia_smi() -> dict[str, int] | None:
 
 
 def _query_ioreg_gpu() -> dict[str, int]:
+    """Query Apple Silicon ``IOAccelerator`` GPU memory and utilization stats.
+
+    Returns:
+        Dictionary containing optional ``ioreg_in_use``, ``ioreg_alloc``, and
+        ``util_gpu`` integer telemetry values.
+    """
     info: dict[str, int] = {}
     try:
         out = subprocess.check_output(
@@ -89,6 +110,11 @@ def _query_ioreg_gpu() -> dict[str, int]:
 
 
 def _get_mac_chip_name() -> str:
+    """Return a human-readable Apple Silicon GPU display name using ``sysctl``.
+
+    Returns:
+        Formatted chip name suffixed with ``"(MPS)"``.
+    """
     try:
         out = subprocess.check_output(
             ["sysctl", "-n", "machdep.cpu.brand_string"],
@@ -103,7 +129,11 @@ def _get_mac_chip_name() -> str:
 
 
 def _query_host_ram() -> tuple[int, int]:
-    """Return (used_bytes, total_bytes) of host RAM using stdlib-only OS probes."""
+    """Return ``(used_bytes, total_bytes)`` of host RAM using stdlib-only OS probes.
+
+    Returns:
+        Tuple of ``(used_bytes, total_bytes)``, or ``(0, 0)`` if probing fails.
+    """
     try:
         if sys.platform == "darwin":
             total_b = int(
@@ -139,7 +169,7 @@ def _query_host_ram() -> tuple[int, int]:
 
         if sys.platform.startswith("linux"):
             meminfo: dict[str, int] = {}
-            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
                 for line in fh:
                     if ":" not in line:
                         continue
@@ -184,7 +214,18 @@ _BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
 
 
 def parse_byte_size(spec: str | int) -> int:
-    """Parse a byte budget string (e.g. '128MiB', '2M', '64MB') or integer bytes."""
+    """Parse a byte budget string (such as ``"128MiB"``) or integer into bytes.
+
+    Args:
+        spec: Human-readable size string or non-negative integer byte count.
+
+    Returns:
+        Parsed size in bytes.
+
+    Raises:
+        ValueError: If ``spec`` is empty, negative, a boolean, or has an
+            unknown unit suffix.
+    """
     if isinstance(spec, bool):
         raise ValueError(f"Invalid byte size: {spec!r}")
     if isinstance(spec, int):
@@ -236,13 +277,23 @@ class DensorWorker:
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.5,
     ) -> None:
-        self.name = name
-        self.device = device
-        self.backend = device.type
+        """Initialize a worker shard store and launch its lease-reaper thread.
+
+        Args:
+            name: Human-readable worker identifier.
+            device: Target PyTorch execution device (CUDA, MPS, or CPU).
+            vram_budget: Optional Tier-0 VRAM cap in bytes before LRU eviction.
+            ram_budget: Optional Tier-1 host RAM capacity advertised in telemetry.
+            default_lease_ttl_s: Default controller session lease TTL in seconds.
+            reap_interval_s: Background reaper polling interval in seconds.
+        """
+        self.name: str = name
+        self.device: torch.device = device
+        self.backend: str = device.type
         self.vram_budget: int | None = int(vram_budget) if (vram_budget is not None and int(vram_budget) > 0) else None
         self.ram_budget: int | None = int(ram_budget) if (ram_budget is not None and int(ram_budget) > 0) else None
-        self.default_lease_ttl_s = max(0.05, float(default_lease_ttl_s))
-        self.reap_interval_s = max(0.02, float(reap_interval_s))
+        self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
+        self.reap_interval_s: float = max(0.02, float(reap_interval_s))
         self.shards: dict[int, torch.Tensor] = {}
         self.shard_meta: dict[int, dict[str, Any]] = {}
         self.tier0_order: OrderedDict[int, int] = OrderedDict()
@@ -251,21 +302,23 @@ class DensorWorker:
         self.reaped_sessions: int = 0
         self.reaped_shards: int = 0
         self.reaped_bytes: int = 0
-        self.lock = threading.Lock()
-        self._conn_tls = threading.local()
-        self._stop_event = threading.Event()
-        self._reaper_wakeup = threading.Event()
+        self.lock: threading.Lock = threading.Lock()
+        self._conn_tls: threading.local = threading.local()
+        self._stop_event: threading.Event = threading.Event()
+        self._reaper_wakeup: threading.Event = threading.Event()
         self.tier0_to_tier1_bytes: int = 0
         self.tier1_to_tier0_bytes: int = 0
         self.evictions: int = 0
         self.promotions: int = 0
+        device_name: str
         if self.backend == "cuda":
-            self.device_name = torch.cuda.get_device_name(self.device)
+            device_name = torch.cuda.get_device_name(self.device)
         elif self.backend == "mps":
-            self.device_name = _get_mac_chip_name()
+            device_name = _get_mac_chip_name()
         else:
-            self.device_name = "CPU"
-        self._reaper_thread = threading.Thread(
+            device_name = "CPU"
+        self.device_name: str = device_name
+        self._reaper_thread: threading.Thread = threading.Thread(
             target=self._reaper_loop,
             name=f"densor-reaper-{name}",
             daemon=True,
@@ -280,6 +333,11 @@ class DensorWorker:
             self._reaper_thread.join(timeout=1.0)
 
     def _current_conn_id(self) -> int | None:
+        """Return the active connection ID bound to the current server thread.
+
+        Returns:
+            Numeric connection ID or ``None`` for direct in-process calls.
+        """
         return getattr(self._conn_tls, "conn_id", None)
 
     def _register_or_refresh_session_locked(
@@ -292,6 +350,20 @@ class DensorWorker:
         hostname: str | None = None,
         create_if_missing: bool = True,
     ) -> SessionLease | None:
+        """Register a new controller session lease or refresh its expiration deadline.
+
+        Args:
+            session_id: Unique controller session identifier.
+            lease_ttl_s: Optional lease TTL override in seconds.
+            ephemeral: Optional flag enabling immediate reaping on TCP disconnect.
+            owner_pid: Optional controller process ID.
+            hostname: Optional controller host name.
+            create_if_missing: When ``False``, return ``None`` if ``session_id``
+                is not already registered.
+
+        Returns:
+            Active :class:`SessionLease` or ``None`` if missing and not created.
+        """
         now_wall = time.time()
         now_mono = time.monotonic()
         conn_id = self._current_conn_id()
@@ -335,9 +407,22 @@ class DensorWorker:
 
     @staticmethod
     def _nbytes(tensor: torch.Tensor) -> int:
+        """Compute total byte footprint of a tensor shard.
+
+        Args:
+            tensor: PyTorch tensor shard.
+
+        Returns:
+            Number of occupied bytes.
+        """
         return int(tensor.numel() * tensor.element_size())
 
     def _tier0_shard_bytes_locked(self) -> int:
+        """Return sum of bytes across shards currently resident in Tier-0 VRAM.
+
+        Returns:
+            Total Tier-0 resident shard bytes.
+        """
         return sum(
             self._nbytes(t)
             for sid, t in self.shards.items()
@@ -345,6 +430,11 @@ class DensorWorker:
         )
 
     def _evict_to_tier1_locked(self, sid: int) -> None:
+        """Spill a Tier-0 shard to Tier-1 host CPU memory.
+
+        Args:
+            sid: Shard identifier to evict.
+        """
         t = self.shards[sid]
         nbytes = self._nbytes(t)
         cpu_t = t.detach().to("cpu")
@@ -367,6 +457,15 @@ class DensorWorker:
         del t
 
     def _evict_for_budget_locked(self, need_bytes: int, protect: set[int]) -> int:
+        """Evict LRU Tier-0 shards until ``need_bytes`` fits within ``vram_budget``.
+
+        Args:
+            need_bytes: Additional Tier-0 bytes required.
+            protect: Set of shard IDs pinned for the current operation.
+
+        Returns:
+            Number of shards evicted to Tier-1.
+        """
         if self.vram_budget is None:
             return 0
         evicted = 0
@@ -388,6 +487,15 @@ class DensorWorker:
         return evicted
 
     def _ensure_in_tier0_locked(self, sid: int, protect: set[int]) -> tuple[torch.Tensor, int]:
+        """Promote a shard from Tier-1 to Tier-0 if needed and refresh LRU order.
+
+        Args:
+            sid: Shard identifier to access.
+            protect: Set of shard IDs pinned against eviction during promotion.
+
+        Returns:
+            Tuple of ``(tier0_tensor, evicted_count)``.
+        """
         t = self.shards[sid]
         if sid not in self.tier1_shards:
             if sid in self.tier0_order:
@@ -422,6 +530,18 @@ class DensorWorker:
         src_sid: int | None = None,
         protect: set[int] | None = None,
     ) -> int:
+        """Insert or replace a shard in Tier-0 while enforcing ``vram_budget``.
+
+        Args:
+            sid: Destination shard identifier.
+            tensor: Materialized tensor shard.
+            req: Optional originating RPC metadata dictionary.
+            src_sid: Optional source shard ID whose metadata should be inherited.
+            protect: Optional set of shard IDs protected from eviction.
+
+        Returns:
+            Number of shards evicted to make room for ``tensor``.
+        """
         new_bytes = self._nbytes(tensor)
         old_bytes = self._nbytes(self.shards[sid]) if (sid in self.shards and sid not in self.tier1_shards) else 0
         delta_bytes = max(0, new_bytes - old_bytes)
@@ -442,6 +562,14 @@ class DensorWorker:
         return evicted
 
     def _shard_tier(self, sid: int) -> str:
+        """Determine the current memory tier label for ``sid``.
+
+        Args:
+            sid: Shard identifier.
+
+        Returns:
+            ``"tier1"`` or ``"tier0"``.
+        """
         tier1_shards = getattr(self, "tier1_shards", None)
         if tier1_shards is not None and sid in tier1_shards:
             return "tier1"
@@ -451,6 +579,15 @@ class DensorWorker:
         return "tier0"
 
     def _infer_tier(self, tensor: torch.Tensor, req: dict[str, Any] | None = None) -> str:
+        """Infer initial memory tier from request metadata or tensor placement.
+
+        Args:
+            tensor: Tensor stored on the worker.
+            req: Optional RPC request metadata dictionary.
+
+        Returns:
+            Inferred tier string (``"tier0"`` or ``"tier1"``).
+        """
         if req and req.get("tier") is not None:
             return str(req["tier"])
         if tensor.device.type in ("cuda", "mps"):
@@ -468,6 +605,15 @@ class DensorWorker:
         src_sid: int | None = None,
         tier: str | None = None,
     ) -> None:
+        """Store ownership, slice range, and tier metadata for shard ``sid``.
+
+        Args:
+            sid: Shard identifier.
+            tensor: Stored shard tensor.
+            req: Optional RPC request carrying ``storage_id``, ``session_id``, and range info.
+            src_sid: Optional source shard ID to inherit metadata from.
+            tier: Explicit tier override string.
+        """
         req = req or {}
         src_meta = self.shard_meta.get(src_sid) if src_sid is not None else None
         prev_meta = self.shard_meta.get(sid)
@@ -491,6 +637,11 @@ class DensorWorker:
             )
 
     def _list_shards_locked(self) -> list[dict[str, Any]]:
+        """Build a sorted telemetry list of all shards currently held by this worker.
+
+        Returns:
+            List of per-shard metadata dictionaries.
+        """
         rows: list[dict[str, Any]] = []
         for sid, tensor in sorted(self.shards.items()):
             meta = self.shard_meta.get(sid, {})
@@ -519,6 +670,11 @@ class DensorWorker:
         return rows
 
     def _sessions_summary_locked(self) -> list[dict[str, Any]]:
+        """Summarize active and untracked session leases and their shard usage.
+
+        Returns:
+            List of per-session summary dictionaries.
+        """
         now_mono = time.monotonic()
         by_session: dict[str, dict[str, Any]] = {}
         for sess_id, lease in self.sessions.items():
@@ -538,9 +694,9 @@ class DensorWorker:
         for sid, tensor in self.shards.items():
             meta = self.shard_meta.get(sid, {})
             session_id = str(meta.get("session_id") or "untracked")
-            entry = by_session.get(session_id)
+            entry: dict[str, Any] | None = by_session.get(session_id)
             if entry is None:
-                entry = {
+                new_entry: dict[str, Any] = {
                     "session_id": session_id,
                     "owner_pid": meta.get("owner_pid"),
                     "hostname": None,
@@ -553,7 +709,8 @@ class DensorWorker:
                     "expires_in_s": None,
                     "status": "untracked" if session_id == "untracked" else "active",
                 }
-                by_session[session_id] = entry
+                by_session[session_id] = new_entry
+                entry = new_entry
             if entry["owner_pid"] is None and meta.get("owner_pid") is not None:
                 entry["owner_pid"] = meta.get("owner_pid")
             entry["num_shards"] += 1
@@ -561,12 +718,18 @@ class DensorWorker:
         return list(by_session.values())
 
     def _release_gpu_memory_locked(self) -> None:
+        """Run Python GC, synchronize, and flush backend driver allocator caches."""
         gc.collect()
         self._sync_device()
         self._empty_cache()
         self._sync_device()
 
     def _discard_tier1_locked(self, sid: int) -> None:
+        """Remove ``sid`` from Tier-1 tracking structures.
+
+        Args:
+            sid: Shard identifier to discard.
+        """
         tier1_shards = getattr(self, "tier1_shards", None)
         if tier1_shards is None:
             return
@@ -581,6 +744,15 @@ class DensorWorker:
         *,
         remove_sessions: bool = True,
     ) -> tuple[int, int]:
+        """Free all shards owned by ``session_ids`` while holding ``self.lock``.
+
+        Args:
+            session_ids: List of session IDs whose shards should be freed.
+            remove_sessions: Whether to also delete the session entries from ``self.sessions``.
+
+        Returns:
+            Tuple of ``(freed_shard_count, freed_bytes)``.
+        """
         if not session_ids:
             return 0, 0
         target_set = set(session_ids)
@@ -685,6 +857,7 @@ class DensorWorker:
         }
 
     def _reaper_loop(self) -> None:
+        """Periodically wake up and reap expired controller session leases."""
         while not self._stop_event.is_set():
             wait_s = self.reap_interval_s
             with self.lock:
@@ -700,25 +873,41 @@ class DensorWorker:
                 self.reap_expired_sessions()
             except Exception:
                 pass
+
     def _target_device(self, dtype: torch.dtype) -> torch.device:
+        """Select the storage device for ``dtype`` (falling back to CPU for MPS float64).
+
+        Args:
+            dtype: Tensor scalar dtype to store.
+
+        Returns:
+            Target :class:`torch.device`.
+        """
         # Apple MPS does not support float64; fall back transparently to CPU for f64 shards.
         if self.backend == "mps" and dtype == torch.float64:
             return torch.device("cpu")
         return self.device
 
     def _sync_device(self) -> None:
+        """Synchronize the worker's execution backend."""
         if self.backend == "cuda":
             torch.cuda.synchronize(self.device)
         elif self.backend == "mps":
             torch.mps.synchronize()
 
     def _empty_cache(self) -> None:
+        """Release cached allocator memory back to the GPU driver."""
         if self.backend == "cuda":
             torch.cuda.empty_cache()
         elif self.backend == "mps":
             torch.mps.empty_cache()
 
     def _info(self) -> dict[str, Any]:
+        """Collect comprehensive memory, tiering, session, and OS telemetry.
+
+        Returns:
+            Dictionary returned in response to ``INFO`` RPCs.
+        """
         with self.lock:
             num_shards = len(self.shards)
             shard_bytes = sum(t.numel() * t.element_size() for t in self.shards.values())
@@ -822,6 +1011,18 @@ class DensorWorker:
         }
 
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+        """Dispatch a single decoded RPC request and return response header and payload.
+
+        Args:
+            req: Parsed JSON command dictionary containing ``"cmd"`` and arguments.
+            payload: Optional binary tensor payload accompanying ``req``.
+
+        Returns:
+            Tuple of ``(response_header_dict, response_payload_bytes)``.
+
+        Raises:
+            ValueError: If the command or any required argument is invalid.
+        """
         cmd = req["cmd"]
 
         if cmd == "PING":
@@ -1007,7 +1208,7 @@ class DensorWorker:
                             start, length = int(spans[0][0]), int(spans[0][1])
                             sub = sub.narrow(dim_idx, start, length)
                         else:
-                            parts = [sub.narrow(dim_idx, int(s), int(l)) for s, l in spans]
+                            parts = [sub.narrow(dim_idx, int(s), int(span_len)) for s, span_len in spans]
                             sub = torch.cat(parts, dim=dim_idx)
                 elif "flat_offsets" in req:
                     offsets = [int(o) for o in req["flat_offsets"]]
@@ -1265,6 +1466,12 @@ class DensorWorker:
 
 
 def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
+    """Serve framed RPC requests for a single accepted TCP client connection.
+
+    Args:
+        conn: Accepted client TCP socket.
+        worker: Target :class:`DensorWorker` instance handling requests.
+    """
     conn_id = next(_CONN_COUNTER)
     worker._conn_tls.conn_id = conn_id
     try:

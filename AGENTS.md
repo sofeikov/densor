@@ -52,14 +52,16 @@ Treat CI wall time as a first-class engineering constraint. Every PR and push to
 
 All Python modules across `densor/`, `nvml_shim/`, `scripts/`, and `tests/` must follow these standards:
 
-### 1. Function Type Annotations & Docstrings
+### 1. Function, Class & Attribute Annotations, Docstrings, Ruff & `ty`
 - Include `from __future__ import annotations` at the top of Python modules (keeping runtime-evaluated annotations such as `Annotated`, `Path`, and `typer` imported unconditionally for Typer CLIs).
 - Annotate **every** function and method (public APIs, internal helpers, class methods, properties, and CLI commands) with complete parameter and return type annotations.
-- Document **every** function and method with a Google-style docstring that includes:
+- Explicitly type-annotate **every** class and instance attribute (`self.<attr>: Type = ...` inside `__init__` or class-level attribute annotations).
+- Document **every** module, class, function, and method with a Google-style docstring that includes:
   - A concise summary line (plus extended behavioral context when helpful).
   - `Args:` explaining every parameter (excluding `self` and `cls`).
   - `Returns:` explaining the return value whenever the return type is not `None`.
   - `Raises:` documenting notable exceptions raised by the function.
+- Keep `uvx ruff check densor nvml_shim scripts tests` and `uvx ty check --python .venv/bin/python densor nvml_shim scripts tests` passing with zero errors or warnings.
 
 ### 2. CLI Interfaces with Typer (No `argparse`)
 - Never import or use `argparse` anywhere in `densor/`, `nvml_shim/`, or `scripts/`.

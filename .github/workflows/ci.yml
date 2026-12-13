@@ -69,6 +69,8 @@ jobs:
         run: |
           py=$(uv python find 3.12)
           find densor nvml_shim scripts tests -name '*.py' -print0 | xargs -0 "$py" -m py_compile
+      - name: Ruff lint & docstring checks
+        run: uvx ruff check densor nvml_shim scripts tests
 
   frontend:
     needs: scope
@@ -115,6 +117,8 @@ jobs:
       - uses: ./.github/actions/setup-densor
         with:
           is-self-hosted: "false"
+      - name: Run ty static type checks
+        run: uvx ty check --python .venv/bin/python densor nvml_shim scripts tests
       - name: Run unit and integration tests in parallel
         run: .venv/bin/pytest -n auto --durations=10 tests --ignore=tests/test_judge.py
       - name: Smoke-test CLI entry points in parallel

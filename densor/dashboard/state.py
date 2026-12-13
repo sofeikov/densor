@@ -2,28 +2,45 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import torch
 
 from ..client import WorkerClient, WorkerError
-from ..runtime import DensorRuntime, RUNTIME, discover_endpoints
+from ..runtime import RUNTIME, DensorRuntime, discover_endpoints
 from ..smi import ClusterPoller, collect_snapshot
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _is_loopback(host: str) -> bool:
+    """Return whether ``host`` is a local loopback address.
+
+    Args:
+        host: Hostname or IP string.
+
+    Returns:
+        ``True`` if ``host`` is ``127.0.0.1``, ``localhost``, or ``::1``.
+    """
     return host.strip().lower() in _LOOPBACK_HOSTS
 
 
 def _telemetry_source(backend: str, status: str) -> str:
+    """Return a display label describing the telemetry source for a worker.
+
+    Args:
+        backend: Worker device backend (``"cuda"``, ``"mps"``, ``"cpu"``).
+        status: Worker connection status (``"online"``, ``"offline"``, etc.).
+
+    Returns:
+        Telemetry source label string.
+    """
     if status == "offline":
         return "offline"
     b = backend.lower()
@@ -46,26 +63,46 @@ class DashboardState:
         timeout: float = 2.0,
         enable_probe: bool = True,
     ) -> None:
-        self.runtime = runtime if runtime is not None else RUNTIME
-        self.explicit_endpoints = endpoints
-        self.state_file = Path(state_file) if state_file is not None else None
-        self.timeout = float(timeout)
-        self.enable_probe = bool(enable_probe)
-        self.started_at = time.time()
+        """Initialize dashboard state, endpoint discovery settings, and locks.
 
-        self._lock = threading.Lock()
-        self._shutdown_event = threading.Event()
+        Args:
+            runtime: Optional :class:`DensorRuntime` instance (defaults to global ``RUNTIME``).
+            endpoints: Optional explicit worker endpoint override list.
+            state_file: Optional NVML cluster state JSON file path.
+            timeout: Per-worker TCP polling timeout in seconds.
+            enable_probe: Allow diagnostic ``POST /api/probe`` operations when ``True``.
+        """
+        self.runtime: DensorRuntime = runtime if runtime is not None else RUNTIME
+        self.explicit_endpoints: list[dict[str, Any]] | None = endpoints
+        self.state_file: Path | None = Path(state_file) if state_file is not None else None
+        self.timeout: float = float(timeout)
+        self.enable_probe: bool = bool(enable_probe)
+        self.started_at: float = time.time()
+
+        self._lock: threading.Lock = threading.Lock()
+        self._shutdown_event: threading.Event = threading.Event()
         self._poller: ClusterPoller | None = None
         self._poller_key: str | None = None
         self._probe_tensors: list[torch.Tensor] = []
 
     def request_shutdown(self) -> None:
+        """Signal any active SSE generators to exit promptly."""
         self._shutdown_event.set()
 
     def is_closing(self) -> bool:
+        """Return whether dashboard shutdown has been requested.
+
+        Returns:
+            ``True`` once :meth:`request_shutdown` or :meth:`close` has been called.
+        """
         return self._shutdown_event.is_set()
 
     def _effective_endpoints(self) -> list[dict[str, Any]]:
+        """Resolve the active list of worker endpoints to poll.
+
+        Returns:
+            List of ``{"name", "host", "port"}`` endpoint dictionaries.
+        """
         if self.explicit_endpoints is not None:
             return list(self.explicit_endpoints)
         if self.runtime._endpoints:
@@ -73,6 +110,11 @@ class DashboardState:
         return discover_endpoints()
 
     def _get_poller(self) -> ClusterPoller | None:
+        """Return or lazily rebuild a :class:`ClusterPoller` matching active endpoints.
+
+        Returns:
+            Active :class:`ClusterPoller`, or ``None`` when reading from ``state_file``.
+        """
         if self.state_file is not None:
             return None
         endpoints = self._effective_endpoints()
@@ -86,6 +128,7 @@ class DashboardState:
             return self._poller
 
     def close(self) -> None:
+        """Release held probe tensors and close any cached worker pollers."""
         self._shutdown_event.set()
         with self._lock:
             self._probe_tensors.clear()
@@ -95,6 +138,15 @@ class DashboardState:
                 self._poller_key = None
 
     def get_health(self, *, host: str = "127.0.0.1", port: int = 7700) -> dict[str, Any]:
+        """Return dashboard health metadata and probe policy status.
+
+        Args:
+            host: Bound HTTP host address.
+            port: Bound HTTP port number.
+
+        Returns:
+            Health payload dictionary matching :class:`HealthResponse`.
+        """
         return {
             "ok": True,
             "framework": "fastapi",
@@ -106,6 +158,11 @@ class DashboardState:
         }
 
     def get_cluster(self) -> dict[str, Any]:
+        """Collect cluster telemetry merged with wire stats and topology graph.
+
+        Returns:
+            Cluster payload dictionary matching :class:`ClusterResponse`.
+        """
         poller = self._get_poller()
         snapshot = collect_snapshot(
             poller=poller,
@@ -155,7 +212,14 @@ class DashboardState:
         return snapshot
 
     def build_topology(self, workers: list[dict[str, Any]]) -> dict[str, Any]:
-        """Build an extensible hub-and-spoke (Controller -> parallel Workers) topology graph."""
+        """Build an extensible hub-and-spoke (Controller -> parallel Workers) topology graph.
+
+        Args:
+            workers: List of normalized worker telemetry dictionaries.
+
+        Returns:
+            Topology graph dictionary with ``layout``, ``nodes``, and ``edges``.
+        """
         sess = self.runtime.session_info()
         ctrl_id = f"controller:{self.runtime.session_id}"
         ctrl_node = {
@@ -225,11 +289,24 @@ class DashboardState:
         }
 
     def _poll_worker_shards(self) -> list[dict[str, Any]]:
+        """Query ``LIST_SHARDS`` from each connected worker in parallel.
+
+        Returns:
+            List of per-worker shard report dictionaries.
+        """
         poller = self._get_poller()
         if poller is None or not poller.clients:
             return []
 
         def _fetch_one(idx: int) -> dict[str, Any] | None:
+            """Query ``LIST_SHARDS`` from a single worker client.
+
+            Args:
+                idx: Worker client index.
+
+            Returns:
+                Parsed worker response dictionary, or ``None`` on error.
+            """
             client: WorkerClient = poller.clients[idx]
             ep_meta = poller.endpoints[idx]
             try:
@@ -256,6 +333,17 @@ class DashboardState:
         dtype: str | None = None,
         session: str | None = None,
     ) -> dict[str, Any]:
+        """Merge runtime storage entries with live worker shard listings and filter them.
+
+        Args:
+            worker: Optional worker name/endpoint substring filter.
+            tier: Optional residency tier filter.
+            dtype: Optional dtype substring filter.
+            session: Optional session ID substring filter.
+
+        Returns:
+            Shard inventory payload matching :class:`ShardsResponse`.
+        """
         runtime_entries = self.runtime.snapshot_shards()
         poller = self._get_poller()
         poller_workers = poller.poll() if poller is not None else []
@@ -438,9 +526,24 @@ class DashboardState:
         path: str | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
+        """Return recent ATen operations and dispatch statistics from the runtime.
+
+        Args:
+            limit: Maximum number of operations to include.
+            path: Optional execution path filter (``"native"`` or ``"cpu_fallback"``).
+            query: Optional substring query over op names, dtypes, and shapes.
+
+        Returns:
+            Recent operations dictionary matching :class:`OpsRecentResponse`.
+        """
         return self.runtime.recent_ops(limit=limit, path=path, query=query)
 
     def get_sessions(self) -> dict[str, Any]:
+        """Aggregate local controller and remote worker session lease summaries.
+
+        Returns:
+            Sessions payload dictionary matching :class:`SessionsResponse`.
+        """
         local = self.runtime.session_info()
         sessions: dict[str, dict[str, Any]] = {local["session_id"]: local}
 
@@ -497,7 +600,16 @@ class DashboardState:
         port: int = 7700,
         ops_limit: int = 150,
     ) -> dict[str, Any]:
-        """Collect a complete dashboard snapshot for SSE streaming."""
+        """Collect a complete dashboard snapshot for SSE streaming.
+
+        Args:
+            host: Bound dashboard host string.
+            port: Bound dashboard HTTP port.
+            ops_limit: Maximum number of recent ops to include.
+
+        Returns:
+            Combined snapshot dictionary matching :class:`DashboardSnapshot`.
+        """
         return {
             "health": self.get_health(host=host, port=port),
             "cluster": self.get_cluster(),
@@ -513,6 +625,16 @@ class DashboardState:
         release_demo: bool = True,
         session_id: str | None = None,
     ) -> dict[str, Any]:
+        """Trigger controller and worker garbage collection and cache flushing.
+
+        Args:
+            empty_cache: Also release backend driver allocator caches when ``True``.
+            release_demo: Release tensors retained by ``POST /api/probe`` when ``True``.
+            session_id: Optional target session ID forwarded to workers.
+
+        Returns:
+            GC summary dictionary matching :class:`GcResponse`.
+        """
         released_probe = 0
         if release_demo:
             with self._lock:
@@ -531,6 +653,14 @@ class DashboardState:
                 req["session_id"] = session_id
 
             def _gc_one(idx: int) -> dict[str, Any]:
+                """Execute ``GC`` (falling back to ``FREE``) on a single worker.
+
+                Args:
+                    idx: Worker client index.
+
+                Returns:
+                    Per-worker GC outcome dictionary.
+                """
                 client = poller.clients[idx]
                 ep_name = poller.endpoints[idx]["name"]
                 try:
@@ -578,6 +708,19 @@ class DashboardState:
         }
 
     def run_probe(self, action: str, size_mb: int = 16) -> dict[str, Any]:
+        """Run a loopback diagnostic probe action (``alloc``, ``native_op``, ``fallback_op``, ``clear_probe``).
+
+        Args:
+            action: Probe action identifier.
+            size_mb: Allocation size in MiB when ``action == "alloc"``.
+
+        Returns:
+            Probe outcome dictionary matching :class:`ProbeResponse`.
+
+        Raises:
+            PermissionError: If probe actions are disabled on this server instance.
+            ValueError: If ``action`` is not a recognized probe command.
+        """
         if not self.enable_probe:
             raise PermissionError("Probe endpoint is disabled on non-loopback binds (pass --enable-probe to allow).")
 

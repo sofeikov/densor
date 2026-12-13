@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import gc
 import socket
 import threading
-from typing import Any, Iterator
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import Any
 
 import torch
 
@@ -17,6 +18,15 @@ from densor.worker import DensorWorker, _select_device, _serve_client
 
 
 def _pick_worker_devices(num_workers: int, requested: str) -> list[torch.device]:
+    """Select PyTorch execution devices for ephemeral local judge workers.
+
+    Args:
+        num_workers: Number of local workers to provision.
+        requested: Device selector string (``"auto"``, ``"cpu"``, ``"mps"``, ``"cuda"``).
+
+    Returns:
+        List of ``torch.device`` instances assigned to each worker.
+    """
     if requested != "auto":
         dev = _select_device(requested)
         return [dev for _ in range(num_workers)]
@@ -52,20 +62,37 @@ class LocalCluster:
         ram_budget: int | None = None,
         name_prefix: str = "judge",
     ) -> None:
+        """Configure an ephemeral loopback cluster context manager.
+
+        Args:
+            num_workers: Number of in-process worker servers to start.
+            device: Target device selector string.
+            vram_budget: Optional Tier-0 VRAM cap in bytes per worker.
+            ram_budget: Optional Tier-1 RAM cap in bytes per worker.
+            name_prefix: Prefix used to construct worker display names.
+
+        Raises:
+            ValueError: If ``num_workers < 1``.
+        """
         if num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers}")
-        self.num_workers = num_workers
-        self.device = device
-        self.vram_budget = vram_budget
-        self.ram_budget = ram_budget
-        self.name_prefix = name_prefix
+        self.num_workers: int = num_workers
+        self.device: str = device
+        self.vram_budget: int | None = vram_budget
+        self.ram_budget: int | None = ram_budget
+        self.name_prefix: str = name_prefix
         self.workers: list[DensorWorker] = []
         self.endpoints: list[dict[str, Any]] = []
         self._servers: list[socket.socket] = []
         self._prev_endpoints: list[dict[str, Any]] | None = None
-        self._had_cluster = False
+        self._had_cluster: bool = False
 
     def __enter__(self) -> LocalCluster:
+        """Start loopback worker servers and connect ``densor.RUNTIME``.
+
+        Returns:
+            Started :class:`LocalCluster` instance.
+        """
         self._had_cluster = densor.RUNTIME._cluster is not None
         self._prev_endpoints = list(densor.RUNTIME._endpoints) if densor.RUNTIME._endpoints else None
 
@@ -85,6 +112,12 @@ class LocalCluster:
             srv.listen(64)
 
             def _accept_loop(s: socket.socket = srv, w: DensorWorker = worker) -> None:
+                """Accept incoming TCP client sockets for this local worker.
+
+                Args:
+                    s: Listening server socket.
+                    w: Target worker instance handling client RPCs.
+                """
                 while True:
                     try:
                         conn, _ = s.accept()
@@ -101,6 +134,13 @@ class LocalCluster:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Tear down local worker servers and restore any prior runtime connection.
+
+        Args:
+            exc_type: Exception class if raised inside the ``with`` block.
+            exc: Exception instance if raised.
+            tb: Traceback object if raised.
+        """
         try:
             gc.collect()
             densor.RUNTIME.sweep_freed()
@@ -129,6 +169,15 @@ class LocalCluster:
 
 
 def _probe_endpoints(endpoints: list[dict[str, Any]], timeout: float = 0.5) -> bool:
+    """Return whether all endpoints respond to a TCP ``PING`` within ``timeout``.
+
+    Args:
+        endpoints: List of ``{"name", "host", "port"}`` worker dictionaries.
+        timeout: Per-endpoint connection/ping timeout in seconds.
+
+    Returns:
+        ``True`` if every endpoint is reachable, otherwise ``False``.
+    """
     if not endpoints:
         return False
     for ep in endpoints:
@@ -149,8 +198,21 @@ def resolve_cluster(
     force_local: bool = False,
     num_workers: int = 2,
     device: str = "auto",
-) -> Iterator[tuple[list[dict[str, Any]], str]]:
-    """Connect to explicit/discovered cluster or spin up a LocalCluster fallback."""
+) -> Generator[tuple[list[dict[str, Any]], str], None, None]:
+    """Connect to an explicit/discovered cluster or spin up a :class:`LocalCluster` fallback.
+
+    Args:
+        endpoints: Optional explicit list of worker endpoint dictionaries.
+        force_local: Always launch ephemeral local workers when ``True``.
+        num_workers: Number of local workers to launch if running locally.
+        device: Device selector string for local workers.
+
+    Yields:
+        Tuple of ``(resolved_endpoints, connection_mode)``.
+
+    Raises:
+        ConnectionError: If explicit ``endpoints`` are unreachable.
+    """
     if endpoints is not None:
         if not _probe_endpoints(endpoints, timeout=2.0):
             raise ConnectionError(f"Unable to reach specified densor workers: {endpoints}")

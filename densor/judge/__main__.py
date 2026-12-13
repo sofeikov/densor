@@ -1,6 +1,6 @@
-"""Allow `python -m densor.judge`."""
+"""Allow ``python -m densor.judge``."""
 
-import sys
+from __future__ import annotations
 
 from .cli import main
 
