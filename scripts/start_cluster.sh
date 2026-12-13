@@ -51,8 +51,16 @@ ssh "$REMOTE_HOST" "bash -lc '
   {\"name\": \"mac-mps\", \"host\": \"127.0.0.1\", \"port\": ${MAC_PORT}}
 ]}
 EOF
+    CUDA_BUDGET_FLAGS=""
+    if [[ -n "${DENSOR_CUDA_VRAM_BUDGET:-}" ]]; then
+        CUDA_BUDGET_FLAGS+=" --vram-budget ${DENSOR_CUDA_VRAM_BUDGET}"
+    fi
+    if [[ -n "${DENSOR_CUDA_RAM_BUDGET:-}" ]]; then
+        CUDA_BUDGET_FLAGS+=" --ram-budget ${DENSOR_CUDA_RAM_BUDGET}"
+    fi
     PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python -m densor.worker \
         --host 0.0.0.0 --port ${CUDA_PORT} --device cuda:0 --name ubuntu-rtx5070ti \
+        ${CUDA_BUDGET_FLAGS} \
         </dev/null >/tmp/densor_cuda_worker.log 2>&1 &
     echo \$! > ~/.densor/cuda_worker.pid
 

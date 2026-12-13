@@ -65,7 +65,8 @@ Densor flips the constraint: **what if you stop caring about network bandwidth a
 - **First-Class PyTorch Device (`PrivateUse1`):** Not a fragile Python `Tensor` subclass wrapper. `x.device` is literally `device(type='densor', index=0)`, `model.to("densor")` works natively, and PyTorch's C++ autograd engine records and dispatches `backward()` automatically.
 - **100% Op Coverage on Day One:** Core ops (`normal_`, elementwise math, reductions, `mm`, `addmm`, `threshold_backward`) run natively in parallel across CUDA & MPS VRAM. All other ~1,900 ATen ops transparently route through a schema-aware CPU fallback.
 - **Zero-Leak C++ Deleter & Crash-Safe Session Leases:** `DensorAllocator` returns opaque `DensorStorageMeta*` handles; when Python or autograd drops a tensor, the C++ deleter queues its ID for batched `FREE` + `empty_cache()` RPCs across every GPU. If a controller is `SIGKILL`ed or disconnects, a 3s `HEARTBEAT` session-lease GC (`REGISTER_SESSION` with 15s default TTL, or immediate `ephemeral=True` TCP disconnect reaping) automatically frees orphaned shards and empties VRAM caches.
-- **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU live with `EXIT=0`.
+- **Tier-0 VRAM ↔ Tier-1 Pinned Host RAM Unified Memory:** `ShardStore` in `densor/worker.py` automatically spills untouched shards from discrete CUDA VRAM (85% high-water default) to page-locked DDR5 host RAM (75% host RAM default, e.g., 48 GiB on a 64 GiB Ubuntu host — skipped on Apple Silicon MPS since macOS already uses unified memory) via bulk `non_blocking=True` DMA, recovers from `torch.OutOfMemoryError`, and routes oversized (> VRAM) shards directly to Tier-1 CPU — expanding the pooled `densor:0` capacity to ~90 GiB and giving `AdamW` automatic ZeRO-Offload with zero user config. See [docs/design/unified-tiered-memory.md](docs/design/unified-tiered-memory.md).
+- **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU (VRAM + Tier-1 pinned RAM) live with `EXIT=0`.
 
 ---
 
@@ -105,8 +106,9 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
    ┌─────┴───────────────────────────┐
    ▼                                 ▼
   Worker 0: Ubuntu CUDA (7701)      Worker 1: macOS MPS (7702)
-  NVIDIA RTX 5070 Ti (16,303 MiB)   Apple M1 Pro (25,559 MiB)
-  └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi
+  RTX 5070 Ti (16 GiB VRAM)         Apple M1 Pro (25.5 GiB Unified)
+  └─► Tier-1 Pinned DDR5 (48 GiB)
+  └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi (~89.5 GiB)
 ```
 
 ---
@@ -171,8 +173,9 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 .venv/bin/python -m densor.judge                # or: .venv/bin/densor-judge
 .venv/bin/densor-judge --local --quick          # fast smoke run on local workers
 .venv/bin/python -m densor.judge --suite eviction --eviction-budget 128MiB
-# Start a worker with an explicit Tier-0 VRAM cap before Tier-1 host RAM eviction:
+# Start a worker with explicit Tier-0 VRAM / Tier-1 RAM budgets (CUDA defaults: 85% VRAM / 75% RAM; pass 0 to disable):
 #   .venv/bin/python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB
+#   (or set DENSOR_CUDA_VRAM_BUDGET / DENSOR_CUDA_RAM_BUDGET before ./scripts/start_cluster.sh)
 
 # Stop workers and SSH tunnel when finished
 ./scripts/stop_cluster.sh

@@ -93,7 +93,7 @@ chmod +x build.sh densor-smi
 
         <h2 id="cluster">3. Launch cluster &amp; run proof</h2>
         <p>
-          <code>scripts/start_cluster.sh</code> launches the Mac MPS worker on <code>127.0.0.1:7702</code>, opens an SSH reverse tunnel (<code>-R 7702:127.0.0.1:7702</code>) to your GPU host, starts the Ubuntu CUDA worker (<code>:7701</code>) + NVML <code>state_updater.py</code>, and writes <code>~/.densor/cluster.json</code> on both machines.
+          <code>scripts/start_cluster.sh</code> launches the Mac MPS worker on <code>127.0.0.1:7702</code>, opens an SSH reverse tunnel (<code>-R 7702:127.0.0.1:7702</code>) to your GPU host, starts the Ubuntu CUDA worker (<code>:7701</code>, optionally configured via <code>DENSOR_CUDA_VRAM_BUDGET</code> / <code>DENSOR_CUDA_RAM_BUDGET</code>) + NVML <code>state_updater.py</code>, and writes <code>~/.densor/cluster.json</code> on both machines.
         </p>
         <pre class="code"><code>export DENSOR_REMOTE=user@your-gpu-host
 ./scripts/start_cluster.sh
@@ -248,8 +248,8 @@ with densor.profile() as prof:
               <tr><td class="mono">densor.default(device="densor:0")</td><td>Context manager setting PyTorch's default device to <code>densor:0</code>.</td></tr>
               <tr><td class="mono">densor.connect(endpoints=None, lease_ttl_s=15.0, heartbeat_interval_s=3.0, ephemeral=False)</td><td>Connect explicitly to <code>[{"name", "host", "port"}, ...]</code> and configure session-lease TTL, heartbeat cadence, and TCP-disconnect reaping.</td></tr>
               <tr><td class="mono">DENSOR_LEASE_TTL_S / DENSOR_HEARTBEAT_INTERVAL_S / DENSOR_EPHEMERAL_SESSION</td><td>Override session lease TTL (default <code>15.0s</code>), heartbeat period (default <code>3.0s</code>), or immediate disconnect reaping (<code>1</code>).</td></tr>
-              <tr><td class="mono">python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB --default-lease-ttl 15 --reap-interval 0.5</td><td>Configure worker Tier-0 VRAM eviction budget, Tier-1 RAM budget, default lease TTL, and reaper polling cadence.</td></tr>
-              <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, <code>torch_allocated</code>, shard count, and OS telemetry per node.</td></tr>
+              <tr><td class="mono">python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB --default-lease-ttl 15 --reap-interval 0.5</td><td>Configure worker Tier-0 VRAM high-water cap (<code>DENSOR_VRAM_BUDGET</code>; defaults to <code>85%</code> on CUDA, off on MPS/CPU, <code>0</code> disables), Tier-1 pinned RAM budget (<code>DENSOR_RAM_BUDGET</code>; defaults to <code>75%</code> host RAM on CUDA), default lease TTL, and reaper polling cadence.</td></tr>
+              <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, Tier-0/Tier-1 residency (<code>tier0_used</code>, <code>tier0_total</code>, <code>tier0_shards</code>, <code>tier1_used</code>, <code>tier1_total</code>, <code>tier1_shards</code>, <code>evictions</code>, <code>promotions</code>), <code>torch_allocated</code>, and OS telemetry per node.</td></tr>
               <tr><td class="mono">densor.print_status()</td><td>Logs unified pool totals and per-worker breakdown via <code>densor.device_module</code>.</td></tr>
               <tr><td class="mono">densor.configure_logging(level="INFO") / DENSOR_LOG_LEVEL</td><td>Configure structured <code>stderr</code> logging for Densor CLIs and applications (<code>DEBUG</code>, <code>INFO</code>, <code>WARNING</code>, <code>ERROR</code>).</td></tr>
               <tr><td class="mono">densor.profile(print_summary=True, top_k=10, stream=None, sync=True)</td><td>Context manager reporting native GPU %, top <code>_cpu_fallback</code> ops, Tier-1 DMA bytes, and network payload.</td></tr>

@@ -141,6 +141,17 @@
           <li><strong>Autonomous worker reaper &amp; ephemeral mode:</strong> Each <code>DensorWorker</code> runs a reaper thread that frees all shards belonging to expired leases and runs <code>gc.collect()</code> + <code>synchronize()</code> + <code>empty_cache()</code>. When connected with <code>ephemeral=True</code> (or <code>DENSOR_EPHEMERAL_SESSION=1</code>), closing the controller's TCP socket triggers immediate shard reaping without waiting for the TTL.</li>
           <li><strong>Graceful exit &amp; telemetry:</strong> Normal shutdown sends <code>UNREGISTER_SESSION</code> for instant cleanup, while worker <code>INFO</code> exposes <code>session_count</code>, per-session <code>bytes</code> (<code>session_bytes</code>), and cumulative <code>reaped_sessions</code>/<code>reaped_shards</code>/<code>reaped_bytes</code>.</li>
         </ul>
+
+        <h2 id="tiered-memory">8. Tier-0 VRAM ↔ Tier-1 pinned host RAM unified memory</h2>
+        <p>
+          Discrete GPUs such as a 16 GiB RTX 5070 Ti hard-crash with <code>torch.OutOfMemoryError</code> once VRAM fills up, even while gigabytes of DDR5 system RAM sit idle. Instead of hardware CUDA UVM (which thrashes on 4 KB PCIe page faults), <code>densor/worker.py</code> manages each worker's shards inside a two-tier LRU <code>ShardStore</code> (see <a href="https://github.com/sofeikov/densor/blob/main/docs/design/unified-tiered-memory.md">unified-tiered-memory.md</a>):
+        </p>
+        <ul>
+          <li><strong>Tier 0 (Hot VRAM) &amp; Tier 1 (Warm Pinned Host RAM):</strong> <code>ShardStore.tier0</code> is an <code>OrderedDict</code> ordered LRU → MRU; <code>ShardStore.tier1</code> holds page-locked host tensors (<code>pin_memory=True</code> on CUDA, falling back to pageable CPU memory if locked-memory limits are hit).</li>
+          <li><strong>Backend-aware default policies:</strong> CUDA workers automatically enable Tier-1 offloading with a <code>0.85 × total_vram</code> Tier-0 high-water mark and a <code>0.75 × host_ram</code> Tier-1 capacity budget (for example 16 GiB VRAM + 48 GiB DDR5 on a 64 GiB host; pass <code>--vram-budget 0</code> / <code>--ram-budget 0</code> to opt out). Apple Silicon MPS workers skip Tier-1 offloading by default because macOS already uses unified memory, honoring explicit positive <code>--vram-budget</code> values for <code>densor.judge</code> stress testing.</li>
+          <li><strong>Bulk async DMA paging &amp; pre-op headroom:</strong> Before <code>UNARY</code>, <code>BINARY</code>, <code>MM</code>, <code>REDUCE</code>, <code>INPLACE_INIT</code>, or <code>COPY_SHARD</code>, <code>ensure_in_vram</code> / <code>ensure_many_in_vram</code> promote needed shards from Tier 1 → Tier 0 with bulk <code>non_blocking=True</code> H2D DMA and evict LRU shards via single-copy pinned D2H DMA plus batched <code>empty_cache()</code>. <code>GET</code> and <code>GET_SLICE</code> read directly from Tier 1 without thrashing Tier 0.</li>
+          <li><strong>OOM recovery, oversized tensors &amp; automatic ZeRO-Offload:</strong> If a kernel raises <code>torch.OutOfMemoryError</code>, the worker flushes caches, evicts another LRU shard, and retries; single shards larger than <code>vram_budget</code> allocate directly in Tier 1 and execute on worker CPU without OOMing. During <code>AdamW</code> training, untouched <code>exp_avg</code> / <code>exp_avg_sq</code> states naturally sink to Tier-1 RAM and promote once during <code>optimizer.step()</code>.</li>
+        </ul>
       </div>
 
       <nav class="pager" aria-label="Chapter">
@@ -160,6 +171,7 @@
         <li><a href="#dx">Safe print, profiling &amp; debug</a></li>
         <li><a href="#telemetry">Runtime instrumentation</a></li>
         <li><a href="#session-leases">Session-lease heartbeat GC</a></li>
+        <li><a href="#tiered-memory">Tier-0 ↔ Tier-1 unified memory</a></li>
       </ul>
     </aside>
   </div>
