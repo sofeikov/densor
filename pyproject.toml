@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 densor-smi = "densor.smi:main"
 densor-dashboard = "densor.dashboard:main"
+densor-judge = "densor.judge:main"
 
 [tool.setuptools.packages.find]
 include = ["densor*"]

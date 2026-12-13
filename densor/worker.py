@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import gc
 import os
 import re
@@ -157,15 +158,65 @@ def _query_host_ram() -> tuple[int, int]:
     return 0, 0
 
 
+_BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kib": 1024,
+    "kb": 1000,
+    "m": 1024**2,
+    "mib": 1024**2,
+    "mb": 1000**2,
+    "g": 1024**3,
+    "gib": 1024**3,
+    "gb": 1000**3,
+    "t": 1024**4,
+    "tib": 1024**4,
+    "tb": 1000**4,
+}
+
+
+def parse_byte_size(spec: str | int) -> int:
+    """Parse a byte budget string (e.g. '128MiB', '2M', '64MB') or integer bytes."""
+    if isinstance(spec, bool):
+        raise ValueError(f"Invalid byte size: {spec!r}")
+    if isinstance(spec, int):
+        if spec < 0:
+            raise ValueError(f"Byte size must be non-negative, got {spec}")
+        return spec
+    text = str(spec).strip()
+    if not text:
+        raise ValueError("Byte size cannot be empty")
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)", text)
+    if not m:
+        raise ValueError(f"Invalid byte size: {spec!r}")
+    num = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit not in _BYTE_UNIT_MULTIPLIERS:
+        raise ValueError(f"Unknown byte size unit {m.group(2)!r} in {spec!r}")
+    return int(num * _BYTE_UNIT_MULTIPLIERS[unit])
+
+
 class DensorWorker:
     """In-memory GPU shard store and ATen kernel executor."""
 
-    def __init__(self, name: str, device: torch.device) -> None:
+    def __init__(
+        self,
+        name: str,
+        device: torch.device,
+        *,
+        vram_budget: int | None = None,
+        ram_budget: int | None = None,
+    ) -> None:
         self.name = name
         self.device = device
         self.backend = device.type
+        self.vram_budget: int | None = int(vram_budget) if (vram_budget is not None and int(vram_budget) > 0) else None
+        self.ram_budget: int | None = int(ram_budget) if (ram_budget is not None and int(ram_budget) > 0) else None
         self.shards: dict[int, torch.Tensor] = {}
         self.shard_meta: dict[int, dict[str, Any]] = {}
+        self.tier0_order: OrderedDict[int, int] = OrderedDict()
+        self.tier1_shards: set[int] = set()
         self.lock = threading.Lock()
         self.tier0_to_tier1_bytes: int = 0
         self.tier1_to_tier0_bytes: int = 0
@@ -177,6 +228,114 @@ class DensorWorker:
             self.device_name = _get_mac_chip_name()
         else:
             self.device_name = "CPU"
+
+    @staticmethod
+    def _nbytes(tensor: torch.Tensor) -> int:
+        return int(tensor.numel() * tensor.element_size())
+
+    def _tier0_shard_bytes_locked(self) -> int:
+        return sum(
+            self._nbytes(t)
+            for sid, t in self.shards.items()
+            if self._shard_tier(sid) != "tier1"
+        )
+
+    def _evict_to_tier1_locked(self, sid: int) -> None:
+        t = self.shards[sid]
+        nbytes = self._nbytes(t)
+        cpu_t = t.detach().to("cpu")
+        if self.backend == "cuda" and nbytes > 0:
+            try:
+                cpu_t = cpu_t.pin_memory()
+            except Exception:
+                pass
+        elif self.backend == "cpu":
+            cpu_t = cpu_t.clone()
+        self.shards[sid] = cpu_t
+        self.tier0_order.pop(sid, None)
+        self.tier1_shards.add(sid)
+        if sid in self.shard_meta:
+            self.shard_meta[sid]["tier"] = "tier1"
+        else:
+            self._record_shard_meta(sid, cpu_t, tier="tier1")
+        self.evictions += 1
+        self.tier0_to_tier1_bytes += nbytes
+        del t
+
+    def _evict_for_budget_locked(self, need_bytes: int, protect: set[int]) -> int:
+        if self.vram_budget is None:
+            return 0
+        evicted = 0
+        used = self._tier0_shard_bytes_locked()
+        while used + need_bytes > self.vram_budget:
+            victim: int | None = None
+            for cand_sid in self.tier0_order:
+                if cand_sid not in protect and cand_sid in self.shards and cand_sid not in self.tier1_shards:
+                    victim = cand_sid
+                    break
+            if victim is None:
+                break
+            victim_bytes = self._nbytes(self.shards[victim])
+            self._evict_to_tier1_locked(victim)
+            used = max(0, used - victim_bytes)
+            evicted += 1
+        if evicted > 0:
+            self._empty_cache()
+        return evicted
+
+    def _ensure_in_tier0_locked(self, sid: int, protect: set[int]) -> tuple[torch.Tensor, int]:
+        t = self.shards[sid]
+        if sid not in self.tier1_shards:
+            if sid in self.tier0_order:
+                self.tier0_order.move_to_end(sid)
+            return t, 0
+        nbytes = self._nbytes(t)
+        evicted = self._evict_for_budget_locked(nbytes, protect | {sid})
+        dev = self._target_device(t.dtype)
+        non_blocking = self.backend == "cuda" and dev.type == "cuda"
+        if dev.type == "cpu" and self.backend == "cpu":
+            dev_t = t.detach().clone()
+        else:
+            dev_t = t.to(device=dev, non_blocking=non_blocking)
+        self.shards[sid] = dev_t
+        self.tier1_shards.discard(sid)
+        self.tier0_order[sid] = nbytes
+        self.tier0_order.move_to_end(sid)
+        if sid in self.shard_meta:
+            self.shard_meta[sid]["tier"] = "tier0"
+        else:
+            self._record_shard_meta(sid, dev_t, tier="tier0")
+        self.promotions += 1
+        self.tier1_to_tier0_bytes += nbytes
+        return dev_t, evicted
+
+    def _store_shard_locked(
+        self,
+        sid: int,
+        tensor: torch.Tensor,
+        req: dict[str, Any] | None = None,
+        *,
+        src_sid: int | None = None,
+        protect: set[int] | None = None,
+    ) -> int:
+        new_bytes = self._nbytes(tensor)
+        old_bytes = self._nbytes(self.shards[sid]) if (sid in self.shards and sid not in self.tier1_shards) else 0
+        delta_bytes = max(0, new_bytes - old_bytes)
+        prot = (set(protect) if protect is not None else set()) | {sid}
+        evicted = self._evict_for_budget_locked(delta_bytes, prot)
+        self.shards[sid] = tensor
+        self.tier1_shards.discard(sid)
+        self.tier0_order[sid] = new_bytes
+        self.tier0_order.move_to_end(sid)
+        explicit_tier = req.get("tier") if req else None
+        self._record_shard_meta(
+            sid,
+            tensor,
+            req,
+            src_sid=src_sid,
+            tier=str(explicit_tier) if explicit_tier is not None else "tier0",
+        )
+        return evicted
 
     def _shard_tier(self, sid: int) -> str:
         tier1_shards = getattr(self, "tier1_shards", None)
@@ -203,6 +362,7 @@ class DensorWorker:
         req: dict[str, Any] | None = None,
         *,
         src_sid: int | None = None,
+        tier: str | None = None,
     ) -> None:
         req = req or {}
         src_meta = self.shard_meta.get(src_sid) if src_sid is not None else None
@@ -214,7 +374,7 @@ class DensorWorker:
             "owner_pid": req.get("owner_pid", base_meta.get("owner_pid")),
             "start": req.get("start", base_meta.get("start")),
             "end": req.get("end", base_meta.get("end")),
-            "tier": self._infer_tier(tensor, req),
+            "tier": tier if tier is not None else self._infer_tier(tensor, req),
             "created_at": base_meta.get("created_at") or time.time(),
         }
 
@@ -292,6 +452,11 @@ class DensorWorker:
                 for sid, t in self.shards.items()
                 if self._shard_tier(sid) == "tier1"
             )
+            tier0_shard_bytes = sum(
+                t.numel() * t.element_size()
+                for sid, t in self.shards.items()
+                if self._shard_tier(sid) != "tier1"
+            )
             sessions = self._sessions_summary_locked()
             evictions = int(self.evictions)
             promotions = int(self.promotions)
@@ -333,6 +498,13 @@ class DensorWorker:
 
         host_ram_used, host_ram_total = _query_host_ram()
 
+        tier0_total = self.vram_budget if self.vram_budget is not None else total_b
+        tier0_used = tier0_shard_bytes if self.vram_budget is not None else used_vram
+        if self.vram_budget is not None:
+            tier1_total = self.ram_budget if self.ram_budget is not None else host_ram_total
+        else:
+            tier1_total = self.ram_budget if self.ram_budget is not None else 0
+
         return {
             "ok": True,
             "name": self.name,
@@ -340,10 +512,12 @@ class DensorWorker:
             "device_name": self.device_name,
             "total_vram": total_b,
             "used_vram": used_vram,
-            "tier0_total": total_b,
-            "tier0_used": used_vram,
-            "tier1_total": 0,
+            "tier0_total": tier0_total,
+            "tier0_used": tier0_used,
+            "tier0_shard_bytes": tier0_shard_bytes,
+            "tier1_total": tier1_total,
             "tier1_used": tier1_used,
+            "vram_budget": self.vram_budget,
             "evictions": evictions,
             "promotions": promotions,
             "tier0_to_tier1_bytes": t0_to_t1,
@@ -400,6 +574,8 @@ class DensorWorker:
                 for sid in target_ids:
                     t = self.shards.pop(sid, None)
                     self.shard_meta.pop(sid, None)
+                    self.tier0_order.pop(sid, None)
+                    self.tier1_shards.discard(sid)
                     if t is not None:
                         freed += 1
                         freed_bytes += int(t.numel() * t.element_size())
@@ -418,23 +594,39 @@ class DensorWorker:
                 sid = int(req["shard_id"])
                 shape = tuple(int(d) for d in req["shape"])
                 dtype = name_to_dtype(req["dtype"])
+                self.shards.pop(sid, None)
+                self.tier0_order.pop(sid, None)
+                self.tier1_shards.discard(sid)
+                need_bytes = 1
+                for d in shape:
+                    need_bytes *= d
+                need_bytes *= torch.empty((), dtype=dtype).element_size()
+                evicted = self._evict_for_budget_locked(need_bytes, {sid})
                 dev = self._target_device(dtype)
                 tensor = torch.empty(shape, dtype=dtype, device=dev)
-                self.shards[sid] = tensor
-                self._record_shard_meta(sid, tensor, req)
-                return {"ok": True}, b""
+                evicted += self._store_shard_locked(sid, tensor, req, protect={sid})
+                resp: dict[str, Any] = {"ok": True}
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, b""
 
             if cmd == "PUT":
                 sid = int(req["shard_id"])
                 shape = tuple(int(d) for d in req["shape"])
                 dtype = name_to_dtype(req["dtype"])
                 cpu_t = unpack_tensor(payload, shape, req["dtype"])
+                self.shards.pop(sid, None)
+                self.tier0_order.pop(sid, None)
+                self.tier1_shards.discard(sid)
+                evicted = self._evict_for_budget_locked(self._nbytes(cpu_t), {sid})
                 dev = self._target_device(dtype)
                 tensor = cpu_t.to(device=dev)
-                self.shards[sid] = tensor
-                self._record_shard_meta(sid, tensor, req)
+                evicted += self._store_shard_locked(sid, tensor, req, protect={sid})
                 self._sync_device()
-                return {"ok": True}, b""
+                resp = {"ok": True}
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, b""
 
             if cmd == "GET":
                 sid = int(req["shard_id"])
@@ -509,6 +701,8 @@ class DensorWorker:
                     if sid_int in self.shards:
                         del self.shards[sid_int]
                         freed += 1
+                    self.tier0_order.pop(sid_int, None)
+                    self.tier1_shards.discard(sid_int)
                     self.shard_meta.pop(sid_int, None)
                 if freed > 0 or len(shard_ids) == 0 or req.get("empty_cache"):
                     gc.collect()
@@ -519,16 +713,18 @@ class DensorWorker:
             if cmd == "COPY_SHARD":
                 src_id = int(req["src_id"])
                 dst_id = int(req["dst_id"])
-                src = self.shards[src_id]
+                src, evicted = self._ensure_in_tier0_locked(src_id, {src_id})
                 out = src.clone()
-                self.shards[dst_id] = out
-                self._record_shard_meta(dst_id, out, req, src_sid=src_id)
-                return {"ok": True}, b""
+                evicted += self._store_shard_locked(dst_id, out, req, src_sid=src_id, protect={src_id, dst_id})
+                resp = {"ok": True}
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, b""
 
             if cmd == "INPLACE_INIT":
                 sid = int(req["shard_id"])
                 op = req["op"]
-                t = self.shards[sid]
+                t, evicted = self._ensure_in_tier0_locked(sid, {sid})
                 if op == "zero_":
                     t.zero_()
                 elif op == "fill_":
@@ -540,13 +736,16 @@ class DensorWorker:
                 else:
                     raise ValueError(f"Unknown INPLACE_INIT op: {op}")
                 self._sync_device()
-                return {"ok": True}, b""
+                resp = {"ok": True}
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, b""
 
             if cmd == "UNARY":
                 in_id = int(req["in_id"])
                 out_id = int(req["out_id"])
                 op = req["op"]
-                x = self.shards[in_id]
+                x, evicted = self._ensure_in_tier0_locked(in_id, {in_id})
                 inplace = bool(req.get("inplace", False))
 
                 if op == "relu":
@@ -591,13 +790,15 @@ class DensorWorker:
                 else:
                     raise ValueError(f"Unknown UNARY op: {op}")
 
-                self.shards[out_id] = out
-                self._record_shard_meta(out_id, out, req, src_sid=in_id)
-                return {
+                evicted += self._store_shard_locked(out_id, out, req, src_sid=in_id, protect={in_id, out_id})
+                resp = {
                     "ok": True,
                     "shape": list(out.shape),
                     "dtype": dtype_to_name(out.dtype),
-                }, b""
+                }
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, b""
 
             if cmd == "BINARY":
                 a_id = int(req["a_id"])
@@ -605,9 +806,13 @@ class DensorWorker:
                 out_id = int(req["out_id"])
                 op = req["op"]
                 inplace = bool(req.get("inplace", False))
-                a = self.shards[a_id]
+                protect = {a_id} | ({int(b_id)} if b_id is not None else set())
+                a, evicted = self._ensure_in_tier0_locked(a_id, protect)
                 if b_id is not None:
-                    b = self.shards[int(b_id)]
+                    b, b_evicted = self._ensure_in_tier0_locked(int(b_id), protect)
+                    evicted += b_evicted
+                    # Re-check `a` in case promoting `b` ever evicted `a` (cannot happen since `a_id` is in `protect`)
+                    a = self.shards[a_id]
                 else:
                     b_cpu = unpack_tensor(payload, req["b_shape"], req["b_dtype"])
                     b = b_cpu.to(device=a.device)
@@ -629,26 +834,29 @@ class DensorWorker:
                 else:
                     raise ValueError(f"Unknown BINARY op: {op}")
 
-                self.shards[out_id] = out
-                self._record_shard_meta(out_id, out, req, src_sid=a_id)
-                return {
+                evicted += self._store_shard_locked(out_id, out, req, src_sid=a_id, protect=protect | {out_id})
+                resp = {
                     "ok": True,
                     "shape": list(out.shape),
                     "dtype": dtype_to_name(out.dtype),
-                }, b""
+                }
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, b""
 
             if cmd == "REDUCE":
                 in_id = int(req["in_id"])
                 op = req["op"]
                 dim = req.get("dim")
                 keepdim = bool(req.get("keepdim", False))
-                x = self.shards[in_id]
+                x, evicted = self._ensure_in_tier0_locked(in_id, {in_id})
                 if op == "sum":
                     out_dtype = name_to_dtype(req["dtype"]) if req.get("dtype") else None
+                    x_sum = x.detach().to("cpu") if (x.device.type == "mps" and out_dtype == torch.float64) else x
                     if dim is None:
-                        out = torch.sum(x, dtype=out_dtype)
+                        out = torch.sum(x_sum, dtype=out_dtype)
                     else:
-                        out = torch.sum(x, dim=dim, keepdim=keepdim, dtype=out_dtype)
+                        out = torch.sum(x_sum, dim=dim, keepdim=keepdim, dtype=out_dtype)
                 elif op == "amax":
                     out = torch.amax(x, dim=dim, keepdim=keepdim) if dim is not None else torch.amax(x)
                 elif op == "amin":
@@ -656,17 +864,20 @@ class DensorWorker:
                 else:
                     raise ValueError(f"Unknown REDUCE op: {op}")
                 self._sync_device()
-                return {
+                resp = {
                     "ok": True,
                     "shape": list(out.shape),
                     "dtype": dtype_to_name(out.dtype),
-                }, pack_tensor(out)
+                }
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, pack_tensor(out)
 
             if cmd == "MM":
                 a_id = int(req["a_id"])
                 out_id = int(req["out_id"])
                 op = req.get("op", "mm")
-                a = self.shards[a_id]
+                a, evicted = self._ensure_in_tier0_locked(a_id, {a_id})
                 b_nbytes = int(req["b_nbytes"])
                 b_raw = payload[:b_nbytes]
                 b = unpack_tensor(b_raw, req["b_shape"], req["b_dtype"]).to(device=a.device)
@@ -680,13 +891,15 @@ class DensorWorker:
                     out = torch.addmm(bias, a, b, beta=beta, alpha=alpha)
                 else:
                     raise ValueError(f"Unknown MM op: {op}")
-                self.shards[out_id] = out
-                self._record_shard_meta(out_id, out, req, src_sid=a_id)
-                return {
+                evicted += self._store_shard_locked(out_id, out, req, src_sid=a_id, protect={a_id, out_id})
+                resp = {
                     "ok": True,
                     "shape": list(out.shape),
                     "dtype": dtype_to_name(out.dtype),
-                }, b""
+                }
+                if evicted > 0:
+                    resp["evicted"] = evicted
+                return resp, b""
 
             if cmd == "SYNC":
                 self._sync_device()
@@ -722,10 +935,27 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=7701)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--name", default=socket.gethostname())
+    parser.add_argument(
+        "--vram-budget",
+        default=None,
+        help="Optional Tier-0 VRAM byte budget before LRU eviction to Tier-1 CPU RAM (e.g. 128MiB)",
+    )
+    parser.add_argument(
+        "--ram-budget",
+        default=None,
+        help="Optional Tier-1 host RAM byte budget advertised in worker telemetry (e.g. 48GiB)",
+    )
     args = parser.parse_args()
 
     device = _select_device(args.device)
-    worker = DensorWorker(name=args.name, device=device)
+    vram_budget = parse_byte_size(args.vram_budget) if args.vram_budget is not None else None
+    ram_budget = parse_byte_size(args.ram_budget) if args.ram_budget is not None else None
+    worker = DensorWorker(
+        name=args.name,
+        device=device,
+        vram_budget=vram_budget,
+        ram_budget=ram_budget,
+    )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

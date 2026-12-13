@@ -46,15 +46,36 @@ NAME_BY_DTYPE: dict[torch.dtype, str] = {
 }
 
 
-def dtype_to_name(dtype: torch.dtype | str) -> str:
+DTYPE_BY_SCALAR_TYPE_ID: dict[int, torch.dtype] = {
+    0: torch.uint8,
+    1: torch.int8,
+    2: torch.int16,
+    3: torch.int32,
+    4: torch.int64,
+    5: torch.float16,
+    6: torch.float32,
+    7: torch.float64,
+    11: torch.bool,
+    15: torch.bfloat16,
+}
+
+
+def normalize_dtype(dtype: torch.dtype | str | int) -> torch.dtype:
+    if isinstance(dtype, bool):
+        raise ValueError(f"Unsupported densor dtype: {dtype}")
+    if isinstance(dtype, int):
+        if dtype not in DTYPE_BY_SCALAR_TYPE_ID:
+            raise ValueError(f"Unsupported densor ScalarType id: {dtype}")
+        return DTYPE_BY_SCALAR_TYPE_ID[dtype]
     if isinstance(dtype, str):
-        key = dtype.replace("torch.", "").lower()
-        if key not in DTYPE_BY_NAME:
-            raise ValueError(f"Unsupported densor dtype: {dtype}")
-        return NAME_BY_DTYPE[DTYPE_BY_NAME[key]]
+        return name_to_dtype(dtype)
     if dtype not in NAME_BY_DTYPE:
         raise ValueError(f"Unsupported densor dtype: {dtype}")
-    return NAME_BY_DTYPE[dtype]
+    return dtype
+
+
+def dtype_to_name(dtype: torch.dtype | str | int) -> str:
+    return NAME_BY_DTYPE[normalize_dtype(dtype)]
 
 
 def name_to_dtype(name: str) -> torch.dtype:
