@@ -115,6 +115,19 @@ def _map_nested(obj: Any, fn: Any) -> Any:
     return obj
 
 
+def _collect_written_pairs(
+    orig_val: Any,
+    cpu_val: Any,
+    pairs: list[tuple[torch.Tensor, torch.Tensor]],
+) -> None:
+    """Collect (densor_tensor, cpu_tensor) pairs recursively across list/tuple args."""
+    if _is_densor(orig_val) and isinstance(cpu_val, torch.Tensor):
+        pairs.append((orig_val, cpu_val))
+    elif isinstance(orig_val, (list, tuple)) and isinstance(cpu_val, (list, tuple)):
+        for orig_item, cpu_item in zip(orig_val, cpu_val):
+            _collect_written_pairs(orig_item, cpu_item, pairs)
+
+
 class DensorRuntime:
     """Manages distributed storage shards, GC sweeping, and ATen execution."""
 
@@ -1008,7 +1021,29 @@ class DensorRuntime:
 
     def _cpu_fallback(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> Any:
         cpu_fn = _resolve_cpu_op(op_name, overload_name)
-        cpu_args = _map_nested(args, lambda t: self._gather_cpu_tensor(t) if _is_densor(t) else t)
+        base_cache: dict[int, torch.Tensor] = {}
+        tensor_cache: dict[int, torch.Tensor] = {}
+
+        def _to_cpu(t: torch.Tensor) -> torch.Tensor:
+            tid = id(t)
+            cached = tensor_cache.get(tid)
+            if cached is not None:
+                return cached
+            entry = self._get_entry(t)
+            base_cpu = base_cache.get(entry.storage_id)
+            was_cached = base_cpu is not None
+            if base_cpu is None:
+                base_cpu = self._gather_base_cpu(entry)
+                base_cache[entry.storage_id] = base_cpu
+            if self._is_base_view(t, entry):
+                cpu_t = base_cpu.alias() if was_cached else base_cpu
+            else:
+                view_base = base_cpu.view(t.dtype) if dtype_to_name(t.dtype) != entry.dtype_name else base_cpu
+                cpu_t = view_base.as_strided(tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
+            tensor_cache[tid] = cpu_t
+            return cpu_t
+
+        cpu_args = _map_nested(args, lambda t: _to_cpu(t) if _is_densor(t) else t)
 
         schema = cpu_fn._schema
         pos_args: list[Any] = []
@@ -1020,21 +1055,30 @@ class DensorRuntime:
             else:
                 pos_args.append(cpu_val)
             is_write = bool(s_arg.is_out or (s_arg.alias_info is not None and s_arg.alias_info.is_write))
-            if is_write and _is_densor(orig_val) and isinstance(cpu_val, torch.Tensor):
-                written_pairs.append((orig_val, cpu_val))
+            if is_write:
+                _collect_written_pairs(orig_val, cpu_val, written_pairs)
 
         out = cpu_fn(*pos_args, **kw_args)
 
+        written_by_cpu_id: dict[int, torch.Tensor] = {}
+        seen_written_orig_ids: set[int] = set()
         for orig_t, cpu_t in written_pairs:
-            self._write_back_cpu(orig_t, cpu_t)
+            written_by_cpu_id.setdefault(id(cpu_t), orig_t)
+            orig_id = id(orig_t)
+            if orig_id not in seen_written_orig_ids:
+                seen_written_orig_ids.add(orig_id)
+                self._write_back_cpu(orig_t, cpu_t)
 
-        # If return aliases one of the written densor inputs (e.g. inplace or *_out), return that densor tensor
-        if written_pairs and isinstance(out, torch.Tensor):
-            for orig_t, cpu_t in written_pairs:
-                if out is cpu_t:
-                    return orig_t
+        # Map any returned CPU tensors that alias written inputs back to their densor tensors
+        def _map_out(t: torch.Tensor) -> torch.Tensor:
+            aliased = written_by_cpu_id.get(id(t))
+            if aliased is not None:
+                return aliased
+            if t.device.type == "cpu":
+                return self._wrap_cpu_tensor(t)
+            return t
 
-        return _map_nested(out, lambda t: self._wrap_cpu_tensor(t) if isinstance(t, torch.Tensor) and t.device.type == "cpu" else t)
+        return _map_nested(out, _map_out)
 
     # ---------- Introspection & memory stats ----------
 
