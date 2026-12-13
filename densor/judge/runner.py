@@ -1,0 +1,214 @@
+"""Suite orchestration and human-readable reporting for densor.judge."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from typing import Any, Callable, Sequence, TextIO
+
+import densor
+
+from .autograd import run_autograd_suite
+from .cluster import resolve_cluster
+from .eviction import DEFAULT_EVICTION_BUDGET, run_eviction_suite
+from .leaks import capture_leak_baseline
+from .ops import run_ops_suite
+from .tolerances import CaseResult, JudgeReport, SuiteSummary
+
+ALL_SUITES: tuple[str, ...] = ("ops", "autograd", "eviction")
+
+
+def _format_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if val < 1024.0 or unit == "GiB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def run_judge(
+    *,
+    suites: Sequence[str] = ALL_SUITES,
+    endpoints: list[dict[str, Any]] | None = None,
+    force_local: bool = False,
+    num_workers: int = 2,
+    device: str = "auto",
+    seed: int | None = None,
+    fuzz_cases: int = 40,
+    quick: bool = False,
+    case_filter: str | None = None,
+    fail_fast: bool = False,
+    eviction_budget: str = DEFAULT_EVICTION_BUDGET,
+    verbose: bool = False,
+    stream: TextIO | None = None,
+) -> JudgeReport:
+    """Execute requested densor.judge suites and return a structured JudgeReport."""
+    resolved_seed = int.from_bytes(os.urandom(4), "little") if seed is None else int(seed)
+    suite_list = list(suites)
+    for s in suite_list:
+        if s not in ALL_SUITES:
+            raise ValueError(f"Unknown judge suite {s!r}; expected one of {ALL_SUITES}")
+
+    out_stream = stream if stream is not None else sys.stdout
+    t_start = time.perf_counter()
+
+    def _on_case(res: CaseResult) -> None:
+        if verbose:
+            tag = "PASS" if res.ok else "FAIL"
+            print(f"  [{tag}] {res.name} ({res.elapsed_ms:.1f} ms)", file=out_stream, flush=True)
+
+    with resolve_cluster(
+        endpoints=endpoints,
+        force_local=force_local,
+        num_workers=num_workers,
+        device=device,
+    ) as (_eps, mode):
+        cluster_infos = densor.cluster_info()
+        if verbose:
+            nodes_str = ", ".join(f"{w['name']}({w['backend']})" for w in cluster_infos)
+            print(f"[densor.judge] mode={mode} seed={resolved_seed} nodes=[{nodes_str}]", file=out_stream, flush=True)
+
+        baseline = capture_leak_baseline()
+        suite_summaries: list[SuiteSummary] = []
+        all_results: list[CaseResult] = []
+        aborted = False
+
+        if "ops" in suite_list and not aborted:
+            st0 = time.perf_counter()
+            ops_res = run_ops_suite(
+                seed=resolved_seed,
+                fuzz_cases=fuzz_cases,
+                quick=quick,
+                case_filter=case_filter,
+                fail_fast=fail_fast,
+                baseline=baseline,
+                on_case_done=_on_case,
+            )
+            suite_summaries.append(
+                SuiteSummary(
+                    name="ops",
+                    total=len(ops_res),
+                    passed=sum(1 for r in ops_res if r.ok),
+                    failed=sum(1 for r in ops_res if not r.ok),
+                    elapsed_s=time.perf_counter() - st0,
+                )
+            )
+            all_results.extend(ops_res)
+            if fail_fast and any(not r.ok for r in ops_res):
+                aborted = True
+
+        if "autograd" in suite_list and not aborted:
+            st0 = time.perf_counter()
+            ag_res = run_autograd_suite(
+                quick=quick,
+                case_filter=case_filter,
+                fail_fast=fail_fast,
+                baseline=baseline,
+                on_case_done=_on_case,
+            )
+            suite_summaries.append(
+                SuiteSummary(
+                    name="autograd",
+                    total=len(ag_res),
+                    passed=sum(1 for r in ag_res if r.ok),
+                    failed=sum(1 for r in ag_res if not r.ok),
+                    elapsed_s=time.perf_counter() - st0,
+                )
+            )
+            all_results.extend(ag_res)
+            if fail_fast and any(not r.ok for r in ag_res):
+                aborted = True
+
+        if "eviction" in suite_list and not aborted:
+            st0 = time.perf_counter()
+            ev_res = run_eviction_suite(
+                budget_spec=eviction_budget,
+                quick=quick,
+                case_filter=case_filter,
+                fail_fast=fail_fast,
+                num_workers=num_workers,
+                device=device,
+                on_case_done=_on_case,
+            )
+            ev_meta = {
+                "evictions": sum(int(r.meta.get("evictions", 0)) for r in ev_res),
+                "promotions": sum(int(r.meta.get("promotions", 0)) for r in ev_res),
+                "t0_to_t1_bytes": sum(int(r.meta.get("t0_to_t1_bytes", 0)) for r in ev_res),
+                "t1_to_t0_bytes": sum(int(r.meta.get("t1_to_t0_bytes", 0)) for r in ev_res),
+            }
+            suite_summaries.append(
+                SuiteSummary(
+                    name="eviction",
+                    total=len(ev_res),
+                    passed=sum(1 for r in ev_res if r.ok),
+                    failed=sum(1 for r in ev_res if not r.ok),
+                    elapsed_s=time.perf_counter() - st0,
+                    meta=ev_meta,
+                )
+            )
+            all_results.extend(ev_res)
+
+    elapsed_s = time.perf_counter() - t_start
+    all_ok = len(all_results) > 0 and all(r.ok for r in all_results)
+    return JudgeReport(
+        ok=all_ok,
+        seed=resolved_seed,
+        cluster_info=cluster_infos,
+        suites=suite_summaries,
+        results=all_results,
+        elapsed_s=elapsed_s,
+    )
+
+
+def format_report(report: JudgeReport) -> str:
+    """Render a JudgeReport into a concise CLI summary."""
+    lines: list[str] = []
+    nodes = ", ".join(
+        f"{w.get('name')} ({str(w.get('backend', '?')).upper()}: {w.get('device_name', '?')})"
+        for w in report.cluster_info
+    )
+    lines.append(f"densor.judge | seed={report.seed} | elapsed={report.elapsed_s:.2f}s")
+    lines.append(f"cluster: {nodes}")
+    lines.append("")
+
+    for s in report.suites:
+        status = "PASS" if s.failed == 0 else "FAIL"
+        extra = ""
+        if s.name == "eviction" and s.total > 0:
+            ev = s.meta.get("evictions", 0)
+            pr = s.meta.get("promotions", 0)
+            t01 = _format_bytes(int(s.meta.get("t0_to_t1_bytes", 0)))
+            t10 = _format_bytes(int(s.meta.get("t1_to_t0_bytes", 0)))
+            extra = f" | evictions={ev}, promotions={pr}, T0->T1={t01}, T1->T0={t10}"
+        lines.append(f"  [{status}] {s.name:<10s} {s.passed}/{s.total} passed ({s.elapsed_s:.2f}s){extra}")
+
+    failures = [r for r in report.results if not r.ok]
+    if failures:
+        lines.append("")
+        lines.append(f"Failures ({len(failures)}):")
+        for res in failures:
+            f = res.failure
+            cat = f.category if f else "failed"
+            msg = f.message if f else "unknown failure"
+            lines.append(f"  - {res.name} [{cat}]: {msg}")
+            if f:
+                for d in f.details:
+                    lines.append(f"      {d}")
+        first = failures[0]
+        lines.append("")
+        lines.append(f"rerun: python -m densor.judge --seed {report.seed} --case {first.name}")
+
+    lines.append("")
+    total = len(report.results)
+    passed = sum(1 for r in report.results if r.ok)
+    if total == 0:
+        lines.append("FAIL: no test cases matched filter")
+    elif report.ok:
+        lines.append(f"PASS ({passed}/{total} cases passed, 0 shard leaks)")
+    else:
+        lines.append(f"FAIL ({len(failures)} failed, {passed}/{total} passed)")
+    return "\n".join(lines)

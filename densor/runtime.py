@@ -20,7 +20,7 @@ import torch
 
 from .client import CallSite, ClusterClient, capture_call_site, is_debug_enabled
 from .formatting import compute_corner_plan
-from .protocol import dtype_to_name, name_to_dtype, pack_tensor, unpack_tensor
+from .protocol import dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor, unpack_tensor
 
 
 def _is_async_enabled() -> bool:
@@ -882,6 +882,19 @@ class DensorRuntime:
             for sa, sb in zip(a_shards, b_shards)
         )
 
+    def _rebind_if_resized(self, t: torch.Tensor, entry: StorageEntry) -> StorageEntry:
+        """Sync StorageEntry metadata/shards when C++ densor_resize_ grew a contiguous base tensor."""
+        if (
+            t.storage_offset() == 0
+            and t.is_contiguous()
+            and tuple(t.shape) != entry.base_shape
+            and (t.numel() * t.element_size() > entry.nbytes or _num_elements(entry.base_shape) == 0)
+        ):
+            shape_t = tuple(int(d) for d in t.shape)
+            new_shards = self._plan_shards(shape_t)
+            return self._register_entry(entry.storage_id, shape_t, dtype_to_name(t.dtype), new_shards)
+        return entry
+
     def _resolve_out_shards(
         self,
         ref_entry: StorageEntry,
@@ -891,9 +904,9 @@ class DensorRuntime:
     ) -> list[ShardSpec] | None:
         if not _is_densor(out) or out.dtype != expected_dtype:
             return None
-        out_entry = self._get_entry(out)
+        out_entry = self._rebind_if_resized(out, self._get_entry(out))
         if tuple(out.shape) != expected_shape:
-            if out.storage_offset() != 0:
+            if not self._is_base_view(out, out_entry):
                 return None
             out.resize_(list(expected_shape))
             new_shards = self._plan_shards(expected_shape)
@@ -921,7 +934,7 @@ class DensorRuntime:
             return dst
 
         if not src_is_d and dst_is_d:
-            dst_entry = self._get_entry(dst)
+            dst_entry = self._rebind_if_resized(dst, self._get_entry(dst))
             src_cpu = src.detach().to("cpu")
             if self._is_base_view(dst, dst_entry):
                 self._scatter_base_cpu(dst_entry, src_cpu.to(dtype=dst.dtype))
@@ -933,7 +946,7 @@ class DensorRuntime:
 
         if src_is_d and dst_is_d:
             src_entry = self._get_entry(src)
-            dst_entry = self._get_entry(dst)
+            dst_entry = self._rebind_if_resized(dst, self._get_entry(dst))
             if (
                 self._is_base_view(src, src_entry)
                 and self._is_base_view(dst, dst_entry)
@@ -978,7 +991,7 @@ class DensorRuntime:
     def _handle_to_copy(self, args: tuple[Any, ...]) -> torch.Tensor | None:
         self_t, dtype, _layout, device, _pin_memory, _non_blocking, _mem_fmt = args
         target_dev = device if device is not None else self_t.device
-        target_dt = dtype if dtype is not None else self_t.dtype
+        target_dt = normalize_dtype(dtype) if dtype is not None else self_t.dtype
 
         if target_dev.type != "densor":
             cpu_val = self._gather_cpu_tensor(self_t)
@@ -1037,6 +1050,21 @@ class DensorRuntime:
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
+        if op in {"exp", "log", "sin", "cos", "tanh", "sigmoid", "sqrt", "gelu", "silu", "div_scalar"} and not t.is_floating_point():
+            return None
+        if op == "neg" and t.dtype == torch.bool:
+            return None
+        if op in {"add_scalar", "sub_scalar", "mul_scalar", "pow_scalar"}:
+            scalar = kwargs["scalar"]
+            if torch.result_type(t, scalar) != t.dtype:
+                return None
+            if "alpha" in kwargs and torch.result_type(t, kwargs["alpha"]) != t.dtype:
+                return None
+            if op == "pow_scalar" and t.dtype == torch.int64 and isinstance(scalar, int) and scalar < 0:
+                return None
+        if op == "clamp" and not t.is_floating_point():
+            if isinstance(kwargs.get("min"), float) or isinstance(kwargs.get("max"), float):
+                return None
         if inplace:
             out_shards = entry.shards
         elif out is not None:
@@ -1086,6 +1114,12 @@ class DensorRuntime:
             return None
         a_entry = self._get_entry(a)
         if not self._is_base_view(a, a_entry):
+            return None
+        if op == "div" and not inplace and not a.is_floating_point():
+            return None
+        if op in ("add", "sub") and isinstance(alpha, float) and not a.is_floating_point():
+            return None
+        if op == "sub" and a.dtype == torch.bool:
             return None
 
         def _pick_out_shards() -> list[ShardSpec] | None:
@@ -1137,7 +1171,7 @@ class DensorRuntime:
                 return self._wrap_shards(a_entry.base_shape, a.dtype, out_shards)
 
             # Case 2: b is a 0-D scalar densor tensor broadcast onto sharded a
-            if b.numel() == 1 and a.dtype == b.dtype:
+            if b.numel() == 1 and b.ndim <= a.ndim and a.dtype == b.dtype:
                 out_shards = _pick_out_shards()
                 if out_shards is None:
                     return None
@@ -1181,17 +1215,22 @@ class DensorRuntime:
         op: str,
         dim: list[int] | int | None = None,
         keepdim: bool = False,
-        dtype: torch.dtype | None = None,
+        dtype: torch.dtype | int | None = None,
     ) -> torch.Tensor | None:
         entry = self._get_entry(t)
         if not self._is_base_view(t, entry):
             return None
 
         norm_dims = _normalize_dims(dim, t.ndim)
-        dt_str = dtype_to_name(dtype) if dtype is not None else None
+        if norm_dims is not None and len(norm_dims) == 0:
+            norm_dims = list(range(t.ndim)) if t.ndim > 0 else None
+        if norm_dims is not None:
+            norm_dims = sorted(set(norm_dims))
+        dtype_norm = normalize_dtype(dtype) if dtype is not None else None
+        dt_str = dtype_to_name(dtype_norm) if dtype_norm is not None else None
 
         # Full reduction or reduction along dim 0
-        if norm_dims is None or len(norm_dims) == 0 or 0 in norm_dims:
+        if norm_dims is None or 0 in norm_dims:
             if len(entry.shards) == 1:
                 sh = entry.shards[0]
                 resp, raw = self._dispatch_rpc(
@@ -1222,7 +1261,7 @@ class DensorRuntime:
             if norm_dims is None:
                 stacked = torch.stack(partials)
                 if op == "sum":
-                    res = stacked.sum(dtype=dtype)
+                    res = stacked.sum(dtype=dtype_norm)
                 elif op == "amax":
                     res = stacked.amax()
                 else:
@@ -1230,14 +1269,14 @@ class DensorRuntime:
             else:
                 cat = torch.cat(partials, dim=0)
                 if op == "sum":
-                    res = cat.sum(dim=0, keepdim=keepdim, dtype=dtype)
+                    res = cat.sum(dim=0, keepdim=True, dtype=dtype_norm)
                 elif op == "amax":
-                    res = cat.amax(dim=0, keepdim=keepdim)
+                    res = cat.amax(dim=0, keepdim=True)
                 else:
-                    res = cat.amin(dim=0, keepdim=keepdim)
-                # Squeeze remaining dims > 0 that had keepdim=True on worker if keepdim is False
+                    res = cat.amin(dim=0, keepdim=True)
+                # Squeeze all reduced dimensions when keepdim is False
                 if not keepdim:
-                    for d in sorted((d for d in norm_dims if d != 0), reverse=True):
+                    for d in sorted(norm_dims, reverse=True):
                         res = res.squeeze(d)
             return self._wrap_cpu_tensor(res)
 
@@ -1256,7 +1295,7 @@ class DensorRuntime:
         alpha: Any = 1,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        if not (_is_densor(a) and a.ndim == 2 and b.ndim == 2):
+        if not (_is_densor(a) and a.ndim == 2 and b.ndim == 2 and a.is_floating_point()):
             return None
         a_entry = self._get_entry(a)
         if not self._is_base_view(a, a_entry):
@@ -1543,17 +1582,24 @@ class DensorRuntime:
             if res is not None:
                 return True, res
         elif op_name == "aten::sum" and overload_name == "IntList_out":
-            res = self._handle_reduce(args[0], "sum", dim=args[1], keepdim=args[2], dtype=args[3])
-            if res is not None:
-                out_t = args[4]
-                if tuple(out_t.shape) != tuple(res.shape):
-                    out_t.resize_(list(res.shape))
-                    out_entry = self._get_entry(out_t)
-                    new_shards = self._plan_shards(tuple(int(d) for d in res.shape))
-                    self._register_entry(out_entry.storage_id, tuple(int(d) for d in res.shape), dtype_to_name(out_t.dtype), new_shards)
-                return True, self._handle_copy_from(res, out_t)
+            out_t = args[4]
+            if _is_densor(out_t):
+                out_entry = self._get_entry(out_t)
+                if self._is_base_view(out_t, out_entry):
+                    res = self._handle_reduce(args[0], "sum", dim=args[1], keepdim=args[2], dtype=args[3])
+                    if res is not None:
+                        if tuple(out_t.shape) != tuple(res.shape):
+                            out_t.resize_(list(res.shape))
+                            new_shards = self._plan_shards(tuple(int(d) for d in res.shape))
+                            self._register_entry(
+                                out_entry.storage_id,
+                                tuple(int(d) for d in res.shape),
+                                dtype_to_name(out_t.dtype),
+                                new_shards,
+                            )
+                        return True, self._handle_copy_from(res, out_t)
         elif op_name == "aten::mean" and overload_name in ("", "default"):
-            if args[0].numel() > 0:
+            if args[0].numel() > 0 and (args[0].is_floating_point() or args[1] is not None):
                 s = self._handle_reduce(args[0], "sum", dim=None, keepdim=False, dtype=args[1])
                 if s is not None:
                     return True, s / args[0].numel()
@@ -1586,7 +1632,7 @@ class DensorRuntime:
         cpu_val: torch.Tensor,
         stats_out: dict[str, int] | None = None,
     ) -> None:
-        dst_entry = self._get_entry(dst)
+        dst_entry = self._rebind_if_resized(dst, self._get_entry(dst))
         if tuple(dst.shape) != tuple(cpu_val.shape) and dst.storage_offset() == 0:
             dst.resize_(list(cpu_val.shape))
             new_shards = self._plan_shards(tuple(int(d) for d in cpu_val.shape))

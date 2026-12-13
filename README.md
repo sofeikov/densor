@@ -160,6 +160,13 @@ curl -s -X POST http://localhost:7700/api/gc
 # Or invoke the NVML shim directly on Ubuntu
 ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 
+# Run the automated correctness, eviction-boundary, and shard-leak verifier
+.venv/bin/python -m densor.judge                # or: .venv/bin/densor-judge
+.venv/bin/densor-judge --local --quick          # fast smoke run on local workers
+.venv/bin/python -m densor.judge --suite eviction --eviction-budget 128MiB
+# Start a worker with an explicit Tier-0 VRAM cap before Tier-1 host RAM eviction:
+#   .venv/bin/python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB
+
 # Stop workers and SSH tunnel when finished
 ./scripts/stop_cluster.sh
 ```
