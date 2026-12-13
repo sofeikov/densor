@@ -1,0 +1,52 @@
+# Chooses where a macOS job runs: on the maintainer's own Mac when it is
+# online, and on a GitHub-hosted runner otherwise.
+#
+# The Mac is chosen even while it is busy. All macOS jobs of a run ask at the
+# same moment: if a busy Mac were passed over, the first job would send the
+# others to hosted runners. Waiting briefly in the local queue is faster than
+# waiting for a hosted macOS VM + cold PyTorch/MPS setup.
+#
+# The Mac is never chosen for a pull request from a fork, whose code is not
+# the maintainer's, or for a tag. Whether the Mac is online is read from the
+# repository's runners list via RUNNER_STATUS_TOKEN (a fine-grained PAT with
+# repository Administration: Read permission). Without it, or when expired,
+# macOS jobs fall back cleanly to macos-latest.
+name: pick-runner
+
+on:
+  workflow_call:
+    outputs:
+      runner:
+        description: The label to give `runs-on`.
+        value: ${{ jobs.pick.outputs.runner }}
+    secrets:
+      RUNNER_STATUS_TOKEN:
+        required: false
+
+permissions: {}
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        env:
+          OWN: densor-mac
+          HOSTED: macos-latest
+          TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+          OWN_CODE: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          runner="$HOSTED"
+          if [ "$OWN_CODE" = "true" ] && [ "$GITHUB_REF_TYPE" != "tag" ] && [ -n "$TOKEN" ]; then
+            online=$(curl -fsS -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+                     "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runners" \
+                   | jq --arg label "$OWN" '[.runners[] | select(.status == "online" and any(.labels[]; .name == $label))] | length' \
+                   || echo 0)
+            if [ "${online:-0}" -gt 0 ]; then
+              runner="$OWN"
+            fi
+          fi
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          echo "macOS jobs of this run go to: $runner" >> "$GITHUB_STEP_SUMMARY"

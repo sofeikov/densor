@@ -13,16 +13,19 @@ _CUDA_WORKSPACE_ALLOWANCE_BYTES = 16 * 1024 * 1024
 
 
 def flush_and_sync() -> None:
-    """Collect Python references, sweep C++ deleter frees, and sync all workers."""
-    gc.collect()
+    """Sweep C++ deleter frees, collect cycles only when storages remain, and sync."""
     densor.RUNTIME.sweep_freed()
-    densor.synchronize()
     with densor.RUNTIME._lock:
         remaining = len(densor.RUNTIME._storages)
     if remaining > 0:
         gc.collect()
         densor.RUNTIME.sweep_freed()
-        densor.synchronize()
+        with densor.RUNTIME._lock:
+            remaining = len(densor.RUNTIME._storages)
+        if remaining > 0:
+            gc.collect()
+            densor.RUNTIME.sweep_freed()
+    densor.synchronize()
 
 
 def capture_leak_baseline() -> dict[str, dict[str, int]]:

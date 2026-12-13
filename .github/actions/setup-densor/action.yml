@@ -1,0 +1,117 @@
+name: Setup Densor Environment
+description: Create Python 3.12 venv, install dependencies, restore/build densor._C once, and install editable package.
+
+inputs:
+  is-self-hosted:
+    description: Whether running on the self-hosted Mac runner (uses local caches instead of remote GHA caches).
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv and Python 3.12
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: ${{ inputs.is-self-hosted != 'true' }}
+        python-version: "3.12"
+
+    - name: Create virtual environment
+      shell: bash
+      run: uv venv --clear --python 3.12 .venv
+
+    - name: Install PyTorch and dependencies (Linux CPU)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch
+        uv pip install --python .venv/bin/python numpy fastapi uvicorn setuptools wheel ninja pytest pytest-xdist
+
+    - name: Install PyTorch and dependencies (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools wheel ninja pytest pytest-xdist
+
+    - name: Compute C++ extension cache key
+      id: ext-key
+      shell: bash
+      run: |
+        key=$(.venv/bin/python - <<'PY'
+        import hashlib, platform, torch
+        h = hashlib.sha256()
+        for path in ("csrc/densor_backend.cpp", "setup.py"):
+            with open(path, "rb") as fh:
+                h.update(fh.read())
+        os_name = platform.system().lower()
+        arch = platform.machine().lower()
+        print(f"densor-ext-{os_name}-{arch}-py312-torch{torch.__version__}-{h.hexdigest()[:16]}")
+        PY
+        )
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached C++ extension (hosted)
+      if: inputs.is-self-hosted != 'true'
+      uses: actions/cache@v4
+      with:
+        path: densor/_C*.so
+        key: ${{ steps.ext-key.outputs.key }}
+
+    - name: Restore cached C++ extension (self-hosted)
+      if: inputs.is-self-hosted == 'true'
+      shell: bash
+      run: |
+        cache_dir="$HOME/.cache/densor-ext/${{ steps.ext-key.outputs.key }}"
+        if compgen -G "$cache_dir/_C*.so" > /dev/null; then
+          cp -f "$cache_dir"/_C*.so densor/
+          echo "Restored cached extension from $cache_dir"
+        fi
+
+    - name: Build C++ extension if not cached
+      shell: bash
+      run: |
+        if compgen -G "densor/_C*.so" > /dev/null; then
+          echo "Using cached densor._C extension"
+        elif [ "${{ inputs.is-self-hosted }}" = "true" ]; then
+          cache_root="$HOME/.cache/densor-ext"
+          cache_dir="$cache_root/${{ steps.ext-key.outputs.key }}"
+          lock_dir="$cache_root/.lock-${{ steps.ext-key.outputs.key }}"
+          mkdir -p "$cache_root"
+          acquired=0
+          deadline=$((SECONDS + 180))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if mkdir "$lock_dir" 2>/dev/null; then
+              acquired=1
+              break
+            fi
+            if compgen -G "$cache_dir/_C*.so" > /dev/null; then
+              cp -f "$cache_dir"/_C*.so densor/
+              echo "Restored cached extension built by sibling runner"
+              break
+            fi
+            sleep 1
+          done
+          if [ "$acquired" -eq 1 ]; then
+            trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+            if compgen -G "$cache_dir/_C*.so" > /dev/null; then
+              cp -f "$cache_dir"/_C*.so densor/
+            else
+              .venv/bin/python setup.py build_ext --inplace
+              tmp_dir="$cache_dir.tmp.$$"
+              mkdir -p "$tmp_dir"
+              cp -f densor/_C*.so "$tmp_dir/"
+              mkdir -p "$cache_dir"
+              mv -f "$tmp_dir"/_C*.so "$cache_dir/"
+              rmdir "$tmp_dir" 2>/dev/null || true
+            fi
+          elif ! compgen -G "densor/_C*.so" > /dev/null; then
+            .venv/bin/python setup.py build_ext --inplace
+          fi
+        else
+          .venv/bin/python setup.py build_ext --inplace
+        fi
+
+    - name: Install editable package without rebuilding C++ extension
+      shell: bash
+      env:
+        DENSOR_SKIP_EXT_BUILD: "1"
+      run: uv pip install --python .venv/bin/python --no-deps --no-build-isolation --config-settings editable_mode=compat -e .

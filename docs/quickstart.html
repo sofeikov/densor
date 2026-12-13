@@ -70,14 +70,18 @@ cd densor
 uv venv --python 3.12 .venv
 
 # On macOS (MPS):
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools ninja
 
 # On Ubuntu Linux (CUDA):
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn setuptools
+uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn setuptools ninja
 
-# Compile densor._C and install editable on both machines:
+# Compile densor._C once (single-arch on macOS) and install editable on both machines:
 .venv/bin/python setup.py build_ext --inplace
-uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .</code></pre>
+DENSOR_SKIP_EXT_BUILD=1 uv pip install --python .venv/bin/python --no-deps --no-build-isolation --config-settings editable_mode=compat -e .
+
+# Optional: run tests in parallel:
+uv pip install --python .venv/bin/python pytest pytest-xdist
+.venv/bin/pytest -n auto tests</code></pre>
 
         <h2 id="nvml">2. Build the <code>nvidia-smi</code> shim (Ubuntu)</h2>
         <pre class="code"><code>cd ~/densor/nvml_shim
