@@ -125,6 +125,11 @@
           <li><strong>Execution profiler (<code>densor/profiler.py</code>):</strong> <code>with densor.profile():</code> tracks native GPU vs <code>_cpu_fallback</code> op counts, per-op fallback latency and gather/scatter bytes, Tier-1 ↔ Tier-0 DMA spill deltas, and wire payload totals.</li>
           <li><strong>Call-site attribution (<code>DENSOR_DEBUG=1</code>):</strong> Captures the originating non-framework Python frame <code>(file, lineno, line)</code> on the caller thread before enqueuing sync or <code>DENSOR_ASYNC=1</code> FIFO worker RPCs, so <code>WorkerError</code> reports the exact Python line that launched a failing op.</li>
         </ul>
+
+        <h2 id="telemetry">6. Runtime instrumentation &amp; embedded dashboard</h2>
+        <p>
+          <code>DensorRuntime</code> and <code>WorkerClient</code> track per-op dispatch path (<code>native</code> vs. <code>cpu_fallback</code>), round-trip latency, and framed wire bytes in a bounded 500-op ring buffer alongside active <code>StorageEntry</code> shard placements. Calling <code>densor.serve_dashboard(port=7700)</code> or running <code>python -m densor.dashboard</code> exposes those live structures via the modular <code>densor/dashboard/</code> FastAPI + Uvicorn package (<code>APIRouter</code>, <code>lifespan</code>, Pydantic v2 schemas, static assets under <code>static/</code>, SSE <code>/api/events</code>, OpenAPI <code>/docs</code>, and JSON endpoints). See <a href="quickstart.html#dashboard">Embedded debug dashboard</a>.
+        </p>
       </div>
 
       <nav class="pager" aria-label="Chapter">
@@ -142,6 +147,7 @@
         <li><a href="#fallback">Native kernels + CPU fallback</a></li>
         <li><a href="#wire">Pickle-free wire protocol</a></li>
         <li><a href="#dx">Safe print, profiling &amp; debug</a></li>
+        <li><a href="#telemetry">Runtime instrumentation</a></li>
       </ul>
     </aside>
   </div>

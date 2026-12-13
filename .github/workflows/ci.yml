@@ -42,11 +42,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch
-          uv pip install --python .venv/bin/python numpy setuptools wheel ninja
+          uv pip install --python .venv/bin/python numpy fastapi uvicorn setuptools wheel ninja
 
       - name: Install PyTorch and dependencies (macOS)
         if: runner.os == 'macOS'
-        run: uv pip install --python .venv/bin/python torch numpy setuptools wheel ninja
+        run: uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools wheel ninja
 
       - name: Build C++ extension and install editable package
         run: |
@@ -59,9 +59,10 @@ jobs:
       - name: Run unit and integration tests
         run: .venv/bin/python -m unittest discover -s tests -v
 
-      - name: Smoke-test densor-smi CLI and nvml_shim wrapper
+      - name: Smoke-test densor-smi and densor-dashboard CLIs
         run: |
           .venv/bin/densor-smi --help
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
           ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
+          .venv/bin/densor-dashboard --help

@@ -101,21 +101,34 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def send_frame(sock: socket.socket, header: dict[str, Any], payload: bytes = b"") -> None:
-    """Send a framed JSON header + binary payload."""
+def send_frame_counted(sock: socket.socket, header: dict[str, Any], payload: bytes = b"") -> int:
+    """Send a framed JSON header + binary payload and return total wire bytes sent."""
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     prefix = _FRAME_STRUCT.pack(len(header_bytes), len(payload))
     sock.sendall(prefix)
     sock.sendall(header_bytes)
     if payload:
         sock.sendall(payload)
+    return _FRAME_STRUCT.size + len(header_bytes) + len(payload)
 
 
-def recv_frame(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
-    """Receive a framed JSON header + binary payload."""
+def send_frame(sock: socket.socket, header: dict[str, Any], payload: bytes = b"") -> None:
+    """Send a framed JSON header + binary payload."""
+    send_frame_counted(sock, header, payload)
+
+
+def recv_frame_counted(sock: socket.socket) -> tuple[dict[str, Any], bytes, int]:
+    """Receive a framed JSON header + binary payload and return total wire bytes read."""
     prefix = recv_exact(sock, _FRAME_STRUCT.size)
     header_len, payload_len = _FRAME_STRUCT.unpack(prefix)
     header_bytes = recv_exact(sock, header_len)
     header = json.loads(header_bytes.decode("utf-8"))
     payload = recv_exact(sock, payload_len) if payload_len > 0 else b""
+    total_bytes = _FRAME_STRUCT.size + header_len + payload_len
+    return header, payload, total_bytes
+
+
+def recv_frame(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
+    """Receive a framed JSON header + binary payload."""
+    header, payload, _ = recv_frame_counted(sock)
     return header, payload

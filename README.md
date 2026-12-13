@@ -117,7 +117,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 ```bash
 # On Mac (PyTorch + MPS) and on Ubuntu (PyTorch + CUDA)
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python torch numpy setuptools
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools
 .venv/bin/python setup.py build_ext --inplace
 uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
 ```
@@ -142,6 +142,19 @@ export DENSOR_REMOTE=user@your-gpu-host
 .venv/bin/densor-smi                 # macOS table or Linux nvidia-smi via nvml_shim
 .venv/bin/densor-smi -l 1            # live 1s refresh (or `densor-smi watch`)
 .venv/bin/densor-smi --json          # structured JSON telemetry
+
+# Launch the zero-build FastAPI + Uvicorn cluster debug dashboard (Web UI + SSE + OpenAPI)
+.venv/bin/python -m densor.dashboard --port 7700   # or: .venv/bin/densor-dashboard
+# Open http://localhost:7700 (Web UI) or http://localhost:7700/docs (OpenAPI), or query JSON / SSE:
+curl -s http://localhost:7700/api/cluster
+curl -s http://localhost:7700/api/shards
+curl -s http://localhost:7700/api/ops/recent
+curl -s http://localhost:7700/api/sessions
+curl -sN 'http://localhost:7700/api/events?max_events=3'
+curl -s -X POST http://localhost:7700/api/gc
+
+# Or embed inside any controller script:
+#   srv = densor.serve_dashboard(port=7700)
 
 # Or invoke the NVML shim directly on Ubuntu
 ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'

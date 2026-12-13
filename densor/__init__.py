@@ -72,6 +72,21 @@ def print_status() -> None:
     device_module.print_status()
 
 
+def serve_dashboard(*args: Any, **kwargs: Any) -> Any:
+    """Start the embedded Densor debug dashboard HTTP server."""
+    from .dashboard import serve_dashboard as _serve_dashboard
+
+    return _serve_dashboard(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DashboardServer":
+        from .dashboard import DashboardServer
+
+        return DashboardServer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 @contextmanager
 def default(device: str = "densor:0") -> Iterator[None]:
     """Context manager setting PyTorch's default device to densor."""
@@ -94,4 +109,6 @@ __all__ = [
     "ProfileResult",
     "WorkerError",
     "device_module",
+    "serve_dashboard",
+    "DashboardServer",
 ]

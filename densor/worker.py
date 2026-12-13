@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from typing import Any
 
@@ -164,6 +165,7 @@ class DensorWorker:
         self.device = device
         self.backend = device.type
         self.shards: dict[int, torch.Tensor] = {}
+        self.shard_meta: dict[int, dict[str, Any]] = {}
         self.lock = threading.Lock()
         self.tier0_to_tier1_bytes: int = 0
         self.tier1_to_tier0_bytes: int = 0
@@ -180,8 +182,89 @@ class DensorWorker:
         tier1_shards = getattr(self, "tier1_shards", None)
         if tier1_shards is not None and sid in tier1_shards:
             return "tier1"
+        meta_tier = self.shard_meta.get(sid, {}).get("tier")
+        if meta_tier:
+            return str(meta_tier)
         return "tier0"
 
+    def _infer_tier(self, tensor: torch.Tensor, req: dict[str, Any] | None = None) -> str:
+        if req and req.get("tier") is not None:
+            return str(req["tier"])
+        if tensor.device.type in ("cuda", "mps"):
+            return "tier0"
+        if self.backend in ("cuda", "mps") and tensor.device.type == "cpu":
+            return "tier1"
+        return "tier0"
+
+    def _record_shard_meta(
+        self,
+        sid: int,
+        tensor: torch.Tensor,
+        req: dict[str, Any] | None = None,
+        *,
+        src_sid: int | None = None,
+    ) -> None:
+        req = req or {}
+        src_meta = self.shard_meta.get(src_sid) if src_sid is not None else None
+        prev_meta = self.shard_meta.get(sid)
+        base_meta = src_meta or prev_meta or {}
+        self.shard_meta[sid] = {
+            "storage_id": req.get("storage_id", base_meta.get("storage_id")),
+            "session_id": req.get("session_id", base_meta.get("session_id")),
+            "owner_pid": req.get("owner_pid", base_meta.get("owner_pid")),
+            "start": req.get("start", base_meta.get("start")),
+            "end": req.get("end", base_meta.get("end")),
+            "tier": self._infer_tier(tensor, req),
+            "created_at": base_meta.get("created_at") or time.time(),
+        }
+
+    def _list_shards_locked(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for sid, tensor in sorted(self.shards.items()):
+            meta = self.shard_meta.get(sid, {})
+            nbytes = int(tensor.numel() * tensor.element_size())
+            tier = meta.get("tier")
+            if not tier:
+                tier = self._shard_tier(sid)
+                if tier == "tier0":
+                    tier = self._infer_tier(tensor)
+            rows.append(
+                {
+                    "shard_id": sid,
+                    "storage_id": meta.get("storage_id"),
+                    "shape": [int(d) for d in tensor.shape],
+                    "dtype": dtype_to_name(tensor.dtype),
+                    "nbytes": nbytes,
+                    "device": str(tensor.device),
+                    "tier": tier,
+                    "session_id": meta.get("session_id"),
+                    "owner_pid": meta.get("owner_pid"),
+                    "start": meta.get("start"),
+                    "end": meta.get("end"),
+                    "created_at": meta.get("created_at"),
+                }
+            )
+        return rows
+
+    def _sessions_summary_locked(self) -> list[dict[str, Any]]:
+        by_session: dict[str, dict[str, Any]] = {}
+        for sid, tensor in self.shards.items():
+            meta = self.shard_meta.get(sid, {})
+            session_id = str(meta.get("session_id") or "untracked")
+            entry = by_session.get(session_id)
+            if entry is None:
+                entry = {
+                    "session_id": session_id,
+                    "owner_pid": meta.get("owner_pid"),
+                    "num_shards": 0,
+                    "bytes": 0,
+                }
+                by_session[session_id] = entry
+            if entry["owner_pid"] is None and meta.get("owner_pid") is not None:
+                entry["owner_pid"] = meta.get("owner_pid")
+            entry["num_shards"] += 1
+            entry["bytes"] += int(tensor.numel() * tensor.element_size())
+        return list(by_session.values())
     def _target_device(self, dtype: torch.dtype) -> torch.device:
         # Apple MPS does not support float64; fall back transparently to CPU for f64 shards.
         if self.backend == "mps" and dtype == torch.float64:
@@ -204,10 +287,16 @@ class DensorWorker:
         with self.lock:
             num_shards = len(self.shards)
             shard_bytes = sum(t.numel() * t.element_size() for t in self.shards.values())
-            evictions = self.evictions
-            promotions = self.promotions
-            t0_to_t1 = self.tier0_to_tier1_bytes
-            t1_to_t0 = self.tier1_to_tier0_bytes
+            tier1_used = sum(
+                t.numel() * t.element_size()
+                for sid, t in self.shards.items()
+                if self._shard_tier(sid) == "tier1"
+            )
+            sessions = self._sessions_summary_locked()
+            evictions = int(self.evictions)
+            promotions = int(self.promotions)
+            t0_to_t1 = int(self.tier0_to_tier1_bytes)
+            t1_to_t0 = int(self.tier1_to_tier0_bytes)
             if self.backend == "cuda":
                 free_b, total_b = torch.cuda.mem_get_info(self.device)
                 torch_alloc = int(torch.cuda.memory_allocated(self.device))
@@ -254,7 +343,7 @@ class DensorWorker:
             "tier0_total": total_b,
             "tier0_used": used_vram,
             "tier1_total": 0,
-            "tier1_used": 0,
+            "tier1_used": tier1_used,
             "evictions": evictions,
             "promotions": promotions,
             "tier0_to_tier1_bytes": t0_to_t1,
@@ -267,6 +356,8 @@ class DensorWorker:
             "torch_reserved": torch_res,
             "shard_bytes": shard_bytes,
             "num_shards": num_shards,
+            "session_count": len(sessions),
+            "sessions": sessions,
             "util_gpu": util_gpu,
             "ioreg_in_use": ioreg_in_use,
             "ioreg_alloc": ioreg_alloc,
@@ -283,12 +374,54 @@ class DensorWorker:
             return self._info(), b""
 
         with self.lock:
+            if cmd == "LIST_SHARDS":
+                return {
+                    "ok": True,
+                    "worker": self.name,
+                    "backend": self.backend,
+                    "pid": os.getpid(),
+                    "shards": self._list_shards_locked(),
+                    "sessions": self._sessions_summary_locked(),
+                }, b""
+
+            if cmd == "GC":
+                freed = 0
+                freed_bytes = 0
+                target_ids: list[int] = []
+                if "shard_ids" in req:
+                    target_ids = [int(s) for s in req.get("shard_ids", [])]
+                elif req.get("session_id") is not None:
+                    sess_id = str(req["session_id"])
+                    target_ids = [
+                        sid
+                        for sid in list(self.shards.keys())
+                        if str(self.shard_meta.get(sid, {}).get("session_id")) == sess_id
+                    ]
+                for sid in target_ids:
+                    t = self.shards.pop(sid, None)
+                    self.shard_meta.pop(sid, None)
+                    if t is not None:
+                        freed += 1
+                        freed_bytes += int(t.numel() * t.element_size())
+                if bool(req.get("empty_cache", True)) or freed > 0:
+                    gc.collect()
+                    self._empty_cache()
+                    self._sync_device()
+                return {
+                    "ok": True,
+                    "freed": freed,
+                    "freed_bytes": freed_bytes,
+                    "remaining_shards": len(self.shards),
+                }, b""
+
             if cmd == "ALLOC_EMPTY":
                 sid = int(req["shard_id"])
                 shape = tuple(int(d) for d in req["shape"])
                 dtype = name_to_dtype(req["dtype"])
                 dev = self._target_device(dtype)
-                self.shards[sid] = torch.empty(shape, dtype=dtype, device=dev)
+                tensor = torch.empty(shape, dtype=dtype, device=dev)
+                self.shards[sid] = tensor
+                self._record_shard_meta(sid, tensor, req)
                 return {"ok": True}, b""
 
             if cmd == "PUT":
@@ -297,7 +430,9 @@ class DensorWorker:
                 dtype = name_to_dtype(req["dtype"])
                 cpu_t = unpack_tensor(payload, shape, req["dtype"])
                 dev = self._target_device(dtype)
-                self.shards[sid] = cpu_t.to(device=dev)
+                tensor = cpu_t.to(device=dev)
+                self.shards[sid] = tensor
+                self._record_shard_meta(sid, tensor, req)
                 self._sync_device()
                 return {"ok": True}, b""
 
@@ -368,11 +503,14 @@ class DensorWorker:
 
             if cmd == "FREE":
                 freed = 0
-                for sid in req.get("shard_ids", []):
-                    if int(sid) in self.shards:
-                        del self.shards[int(sid)]
+                shard_ids = req.get("shard_ids", [])
+                for sid in shard_ids:
+                    sid_int = int(sid)
+                    if sid_int in self.shards:
+                        del self.shards[sid_int]
                         freed += 1
-                if freed > 0:
+                    self.shard_meta.pop(sid_int, None)
+                if freed > 0 or len(shard_ids) == 0 or req.get("empty_cache"):
                     gc.collect()
                     self._empty_cache()
                     self._sync_device()
@@ -382,7 +520,9 @@ class DensorWorker:
                 src_id = int(req["src_id"])
                 dst_id = int(req["dst_id"])
                 src = self.shards[src_id]
-                self.shards[dst_id] = src.clone()
+                out = src.clone()
+                self.shards[dst_id] = out
+                self._record_shard_meta(dst_id, out, req, src_sid=src_id)
                 return {"ok": True}, b""
 
             if cmd == "INPLACE_INIT":
@@ -452,6 +592,7 @@ class DensorWorker:
                     raise ValueError(f"Unknown UNARY op: {op}")
 
                 self.shards[out_id] = out
+                self._record_shard_meta(out_id, out, req, src_sid=in_id)
                 return {
                     "ok": True,
                     "shape": list(out.shape),
@@ -489,6 +630,7 @@ class DensorWorker:
                     raise ValueError(f"Unknown BINARY op: {op}")
 
                 self.shards[out_id] = out
+                self._record_shard_meta(out_id, out, req, src_sid=a_id)
                 return {
                     "ok": True,
                     "shape": list(out.shape),
@@ -539,6 +681,7 @@ class DensorWorker:
                 else:
                     raise ValueError(f"Unknown MM op: {op}")
                 self.shards[out_id] = out
+                self._record_shard_meta(out_id, out, req, src_sid=a_id)
                 return {
                     "ok": True,
                     "shape": list(out.shape),

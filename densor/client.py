@@ -9,11 +9,12 @@ import os
 import socket
 import sys
 import threading
+import time
 from typing import Any, Callable, TypeVar
 
 import torch
 
-from .protocol import recv_frame, send_frame
+from .protocol import recv_frame_counted, send_frame_counted
 
 T = TypeVar("T")
 
@@ -164,6 +165,12 @@ class WorkerClient:
         self._pending_lock = threading.Lock()
         self._pending: list[Future[tuple[dict[str, Any], bytes]]] = []
         self._async_pool: ThreadPoolExecutor | None = None
+        self.last_rtt_ms: float | None = None
+        self.last_bandwidth_mb_s: float | None = None
+        self.tx_bytes_total: int = 0
+        self.rx_bytes_total: int = 0
+        self.rpc_count: int = 0
+        self.evictions_observed: int = 0
 
     def _connect(self) -> socket.socket:
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
@@ -201,8 +208,20 @@ class WorkerClient:
                 try:
                     if self._sock is None:
                         self._sock = self._connect()
-                    send_frame(self._sock, req, payload)
-                    resp, resp_payload = recv_frame(self._sock)
+                    t0 = time.perf_counter()
+                    tx_bytes = send_frame_counted(self._sock, req, payload)
+                    resp, resp_payload, rx_bytes = recv_frame_counted(self._sock)
+                    elapsed_s = max(time.perf_counter() - t0, 1e-9)
+                    self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
+                    self.tx_bytes_total += tx_bytes
+                    self.rx_bytes_total += rx_bytes
+                    self.rpc_count += 1
+                    payload_total = len(payload) + len(resp_payload)
+                    if payload_total >= 4096 and elapsed_s > 0.0:
+                        self.last_bandwidth_mb_s = round((tx_bytes + rx_bytes) / (1024.0 * 1024.0) / elapsed_s, 2)
+                    ev = resp.get("evicted", resp.get("evictions", 0))
+                    if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and req.get("cmd") != "INFO":
+                        self.evictions_observed += ev
                     if not resp.get("ok", False):
                         raise WorkerError(
                             self.name,
@@ -234,6 +253,24 @@ class WorkerClient:
                             f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {last_exc}"
                         ) from exc
             raise ConnectionError(f"Failed to reach densor worker {self.name}")
+
+    def ping(self) -> float:
+        t0 = time.perf_counter()
+        self.call({"cmd": "PING"})
+        return round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def wire_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "name": self.name,
+                "endpoint": f"{self.host}:{self.port}",
+                "rtt_ms": self.last_rtt_ms,
+                "bandwidth_mb_s": self.last_bandwidth_mb_s,
+                "tx_bytes_total": self.tx_bytes_total,
+                "rx_bytes_total": self.rx_bytes_total,
+                "rpc_count": self.rpc_count,
+                "evictions_observed": self.evictions_observed,
+            }
 
     def enqueue(
         self,
@@ -326,6 +363,14 @@ class ClusterClient:
         self._rpc_observer = observer
         for w in self.workers:
             w.rpc_observer = observer
+
+    def wire_bytes_total(self) -> tuple[int, int]:
+        tx = sum(w.tx_bytes_total for w in self.workers)
+        rx = sum(w.rx_bytes_total for w in self.workers)
+        return tx, rx
+
+    def worker_stats_by_endpoint(self) -> dict[str, dict[str, Any]]:
+        return {f"{w.host}:{w.port}": w.wire_stats() for w in self.workers}
 
     def map_workers(self, fn: Callable[[int, WorkerClient], T]) -> list[T]:
         if len(self.workers) == 1:

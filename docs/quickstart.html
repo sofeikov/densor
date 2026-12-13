@@ -70,10 +70,10 @@ cd densor
 uv venv --python 3.12 .venv
 
 # On macOS (MPS):
-uv pip install --python .venv/bin/python torch numpy setuptools
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools
 
 # On Ubuntu Linux (CUDA):
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy setuptools
+uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn setuptools
 
 # Compile densor._C and install editable on both machines:
 .venv/bin/python setup.py build_ext --inplace
@@ -99,6 +99,9 @@ chmod +x build.sh densor-smi
 .venv/bin/densor-smi
 .venv/bin/densor-smi -l 1            # or: .venv/bin/densor-smi watch
 .venv/bin/densor-smi --json
+
+# Or launch the embedded Web UI + JSON debug dashboard on http://localhost:7700:
+.venv/bin/python -m densor.dashboard --port 7700
 
 # Or run the exact same proof from Ubuntu:
 ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allocation.py'
@@ -129,6 +132,44 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
               <tr><td class="mono">--table / --no-nvml</td><td>Force the cross-platform Python table on Linux instead of delegating to <code>nvidia-smi</code>.</td></tr>
               <tr><td class="mono">--workers &lt;spec&gt;</td><td>Override worker endpoints (<code>[name=]host:port,...</code> or JSON array).</td></tr>
               <tr><td class="mono">--state-file &lt;path&gt;</td><td>Render snapshot from an NVML <code>densor_cluster_state.json</code> file.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="dashboard">Embedded debug dashboard (FastAPI + SSE + Web UI)</h2>
+        <p>
+          Launch a modular FastAPI + Uvicorn server (<code>densor/dashboard/</code> with typed Pydantic v2 OpenAPI schemas, static assets under <code>static/</code>, and live Server-Sent Events — zero Node/npm build step) directly from Python (<code>densor.serve_dashboard(port=7700)</code>) or from the CLI (<code>python -m densor.dashboard</code> / <code>densor-dashboard</code>) to inspect live cluster topology, per-node Tier-0 VRAM vs. Tier-1 Pinned RAM usage, <code>StorageEntry</code> shard placement, native GPU vs. <code>_cpu_fallback</code> ATen ops, active controller sessions, manual GC triggers, and interactive OpenAPI docs at <code>/docs</code>.
+        </p>
+        <pre class="code"><code># Standalone CLI (serves http://127.0.0.1:7700)
+.venv/bin/python -m densor.dashboard --port 7700
+.venv/bin/densor-dashboard --host 127.0.0.1 --port 7700 --open
+
+# Or embed inside a training / inference script:
+import densor
+srv = densor.serve_dashboard(port=7700)  # non-blocking background thread
+
+# Agent / CLI JSON &amp; SSE endpoints:
+curl -s http://localhost:7700/api/cluster
+curl -s http://localhost:7700/api/shards
+curl -s http://localhost:7700/api/ops/recent
+curl -s http://localhost:7700/api/sessions
+curl -sN 'http://localhost:7700/api/events?max_events=3'
+curl -s -X POST http://localhost:7700/api/gc</code></pre>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Endpoint / Flag</th><th>Behavior</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">GET /</td><td>Zero-build interactive Web UI (topology, Tier-0/Tier-1 bars, shard table, op feed, GC).</td></tr>
+              <tr><td class="mono">GET /docs</td><td>Interactive OpenAPI / Swagger UI backed by typed Pydantic v2 schemas.</td></tr>
+              <tr><td class="mono">GET /api/events</td><td>Server-Sent Events (SSE) stream emitting live <code>DashboardSnapshot</code> frames.</td></tr>
+              <tr><td class="mono">GET /api/cluster</td><td>Live per-worker VRAM, Tier-1 RAM, <code>nvidia-smi</code>/<code>ioreg</code> telemetry, RTT, and bandwidth.</td></tr>
+              <tr><td class="mono">GET /api/shards</td><td>All live <code>StorageEntry</code> tensors, shapes, dtypes, worker slice ranges, tier residency, and owner PID.</td></tr>
+              <tr><td class="mono">GET /api/ops/recent</td><td>Ring buffer of recent ATen ops (native vs <code>cpu_fallback</code>, latency, wire bytes, evictions).</td></tr>
+              <tr><td class="mono">GET /api/sessions</td><td>Active controller session PIDs, uptime, and live allocated bytes.</td></tr>
+              <tr><td class="mono">POST /api/gc</td><td>Flushes Python GC, pending C++ deleter frees, and worker VRAM caches.</td></tr>
+              <tr><td class="mono">--workers / --no-probe</td><td>Override worker endpoints or disable loopback <code>POST /api/probe</code> controls.</td></tr>
             </tbody>
           </table>
         </div>
@@ -170,6 +211,7 @@ with densor.profile() as prof:
               <tr><td class="mono">DENSOR_ASYNC=1</td><td>Enables per-worker FIFO fire-and-forget RPC pipelining flushed at sync barriers.</td></tr>
               <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and async queues, then synchronizes CUDA + MPS.</td></tr>
               <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached driver memory back to CUDA and Metal.</td></tr>
+              <tr><td class="mono">densor.serve_dashboard(port=7700)</td><td>Starts the embedded HTTP debug dashboard (Web UI + JSON API) in a background thread.</td></tr>
               <tr><td class="mono">torch.densor.*</td><td>Registered PyTorch device module (<code>is_available</code>, <code>device_count</code>, <code>memory_allocated</code>, <code>synchronize</code>).</td></tr>
             </tbody>
           </table>
@@ -190,6 +232,7 @@ with densor.profile() as prof:
         <li><a href="#cluster">Launch cluster &amp; proof</a></li>
         <li><a href="#discovery">Worker discovery</a></li>
         <li><a href="#cli">densor-smi CLI</a></li>
+        <li><a href="#dashboard">Debug dashboard</a></li>
         <li><a href="#debugging">Profiling &amp; debugging</a></li>
         <li><a href="#api">Python API reference</a></li>
       </ul>

@@ -115,7 +115,13 @@
 
 # Direct NVML shim invocation or alias on Ubuntu
 ~/densor/nvml_shim/densor-smi
-alias nvidia-smi="$HOME/densor/nvml_shim/densor-smi"</code></pre>
+alias nvidia-smi="$HOME/densor/nvml_shim/densor-smi"
+
+# Embedded Web UI + JSON debug dashboard (http://localhost:7700)
+.venv/bin/python -m densor.dashboard --port 7700</code></pre>
+        <p>
+          For shard-level placement tables, native-vs-fallback op feeds, and agent JSON endpoints, see <a href="quickstart.html#dashboard">Embedded debug dashboard</a>.
+        </p>
 
         <div class="callout warning">
           <p class="callout-title">Keep LD_LIBRARY_PATH scoped</p>

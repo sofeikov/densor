@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import atexit
+from collections import deque
 from dataclasses import dataclass
+import gc
 import itertools
 import json
 import os
 from pathlib import Path
+import socket
 import threading
 import time
 from typing import Any
+import uuid
 
 import torch
 
@@ -40,6 +44,9 @@ class StorageEntry:
     dtype_name: str
     shards: list[ShardSpec]
     nbytes: int
+    placement: str = "Single"
+    session_id: str = ""
+    created_at: float = 0.0
 
 
 def _num_elements(shape: tuple[int, ...]) -> int:
@@ -135,6 +142,34 @@ def _collect_written_pairs(
             _collect_written_pairs(orig_item, cpu_item, pairs)
 
 
+def _summarize_tensor_meta(obj: Any, *, max_items: int = 4) -> tuple[list[str], str | None]:
+    """Safely extract tensor shape strings and primary dtype without triggering ATen dispatch."""
+    shapes: list[str] = []
+    primary_dtype: str | None = None
+
+    def _visit(val: Any) -> None:
+        nonlocal primary_dtype
+        if len(shapes) >= max_items:
+            return
+        if isinstance(val, torch.Tensor):
+            if primary_dtype is None:
+                try:
+                    primary_dtype = dtype_to_name(val.dtype)
+                except Exception:
+                    primary_dtype = str(val.dtype).replace("torch.", "")
+            dev_tag = val.device.type
+            dims = ",".join(str(int(d)) for d in val.shape)
+            shapes.append(f"[{dims}]@{dev_tag}")
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _visit(item)
+                if len(shapes) >= max_items:
+                    break
+
+    _visit(obj)
+    return shapes, primary_dtype
+
+
 def _find_shard_for_row(shards: list[ShardSpec], row: int) -> ShardSpec:
     for sh in shards:
         if sh.start <= row < sh.end:
@@ -155,6 +190,19 @@ class DensorRuntime:
         self._closed = False
         self._sweeper_started = False
         self._c_mod: Any = None
+        self.session_id = f"ctrl-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._started_at = time.time()
+        self._hostname = socket.gethostname()
+        self._op_lock = threading.Lock()
+        self._op_history: deque[dict[str, Any]] = deque(maxlen=500)
+        self._op_seq = itertools.count(1)
+        self._op_stats: dict[str, int] = {
+            "total": 0,
+            "native": 0,
+            "cpu_fallback": 0,
+            "wire_bytes_total": 0,
+            "evictions_total": 0,
+        }
         self._profiler_lock = threading.Lock()
         self._profilers: list[Any] = []
         self._tls = threading.local()
@@ -328,12 +376,16 @@ class DensorRuntime:
 
     def _register_entry(self, storage_id: int, shape: tuple[int, ...], dtype_name: str, shards: list[ShardSpec]) -> StorageEntry:
         nbytes = _num_elements(shape) * _dtype_nbytes(dtype_name)
+        placement = "Shard(dim=0)" if len(shards) > 1 else "Single"
         entry = StorageEntry(
             storage_id=storage_id,
             base_shape=shape,
             dtype_name=dtype_name,
             shards=shards,
             nbytes=nbytes,
+            placement=placement,
+            session_id=self.session_id,
+            created_at=time.time(),
         )
         old_entry: StorageEntry | None = None
         with self._lock:
@@ -357,27 +409,124 @@ class DensorRuntime:
             return ()
         return (shard.end - shard.start,) + base_shape[1:]
 
+    def _wire_bytes_snapshot(self) -> tuple[int, int]:
+        cluster = self._cluster
+        if cluster is None:
+            return 0, 0
+        return cluster.wire_bytes_total()
+
+    def _evictions_snapshot(self) -> int:
+        cluster = self._cluster
+        if cluster is None:
+            return 0
+        return sum(w.evictions_observed for w in cluster.workers)
+
+    def _record_op(
+        self,
+        *,
+        op_name: str,
+        overload_name: str,
+        path: str,
+        t0: float,
+        tx0: int,
+        rx0: int,
+        ev0: int,
+        input_shapes: list[str],
+        output_shape: list[str],
+        dtype_name: str | None,
+        error: str | None = None,
+    ) -> None:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        tx1, rx1 = self._wire_bytes_snapshot()
+        ev1 = self._evictions_snapshot()
+        tx_delta = max(0, tx1 - tx0)
+        rx_delta = max(0, rx1 - rx0)
+        wire_delta = tx_delta + rx_delta
+        ev_delta = max(0, ev1 - ev0)
+        full_op = f"{op_name}.{overload_name}" if overload_name and overload_name != "default" else op_name
+        entry = {
+            "seq": next(self._op_seq),
+            "timestamp": time.time(),
+            "op": op_name,
+            "overload": overload_name or "default",
+            "full_op": full_op,
+            "path": path,
+            "latency_ms": latency_ms,
+            "wire_bytes": wire_delta,
+            "tx_bytes": tx_delta,
+            "rx_bytes": rx_delta,
+            "evictions": ev_delta,
+            "input_shapes": input_shapes,
+            "output_shape": output_shape,
+            "dtype": dtype_name,
+            "session_id": self.session_id,
+            "error": error,
+        }
+        with self._op_lock:
+            self._op_history.append(entry)
+            self._op_stats["total"] += 1
+            if path == "native":
+                self._op_stats["native"] += 1
+            else:
+                self._op_stats["cpu_fallback"] += 1
+            self._op_stats["wire_bytes_total"] += wire_delta
+            self._op_stats["evictions_total"] += ev_delta
+
     def on_alloc(self, storage_id: int, shape: list[int], dtype_name: str) -> None:
-        self.sweep_freed()
+        t0 = time.perf_counter()
+        tx0, rx0 = self._wire_bytes_snapshot()
+        ev0 = self._evictions_snapshot()
+        err: str | None = None
         shape_t = tuple(int(d) for d in shape)
-        shards = self._plan_shards(shape_t)
-        self._register_entry(int(storage_id), shape_t, dtype_name, shards)
+        try:
+            self.sweep_freed()
+            shards = self._plan_shards(shape_t)
+            self._register_entry(int(storage_id), shape_t, dtype_name, shards)
 
-        call_site = getattr(self._tls, "current_call_site", None)
-        if call_site is None and is_debug_enabled():
-            call_site = capture_call_site()
+            call_site = getattr(self._tls, "current_call_site", None)
+            if call_site is None and is_debug_enabled():
+                call_site = capture_call_site()
 
-        items = []
-        for sh in shards:
-            sh_shape = list(self._shard_shape(shape_t, sh))
-            items.append(
-                (
-                    sh.worker_idx,
-                    {"cmd": "ALLOC_EMPTY", "shard_id": sh.shard_id, "shape": sh_shape, "dtype": dtype_name},
-                    b"",
+            owner_pid = os.getpid()
+            items = []
+            for sh in shards:
+                sh_shape = list(self._shard_shape(shape_t, sh))
+                items.append(
+                    (
+                        sh.worker_idx,
+                        {
+                            "cmd": "ALLOC_EMPTY",
+                            "shard_id": sh.shard_id,
+                            "shape": sh_shape,
+                            "dtype": dtype_name,
+                            "storage_id": int(storage_id),
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": sh.start,
+                            "end": sh.end,
+                        },
+                        b"",
+                    )
                 )
+            self._dispatch_rpc(items, fire_and_forget=True, op_name="aten::empty", call_site=call_site)
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            dims = ",".join(str(d) for d in shape_t)
+            self._record_op(
+                op_name="densor::alloc",
+                overload_name="default",
+                path="native",
+                t0=t0,
+                tx0=tx0,
+                rx0=rx0,
+                ev0=ev0,
+                input_shapes=[],
+                output_shape=[f"[{dims}]@densor"],
+                dtype_name=dtype_name,
+                error=err,
             )
-        self._dispatch_rpc(items, fire_and_forget=True, op_name="aten::empty", call_site=call_site)
 
     def _get_entry(self, t: torch.Tensor) -> StorageEntry:
         sid = int(self._c_mod.storage_id(t))
@@ -550,6 +699,7 @@ class DensorRuntime:
 
     def _scatter_base_cpu(self, entry: StorageEntry, cpu_tensor: torch.Tensor) -> None:
         src = cpu_tensor.detach().to("cpu").contiguous()
+        owner_pid = os.getpid()
         if len(entry.shards) == 1:
             sh = entry.shards[0]
             raw = pack_tensor(src)
@@ -557,7 +707,17 @@ class DensorRuntime:
                 [
                     (
                         sh.worker_idx,
-                        {"cmd": "PUT", "shard_id": sh.shard_id, "shape": list(src.shape), "dtype": dtype_to_name(src.dtype)},
+                        {
+                            "cmd": "PUT",
+                            "shard_id": sh.shard_id,
+                            "shape": list(src.shape),
+                            "dtype": dtype_to_name(src.dtype),
+                            "storage_id": entry.storage_id,
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": sh.start,
+                            "end": sh.end,
+                        },
                         raw,
                     )
                 ],
@@ -572,7 +732,17 @@ class DensorRuntime:
             items.append(
                 (
                     sh.worker_idx,
-                    {"cmd": "PUT", "shard_id": sh.shard_id, "shape": list(sl.shape), "dtype": dtype_to_name(sl.dtype)},
+                    {
+                        "cmd": "PUT",
+                        "shard_id": sh.shard_id,
+                        "shape": list(sl.shape),
+                        "dtype": dtype_to_name(sl.dtype),
+                        "storage_id": entry.storage_id,
+                        "session_id": self.session_id,
+                        "owner_pid": owner_pid,
+                        "start": sh.start,
+                        "end": sh.end,
+                    },
                     raw,
                 )
             )
@@ -1006,7 +1176,13 @@ class DensorRuntime:
     # ---------- Main boxed fallback entrypoint ----------
 
     def on_fallback(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> Any:
-        self.sweep_freed()
+        t0 = time.perf_counter()
+        tx0, rx0 = self._wire_bytes_snapshot()
+        ev0 = self._evictions_snapshot()
+        in_shapes, in_dtype = _summarize_tensor_meta(args)
+        path = "native"
+        out: Any = None
+        err: str | None = None
 
         prev_depth = getattr(self._tls, "dispatch_depth", 0)
         prev_op = getattr(self._tls, "current_op", None)
@@ -1018,22 +1194,26 @@ class DensorRuntime:
             self._tls.current_call_site = capture_call_site() if is_debug_enabled() else None
 
         profilers = self._active_profilers() if prev_depth == 0 else []
-        t0 = time.perf_counter() if profilers else 0.0
+        prof_t0 = time.perf_counter() if profilers else 0.0
 
         try:
+            self.sweep_freed()
             handled, res = self._dispatch_native(op_name, overload_name, args)
             if handled:
+                out = res
                 if profilers:
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    elapsed_ms = (time.perf_counter() - prof_t0) * 1000.0
                     full_op = f"{op_name}.{overload_name}" if overload_name and overload_name != "default" else op_name
                     for prof in profilers:
                         prof.record_native_op(full_op, elapsed_ms)
                 return res
 
+            path = "cpu_fallback"
             fb_stats: dict[str, int] | None = {"gather_bytes": 0, "scatter_bytes": 0} if profilers else None
             res = self._cpu_fallback(op_name, overload_name, args, stats_out=fb_stats)
+            out = res
             if profilers and fb_stats is not None:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                elapsed_ms = (time.perf_counter() - prof_t0) * 1000.0
                 full_op = f"{op_name}.{overload_name}" if overload_name and overload_name != "default" else op_name
                 for prof in profilers:
                     prof.record_fallback_op(
@@ -1043,10 +1223,27 @@ class DensorRuntime:
                         fb_stats["scatter_bytes"],
                     )
             return res
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            raise
         finally:
             self._tls.dispatch_depth = prev_depth
             self._tls.current_op = prev_op
             self._tls.current_call_site = prev_site
+            out_shapes, out_dtype = _summarize_tensor_meta(out) if out is not None else ([], None)
+            self._record_op(
+                op_name=op_name,
+                overload_name=overload_name,
+                path=path,
+                t0=t0,
+                tx0=tx0,
+                rx0=rx0,
+                ev0=ev0,
+                input_shapes=in_shapes,
+                output_shape=out_shapes,
+                dtype_name=out_dtype or in_dtype,
+                error=err,
+            )
 
     def _dispatch_native(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> tuple[bool, Any]:
         # Copy operations
@@ -1353,6 +1550,182 @@ class DensorRuntime:
         cluster = self._get_cluster()
         cluster.flush()
         cluster.map_workers(lambda _idx, w: w.call({"cmd": "FREE", "shard_ids": []}))
+
+    def snapshot_shards(self) -> list[dict[str, Any]]:
+        """Return a lock-free snapshot of all active StorageEntry objects and shard placements."""
+        with self._lock:
+            entries = list(self._storages.values())
+            endpoints = list(self._endpoints or [])
+            cluster = self._cluster
+
+        worker_meta: list[dict[str, Any]] = []
+        if cluster is not None:
+            for idx, w in enumerate(cluster.workers):
+                worker_meta.append(
+                    {
+                        "worker_idx": idx,
+                        "name": w.name,
+                        "endpoint": f"{w.host}:{w.port}",
+                    }
+                )
+        else:
+            for idx, ep in enumerate(endpoints):
+                host = ep.get("host", "127.0.0.1")
+                port = ep.get("port", 0)
+                worker_meta.append(
+                    {
+                        "worker_idx": idx,
+                        "name": ep.get("name", f"{host}:{port}"),
+                        "endpoint": f"{host}:{port}",
+                    }
+                )
+
+        owner_pid = os.getpid()
+        rows: list[dict[str, Any]] = []
+        for entry in sorted(entries, key=lambda e: e.storage_id):
+            elem_size = _dtype_nbytes(entry.dtype_name)
+            shard_rows: list[dict[str, Any]] = []
+            tiers: set[str] = set()
+            for sh in entry.shards:
+                sh_shape = list(self._shard_shape(entry.base_shape, sh))
+                sh_nbytes = _num_elements(tuple(sh_shape)) * elem_size
+                w_info = worker_meta[sh.worker_idx] if sh.worker_idx < len(worker_meta) else {}
+                tier = sh.tier or "tier0"
+                tiers.add(tier)
+                shard_rows.append(
+                    {
+                        "worker_idx": sh.worker_idx,
+                        "worker_name": w_info.get("name", f"worker-{sh.worker_idx}"),
+                        "endpoint": w_info.get("endpoint", ""),
+                        "backend": None,
+                        "shard_id": sh.shard_id,
+                        "start": sh.start,
+                        "end": sh.end,
+                        "rows": max(0, sh.end - sh.start),
+                        "shape": sh_shape,
+                        "nbytes": sh_nbytes,
+                        "tier": tier,
+                    }
+                )
+            if not tiers:
+                tier_summary = "tier0"
+            elif len(tiers) == 1:
+                tier_summary = next(iter(tiers))
+            else:
+                tier_summary = "mixed"
+            rows.append(
+                {
+                    "storage_id": entry.storage_id,
+                    "shape": list(entry.base_shape),
+                    "dtype": entry.dtype_name,
+                    "nbytes": entry.nbytes,
+                    "placement": entry.placement,
+                    "tier": tier_summary,
+                    "tiers": sorted(tiers),
+                    "session_id": entry.session_id or self.session_id,
+                    "owner_pid": owner_pid,
+                    "created_at": entry.created_at,
+                    "source": "runtime",
+                    "shards": shard_rows,
+                }
+            )
+        return rows
+
+    def recent_ops(
+        self,
+        limit: int = 100,
+        path: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Return newest-first ring-buffer ATen ops and aggregate dispatch stats."""
+        with self._op_lock:
+            items = list(self._op_history)
+            stats = dict(self._op_stats)
+
+        if path in ("native", "cpu_fallback"):
+            filtered = [op for op in items if op["path"] == path]
+        else:
+            filtered = items
+
+        if query:
+            q = query.strip().lower()
+            if q:
+                filtered = [
+                    op
+                    for op in filtered
+                    if q in op["full_op"].lower()
+                    or q in str(op.get("dtype") or "").lower()
+                    or any(q in s.lower() for s in op.get("input_shapes", []))
+                ]
+
+        newest_first = list(reversed(filtered))
+        if limit >= 0:
+            newest_first = newest_first[:limit]
+
+        total = stats["total"]
+        native = stats["native"]
+        fallback = stats["cpu_fallback"]
+        latencies = sorted(float(op["latency_ms"]) for op in items)
+        p50 = latencies[len(latencies) // 2] if latencies else 0.0
+        p95 = latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))] if latencies else 0.0
+
+        return {
+            "timestamp": time.time(),
+            "stats": {
+                "total": total,
+                "native": native,
+                "cpu_fallback": fallback,
+                "native_pct": round((native * 100.0 / total), 1) if total > 0 else 0.0,
+                "fallback_pct": round((fallback * 100.0 / total), 1) if total > 0 else 0.0,
+                "wire_bytes_total": stats["wire_bytes_total"],
+                "evictions_total": stats["evictions_total"],
+                "p50_latency_ms": round(p50, 3),
+                "p95_latency_ms": round(p95, 3),
+                "buffer_size": len(items),
+                "buffer_capacity": self._op_history.maxlen or 500,
+            },
+            "ops": newest_first,
+        }
+
+    def session_info(self) -> dict[str, Any]:
+        """Return metadata and live allocation totals for this controller session."""
+        with self._lock:
+            num_storages = len(self._storages)
+            num_shards = sum(len(e.shards) for e in self._storages.values())
+            allocated_bytes = sum(e.nbytes for e in self._storages.values())
+        with self._op_lock:
+            op_count = self._op_stats["total"]
+        now = time.time()
+        return {
+            "session_id": self.session_id,
+            "pid": os.getpid(),
+            "hostname": self._hostname,
+            "status": "active",
+            "is_local": True,
+            "started_at": self._started_at,
+            "uptime_s": round(max(0.0, now - self._started_at), 1),
+            "num_storages": num_storages,
+            "num_shards": num_shards,
+            "allocated_bytes": allocated_bytes,
+            "op_count": op_count,
+            "lease_ttl_s": None,
+        }
+
+    def trigger_gc(self, empty_cache: bool = True) -> dict[str, Any]:
+        """Run Python GC, flush C++ deleter frees, and optionally empty worker caches."""
+        gc.collect()
+        freed = self.sweep_freed()
+        if empty_cache and self._cluster is not None:
+            self.empty_cache()
+        with self._lock:
+            remaining = len(self._storages)
+            allocated_bytes = sum(e.nbytes for e in self._storages.values())
+        return {
+            "freed_shards": freed,
+            "remaining_storages": remaining,
+            "allocated_bytes": allocated_bytes,
+            "timestamp": time.time(),
+        }
 
 
 RUNTIME = DensorRuntime()
