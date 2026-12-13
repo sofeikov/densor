@@ -114,6 +114,11 @@ class LocalCluster:
                 srv.close()
             except OSError:
                 pass
+        for w in self.workers:
+            try:
+                w.close()
+            except Exception:
+                pass
         self._servers.clear()
         self.workers.clear()
 

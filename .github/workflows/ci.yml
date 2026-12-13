@@ -59,10 +59,12 @@ jobs:
       - name: Run unit and integration tests
         run: .venv/bin/python -m unittest discover -s tests -v
 
-      - name: Smoke-test densor-smi and densor-dashboard CLIs
+      - name: Smoke-test densor-smi, densor-dashboard, and densor-judge CLIs
         run: |
           .venv/bin/densor-smi --help
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
           ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
           .venv/bin/densor-dashboard --help
+          .venv/bin/densor-judge --help
+          .venv/bin/python -m densor.judge --local --quick

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from dataclasses import dataclass, field
 import gc
+import itertools
 import os
 import re
 import socket
@@ -197,6 +199,25 @@ def parse_byte_size(spec: str | int) -> int:
     return int(num * _BYTE_UNIT_MULTIPLIERS[unit])
 
 
+_CONN_COUNTER = itertools.count(1)
+
+
+@dataclass
+class SessionLease:
+    """Tracks an active controller lease and its associated TCP connections."""
+
+    session_id: str
+    lease_ttl_s: float
+    ephemeral: bool = False
+    owner_pid: int | None = None
+    hostname: str | None = None
+    registered_at: float = 0.0
+    last_heartbeat_at: float = 0.0
+    last_heartbeat_mono: float = 0.0
+    expires_at_mono: float = 0.0
+    conn_ids: set[int] = field(default_factory=set)
+
+
 class DensorWorker:
     """In-memory GPU shard store and ATen kernel executor."""
 
@@ -207,17 +228,28 @@ class DensorWorker:
         *,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
+        default_lease_ttl_s: float = 15.0,
+        reap_interval_s: float = 0.5,
     ) -> None:
         self.name = name
         self.device = device
         self.backend = device.type
         self.vram_budget: int | None = int(vram_budget) if (vram_budget is not None and int(vram_budget) > 0) else None
         self.ram_budget: int | None = int(ram_budget) if (ram_budget is not None and int(ram_budget) > 0) else None
+        self.default_lease_ttl_s = max(0.05, float(default_lease_ttl_s))
+        self.reap_interval_s = max(0.02, float(reap_interval_s))
         self.shards: dict[int, torch.Tensor] = {}
         self.shard_meta: dict[int, dict[str, Any]] = {}
         self.tier0_order: OrderedDict[int, int] = OrderedDict()
         self.tier1_shards: set[int] = set()
+        self.sessions: dict[str, SessionLease] = {}
+        self.reaped_sessions: int = 0
+        self.reaped_shards: int = 0
+        self.reaped_bytes: int = 0
         self.lock = threading.Lock()
+        self._conn_tls = threading.local()
+        self._stop_event = threading.Event()
+        self._reaper_wakeup = threading.Event()
         self.tier0_to_tier1_bytes: int = 0
         self.tier1_to_tier0_bytes: int = 0
         self.evictions: int = 0
@@ -228,6 +260,73 @@ class DensorWorker:
             self.device_name = _get_mac_chip_name()
         else:
             self.device_name = "CPU"
+        self._reaper_thread = threading.Thread(
+            target=self._reaper_loop,
+            name=f"densor-reaper-{name}",
+            daemon=True,
+        )
+        self._reaper_thread.start()
+
+    def close(self) -> None:
+        """Stop the background session-lease reaper thread."""
+        self._stop_event.set()
+        self._reaper_wakeup.set()
+        if self._reaper_thread.is_alive() and threading.current_thread() is not self._reaper_thread:
+            self._reaper_thread.join(timeout=1.0)
+
+    def _current_conn_id(self) -> int | None:
+        return getattr(self._conn_tls, "conn_id", None)
+
+    def _register_or_refresh_session_locked(
+        self,
+        session_id: str,
+        *,
+        lease_ttl_s: float | None = None,
+        ephemeral: bool | None = None,
+        owner_pid: int | None = None,
+        hostname: str | None = None,
+        create_if_missing: bool = True,
+    ) -> SessionLease | None:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        conn_id = self._current_conn_id()
+        lease = self.sessions.get(session_id)
+        if lease is None:
+            if not create_if_missing:
+                return None
+            ttl = self.default_lease_ttl_s if lease_ttl_s is None else max(0.05, float(lease_ttl_s))
+            lease = SessionLease(
+                session_id=session_id,
+                lease_ttl_s=ttl,
+                ephemeral=bool(ephemeral) if ephemeral is not None else False,
+                owner_pid=int(owner_pid) if owner_pid is not None else None,
+                hostname=str(hostname) if hostname is not None else None,
+                registered_at=now_wall,
+                last_heartbeat_at=now_wall,
+                last_heartbeat_mono=now_mono,
+                expires_at_mono=now_mono + ttl,
+            )
+            if conn_id is not None:
+                lease.conn_ids.add(conn_id)
+            self.sessions[session_id] = lease
+            self._reaper_wakeup.set()
+            return lease
+
+        if lease_ttl_s is not None:
+            lease.lease_ttl_s = max(0.05, float(lease_ttl_s))
+        if ephemeral is not None:
+            lease.ephemeral = bool(ephemeral)
+        if owner_pid is not None:
+            lease.owner_pid = int(owner_pid)
+        if hostname is not None:
+            lease.hostname = str(hostname)
+        lease.last_heartbeat_at = now_wall
+        lease.last_heartbeat_mono = now_mono
+        lease.expires_at_mono = now_mono + lease.lease_ttl_s
+        if conn_id is not None:
+            lease.conn_ids.add(conn_id)
+        self._reaper_wakeup.set()
+        return lease
 
     @staticmethod
     def _nbytes(tensor: torch.Tensor) -> int:
@@ -368,15 +467,23 @@ class DensorWorker:
         src_meta = self.shard_meta.get(src_sid) if src_sid is not None else None
         prev_meta = self.shard_meta.get(sid)
         base_meta = src_meta or prev_meta or {}
+        session_id = req.get("session_id", base_meta.get("session_id"))
+        owner_pid = req.get("owner_pid", base_meta.get("owner_pid"))
         self.shard_meta[sid] = {
             "storage_id": req.get("storage_id", base_meta.get("storage_id")),
-            "session_id": req.get("session_id", base_meta.get("session_id")),
-            "owner_pid": req.get("owner_pid", base_meta.get("owner_pid")),
+            "session_id": session_id,
+            "owner_pid": owner_pid,
             "start": req.get("start", base_meta.get("start")),
             "end": req.get("end", base_meta.get("end")),
             "tier": tier if tier is not None else self._infer_tier(tensor, req),
             "created_at": base_meta.get("created_at") or time.time(),
         }
+        if session_id:
+            self._register_or_refresh_session_locked(
+                str(session_id),
+                owner_pid=int(owner_pid) if owner_pid is not None else None,
+                create_if_missing=False,
+            )
 
     def _list_shards_locked(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -407,7 +514,22 @@ class DensorWorker:
         return rows
 
     def _sessions_summary_locked(self) -> list[dict[str, Any]]:
+        now_mono = time.monotonic()
         by_session: dict[str, dict[str, Any]] = {}
+        for sess_id, lease in self.sessions.items():
+            by_session[sess_id] = {
+                "session_id": sess_id,
+                "owner_pid": lease.owner_pid,
+                "hostname": lease.hostname,
+                "num_shards": 0,
+                "bytes": 0,
+                "lease_ttl_s": round(lease.lease_ttl_s, 3),
+                "ephemeral": lease.ephemeral,
+                "registered_at": lease.registered_at,
+                "last_heartbeat_at": lease.last_heartbeat_at,
+                "expires_in_s": round(max(0.0, lease.expires_at_mono - now_mono), 3),
+                "status": "active",
+            }
         for sid, tensor in self.shards.items():
             meta = self.shard_meta.get(sid, {})
             session_id = str(meta.get("session_id") or "untracked")
@@ -416,8 +538,15 @@ class DensorWorker:
                 entry = {
                     "session_id": session_id,
                     "owner_pid": meta.get("owner_pid"),
+                    "hostname": None,
                     "num_shards": 0,
                     "bytes": 0,
+                    "lease_ttl_s": None,
+                    "ephemeral": False,
+                    "registered_at": None,
+                    "last_heartbeat_at": None,
+                    "expires_in_s": None,
+                    "status": "untracked" if session_id == "untracked" else "active",
                 }
                 by_session[session_id] = entry
             if entry["owner_pid"] is None and meta.get("owner_pid") is not None:
@@ -425,6 +554,127 @@ class DensorWorker:
             entry["num_shards"] += 1
             entry["bytes"] += int(tensor.numel() * tensor.element_size())
         return list(by_session.values())
+
+    def _release_gpu_memory_locked(self) -> None:
+        gc.collect()
+        self._sync_device()
+        self._empty_cache()
+        self._sync_device()
+
+    def _discard_tier1_locked(self, sid: int) -> None:
+        tier1_shards = getattr(self, "tier1_shards", None)
+        if tier1_shards is None:
+            return
+        if isinstance(tier1_shards, dict):
+            tier1_shards.pop(sid, None)
+        else:
+            tier1_shards.discard(sid)
+
+    def _free_session_shards_locked(
+        self,
+        session_ids: list[str],
+        *,
+        remove_sessions: bool = True,
+    ) -> tuple[int, int]:
+        if not session_ids:
+            return 0, 0
+        target_set = set(session_ids)
+        target_sids = [
+            sid
+            for sid in list(self.shards.keys())
+            if self.shard_meta.get(sid, {}).get("session_id") is not None
+            and str(self.shard_meta[sid]["session_id"]) in target_set
+        ]
+        freed_shards = 0
+        freed_bytes = 0
+        for sid in target_sids:
+            t = self.shards.pop(sid, None)
+            self.shard_meta.pop(sid, None)
+            self.tier0_order.pop(sid, None)
+            self._discard_tier1_locked(sid)
+            if t is not None:
+                freed_shards += 1
+                freed_bytes += int(t.numel() * t.element_size())
+                t = None
+        if remove_sessions:
+            for sess_id in session_ids:
+                self.sessions.pop(sess_id, None)
+        if freed_shards > 0:
+            self._release_gpu_memory_locked()
+        return freed_shards, freed_bytes
+
+    def reap_expired_sessions(self, *, now_mono: float | None = None) -> dict[str, Any]:
+        """Free all shards owned by sessions whose lease TTL has elapsed."""
+        check_mono = time.monotonic() if now_mono is None else float(now_mono)
+        with self.lock:
+            expired = [
+                sess_id
+                for sess_id, lease in list(self.sessions.items())
+                if check_mono >= lease.expires_at_mono
+            ]
+            if not expired:
+                return {"reaped_sessions": 0, "freed_shards": 0, "freed_bytes": 0, "session_ids": []}
+            freed_shards, freed_bytes = self._free_session_shards_locked(expired, remove_sessions=True)
+            self.reaped_sessions += len(expired)
+            self.reaped_shards += freed_shards
+            self.reaped_bytes += freed_bytes
+        if freed_shards > 0:
+            print(
+                f"[densor.worker] name={self.name} reaped {len(expired)} expired session(s): "
+                f"freed {freed_shards} shard(s) ({freed_bytes} bytes)",
+                flush=True,
+            )
+        return {
+            "reaped_sessions": len(expired),
+            "freed_shards": freed_shards,
+            "freed_bytes": freed_bytes,
+            "session_ids": expired,
+        }
+
+    def on_connection_closed(self, conn_id: int) -> dict[str, Any]:
+        """Drop a closed socket and immediately reap ephemeral sessions with no open connections."""
+        with self.lock:
+            to_reap: list[str] = []
+            for sess_id, lease in list(self.sessions.items()):
+                if conn_id in lease.conn_ids:
+                    lease.conn_ids.discard(conn_id)
+                    if lease.ephemeral and not lease.conn_ids:
+                        to_reap.append(sess_id)
+            if not to_reap:
+                return {"reaped_sessions": 0, "freed_shards": 0, "freed_bytes": 0, "session_ids": []}
+            freed_shards, freed_bytes = self._free_session_shards_locked(to_reap, remove_sessions=True)
+            self.reaped_sessions += len(to_reap)
+            self.reaped_shards += freed_shards
+            self.reaped_bytes += freed_bytes
+        if freed_shards > 0:
+            print(
+                f"[densor.worker] name={self.name} reaped {len(to_reap)} ephemeral session(s) on disconnect: "
+                f"freed {freed_shards} shard(s) ({freed_bytes} bytes)",
+                flush=True,
+            )
+        return {
+            "reaped_sessions": len(to_reap),
+            "freed_shards": freed_shards,
+            "freed_bytes": freed_bytes,
+            "session_ids": to_reap,
+        }
+
+    def _reaper_loop(self) -> None:
+        while not self._stop_event.is_set():
+            wait_s = self.reap_interval_s
+            with self.lock:
+                if self.sessions:
+                    now_mono = time.monotonic()
+                    min_rem = min(lease.expires_at_mono - now_mono for lease in self.sessions.values())
+                    wait_s = min(self.reap_interval_s, max(0.01, min_rem))
+            self._reaper_wakeup.wait(timeout=wait_s)
+            self._reaper_wakeup.clear()
+            if self._stop_event.is_set():
+                break
+            try:
+                self.reap_expired_sessions()
+            except Exception:
+                pass
     def _target_device(self, dtype: torch.dtype) -> torch.device:
         # Apple MPS does not support float64; fall back transparently to CPU for f64 shards.
         if self.backend == "mps" and dtype == torch.float64:
@@ -458,6 +708,10 @@ class DensorWorker:
                 if self._shard_tier(sid) != "tier1"
             )
             sessions = self._sessions_summary_locked()
+            session_bytes = {s["session_id"]: int(s["bytes"]) for s in sessions}
+            reaped_sessions = int(self.reaped_sessions)
+            reaped_shards = int(self.reaped_shards)
+            reaped_bytes = int(self.reaped_bytes)
             evictions = int(self.evictions)
             promotions = int(self.promotions)
             t0_to_t1 = int(self.tier0_to_tier1_bytes)
@@ -532,6 +786,10 @@ class DensorWorker:
             "num_shards": num_shards,
             "session_count": len(sessions),
             "sessions": sessions,
+            "session_bytes": session_bytes,
+            "reaped_sessions": reaped_sessions,
+            "reaped_shards": reaped_shards,
+            "reaped_bytes": reaped_bytes,
             "util_gpu": util_gpu,
             "ioreg_in_use": ioreg_in_use,
             "ioreg_alloc": ioreg_alloc,
@@ -548,6 +806,76 @@ class DensorWorker:
             return self._info(), b""
 
         with self.lock:
+            if cmd == "REGISTER_SESSION":
+                session_id = str(req.get("session_id") or "").strip()
+                if not session_id:
+                    raise ValueError("REGISTER_SESSION requires a non-empty session_id")
+                raw_ttl = req.get("lease_ttl_s")
+                lease_ttl_s = self.default_lease_ttl_s if raw_ttl is None else float(raw_ttl)
+                if lease_ttl_s <= 0:
+                    raise ValueError(f"lease_ttl_s must be > 0, got {lease_ttl_s}")
+                ephemeral = bool(req.get("ephemeral", False))
+                owner_pid = req.get("owner_pid")
+                hostname = req.get("hostname")
+                lease = self._register_or_refresh_session_locked(
+                    session_id,
+                    lease_ttl_s=lease_ttl_s,
+                    ephemeral=ephemeral,
+                    owner_pid=int(owner_pid) if owner_pid is not None else None,
+                    hostname=str(hostname) if hostname is not None else None,
+                    create_if_missing=True,
+                )
+                assert lease is not None
+                return {
+                    "ok": True,
+                    "session_id": lease.session_id,
+                    "lease_ttl_s": lease.lease_ttl_s,
+                    "ephemeral": lease.ephemeral,
+                    "expires_in_s": round(max(0.0, lease.expires_at_mono - time.monotonic()), 3),
+                }, b""
+
+            if cmd == "HEARTBEAT":
+                session_id = str(req.get("session_id") or "").strip()
+                if not session_id:
+                    raise ValueError("HEARTBEAT requires a non-empty session_id")
+                raw_ttl = req.get("lease_ttl_s")
+                lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
+                if lease_ttl_s is not None and lease_ttl_s <= 0:
+                    raise ValueError(f"lease_ttl_s must be > 0, got {lease_ttl_s}")
+                raw_eph = req.get("ephemeral")
+                ephemeral = bool(raw_eph) if raw_eph is not None else None
+                owner_pid = req.get("owner_pid")
+                hostname = req.get("hostname")
+                lease = self._register_or_refresh_session_locked(
+                    session_id,
+                    lease_ttl_s=lease_ttl_s,
+                    ephemeral=ephemeral,
+                    owner_pid=int(owner_pid) if owner_pid is not None else None,
+                    hostname=str(hostname) if hostname is not None else None,
+                    create_if_missing=True,
+                )
+                assert lease is not None
+                return {
+                    "ok": True,
+                    "session_id": lease.session_id,
+                    "lease_ttl_s": lease.lease_ttl_s,
+                    "ephemeral": lease.ephemeral,
+                    "expires_in_s": round(max(0.0, lease.expires_at_mono - time.monotonic()), 3),
+                }, b""
+
+            if cmd == "UNREGISTER_SESSION":
+                session_id = str(req.get("session_id") or "").strip()
+                if not session_id:
+                    raise ValueError("UNREGISTER_SESSION requires a non-empty session_id")
+                freed_shards, freed_bytes = self._free_session_shards_locked([session_id], remove_sessions=True)
+                return {
+                    "ok": True,
+                    "session_id": session_id,
+                    "freed": freed_shards,
+                    "freed_bytes": freed_bytes,
+                    "remaining_shards": len(self.shards),
+                }, b""
+
             if cmd == "LIST_SHARDS":
                 return {
                     "ok": True,
@@ -569,20 +897,22 @@ class DensorWorker:
                     target_ids = [
                         sid
                         for sid in list(self.shards.keys())
-                        if str(self.shard_meta.get(sid, {}).get("session_id")) == sess_id
+                        if self.shard_meta.get(sid, {}).get("session_id") is not None
+                        and str(self.shard_meta[sid]["session_id"]) == sess_id
                     ]
+                    if bool(req.get("unregister", False)):
+                        self.sessions.pop(sess_id, None)
                 for sid in target_ids:
                     t = self.shards.pop(sid, None)
                     self.shard_meta.pop(sid, None)
                     self.tier0_order.pop(sid, None)
-                    self.tier1_shards.discard(sid)
+                    self._discard_tier1_locked(sid)
                     if t is not None:
                         freed += 1
                         freed_bytes += int(t.numel() * t.element_size())
+                        t = None
                 if bool(req.get("empty_cache", True)) or freed > 0:
-                    gc.collect()
-                    self._empty_cache()
-                    self._sync_device()
+                    self._release_gpu_memory_locked()
                 return {
                     "ok": True,
                     "freed": freed,
@@ -698,16 +1028,15 @@ class DensorWorker:
                 shard_ids = req.get("shard_ids", [])
                 for sid in shard_ids:
                     sid_int = int(sid)
-                    if sid_int in self.shards:
-                        del self.shards[sid_int]
-                        freed += 1
-                    self.tier0_order.pop(sid_int, None)
-                    self.tier1_shards.discard(sid_int)
+                    t = self.shards.pop(sid_int, None)
                     self.shard_meta.pop(sid_int, None)
+                    self.tier0_order.pop(sid_int, None)
+                    self._discard_tier1_locked(sid_int)
+                    if t is not None:
+                        freed += 1
+                        t = None
                 if freed > 0 or len(shard_ids) == 0 or req.get("empty_cache"):
-                    gc.collect()
-                    self._empty_cache()
-                    self._sync_device()
+                    self._release_gpu_memory_locked()
                 return {"ok": True, "freed": freed}, b""
 
             if cmd == "COPY_SHARD":
@@ -909,6 +1238,8 @@ class DensorWorker:
 
 
 def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
+    conn_id = next(_CONN_COUNTER)
+    worker._conn_tls.conn_id = conn_id
     try:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         while True:
@@ -923,10 +1254,18 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
                 }
                 resp_payload = b""
             send_frame(conn, resp, resp_payload)
-    except (EOFError, ConnectionResetError, BrokenPipeError):
+    except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
         pass
     finally:
-        conn.close()
+        try:
+            worker.on_connection_closed(conn_id)
+        except Exception:
+            pass
+        worker._conn_tls.conn_id = None
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def main() -> None:
@@ -945,6 +1284,18 @@ def main() -> None:
         default=None,
         help="Optional Tier-1 host RAM byte budget advertised in worker telemetry (e.g. 48GiB)",
     )
+    parser.add_argument(
+        "--default-lease-ttl",
+        type=float,
+        default=float(os.environ.get("DENSOR_LEASE_TTL_S", "15.0")),
+        help="Default controller session lease TTL in seconds before reaping orphaned shards",
+    )
+    parser.add_argument(
+        "--reap-interval",
+        type=float,
+        default=float(os.environ.get("DENSOR_REAP_INTERVAL_S", "0.5")),
+        help="Worker background reaper check interval in seconds",
+    )
     args = parser.parse_args()
 
     device = _select_device(args.device)
@@ -955,6 +1306,8 @@ def main() -> None:
         device=device,
         vram_budget=vram_budget,
         ram_budget=ram_budget,
+        default_lease_ttl_s=args.default_lease_ttl,
+        reap_interval_s=args.reap_interval,
     )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -964,7 +1317,7 @@ def main() -> None:
 
     print(
         f"[densor.worker] name={worker.name} device={worker.device} ({worker.device_name}) "
-        f"listening on {args.host}:{args.port}",
+        f"listening on {args.host}:{args.port} (lease_ttl={worker.default_lease_ttl_s:.1f}s)",
         flush=True,
     )
 
@@ -976,6 +1329,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        worker.close()
         srv.close()
 
 
