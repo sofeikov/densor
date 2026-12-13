@@ -93,6 +93,69 @@ def _get_mac_chip_name() -> str:
     return "Apple Silicon GPU (MPS)"
 
 
+def _query_host_ram() -> tuple[int, int]:
+    """Return (used_bytes, total_bytes) of host RAM using stdlib-only OS probes."""
+    try:
+        if sys.platform == "darwin":
+            total_b = int(
+                subprocess.check_output(
+                    ["sysctl", "-n", "hw.memsize"],
+                    text=True,
+                    timeout=1.0,
+                ).strip()
+            )
+            page_size = int(
+                subprocess.check_output(
+                    ["sysctl", "-n", "hw.pagesize"],
+                    text=True,
+                    timeout=1.0,
+                ).strip()
+            )
+            vm_out = subprocess.check_output(["vm_stat"], text=True, timeout=1.0)
+            pages: dict[str, int] = {}
+            for line in vm_out.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                m = re.search(r"(\d+)", v)
+                if m:
+                    pages[k.strip()] = int(m.group(1))
+            used_pages = (
+                pages.get("Pages active", 0)
+                + pages.get("Pages wired down", 0)
+                + pages.get("Pages occupied by compressor", 0)
+            )
+            used_b = min(max(used_pages * page_size, 0), total_b)
+            return used_b, total_b
+
+        if sys.platform.startswith("linux"):
+            meminfo: dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    m = re.search(r"(\d+)", v)
+                    if m:
+                        meminfo[k.strip()] = int(m.group(1)) * 1024
+            total_b = meminfo.get("MemTotal", 0)
+            if total_b <= 0:
+                return 0, 0
+            if "MemAvailable" in meminfo:
+                avail_b = meminfo["MemAvailable"]
+            else:
+                avail_b = (
+                    meminfo.get("MemFree", 0)
+                    + meminfo.get("Buffers", 0)
+                    + meminfo.get("Cached", 0)
+                )
+            used_b = min(max(total_b - avail_b, 0), total_b)
+            return used_b, total_b
+    except Exception:
+        pass
+    return 0, 0
+
+
 class DensorWorker:
     """In-memory GPU shard store and ATen kernel executor."""
 
@@ -165,6 +228,8 @@ class DensorWorker:
             ioreg_alloc = io.get("ioreg_alloc", 0)
             util_gpu = io.get("util_gpu", 0)
 
+        host_ram_used, host_ram_total = _query_host_ram()
+
         return {
             "ok": True,
             "name": self.name,
@@ -172,6 +237,13 @@ class DensorWorker:
             "device_name": self.device_name,
             "total_vram": total_b,
             "used_vram": used_vram,
+            "tier0_total": total_b,
+            "tier0_used": used_vram,
+            "tier1_total": 0,
+            "tier1_used": 0,
+            "evictions": 0,
+            "host_ram_total": host_ram_total,
+            "host_ram_used": host_ram_used,
             "driver_vram": driver_vram,
             "torch_allocated": torch_alloc,
             "torch_reserved": torch_res,

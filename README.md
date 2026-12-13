@@ -138,7 +138,12 @@ export DENSOR_REMOTE=user@your-gpu-host
 # Prove 1 GiB allocation hits BOTH GPUs simultaneously
 .venv/bin/python scripts/prove_allocation.py
 
-# Watch GPU 1: Densor Unified live on Ubuntu
+# Monitor unified VRAM + Tier-1 RAM live on macOS or Ubuntu (zero SIP changes)
+.venv/bin/densor-smi                 # macOS table or Linux nvidia-smi via nvml_shim
+.venv/bin/densor-smi -l 1            # live 1s refresh (or `densor-smi watch`)
+.venv/bin/densor-smi --json          # structured JSON telemetry
+
+# Or invoke the NVML shim directly on Ubuntu
 ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 
 # Stop workers and SSH tunnel when finished

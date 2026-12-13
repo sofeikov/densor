@@ -1,5 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export LD_LIBRARY_PATH="${DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec /usr/bin/nvidia-smi "$@"
+
+if [[ "$(uname -s)" == "Linux" ]] && [[ -x /usr/bin/nvidia-smi ]] && [[ -f "${DIR}/libnvidia-ml.so.1" ]]; then
+    export LD_LIBRARY_PATH="${DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec /usr/bin/nvidia-smi "$@"
+fi
+
+if [[ -n "${DENSOR_SMI_DELEGATED:-}" ]]; then
+    echo "densor-smi: delegation loop detected" >&2
+    exit 1
+fi
+
+PYTHON_BIN="${DIR}/../.venv/bin/python"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+    PYTHON_BIN="$(command -v python3 || command -v python || true)"
+fi
+if [[ -z "$PYTHON_BIN" ]]; then
+    echo "densor-smi: python3 not found" >&2
+    exit 1
+fi
+
+export PYTHONPATH="${DIR}/..${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PYTHON_BIN" -m densor.smi "$@"
