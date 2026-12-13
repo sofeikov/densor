@@ -341,47 +341,45 @@
         <div class="eyebrow">Slide 01 / Heterogeneous Virtual Accelerator</div>
         <h1>Densor: One PyTorch Device,<br />Two Machines' VRAM</h1>
         <p class="subtitle">
-          A native PyTorch <code style="font-family:var(--mono);color:#c4b5fd">PrivateUse1</code> backend + userspace NVML shim that fuses an Ubuntu <strong>NVIDIA RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP/Tailscale into <code style="font-family:var(--mono);color:#38bdf8">torch.device("densor:0")</code>.
+          A native PyTorch <code style="font-family:var(--mono);color:#c4b5fd">PrivateUse1</code> backend + userspace NVML shim fusing an Ubuntu <strong>NVIDIA RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into <code style="font-family:var(--mono);color:#38bdf8">torch.device("densor:0")</code> — with async <code>BATCH</code> pipelining, native LLM ops, Tier-0/Tier-1 offloading, and a live Web + CLI dashboard.
         </p>
 
         <div class="stat-row">
           <div class="stat">
             <div class="val" style="color:var(--accent-densor)">41,863 MiB</div>
-            <div class="lbl">Unified Virtual Pool (<span style="color:var(--accent-cuda)">16,303 CUDA</span> + <span style="color:var(--accent-mps)">25,559 MPS</span>)</div>
+            <div class="lbl">Unified Virtual Pool (<span style="color:var(--accent-cuda)">16,303 CUDA</span> + <span style="color:var(--accent-mps)">25,559 MPS</span> + Tier-1 RAM)</div>
           </div>
           <div class="stat">
             <div class="val" style="color:var(--accent-cuda)">512 + 512 MiB</div>
             <div class="lbl">Real GPU VRAM occupied per 1 GiB allocation</div>
           </div>
           <div class="stat">
-            <div class="val" style="color:var(--accent-mps)">~2,000 ATen Ops</div>
-            <div class="lbl">Native distributed kernels + automatic CPU fallback</div>
+            <div class="val" style="color:var(--accent-mps)">&ge; 10&times; Batching</div>
+            <div class="lbl">Default-on async TCP <code>BATCH</code> coalescing + ~2,000 ATen ops</div>
           </div>
         </div>
       </div>
 
       <div class="grid-2" style="margin-top:0; flex:0;">
         <div class="card">
-          <h3><span class="pill densor">User UX</span> Zero SPMD / Zero torchrun</h3>
+          <h3><span class="pill densor">User UX</span> Zero SPMD / Strict LLM Ops</h3>
           <pre><span class="kw">import</span> torch, densor
 
 <span class="cmt"># Single allocation spans Linux RTX 5070 Ti + Mac M1 Pro MPS</span>
 x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, device=<span class="str">"densor:0"</span>)
 
-<span class="kw">with</span> densor.default():
-    t = torch.tensor([<span class="num">1.0</span>, <span class="num">2.0</span>, <span class="num">3.0</span>, <span class="num">4.0</span>])  <span class="cmt"># device='densor:0'</span>
-
-lin = torch.nn.Linear(<span class="num">64</span>, <span class="num">32</span>).to(<span class="str">"densor:0"</span>)
-loss = lin(a).relu().sum()
-loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
+<span class="kw">with</span> densor.strict(<span class="str">"error"</span>), densor.profile():
+    lin = torch.nn.Linear(<span class="num">64</span>, <span class="num">32</span>).to(<span class="str">"densor:0"</span>)
+    loss = lin(a).relu().sum()
+    loss.backward()  <span class="cmt"># Async TCP BATCH + shaperules barriers</span></pre>
         </div>
         <div class="card">
-          <h3><span class="pill cuda">Ubuntu CLI</span> Live in Real <code style="font-family:var(--mono)">nvidia-smi</code></h3>
+          <h3><span class="pill cuda">Observability</span> <code>nvidia-smi</code> + <code>densor-smi</code> + Web UI</h3>
           <pre style="font-size:12px">| GPU  Name                 |           Memory-Usage | GPU-Util |
 |===========================+========================+==========|
 |   0  NVIDIA RTX 5070 Ti   |    2094MiB / 16303MiB  |      0%  |
 |   1  Densor Unified       |    2607MiB / 41863MiB  |     57%  |</pre>
-          <p>Works identically whether Python executes on <strong>macOS arm64 (PyTorch 2.8)</strong> or <strong>Ubuntu x86_64 (PyTorch 2.9.1+cu128)</strong>.</p>
+          <p>Identical UX from <strong>macOS arm64</strong> or <strong>Ubuntu x86_64</strong>, plus zero-SIP macOS <code>densor-smi</code> and FastAPI + React dashboard (<code>:7700</code>).</p>
         </div>
       </div>
     </section>
@@ -390,8 +388,8 @@ loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
     <section class="slide" data-slide="2">
       <div>
         <div class="eyebrow">Slide 02 / System Architecture</div>
-        <h2>Single-Controller <code style="font-family:var(--mono)">PrivateUse1</code> + NVML Virtualization</h2>
-        <p class="subtitle">Intercepting above SASS/Metal at the ATen dispatcher makes OS, CPU arch, and PyTorch minor-version heterogeneity invisible.</p>
+        <h2>Single-Controller <code style="font-family:var(--mono)">PrivateUse1</code> + Async Wire + NVML Virtualization</h2>
+        <p class="subtitle">Intercepting above SASS/Metal at the ATen dispatcher hides OS, ISA, and PyTorch version differences behind async <code>BATCH</code> TCP pipelines.</p>
       </div>
 
       <div class="diagram-box">
@@ -399,29 +397,29 @@ loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
           <div class="arch-node">
             <div class="arch-title">1. User Script (Mac OR Ubuntu)</div>
             <div class="arch-code">x = torch.randn(16384, 16384, device="densor:0")</div>
-            <div class="arch-sub">PyTorch Autograd + ATen Dispatcher</div>
+            <div class="arch-sub">PyTorch Autograd + ATen + densor.strict() / profile()</div>
           </div>
           <div class="arch-arrow">→</div>
           <div class="arch-node">
             <div class="arch-title">2. C++ PrivateUse1 Backend (_C)</div>
             <div class="arch-code">DensorAllocator → DensorStorageMeta*</div>
-            <div class="arch-sub">TORCH_LIBRARY_IMPL(_, PrivateUse1) boxed fallback</div>
+            <div class="arch-sub">GIL-free deleter queue + densor_boxed_fallback</div>
           </div>
           <div class="arch-arrow">→</div>
           <div class="arch-node">
-            <div class="arch-title">3. Python Runtime &amp; Shard Table</div>
-            <div class="arch-sub">Dim-0 splitter + 50 ms C++ deleter GC sweeper</div>
-            <div class="arch-sub">Native GPU ops + schema-aware CPU fallback</div>
+            <div class="arch-title">3. Python Runtime &amp; Async Queue</div>
+            <div class="arch-sub">Dim-0 splitter + full-duplex BATCH coalescer + shaperules barriers</div>
+            <div class="arch-sub">Native LLM kernels + 1,900-op CPU fallback + 3s session leases</div>
           </div>
         </div>
 
         <div class="arch-mid">
           <div class="arch-shim">
-            <strong>nvidia-smi NVML Shim</strong>
-            <code>libnvidia-ml.so.1</code> · 413 symbols + export table
+            <strong>nvidia-smi, densor-smi &amp; Web UI</strong>
+            <code>libnvidia-ml.so.1</code> (413 syms) + FastAPI/React (:7700)
           </div>
           <div class="arch-wire">
-            ▼ Pickle-Free Raw TCP Framing (<code>!QQ</code> + JSON + <code>uint8</code> bytes) over Tailscale &amp; SSH <code>-R</code> ▼
+            ▼ Full-Duplex Async TCP Framing (<code>!QQ</code> + JSON + <code>BATCH</code> + <code>uint8</code> bytes) + <code>cmd_seq=0 HEARTBEAT</code> ▼
           </div>
         </div>
 
@@ -429,14 +427,14 @@ loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
           <div class="arch-node cuda">
             <div class="arch-title">Worker 0 · Ubuntu x86_64 (ubuntu-host:7701)</div>
             <div class="arch-code" style="color:var(--text)">NVIDIA GeForce RTX 5070 Ti · CUDA 13.2 · 16,303 MiB</div>
-            <div class="arch-sub">Owns shard [0 : 8192] (512 MiB) · Native cuBLAS / CUDA kernels</div>
-            <div class="arch-sub">PyTorch 2.9.1+cu128 · torch.cuda.empty_cache() on FREE</div>
+            <div class="arch-sub">Owns shard [0 : 8192] · Native cuBLAS/CUDA + Tier-0&harr;Tier-1 LRU eviction</div>
+            <div class="arch-sub">PyTorch 2.9.1+cu128 · RLock BATCH exec + crash-safe lease reaper</div>
           </div>
           <div class="arch-node mps">
             <div class="arch-title">Worker 1 · macOS arm64 (127.0.0.1:7702 via -R tunnel)</div>
             <div class="arch-code" style="color:var(--text)">Apple M1 Pro (MPS) · Metal · 25,559 MiB max</div>
-            <div class="arch-sub">Owns shard [8192 : 16384] (512 MiB) · Native Metal kernels</div>
-            <div class="arch-sub">PyTorch 2.8.0 · PYTORCH_ENABLE_MPS_FALLBACK=1 · f64→CPU guard</div>
+            <div class="arch-sub">Owns shard [8192 : 16384] · Native Metal + Tier-0&harr;Tier-1 LRU eviction</div>
+            <div class="arch-sub">PyTorch 2.8.0 · f64&rarr;CPU guard + RLock BATCH exec + lease reaper</div>
           </div>
         </div>
       </div>
@@ -446,44 +444,45 @@ loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
     <section class="slide" data-slide="3">
       <div>
         <div class="eyebrow">Slide 03 / Under the Hood</div>
-        <h2>Virtual Storage, Automatic GC, and the 1,900-Op Cheat Code</h2>
-        <p class="subtitle">How ~400 lines of C++ and ~650 lines of Python make PyTorch treat a network cluster like local silicon.</p>
+        <h2>Virtual Storage, Async TCP <code>BATCH</code>, Native LLM Ops &amp; Tiered Memory</h2>
+        <p class="subtitle">How a ~410-line C++ <code>PrivateUse1</code> extension, async wire runtime, and userspace NVML proxy turn two hosts into one GPU.</p>
       </div>
 
       <div class="grid-3" style="flex:1; align-items:stretch;">
         <div class="card">
-          <h3><span class="pill densor">1. Opaque Allocator</span></h3>
-          <p><strong>No local VRAM needed on the controller.</strong></p>
+          <h3><span class="pill densor">1. Allocator, Tier-1 &amp; Lease GC</span></h3>
+          <p><strong>Zero controller VRAM, never OOM, crash-safe cleanup.</strong></p>
           <ul>
-            <li><code style="font-family:var(--mono)">DensorAllocator::allocate</code> hands PyTorch an opaque <code style="font-family:var(--mono)">DensorStorageMeta*</code> handle carrying a unique <code style="font-family:var(--mono)">storage_id</code>.</li>
-            <li>C++ deleter pushes freed IDs into a lock-protected vector (zero GIL in deleter → zero shutdown deadlocks).</li>
-            <li>Sweeper drains IDs every 50 ms and dispatches <code style="font-family:var(--mono)">FREE</code> + <code style="font-family:var(--mono)">empty_cache()</code> to both GPUs.</li>
+            <li><code style="font-family:var(--mono)">DensorAllocator</code> issues opaque <code style="font-family:var(--mono)">DensorStorageMeta*</code> handles; GIL-free deleter feeds 50 ms <code style="font-family:var(--mono)">FREE</code> sweeper.</li>
+            <li>Workers enforce <code style="font-family:var(--mono)">--vram-budget</code> via LRU eviction to Tier-1 host RAM &amp; auto-promotion on compute.</li>
+            <li>3s <code style="font-family:var(--mono)">HEARTBEAT</code> session leases (15s TTL / <code style="font-family:var(--mono)">ephemeral=True</code>) reap <code style="font-family:var(--mono)">SIGKILL</code>ed controller shards.</li>
           </ul>
         </div>
 
         <div class="card">
-          <h3><span class="pill mps">2. Native + Fallback Dispatch</span></h3>
-          <p><strong>Fast-path distributed ops + 100% op coverage.</strong></p>
+          <h3><span class="pill mps">2. Async BATCH &amp; Native LLM Ops</span></h3>
+          <p><strong>Zero per-op RTT waits + strict Transformer execution.</strong></p>
           <ul>
-            <li>Core ops (<code style="font-family:var(--mono)">normal_</code>, <code style="font-family:var(--mono)">relu</code>, <code style="font-family:var(--mono)">add/mul</code>, <code style="font-family:var(--mono)">sum</code>, <code style="font-family:var(--mono)">mm</code>, <code style="font-family:var(--mono)">addmm</code>, <code style="font-family:var(--mono)">threshold_backward</code>, including <code style="font-family:var(--mono)">.out</code> overloads) execute directly in CUDA &amp; MPS VRAM.</li>
-            <li>Any unimplemented ATen op hits schema-aware CPU fallback: gathers inputs, splits positional vs <code style="font-family:var(--mono)">kwarg_only</code> args, writes back <code style="font-family:var(--mono)">is_out</code> targets, re-shards outputs.</li>
+            <li>Full-duplex writer/reader loops coalesce &le; 64 zero-payload ops into <code style="font-family:var(--mono)">BATCH</code> frames with <code style="font-family:var(--mono)">shaperules</code> sync barriers.</li>
+            <li>Native distributed <code style="font-family:var(--mono)">bmm</code>, <code style="font-family:var(--mono)">layer_norm</code>, <code style="font-family:var(--mono)">rms_norm</code>, <code style="font-family:var(--mono)">softmax</code>, <code style="font-family:var(--mono)">SDPA</code>, <code style="font-family:var(--mono)">embedding</code>, <code style="font-family:var(--mono)">cross_entropy</code>, and <code style="font-family:var(--mono)">_fused_adamw_</code>.</li>
+            <li><code style="font-family:var(--mono)">densor.strict("error")</code> blocks CPU fallbacks; all ~1,900 remaining ATen ops work via schema-aware fallback.</li>
           </ul>
         </div>
 
         <div class="card">
-          <h3><span class="pill cuda">3. Real <code style="font-family:var(--mono)">nvidia-smi</code> Shim</span></h3>
-          <p><strong>No fake CLI — runs <code style="font-family:var(--mono)">/usr/bin/nvidia-smi</code>.</strong></p>
+          <h3><span class="pill cuda">3. Observability &amp; Verification</span></h3>
+          <p><strong>Real <code style="font-family:var(--mono)">nvidia-smi</code>, macOS CLI, Web UI &amp; CI fuzzer.</strong></p>
           <ul>
-            <li><code style="font-family:var(--mono)">generate_shim.py</code> wraps all 413 exported symbols of <code style="font-family:var(--mono)">libnvidia-ml.so.595.112.07</code> in x86_64 assembly trampolines.</li>
-            <li>Wraps <code style="font-family:var(--mono)">nvmlInternalGetExportTable</code> function pointers so internal driver queries never dereference <code style="font-family:var(--mono)">0xDEADBEEF0001</code>.</li>
-            <li>Injects <code style="font-family:var(--mono)">GPU 1: Densor Unified</code> summing CUDA + MPS VRAM live from <code style="font-family:var(--mono)">state_updater.py</code>.</li>
+            <li>Linux <code style="font-family:var(--mono)">libnvidia-ml.so.1</code> shim wraps 413 symbols + <code style="font-family:var(--mono)">nvmlInternalGetExportTable</code> (<code style="font-family:var(--mono)">EXIT=0</code>).</li>
+            <li>Zero-SIP macOS <code style="font-family:var(--mono)">densor-smi</code> (<code style="font-family:var(--mono)">--json</code> / <code style="font-family:var(--mono)">watch</code>) + FastAPI/React/SSE dashboard (<code style="font-family:var(--mono)">densor-dashboard</code>).</li>
+            <li><code style="font-family:var(--mono)">densor-judge</code> fuzzing/eviction/leak suite, corner-only <code style="font-family:var(--mono)">print()</code>, <code style="font-family:var(--mono)">densor.profile()</code>, <code style="font-family:var(--mono)">DENSOR_DEBUG=1</code>.</li>
           </ul>
         </div>
       </div>
 
       <div class="card" style="margin-top:18px; padding:14px 20px;">
         <p style="font-family:var(--mono);font-size:13px;color:var(--text);">
-          Key PyTorch insight: <span style="color:var(--accent-densor)">TORCH_LIBRARY_IMPL(aten, PrivateUse1)</span> handles <code style="color:#93a4be">empty</code>, <code style="color:#93a4be">empty_strided</code>, <code style="color:#93a4be">as_strided</code>, <code style="color:#93a4be">view</code>, <code style="color:#93a4be">_reshape_alias</code>, <code style="color:#93a4be">alias</code>, and <code style="color:#93a4be">resize_</code> directly on <code style="color:#93a4be">TensorImpl</code>; everything else flows through one <code style="color:#38bdf8">densor_boxed_fallback</code>.
+          Key PyTorch insight: <span style="color:var(--accent-densor)">TORCH_LIBRARY_IMPL(aten, PrivateUse1)</span> handles views &amp; <code style="color:#93a4be">resize_</code> in C++, <code style="color:#38bdf8">densor/llm_ops.py</code> overrides <code style="color:#93a4be">SDPA</code>/<code style="color:#93a4be">rms_norm</code> before decomposition, and everything pipelines via async <code style="color:#86efac">BATCH</code>.
         </p>
       </div>
     </section>
@@ -590,9 +589,10 @@ loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
 |    0   N/A  N/A   1271308   C   .../densor/.venv/bin/python           812MiB  |
 +-------------------------------------------------------------------------------+</pre>
           <p>
-            <strong>Correctness verified on both hosts:</strong><br/>
-            • <code style="font-family:var(--mono)">with densor.default(): torch.tensor([1.,2.,3.,4.])</code> → <code style="font-family:var(--mono)">densor:0</code><br/>
-            • <code style="font-family:var(--mono)">nn.Linear(64, 32).to("densor:0")</code> fwd + bwd = <code style="color:#4ade80">1354.1453</code> (exact <code style="font-family:var(--mono)">torch.allclose</code> vs CPU)
+            <strong>Correctness &amp; performance verified in CI (Linux + macOS):</strong><br/>
+            • <code style="font-family:var(--mono)">nn.Linear(64, 32).to("densor:0")</code> fwd + bwd = <code style="color:#4ade80">1354.1453</code> (<code style="font-family:var(--mono)">allclose</code>)<br/>
+            • Multi-layer Transformer + <code style="font-family:var(--mono)">_fused_adamw_</code> passes <code style="font-family:var(--mono)">densor.strict("error")</code> (0 fallbacks)<br/>
+            • 500-op async <code style="font-family:var(--mono)">BATCH</code> chain &ge; <code style="color:#4ade80">10&times;</code> speedup + <code style="font-family:var(--mono)">densor.judge</code> zero-leak &amp; LRU eviction checks
           </p>
         </div>
       </div>
@@ -617,11 +617,11 @@ loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
         </div>
 
         <div class="card">
-          <h3><span class="pill densor">Known Prototype Leaks &amp; Next Steps</span></h3>
+          <h3><span class="pill densor">Honest Tradeoffs &amp; Current Roadmap</span></h3>
           <ul>
-            <li><strong>MPS Heterogeneity:</strong> MPS lacks <code style="font-family:var(--mono)">float64</code> (worker transparently routes f64 shards to Mac CPU) and uses different matmul reduction order (<code style="font-family:var(--mono)">allclose</code> passes, not bit-exact).</li>
-            <li><strong>Fallback Memory Ceiling:</strong> Unimplemented ops gather to controller CPU RAM; adding native distributed <code style="font-family:var(--mono)">bmm</code>, <code style="font-family:var(--mono)">layer_norm</code>, <code style="font-family:var(--mono)">softmax</code>, and <code style="font-family:var(--mono)">gather/scatter</code> eliminates CPU gathering for full Transformer training.</li>
-            <li><strong>VRAM-Proportional Sharding:</strong> Weight shard split by free VRAM (61% MPS / 39% CUDA) instead of 50/50 so tensors up to ~38 GiB fit in pooled VRAM.</li>
+            <li><strong>MPS Heterogeneity:</strong> MPS lacks <code style="font-family:var(--mono)">float64</code> (worker routes f64 shards to Mac CPU automatically) and uses different matmul reduction order (<code style="font-family:var(--mono)">allclose</code> passes, not bit-exact).</li>
+            <li><strong>Fallback &amp; Tight VRAM Guards:</strong> Exotic unimplemented ops hit <code style="font-family:var(--mono)">_cpu_fallback</code> unless blocked by <code style="font-family:var(--mono)">densor.strict("error")</code>; oversized shards automatically spill Tier-0 &harr; Tier-1 RAM via LRU eviction.</li>
+            <li><strong>Next Steps:</strong> VRAM-proportional / adaptive sharding (61% MPS / 39% CUDA to unlock the full ~41.9 GiB pool), multi-dim tensor-parallel all-reduce, and zero-copy / RDMA transport.</li>
           </ul>
         </div>
       </div>
@@ -629,8 +629,9 @@ loss.backward()  <span class="cmt"># Autograd works out of the box</span></pre>
       <div class="card" style="margin-top:16px; flex:0;">
         <h3><span class="pill cuda">Quick Commands</span></h3>
         <pre>./scripts/start_cluster.sh                  <span class="cmt"># Start Mac MPS + SSH tunnel + Ubuntu CUDA + NVML updater</span>
-.venv/bin/python scripts/prove_allocation.py <span class="cmt"># Run 1 GiB allocation + autograd proof from Mac or Ubuntu</span>
-~/densor/nvml_shim/densor-smi                <span class="cmt"># Run real /usr/bin/nvidia-smi on Ubuntu with GPU 1: Densor Unified</span></pre>
+.venv/bin/densor-smi -l 1                   <span class="cmt"># Cross-platform VRAM + Tier-1 monitor (Mac table / Ubuntu NVML)</span>
+.venv/bin/python -m densor.dashboard        <span class="cmt"># FastAPI + React/SSE debug dashboard on http://localhost:7700</span>
+.venv/bin/python -m densor.judge --local    <span class="cmt"># Differential op fuzzer, Tier-0/Tier-1 eviction &amp; zero-leak verifier</span></pre>
       </div>
     </section>
 

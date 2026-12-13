@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { TopologyGraph } from "../api/types";
+import type { TopologyGraph, TopologyNode } from "../api/types";
 import { computeTopologyLayout } from "./topologyLayout";
 
 describe("computeTopologyLayout", () => {
@@ -33,7 +33,7 @@ describe("computeTopologyLayout", () => {
   });
 
   test("switches to two worker columns when more than 6 workers exist", () => {
-    const nodes = [
+    const nodes: TopologyNode[] = [
       {
         id: "controller:local",
         kind: "controller" as const,
@@ -44,7 +44,7 @@ describe("computeTopologyLayout", () => {
         endpoint: null,
         metrics: {},
       },
-      ...Array.from({ length: 7 }, (_, i) => ({
+      ...Array.from({ length: 7 }, (_, i): TopologyNode => ({
         id: `worker:w${i}`,
         kind: "worker" as const,
         label: `w${i}`,

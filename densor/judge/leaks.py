@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 
 import densor
+from densor.enums import Backend
 
 from .tolerances import SHARD_LEAK, Failure
 
@@ -74,7 +75,7 @@ def assert_no_leaks(
     issues: list[str] = []
     for w in infos:
         name = str(w.get("name", "worker"))
-        backend = str(w.get("backend", "cpu")).lower()
+        backend = str(w.get("backend", Backend.CPU)).lower()
         num_shards = int(w.get("num_shards", 0))
         shard_bytes = int(w.get("shard_bytes", 0))
         tier0_shard_bytes = int(w.get("tier0_shard_bytes", 0))
@@ -93,16 +94,16 @@ def assert_no_leaks(
             issues.append(f"{name}: tier1_used={tier1_used} (expected 0)")
 
         check_tier0 = strict_tier0_used if strict_tier0_used is not None else (
-            vram_budget is not None or backend == "cpu"
+            vram_budget is not None or backend == Backend.CPU
         )
         if check_tier0 and tier0_used != 0:
             issues.append(f"{name}: tier0_used={tier0_used} (expected 0)")
 
         key = str(w.get("endpoint") or name)
         base_alloc = int((baseline or {}).get(key, {}).get("torch_allocated", 0))
-        if backend == "mps" and torch_alloc > base_alloc:
+        if backend == Backend.MPS and torch_alloc > base_alloc:
             issues.append(f"{name} (mps): torch_allocated={torch_alloc} > baseline {base_alloc}")
-        elif backend == "cuda" and torch_alloc > base_alloc + _CUDA_WORKSPACE_ALLOWANCE_BYTES:
+        elif backend == Backend.CUDA and torch_alloc > base_alloc + _CUDA_WORKSPACE_ALLOWANCE_BYTES:
             issues.append(
                 f"{name} (cuda): torch_allocated={torch_alloc} > baseline+16MiB ({base_alloc + _CUDA_WORKSPACE_ALLOWANCE_BYTES})"
             )

@@ -7,6 +7,8 @@ from typing import Any
 
 import torch
 
+from densor.enums import Backend
+
 WRONG_RESULT = "wrong result"
 WRONG_METADATA = "wrong metadata"
 WRONG_GRAD = "wrong grad"
@@ -216,8 +218,8 @@ def compare_tensors(
             f"{label}: dtype mismatch: expected {expected_cpu.dtype}, got {actual.dtype}",
         )
 
-    actual_cpu = actual.detach().to("cpu")
-    exp_cpu = expected_cpu.detach().to("cpu")
+    actual_cpu = actual.detach().to(Backend.CPU)
+    exp_cpu = expected_cpu.detach().to(Backend.CPU)
     if exp_cpu.numel() == 0:
         return None
 

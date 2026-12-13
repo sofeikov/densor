@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Densor: One PyTorch device across CUDA and Apple Silicon</title>
-  <meta name="description" content="A PyTorch PrivateUse1 backend and userspace NVML shim that fuses an NVIDIA RTX 5070 Ti and an Apple M1 Pro into torch.device('densor:0').">
+  <meta name="description" content="A PyTorch PrivateUse1 backend and userspace NVML shim that fuses an NVIDIA RTX 5070 Ti and an Apple M1 Pro into torch.device('densor:0') with async TCP BATCH pipelining, native LLM ops, Tier-0/Tier-1 memory, and cross-platform densor-smi.">
   <script>
     (function () {
       var t = null;
@@ -41,10 +41,10 @@
 
   <main id="main" class="home">
     <section class="home-hero">
-      <p class="kicker">PyTorch PrivateUse1 Backend + NVML Virtualization</p>
+      <p class="kicker">PyTorch PrivateUse1 Backend + Async TCP Batching + NVML Virtualization</p>
       <h1>One PyTorch device. Two machines' GPUs.</h1>
       <p class="standfirst">
-        Densor fuses an Ubuntu <strong>NVIDIA GeForce RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch device — <code>torch.device("densor:0")</code> — and makes the unmodified <code>/usr/bin/nvidia-smi</code> binary display the pooled VRAM live.
+        Densor fuses an Ubuntu <strong>NVIDIA GeForce RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch device — <code>torch.device("densor:0")</code> — with default-on async pipelining and TCP <code>BATCH</code> coalescing, native distributed LLM kernels, Tier-0 VRAM ↔ Tier-1 RAM LRU offloading, cross-platform <code>densor-smi</code> + FastAPI/React debug dashboard, and an unmodified <code>/usr/bin/nvidia-smi</code> NVML shim.
       </p>
       <div class="hero-actions">
         <a class="btn primary" href="quickstart.html">Get started</a>
@@ -62,8 +62,12 @@
           <div class="metric-lbl">Measured on both GPUs from one 1 GiB allocation</div>
         </div>
         <div class="metric-cell">
-          <div class="metric-val" style="color:var(--np)">413 symbols</div>
-          <div class="metric-lbl">Wrapped in standalone <code>libnvidia-ml.so.1</code> shim</div>
+          <div class="metric-val" style="color:var(--np)">&ge; 10&times; faster</div>
+          <div class="metric-lbl">Default-on async pipelining &amp; 64-op TCP <code>BATCH</code> coalescing</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-val" style="color:var(--hot)">413 symbols</div>
+          <div class="metric-lbl">Wrapped in <code>libnvidia-ml.so.1</code> + cross-platform <code>densor-smi</code></div>
         </div>
       </div>
     </section>
@@ -71,7 +75,7 @@
     <section class="home-section">
       <h2>What it feels like</h2>
       <p>
-        There is no <code>torchrun</code>, no SPMD launcher, and no tensor-parallel model rewrite. Run normal single-process PyTorch from <em>either</em> machine and watch both GPUs allocate and compute together.
+        There is no <code>torchrun</code>, no SPMD launcher, and no tensor-parallel model rewrite. Run normal single-process PyTorch from <em>either</em> machine — op streams pipeline asynchronously into coalesced TCP <code>BATCH</code> frames with automatic <code>shaperules</code> sync barriers, while both GPUs allocate and compute together.
       </p>
 
       <h3>1. Write normal PyTorch (on Mac OR Linux)</h3>
@@ -85,10 +89,11 @@ x = torch.randn(16384, 16384, device="densor:0")
 with densor.default():
     t = torch.tensor([1.0, 2.0, 3.0, 4.0])  # device='densor:0'
 
-# Standard nn.Module + Autograd just work
-lin = torch.nn.Linear(64, 32).to("densor:0")
-loss = (lin(a).relu() * 1.5).sum()
-loss.backward()</code></pre>
+# Standard nn.Module + Autograd + strict zero-fallback Transformer ops just work
+with densor.strict("error"), densor.profile() as prof:
+    lin = torch.nn.Linear(64, 32).to("densor:0")
+    loss = (lin(a).relu() * 1.5).sum()
+    loss.backward()</code></pre>
 
       <h3>2. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</h3>
       <pre class="code"><code>+-----------------------------------------------------------------------------------------+
@@ -111,12 +116,51 @@ loss.backward()</code></pre>
     <section class="home-section">
       <h2>Trace an operation end to end</h2>
       <p>
-        Pick any PyTorch operation and controller host below to step through how <code>PrivateUse1</code> routes calls from Python down to NVIDIA CUDA and Apple Metal simultaneously.
+        Pick any PyTorch operation (including async <code>BATCH</code> chains, native LLM <code>SDPA</code>, and <code>shaperules</code> data-dependent sync barriers) and controller host below to step through how <code>PrivateUse1</code> routes calls from Python down to NVIDIA CUDA and Apple Metal simultaneously.
       </p>
       <figure class="widget">
         <div data-widget="dispatch-tracer"></div>
-        <figcaption>Click any pipeline stage or step through with Next/Prev to inspect C++ handles, wire payloads, and native vs CPU-fallback execution.</figcaption>
+        <figcaption>Click any pipeline stage or step through with Next/Prev to inspect C++ handles, async <code>BATCH</code> queues, <code>shaperules</code> sync barriers, wire payloads, and native vs CPU-fallback execution.</figcaption>
       </figure>
+    </section>
+
+    <section class="home-section">
+      <h2>Complete platform capabilities</h2>
+      <p>
+        Densor is a full-stack virtual accelerator across heterogeneous hosts, spanning the C++ dispatcher, async wire transport, distributed LLM kernels, two-tier worker memory, live monitoring, and automated verification.
+      </p>
+      <div class="cards">
+        <a class="card" href="architecture.html#cpp-shim">
+          <h3>C++ <code>PrivateUse1</code> &amp; Dim-0 Sharding</h3>
+          <p>Zero-VRAM virtual storage handles (<code>DensorStorageMeta*</code>), GIL-free C++ deleter GC, autograd/RNG hooks, and automatic dim-0 sharding across CUDA and Apple MPS.</p>
+          <span class="more">C++ backend &amp; sharding →</span>
+        </a>
+        <a class="card" href="architecture.html#async-batching">
+          <h3>Async Pipelining, TCP <code>BATCH</code> &amp; <code>shaperules</code></h3>
+          <p>Default-on full-duplex per-worker writer/reader threads, flush-aware 64-op micro-batching, backpressure caps, and <code>shaperules.library("torch")</code> sync barriers.</p>
+          <span class="more">Async wire architecture →</span>
+        </a>
+        <a class="card" href="architecture.html#fallback">
+          <h3>Native LLM Core Ops &amp; <code>densor.strict()</code></h3>
+          <p>Native distributed <code>bmm</code>, <code>layer_norm</code>, <code>rms_norm</code>, <code>softmax</code>, <code>SDPA</code>, <code>cross_entropy</code>, <code>embedding</code>, and <code>_fused_adamw_</code>, plus 1,900-op CPU fallback and strict guards.</p>
+          <span class="more">Kernels &amp; strict mode →</span>
+        </a>
+        <a class="card" href="architecture.html#tiered-memory">
+          <h3>Tier-0/Tier-1 Memory &amp; Lease GC</h3>
+          <p>Worker VRAM-to-host-RAM LRU eviction (<code>--vram-budget</code>, <code>--ram-budget</code>) plus 3-second <code>HEARTBEAT</code> leases for automatic <code>SIGKILL</code> orphan shard reaping.</p>
+          <span class="more">Memory &amp; crash GC →</span>
+        </a>
+        <a class="card" href="nvml-shim.html">
+          <h3>NVML Shim, <code>densor-smi</code> &amp; Dashboard</h3>
+          <p>413-symbol Linux <code>nvidia-smi</code> proxy, zero-SIP macOS <code>densor-smi</code> CLI, and modular FastAPI + React/SSE debug dashboard (<code>densor-dashboard</code>) with OpenAPI <code>/docs</code>.</p>
+          <span class="more">Telemetry &amp; Web UI →</span>
+        </a>
+        <a class="card" href="quickstart.html#judge">
+          <h3>Verification &amp; Developer Experience</h3>
+          <p><code>densor.judge</code> differential fuzzer/eviction/leak verifier, corner-only <code>print()</code>, <code>densor.profile()</code>, and <code>DENSOR_DEBUG=1</code> mid-<code>BATCH</code> call-site tracebacks.</p>
+          <span class="more">Testing &amp; debugging →</span>
+        </a>
+      </div>
     </section>
 
     <section class="home-section">
@@ -124,22 +168,22 @@ loss.backward()</code></pre>
       <div class="cards">
         <a class="card" href="architecture.html">
           <h3>1. Architecture</h3>
-          <p><code>PrivateUse1</code> C++ allocator, Tier-0 VRAM ↔ Tier-1 pinned RAM LRU paging, GIL-free deleter GC, session-lease heartbeats, native LLM core ops, and <code>densor.strict()</code> fallback guards.</p>
+          <p><code>PrivateUse1</code> C++ allocator, dim-0 sharding, Tier-0 VRAM ↔ Tier-1 pinned RAM LRU paging, async <code>BATCH</code> pipelining + <code>shaperules</code> barriers, native LLM ops, <code>densor.strict()</code>, dashboard, and session-lease GC.</p>
           <span class="more">Chapter 1 →</span>
         </a>
         <a class="card" href="nvml-shim.html">
           <h3>2. nvidia-smi NVML Shim</h3>
-          <p>How 413 x86_64 assembly trampolines and <code>nvmlInternalGetExportTable</code> wrapping trick the unmodified binary cleanly.</p>
+          <p>How 413 x86_64 assembly trampolines and <code>nvmlInternalGetExportTable</code> trick unmodified <code>/usr/bin/nvidia-smi</code>, alongside cross-platform <code>densor-smi</code> on macOS.</p>
           <span class="more">Chapter 2 →</span>
         </a>
         <a class="card" href="proof.html">
           <h3>3. Bidirectional Proof</h3>
-          <p>Every measured number from allocating 1 GiB on both Mac and Ubuntu, plus autograd accuracy and physics walls.</p>
+          <p>Measured 1 GiB allocation telemetry on both Mac &amp; Ubuntu, &ge; 10&times; async <code>BATCH</code> speedup verification, <code>densor.judge</code> &amp; Transformer strict-mode parity, and design walls.</p>
           <span class="more">Chapter 3 →</span>
         </a>
         <a class="card" href="quickstart.html">
           <h3>Get Started &amp; API</h3>
-          <p>Build <code>densor._C</code> on macOS + Ubuntu, compile <code>libnvidia-ml.so.1</code>, launch the cluster, verify with <code>python -m densor.judge</code>, and profile with <code>densor.profile()</code>.</p>
+          <p>Build <code>densor._C</code> on macOS + Ubuntu, compile <code>libnvidia-ml.so.1</code>, launch the cluster, use <code>densor-smi</code> / <code>densor-dashboard</code> / <code>densor-judge</code>, and tune every Python &amp; env knob.</p>
           <span class="more">Setup guide →</span>
         </a>
       </div>

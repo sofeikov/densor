@@ -15,6 +15,7 @@ from unittest.mock import patch
 import torch
 
 import densor
+from densor.enums import Backend, RpcCommand
 from densor.runtime import ShardSpec
 from densor.worker import DensorWorker, _serve_client
 
@@ -24,8 +25,8 @@ class _SpyWorker(DensorWorker):
 
     def __init__(self, name: str, device: torch.device) -> None:
         super().__init__(name=name, device=device)
-        self.recorded_rpcs: list[tuple[str, dict[str, Any], int]] = []
-        self.fail_cmd: str | None = None
+        self.recorded_rpcs: list[tuple[RpcCommand, dict[str, Any], int]] = []
+        self.fail_cmd: RpcCommand | None = None
         self.fail_message: str = "injected worker failure"
         self.tier1_shards: set[int] = set()
 
@@ -35,7 +36,7 @@ class _SpyWorker(DensorWorker):
 
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Handle an RPC request while supporting fault injection and recording."""
-        cmd = req["cmd"]
+        cmd = RpcCommand(req["cmd"])
         if self.fail_cmd is not None and cmd == self.fail_cmd:
             raise RuntimeError(self.fail_message)
         resp, resp_payload = super().handle(req, payload)
@@ -45,7 +46,7 @@ class _SpyWorker(DensorWorker):
 
 def _start_spy_worker(name: str) -> tuple[_SpyWorker, socket.socket, int]:
     """Start an in-process spy CPU worker listening on an ephemeral loopback port."""
-    worker = _SpyWorker(name=name, device=torch.device("cpu"))
+    worker = _SpyWorker(name=name, device=torch.device(Backend.CPU))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -144,10 +145,10 @@ class CornerPrintTests(_ClusterTestBase):
         w0_cmds = [c for c, _, _ in self._workers[0].recorded_rpcs]
         w1_cmds = [c for c, _, _ in self._workers[1].recorded_rpcs]
         w2_cmds = [c for c, _, _ in self._workers[2].recorded_rpcs]
-        self.assertEqual(w0_cmds, ["GET_SLICE"])
+        self.assertEqual(w0_cmds, [RpcCommand.GET_SLICE])
         self.assertEqual(w1_cmds, [])  # middle worker is completely skipped
-        self.assertEqual(w2_cmds, ["GET_SLICE"])
-        self.assertNotIn("GET", w0_cmds + w1_cmds + w2_cmds)
+        self.assertEqual(w2_cmds, [RpcCommand.GET_SLICE])
+        self.assertNotIn(RpcCommand.GET, w0_cmds + w1_cmds + w2_cmds)
 
         total_rx = sum(rx for w in self._workers for _, _, rx in w.recorded_rpcs)
         self.assertLess(total_rx, 512)
@@ -164,14 +165,15 @@ class CornerPrintTests(_ClusterTestBase):
         """Verify base, transposed, and strided views match CPU PyTorch corner output."""
         cpu_t = torch.arange(100 * 100, dtype=torch.float32).reshape(100, 100)
         d_t = cpu_t.to("densor:0")
+        densor.synchronize()
 
         for w in self._workers:
             w.clear_recorded()
 
         d_repr = repr(d_t)
         all_cmds = [c for w in self._workers for c, _, _ in w.recorded_rpcs]
-        self.assertNotIn("GET", all_cmds)
-        self.assertIn("GET_SLICE", all_cmds)
+        self.assertNotIn(RpcCommand.GET, all_cmds)
+        self.assertIn(RpcCommand.GET_SLICE, all_cmds)
         self.assertIn("...", d_repr)
         self.assertIn("size=(100, 100)", d_repr)
         self.assertIn("placement='", d_repr)
@@ -184,8 +186,8 @@ class CornerPrintTests(_ClusterTestBase):
             w.clear_recorded()
         d_t_repr = repr(d_t.t())
         t_cmds = [c for w in self._workers for c, _, _ in w.recorded_rpcs]
-        self.assertNotIn("GET", t_cmds)
-        self.assertIn("GET_SLICE", t_cmds)
+        self.assertNotIn(RpcCommand.GET, t_cmds)
+        self.assertIn(RpcCommand.GET_SLICE, t_cmds)
         cpu_t_body = repr(cpu_t.t())[:-1]
         self.assertTrue(d_t_repr.startswith(cpu_t_body), f"Mismatch:\n{d_t_repr}\nvs\n{cpu_t_body}")
 
@@ -193,8 +195,8 @@ class CornerPrintTests(_ClusterTestBase):
             w.clear_recorded()
         d_slice_repr = repr(d_t[::2, ::3])
         s_cmds = [c for w in self._workers for c, _, _ in w.recorded_rpcs]
-        self.assertNotIn("GET", s_cmds)
-        self.assertIn("GET_SLICE", s_cmds)
+        self.assertNotIn(RpcCommand.GET, s_cmds)
+        self.assertIn(RpcCommand.GET_SLICE, s_cmds)
         cpu_slice_body = repr(cpu_t[::2, ::3])[:-1]
         self.assertTrue(d_slice_repr.startswith(cpu_slice_body), f"Mismatch:\n{d_slice_repr}\nvs\n{cpu_slice_body}")
         self.assertIn("size=(50, 34)", d_slice_repr)
@@ -213,6 +215,7 @@ class CornerPrintTests(_ClusterTestBase):
 
         # Empty tensor makes zero worker RPCs during repr()
         empty_d = torch.empty((0, 4), device="densor:0")
+        densor.synchronize()
         for w in self._workers:
             w.clear_recorded()
         empty_repr = repr(empty_d)
@@ -222,6 +225,7 @@ class CornerPrintTests(_ClusterTestBase):
 
         # Parameter wrapper + Tier-1 placement annotation + edgeitems=0
         large = torch.zeros((40, 40), device="densor:0")
+        densor.synchronize()
         entry = densor.RUNTIME._get_entry(large)
         self._workers[0].tier1_shards.add(entry.shards[0].shard_id)
         param = torch.nn.Parameter(large)
@@ -348,7 +352,7 @@ class DebugTracebackTests(_ClusterTestBase):
         densor.synchronize()
 
         with patch.dict(os.environ, {"DENSOR_ASYNC": "1", "DENSOR_DEBUG": "1"}):
-            self._workers[1].fail_cmd = "MM"
+            self._workers[1].fail_cmd = RpcCommand.MM
             self._workers[1].fail_message = "RuntimeError: MPS out of memory"
 
             frame = inspect.currentframe()
@@ -388,7 +392,7 @@ class DebugTracebackTests(_ClusterTestBase):
         """Verify sync errors report caller frames when enabled and suppress them when disabled."""
         x = torch.randn(4, 4, device="densor:0")
         w = torch.randn(4, 4, device="densor:0")
-        self._workers[1].fail_cmd = "MM"
+        self._workers[1].fail_cmd = RpcCommand.MM
 
         with patch.dict(os.environ, {"DENSOR_ASYNC": "0", "DENSOR_DEBUG": "1"}):
             frame = inspect.currentframe()

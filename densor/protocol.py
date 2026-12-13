@@ -9,6 +9,8 @@ from typing import Any
 
 import torch
 
+from densor.enums import Backend
+
 _HEADER_STRUCT = struct.Struct("!QI")
 # Use !QQ (uint64 header_len, uint64 payload_len) so tensors >4 GiB work too.
 _FRAME_STRUCT = struct.Struct("!QQ")
@@ -126,7 +128,7 @@ def pack_tensor(tensor: torch.Tensor) -> bytes:
     """
     if tensor.numel() == 0:
         return b""
-    cpu_contig = tensor.detach().to(device="cpu").contiguous().reshape(-1)
+    cpu_contig = tensor.detach().to(device=Backend.CPU).contiguous().reshape(-1)
     return cpu_contig.view(torch.uint8).numpy().tobytes()
 
 
@@ -147,7 +149,7 @@ def unpack_tensor(raw: bytes | memoryview, shape: list[int] | tuple[int, ...], d
     for d in shape_tuple:
         numel *= d
     if numel == 0:
-        return torch.empty(shape_tuple, dtype=dtype, device="cpu")
+        return torch.empty(shape_tuple, dtype=dtype, device=Backend.CPU)
     buf = bytearray(raw)
     t_u8 = torch.frombuffer(buf, dtype=torch.uint8)
     return t_u8.view(dtype).reshape(shape_tuple)
@@ -192,9 +194,12 @@ def send_frame_counted(sock: socket.socket, header: dict[str, Any], payload: byt
     """
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     prefix = _FRAME_STRUCT.pack(len(header_bytes), len(payload))
-    sock.sendall(prefix)
-    sock.sendall(header_bytes)
-    if payload:
+    if not payload:
+        sock.sendall(prefix + header_bytes)
+    elif len(payload) <= 65536:
+        sock.sendall(prefix + header_bytes + payload)
+    else:
+        sock.sendall(prefix + header_bytes)
         sock.sendall(payload)
     return _FRAME_STRUCT.size + len(header_bytes) + len(payload)
 

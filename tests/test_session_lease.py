@@ -19,6 +19,7 @@ import torch
 import densor
 from densor.client import ClusterClient, WorkerClient
 from densor.dashboard.state import DashboardState
+from densor.enums import SESSION_COMMANDS, Backend, RpcCommand
 from densor.worker import DensorWorker, _serve_client
 
 
@@ -149,7 +150,7 @@ class SessionLeaseTests(unittest.TestCase):
     def _add_worker(
         self,
         name: str,
-        device_str: str = "cpu",
+        device_str: Backend | str = Backend.CPU,
         *,
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.05,
@@ -203,7 +204,7 @@ time.sleep(60)
                 self.assertGreater(info["num_shards"], 0)
                 self.assertIn(sess_id, info["session_bytes"])
                 self.assertGreater(info["session_bytes"][sess_id], 0)
-                ls_resp, _ = client.call({"cmd": "LIST_SHARDS"})
+                ls_resp, _ = client.call({"cmd": RpcCommand.LIST_SHARDS})
                 for sh in ls_resp["shards"]:
                     self.assertEqual(sh["session_id"], sess_id)
                     self.assertEqual(sh["owner_pid"], ready["pid"])
@@ -393,7 +394,7 @@ time.sleep(60)
                     (
                         0,
                         {
-                            "cmd": "ALLOC_EMPTY",
+                            "cmd": RpcCommand.ALLOC_EMPTY,
                             "shard_id": 777,
                             "shape": [8, 4],
                             "dtype": "float32",
@@ -433,7 +434,7 @@ time.sleep(60)
         orig_handle = legacy_w.handle
 
         def _legacy_handle(req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
-            if req["cmd"] in ("REGISTER_SESSION", "HEARTBEAT", "UNREGISTER_SESSION"):
+            if req["cmd"] in SESSION_COMMANDS:
                 raise ValueError(f"Unknown RPC command: {req['cmd']}")
             return orig_handle(req, payload)
 
@@ -441,7 +442,7 @@ time.sleep(60)
         legacy_cc = ClusterClient([legacy_ep], session_id="legacy-sess", lease_ttl_s=5.0)
         try:
             self.assertEqual(legacy_cc.heartbeat(), 0)
-            resp, _ = legacy_cc.workers[0].call({"cmd": "PING"})
+            resp, _ = legacy_cc.workers[0].call({"cmd": RpcCommand.PING})
             self.assertTrue(resp["ok"])
         finally:
             legacy_cc.close()
@@ -449,7 +450,7 @@ time.sleep(60)
     @unittest.skipUnless(torch.backends.mps.is_available(), "MPS backend required")
     def test_mps_1gib_sigkill_releases_vram_within_lease_ttl(self) -> None:
         """Verify MPS worker frees 1 GiB VRAM allocation within lease TTL after controller SIGKILL."""
-        _, ep_mps = self._add_worker("mps-0", device_str="mps", default_lease_ttl_s=0.6, reap_interval_s=0.03)
+        _, ep_mps = self._add_worker("mps-0", device_str=Backend.MPS, default_lease_ttl_s=0.6, reap_interval_s=0.03)
         c_mps = self._poll_client(ep_mps)
 
         child_script = """

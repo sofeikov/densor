@@ -19,6 +19,16 @@ import torch
 
 import densor
 from densor import device_module, smi
+from densor.enums import (
+    Backend,
+    BinaryOp,
+    InplaceInitOp,
+    MatmulOp,
+    MemoryTier,
+    ReduceOp,
+    RpcCommand,
+    UnaryOp,
+)
 from densor.judge.cluster import LocalCluster
 from densor.worker import (
     DEFAULT_CUDA_RAM_FRACTION,
@@ -62,7 +72,7 @@ class ShardStoreUnitTests(unittest.TestCase):
     def test_lru_eviction_order_touch_and_protect(self) -> None:
         """Verify strict LRU eviction order, MRU refresh on touch, and ``protect`` pinning."""
         store = ShardStore(
-            device=torch.device("cpu"),
+            device=torch.device(Backend.CPU),
             total_vram=8 * _GIB,
             host_ram_total=64 * _GIB,
             vram_budget=256,
@@ -91,7 +101,7 @@ class ShardStoreUnitTests(unittest.TestCase):
         self.assertIn(1, store.tier0)
         self.assertIn(3, store.tier0)
         self.assertIn(2, store.tier1)
-        self.assertEqual(store.tier_of(2), "tier1")
+        self.assertEqual(store.tier_of(2), MemoryTier.TIER1)
 
         # Promote shard 2 while protecting shard 1 -> must evict shard 3 instead of shard 1
         got2, mv2 = store.ensure_in_vram(2, protect={1})
@@ -113,7 +123,7 @@ class ShardStoreUnitTests(unittest.TestCase):
     def test_ensure_many_protects_mutual_inputs_and_enforces_ram_budget(self) -> None:
         """Verify batch promotion prevents mutual eviction and ``ram_budget`` caps Tier-1."""
         store = ShardStore(
-            device=torch.device("cpu"),
+            device=torch.device(Backend.CPU),
             total_vram=8 * _GIB,
             host_ram_total=64 * _GIB,
             vram_budget=256,
@@ -192,7 +202,7 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
             mock.patch("densor.worker._query_ioreg_gpu", return_value={"ioreg_in_use": 512 * _MIB, "util_gpu": 5}),
             mock.patch("densor.worker._query_host_ram", return_value=(12 * _GIB, 32 * _GIB)),
         ):
-            w_mps = DensorWorker(name="mps-default", device=torch.device("mps"))
+            w_mps = DensorWorker(name="mps-default", device=torch.device(Backend.MPS))
             try:
                 self.assertFalse(w_mps.store.tier1_enabled)
                 self.assertIsNone(w_mps.vram_budget)
@@ -205,7 +215,7 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
 
             w_mps_stress = DensorWorker(
                 name="mps-stress",
-                device=torch.device("mps"),
+                device=torch.device(Backend.MPS),
                 vram_budget=2 * _MIB,
             )
             try:
@@ -228,7 +238,7 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
             pin = bool(kwargs.pop("pin_memory", False))
             shape = args[0] if (args and isinstance(args[0], (tuple, list))) else tuple(args)
             pin_calls.append((tuple(int(d) for d in shape), pin))
-            return orig_empty(shape, dtype=kwargs.get("dtype", torch.float32), device="cpu")
+            return orig_empty(shape, dtype=kwargs.get("dtype", torch.float32), device=Backend.CPU)
 
         def _fake_sync() -> None:
             nonlocal sync_calls
@@ -241,7 +251,7 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
             vram_budget=256,
             ram_budget=4096,
             sync_fn=_fake_sync,
-            target_device_fn=lambda _dt: torch.device("cpu"),
+            target_device_fn=lambda _dt: torch.device(Backend.CPU),
         )
         t1 = torch.full((4, 8), 7.0, dtype=torch.float32)
         t2 = torch.full((4, 8), 8.0, dtype=torch.float32)
@@ -280,7 +290,7 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
             dev = kwargs.get("device")
             if dev is not None:
                 dev_targets.append((torch.device(dev), bool(kwargs.get("non_blocking", False))))
-                kwargs["device"] = torch.device("cpu")
+                kwargs["device"] = torch.device(Backend.CPU)
                 kwargs["non_blocking"] = False
             return orig_to(self_t, *args, **kwargs)
 
@@ -306,7 +316,7 @@ class WorkerEvictionOomAndOversizedTests(unittest.TestCase):
         # 1024-byte Tier-0 budget, 64 KiB Tier-1 budget
         worker = DensorWorker(
             name="oom-test",
-            device=torch.device("cpu"),
+            device=torch.device(Backend.CPU),
             vram_budget=1024,
             ram_budget=64 * 1024,
         )
@@ -317,7 +327,7 @@ class WorkerEvictionOomAndOversizedTests(unittest.TestCase):
             c = torch.full((4, 16), 4.0, dtype=torch.float32)  # 256 B (total 768 B <= 1024 B)
             for sid_put, ten in ((1, a), (2, b), (3, c)):
                 worker.handle(
-                    {"cmd": "PUT", "shard_id": sid_put, "shape": [4, 16], "dtype": "float32"},
+                    {"cmd": RpcCommand.PUT, "shard_id": sid_put, "shape": [4, 16], "dtype": "float32"},
                     ten.numpy().tobytes(),
                 )
             self.assertEqual(worker.store.tier0_bytes(), 768)
@@ -334,47 +344,47 @@ class WorkerEvictionOomAndOversizedTests(unittest.TestCase):
 
             with mock.patch.object(torch, "relu", side_effect=_flaky_relu):
                 resp, _ = worker.handle(
-                    {"cmd": "UNARY", "in_id": 3, "out_id": 4, "op": "relu"},
+                    {"cmd": RpcCommand.UNARY, "in_id": 3, "out_id": 4, "op": UnaryOp.RELU},
                     b"",
                 )
             self.assertTrue(resp["ok"])
             self.assertEqual(relu_attempts, 2)
             self.assertGreaterEqual(worker.store.oom_retries, 1)
             self.assertGreaterEqual(resp.get("evicted", 0), 1)
-            self.assertEqual(worker._shard_tier(1), "tier1")
-            self.assertEqual(worker._shard_tier(4), "tier0")
+            self.assertEqual(worker._shard_tier(1), MemoryTier.TIER1)
+            self.assertEqual(worker._shard_tier(4), MemoryTier.TIER0)
 
             # 2. Oversized single shard (2048 B > 1024 B vram_budget -> simulates > 16 GiB on 16 GiB GPU)
             big_cpu = torch.arange(512, dtype=torch.float32).reshape(16, 32) - 100.0  # 2048 B
             resp_put, _ = worker.handle(
-                {"cmd": "PUT", "shard_id": 10, "shape": [16, 32], "dtype": "float32"},
+                {"cmd": RpcCommand.PUT, "shard_id": 10, "shape": [16, 32], "dtype": "float32"},
                 big_cpu.numpy().tobytes(),
             )
             self.assertTrue(resp_put["ok"])
-            self.assertEqual(worker._shard_tier(10), "tier1")
+            self.assertEqual(worker._shard_tier(10), MemoryTier.TIER1)
             self.assertGreaterEqual(worker.store.direct_tier1_allocs, 1)
 
             # ALLOC_EMPTY oversized -> direct Tier-1 + INPLACE_INIT
             resp_ae, _ = worker.handle(
-                {"cmd": "ALLOC_EMPTY", "shard_id": 11, "shape": [16, 32], "dtype": "float32"},
+                {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 11, "shape": [16, 32], "dtype": "float32"},
                 b"",
             )
             self.assertTrue(resp_ae["ok"])
-            self.assertEqual(worker._shard_tier(11), "tier1")
-            worker.handle({"cmd": "INPLACE_INIT", "shard_id": 11, "op": "fill_", "value": 3.5}, b"")
+            self.assertEqual(worker._shard_tier(11), MemoryTier.TIER1)
+            worker.handle({"cmd": RpcCommand.INPLACE_INIT, "shard_id": 11, "op": InplaceInitOp.FILL, "value": 3.5}, b"")
 
             # UNARY, BINARY, REDUCE, MM, COPY_SHARD on oversized Tier-1 shards
-            worker.handle({"cmd": "UNARY", "in_id": 10, "out_id": 12, "op": "relu"}, b"")
-            worker.handle({"cmd": "BINARY", "a_id": 12, "b_id": 11, "out_id": 13, "op": "add"}, b"")
-            worker.handle({"cmd": "COPY_SHARD", "src_id": 13, "dst_id": 14}, b"")
-            _, red_raw = worker.handle({"cmd": "REDUCE", "in_id": 14, "op": "sum"}, b"")
+            worker.handle({"cmd": RpcCommand.UNARY, "in_id": 10, "out_id": 12, "op": UnaryOp.RELU}, b"")
+            worker.handle({"cmd": RpcCommand.BINARY, "a_id": 12, "b_id": 11, "out_id": 13, "op": BinaryOp.ADD}, b"")
+            worker.handle({"cmd": RpcCommand.COPY_SHARD, "src_id": 13, "dst_id": 14}, b"")
+            _, red_raw = worker.handle({"cmd": RpcCommand.REDUCE, "in_id": 14, "op": ReduceOp.SUM}, b"")
             rhs = torch.ones((32, 4), dtype=torch.float32)  # output (16, 4) = 256 B fits in Tier-0!
             worker.handle(
                 {
-                    "cmd": "MM",
+                    "cmd": RpcCommand.MM,
                     "a_id": 14,
                     "out_id": 15,
-                    "op": "mm",
+                    "op": MatmulOp.MM,
                     "b_nbytes": len(rhs.numpy().tobytes()),
                     "b_shape": [32, 4],
                     "b_dtype": "float32",
@@ -384,24 +394,24 @@ class WorkerEvictionOomAndOversizedTests(unittest.TestCase):
 
             # GET & GET_SLICE must read Tier-1 directly without promoting shard 10 to Tier-0
             prom_before = worker.promotions
-            get_resp, get_raw = worker.handle({"cmd": "GET", "shard_id": 14}, b"")
-            self.assertEqual(get_resp["tier"], "tier1")
+            get_resp, get_raw = worker.handle({"cmd": RpcCommand.GET, "shard_id": 14}, b"")
+            self.assertEqual(get_resp["tier"], MemoryTier.TIER1)
             self.assertEqual(worker.promotions, prom_before)
             got_14 = torch.frombuffer(bytearray(get_raw), dtype=torch.float32).reshape(16, 32)
             expected_14 = torch.relu(big_cpu) + 3.5
             self.assertTrue(torch.allclose(got_14, expected_14))
 
             slice_resp, slice_raw = worker.handle(
-                {"cmd": "GET_SLICE", "shard_id": 14, "ranges": [[[0, 2]], [[0, 4]]]},
+                {"cmd": RpcCommand.GET_SLICE, "shard_id": 14, "ranges": [[[0, 2]], [[0, 4]]]},
                 b"",
             )
-            self.assertEqual(slice_resp["tier"], "tier1")
+            self.assertEqual(slice_resp["tier"], MemoryTier.TIER1)
             self.assertEqual(worker.promotions, prom_before)
             got_slice = torch.frombuffer(bytearray(slice_raw), dtype=torch.float32).reshape(2, 4)
             self.assertTrue(torch.allclose(got_slice, expected_14[:2, :4]))
 
-            mm_resp, mm_raw = worker.handle({"cmd": "GET", "shard_id": 15}, b"")
-            self.assertEqual(mm_resp["tier"], "tier0")
+            mm_resp, mm_raw = worker.handle({"cmd": RpcCommand.GET, "shard_id": 15}, b"")
+            self.assertEqual(mm_resp["tier"], MemoryTier.TIER0)
             got_mm = torch.frombuffer(bytearray(mm_raw), dtype=torch.float32).reshape(16, 4)
             self.assertTrue(torch.allclose(got_mm, expected_14 @ rhs))
 
@@ -422,7 +432,7 @@ class UnifiedPoolIntegrationTests(unittest.TestCase):
         """Verify >4x vram_budget tensors, AdamW ZeRO-offload, profiler DMA deltas, and telemetry."""
         budget = 64 * 1024  # 64 KiB per worker
         ram_cap = 16 * _MIB
-        with LocalCluster(num_workers=2, device="cpu", vram_budget=budget, ram_budget=ram_cap) as lc:
+        with LocalCluster(num_workers=2, device=Backend.CPU, vram_budget=budget, ram_budget=ram_cap) as lc:
             # 1. Oversubscribe Tier-0 by > 4x with multiple tensors + a single tensor > combined Tier-0
             big_cpu = torch.randn(256, 256, dtype=torch.float32)  # 256 KiB total -> 128 KiB/worker > 64 KiB budget!
             with densor.profile(print_summary=False) as prof:
@@ -501,7 +511,7 @@ class UnifiedPoolIntegrationTests(unittest.TestCase):
                     sim_infos = [
                         {
                             "name": "ubuntu-rtx5070ti",
-                            "backend": "cuda",
+                            "backend": Backend.CUDA,
                             "device_name": "NVIDIA GeForce RTX 5070 Ti",
                             "total_vram": 16 * _GIB,
                             "used_vram": 2 * _GIB,
@@ -519,7 +529,7 @@ class UnifiedPoolIntegrationTests(unittest.TestCase):
                         },
                         {
                             "name": "mac-mps",
-                            "backend": "mps",
+                            "backend": Backend.MPS,
                             "device_name": "Apple M1 Pro (MPS)",
                             "total_vram": 25 * _GIB,
                             "used_vram": 6 * _GIB,

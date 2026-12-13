@@ -8,6 +8,7 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from typing import Any, TypeVar
 
 import torch
 
+from .enums import SESSION_LIFECYCLE_COMMANDS, RpcCommand
 from .protocol import recv_frame_counted, send_frame_counted
 
 T = TypeVar("T")
@@ -185,11 +187,127 @@ class WorkerError(RuntimeError):
         )
 
 
-RpcObserver = Callable[[str, str, int, int, dict[str, Any]], None]
+RpcObserver = Callable[[str, RpcCommand, int, int, dict[str, Any]], None]
+
+_DEFAULT_BATCH_MAX_SIZE = 64
+_DEFAULT_BATCH_LINGER_US = 200.0
+_DEFAULT_MAX_INFLIGHT = 4096
+_DEFAULT_MAX_INFLIGHT_BYTES = 64 * 1024 * 1024
+
+
+def resolve_batch_max_size(explicit: int | None = None) -> int:
+    """Resolve the maximum number of zero-payload commands per ``BATCH`` frame.
+
+    Args:
+        explicit: Optional explicit max-batch size override.
+
+    Returns:
+        Positive integer batch cap (at least ``1``).
+    """
+    if explicit is not None:
+        return max(1, int(explicit))
+    raw = os.environ.get("DENSOR_BATCH_MAX_SIZE", "").strip()
+    if not raw:
+        return _DEFAULT_BATCH_MAX_SIZE
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _DEFAULT_BATCH_MAX_SIZE
+
+
+def resolve_batch_linger_s(explicit: float | None = None) -> float:
+    """Resolve the writer micro-batching linger window in seconds.
+
+    Args:
+        explicit: Optional explicit linger duration in seconds.
+
+    Returns:
+        Non-negative linger duration in seconds.
+    """
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get("DENSOR_BATCH_LINGER_US", "").strip()
+    if not raw:
+        return _DEFAULT_BATCH_LINGER_US / 1_000_000.0
+    try:
+        return max(0.0, float(raw) / 1_000_000.0)
+    except ValueError:
+        return _DEFAULT_BATCH_LINGER_US / 1_000_000.0
+
+
+def resolve_max_inflight(explicit: int | None = None) -> int:
+    """Resolve the maximum queued/in-flight command count per worker before backpressure.
+
+    Args:
+        explicit: Optional explicit command count cap.
+
+    Returns:
+        Positive integer in-flight command cap (at least ``1``).
+    """
+    if explicit is not None:
+        return max(1, int(explicit))
+    raw = os.environ.get("DENSOR_ASYNC_MAX_INFLIGHT", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_INFLIGHT
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _DEFAULT_MAX_INFLIGHT
+
+
+def resolve_max_inflight_bytes(explicit: int | None = None) -> int:
+    """Resolve the maximum queued/in-flight payload byte budget per worker.
+
+    Args:
+        explicit: Optional explicit payload byte budget.
+
+    Returns:
+        Byte budget (at least ``1 MiB``).
+    """
+    if explicit is not None:
+        return max(1024 * 1024, int(explicit))
+    raw = os.environ.get("DENSOR_ASYNC_MAX_INFLIGHT_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_INFLIGHT_BYTES
+    try:
+        return max(1024 * 1024, int(raw))
+    except ValueError:
+        return _DEFAULT_MAX_INFLIGHT_BYTES
+
+
+@dataclass
+class _QueuedCommand:
+    """Internal queued RPC awaiting serialization onto a worker socket."""
+
+    cmd_seq: int
+    req: dict[str, Any]
+    payload: bytes
+    op_name: str | None
+    call_site: CallSite | None
+    batchable: bool
+    sync: bool = False
+    is_heartbeat: bool = False
+    attempt: int = 0
+    done_event: threading.Event | None = None
+    result: tuple[dict[str, Any], bytes] | None = None
+    error: Exception | None = None
+
+
+@dataclass
+class _InflightFrame:
+    """Tracks a wire frame already written to TCP and awaiting its response."""
+
+    wire_seq: int
+    sock: socket.socket
+    cmds: list[_QueuedCommand]
+    is_batch: bool
+    tx_bytes: int
+    payload_bytes: int
+    sent_at: float
 
 
 class WorkerClient:
-    """Thread-safe persistent TCP client with optional per-worker FIFO async queue."""
+    """Thread-safe persistent TCP client with full-duplex async pipelining and ``BATCH`` coalescing."""
 
     def __init__(
         self,
@@ -204,6 +322,10 @@ class WorkerClient:
         ephemeral: bool = False,
         owner_pid: int | None = None,
         hostname: str | None = None,
+        batch_max_size: int | None = None,
+        batch_linger_s: float | None = None,
+        max_inflight: int | None = None,
+        max_inflight_bytes: int | None = None,
     ) -> None:
         """Initialize a TCP client targeting a single :class:`DensorWorker`.
 
@@ -218,6 +340,10 @@ class WorkerClient:
             ephemeral: Whether to request immediate reaping on socket disconnect.
             owner_pid: Optional controller OS process ID.
             hostname: Optional controller host name.
+            batch_max_size: Optional max zero-payload commands coalesced per ``BATCH``.
+            batch_linger_s: Optional writer micro-linger duration in seconds.
+            max_inflight: Optional queued+inflight command watermark for backpressure.
+            max_inflight_bytes: Optional queued+inflight binary payload byte watermark.
         """
         self.host: str = host
         self.port: int = int(port)
@@ -229,18 +355,42 @@ class WorkerClient:
         self.ephemeral: bool = bool(ephemeral)
         self.owner_pid: int | None = owner_pid
         self.hostname: str | None = hostname
+        self.batch_max_size: int = resolve_batch_max_size(batch_max_size)
+        self.batch_linger_s: float = resolve_batch_linger_s(batch_linger_s)
+        self.max_inflight: int = resolve_max_inflight(max_inflight)
+        self.max_inflight_bytes: int = resolve_max_inflight_bytes(max_inflight_bytes)
         self._session_supported: bool = True
         self._session_registered: bool = False
+        self._batch_supported: bool = True
+        self._batch_confirmed: bool = False
         self._lock: threading.Lock = threading.Lock()
+        self._sock_lock: threading.Lock = threading.Lock()
         self._sock: socket.socket | None = None
-        self._pending_lock: threading.Lock = threading.Lock()
-        self._pending: list[Future[tuple[dict[str, Any], bytes]]] = []
-        self._async_pool: ThreadPoolExecutor | None = None
+        self._state_lock: threading.Lock = threading.Lock()
+        self._writer_cond: threading.Condition = threading.Condition(self._state_lock)
+        self._reader_cond: threading.Condition = threading.Condition(self._state_lock)
+        self._caller_cond: threading.Condition = threading.Condition(self._state_lock)
+        self._send_queue: deque[_QueuedCommand] = deque()
+        self._inflight: deque[_InflightFrame] = deque()
+        self._cmd_seq_counter: int = 0
+        self._wire_seq_counter: int = 0
+        self._completed_cmd_seq: int = 0
+        self._flush_target_seq: int = 0
+        self._pending_cmd_count: int = 0
+        self._pending_payload_bytes: int = 0
+        self._async_error: Exception | None = None
+        self._pipeline_started: bool = False
+        self._closed: bool = False
+        self._writer_thread: threading.Thread | None = None
+        self._reader_thread: threading.Thread | None = None
         self.last_rtt_ms: float | None = None
         self.last_bandwidth_mb_s: float | None = None
         self.tx_bytes_total: int = 0
         self.rx_bytes_total: int = 0
         self.rpc_count: int = 0
+        self.commands_sent: int = 0
+        self.batches_sent: int = 0
+        self.batched_commands: int = 0
         self.evictions_observed: int = 0
 
     def _connect(self) -> socket.socket:
@@ -253,36 +403,87 @@ class WorkerClient:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return sock
 
+    def _ensure_pipeline(self) -> None:
+        """Lazily start the background writer and reader threads once per client."""
+        with self._state_lock:
+            if self._closed:
+                raise ConnectionError(f"WorkerClient {self.name} is closed")
+            if self._pipeline_started:
+                return
+        with self._lock:
+            with self._state_lock:
+                if self._closed:
+                    raise ConnectionError(f"WorkerClient {self.name} is closed")
+                if self._pipeline_started:
+                    return
+                self._pipeline_started = True
+                self._writer_thread = threading.Thread(
+                    target=self._writer_loop,
+                    name=f"densor-writer-{self.name}",
+                    daemon=True,
+                )
+                self._reader_thread = threading.Thread(
+                    target=self._reader_loop,
+                    name=f"densor-reader-{self.name}",
+                    daemon=True,
+                )
+                self._writer_thread.start()
+                self._reader_thread.start()
+
     def close(self) -> None:
-        """Flush pending async RPCs and close the worker socket and thread pool."""
+        """Flush pending async RPCs, stop pipeline threads, and close the worker socket."""
         try:
             self.flush()
         except Exception:
             pass
-        with self._lock:
+        writer: threading.Thread | None = None
+        reader: threading.Thread | None = None
+        with self._state_lock:
+            self._closed = True
+            close_err = ConnectionError(f"WorkerClient {self.name} closed")
+            if self._send_queue:
+                self._settle_cmds_error_locked(list(self._send_queue), close_err, record_async=False)
+                self._send_queue.clear()
+            if self._inflight:
+                for frame in list(self._inflight):
+                    self._settle_cmds_error_locked(frame.cmds, close_err, record_async=False)
+                self._inflight.clear()
+            writer = self._writer_thread
+            reader = self._reader_thread
+            self._writer_cond.notify_all()
+            self._reader_cond.notify_all()
+            self._caller_cond.notify_all()
+        with self._sock_lock:
             if self._sock is not None:
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 try:
                     self._sock.close()
                 except OSError:
                     pass
                 self._sock = None
             self._session_registered = False
-        with self._pending_lock:
-            if self._async_pool is not None:
-                self._async_pool.shutdown(wait=False)
-                self._async_pool = None
+        cur = threading.current_thread()
+        if writer is not None and writer.is_alive() and cur is not writer:
+            writer.join(timeout=1.0)
+        if reader is not None and reader.is_alive() and cur is not reader:
+            reader.join(timeout=1.0)
 
-    def _register_session_on_sock_locked(self) -> None:
+    def _register_session_on_sock(self, sock: socket.socket) -> None:
         """Register the active controller session lease on a newly opened socket.
+
+        Args:
+            sock: Newly opened TCP socket targeting the worker.
 
         Raises:
             WorkerError: If the worker rejects the session registration RPC.
         """
-        assert self._sock is not None
         if self.session_id is None or not self._session_supported:
             return
         reg_req: dict[str, Any] = {
-            "cmd": "REGISTER_SESSION",
+            "cmd": RpcCommand.REGISTER_SESSION,
             "session_id": self.session_id,
             "lease_ttl_s": self.lease_ttl_s,
             "ephemeral": self.ephemeral,
@@ -291,16 +492,18 @@ class WorkerClient:
             reg_req["owner_pid"] = self.owner_pid
         if self.hostname is not None:
             reg_req["hostname"] = self.hostname
-        tx_bytes = send_frame_counted(self._sock, reg_req, b"")
-        resp, resp_payload, rx_bytes = recv_frame_counted(self._sock)
-        self.tx_bytes_total += tx_bytes
-        self.rx_bytes_total += rx_bytes
-        self.rpc_count += 1
+        tx_bytes = send_frame_counted(sock, reg_req, b"")
+        resp, resp_payload, rx_bytes = recv_frame_counted(sock)
+        with self._state_lock:
+            self.tx_bytes_total += tx_bytes
+            self.rx_bytes_total += rx_bytes
+            self.rpc_count += 1
+            self.commands_sent += 1
         if resp.get("ok", False):
             self._session_registered = True
             observer = self.rpc_observer
             if observer is not None:
-                observer(self.name, "REGISTER_SESSION", 0, len(resp_payload), resp)
+                observer(self.name, RpcCommand.REGISTER_SESSION, 0, len(resp_payload), resp)
             return
         err_msg = str(resp.get("error", "unknown error"))
         if "Unknown RPC command" in err_msg:
@@ -313,7 +516,7 @@ class WorkerClient:
             op_name="densor::register_session",
         )
 
-    def _send_and_recv(
+    def _send_and_recv_direct_locked(
         self,
         req: dict[str, Any],
         payload: bytes = b"",
@@ -321,7 +524,7 @@ class WorkerClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
     ) -> tuple[dict[str, Any], bytes]:
-        """Send an RPC request with one reconnect retry and return the response.
+        """Send an RPC synchronously under ``self._lock`` before pipeline threads start.
 
         Args:
             req: Command header dictionary.
@@ -336,55 +539,69 @@ class WorkerClient:
             WorkerError: If the worker executes the RPC and returns an error.
             ConnectionError: If the worker cannot be reached after retry.
         """
-        with self._lock:
-            last_exc: Exception | None = None
-            for attempt in range(2):
-                try:
-                    if self._sock is None:
-                        self._sock = self._connect()
-                        self._session_registered = False
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with self._sock_lock:
+                    sock = self._sock
+                if sock is None:
+                    new_sock = self._connect()
+                    self._session_registered = False
+                    try:
                         if (
                             self.session_id is not None
                             and self._session_supported
-                            and req.get("cmd") not in ("REGISTER_SESSION", "UNREGISTER_SESSION")
+                            and req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
                         ):
-                            self._register_session_on_sock_locked()
-                    t0 = time.perf_counter()
-                    tx_bytes = send_frame_counted(self._sock, req, payload)
-                    resp, resp_payload, rx_bytes = recv_frame_counted(self._sock)
-                    elapsed_s = max(time.perf_counter() - t0, 1e-9)
+                            self._register_session_on_sock(new_sock)
+                    except Exception:
+                        try:
+                            new_sock.close()
+                        except OSError:
+                            pass
+                        raise
+                    with self._sock_lock:
+                        self._sock = new_sock
+                        sock = new_sock
+                t0 = time.perf_counter()
+                tx_bytes = send_frame_counted(sock, req, payload)
+                resp, resp_payload, rx_bytes = recv_frame_counted(sock)
+                elapsed_s = max(time.perf_counter() - t0, 1e-9)
+                with self._state_lock:
                     self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
                     self.tx_bytes_total += tx_bytes
                     self.rx_bytes_total += rx_bytes
                     self.rpc_count += 1
+                    self.commands_sent += 1
                     payload_total = len(payload) + len(resp_payload)
                     if payload_total >= 4096 and elapsed_s > 0.0:
                         self.last_bandwidth_mb_s = round((tx_bytes + rx_bytes) / (1024.0 * 1024.0) / elapsed_s, 2)
                     ev = resp.get("evicted", resp.get("evictions", 0))
-                    if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and req.get("cmd") != "INFO":
+                    if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and req.get("cmd") != RpcCommand.INFO:
                         self.evictions_observed += ev
-                    if not resp.get("ok", False):
-                        raise WorkerError(
-                            self.name,
-                            str(resp.get("error", "unknown error")),
-                            str(resp.get("traceback", "")),
-                            op_name=op_name,
-                            call_site=call_site,
-                        )
-                    if req.get("cmd") == "REGISTER_SESSION":
-                        self._session_registered = True
-                    observer = self.rpc_observer
-                    if observer is not None:
-                        observer(
-                            self.name,
-                            str(req.get("cmd", "")),
-                            len(payload),
-                            len(resp_payload),
-                            resp,
-                        )
-                    return resp, resp_payload
-                except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
-                    last_exc = exc
+                if not resp.get("ok", False):
+                    raise WorkerError(
+                        self.name,
+                        str(resp.get("error", "unknown error")),
+                        str(resp.get("traceback", "")),
+                        op_name=op_name,
+                        call_site=call_site,
+                    )
+                if req.get("cmd") == RpcCommand.REGISTER_SESSION:
+                    self._session_registered = True
+                observer = self.rpc_observer
+                if observer is not None:
+                    observer(
+                        self.name,
+                        RpcCommand(req["cmd"]),
+                        len(payload),
+                        len(resp_payload),
+                        resp,
+                    )
+                return resp, resp_payload
+            except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+                last_exc = exc
+                with self._sock_lock:
                     if self._sock is not None:
                         try:
                             self._sock.close()
@@ -392,11 +609,468 @@ class WorkerClient:
                             pass
                         self._sock = None
                     self._session_registered = False
-                    if attempt == 1:
-                        raise ConnectionError(
-                            f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {last_exc}"
-                        ) from exc
-            raise ConnectionError(f"Failed to reach densor worker {self.name}")
+                if attempt == 1:
+                    raise ConnectionError(
+                        f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {last_exc}"
+                    ) from exc
+        raise ConnectionError(f"Failed to reach densor worker {self.name}")
+
+    def _settle_cmds_ok_locked(
+        self,
+        cmds: list[_QueuedCommand],
+        resp: dict[str, Any],
+        resp_payload: bytes,
+    ) -> None:
+        """Resolve completed commands with a successful worker response under ``_state_lock``.
+
+        Args:
+            cmds: Commands included in the completed wire frame.
+            resp: Parsed worker response header dictionary.
+            resp_payload: Binary worker response payload bytes.
+        """
+        self._pending_cmd_count = max(0, self._pending_cmd_count - len(cmds))
+        payload_sum = sum(len(c.payload) for c in cmds)
+        self._pending_payload_bytes = max(0, self._pending_payload_bytes - payload_sum)
+        for c in cmds:
+            if c.cmd_seq > 0 and c.cmd_seq > self._completed_cmd_seq:
+                self._completed_cmd_seq = c.cmd_seq
+            if c.done_event is not None:
+                c.result = (resp, resp_payload)
+                c.done_event.set()
+        self._caller_cond.notify_all()
+        self._writer_cond.notify_all()
+
+    def _settle_cmds_error_locked(
+        self,
+        cmds: list[_QueuedCommand],
+        exc: Exception,
+        *,
+        record_async: bool = True,
+    ) -> None:
+        """Resolve failed commands and record the first async error under ``_state_lock``.
+
+        Args:
+            cmds: Commands affected by the failure.
+            exc: Exception to propagate to synchronous waiters or the next ``flush()``.
+            record_async: Whether fire-and-forget failures should populate ``_async_error``.
+        """
+        self._pending_cmd_count = max(0, self._pending_cmd_count - len(cmds))
+        payload_sum = sum(len(c.payload) for c in cmds)
+        self._pending_payload_bytes = max(0, self._pending_payload_bytes - payload_sum)
+        for c in cmds:
+            if c.cmd_seq > 0 and c.cmd_seq > self._completed_cmd_seq:
+                self._completed_cmd_seq = c.cmd_seq
+            if c.done_event is not None:
+                c.error = exc
+                c.done_event.set()
+            elif record_async and not c.is_heartbeat and self._async_error is None:
+                self._async_error = exc
+        self._caller_cond.notify_all()
+        self._writer_cond.notify_all()
+
+    def _writer_loop(self) -> None:
+        """Background writer loop coalescing batchable RPCs and pipelining wire frames."""
+        while True:
+            cmds: list[_QueuedCommand] = []
+            with self._state_lock:
+                while not self._closed and (
+                    not self._send_queue
+                    or (not self._batch_confirmed and any(f.is_batch for f in self._inflight))
+                ):
+                    self._writer_cond.wait()
+                if self._closed:
+                    break
+
+                head = self._send_queue[0]
+                if (
+                    head.batchable
+                    and self._batch_supported
+                    and self.batch_max_size > 1
+                    and self.batch_linger_s > 0.0
+                    and self._flush_target_seq < head.cmd_seq
+                    and len(self._send_queue) < self.batch_max_size
+                    and self._send_queue[-1].batchable
+                ):
+                    deadline = time.monotonic() + self.batch_linger_s
+                    while not self._closed:
+                        head = self._send_queue[0]
+                        if (
+                            not head.batchable
+                            or self._flush_target_seq >= head.cmd_seq
+                            or len(self._send_queue) >= self.batch_max_size
+                            or not self._send_queue[-1].batchable
+                        ):
+                            break
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        self._writer_cond.wait(timeout=rem)
+                    if self._closed:
+                        break
+
+                head = self._send_queue[0]
+                if head.batchable and self._batch_supported and self.batch_max_size > 1:
+                    while self._send_queue and self._send_queue[0].batchable and len(cmds) < self.batch_max_size:
+                        cmds.append(self._send_queue.popleft())
+                else:
+                    cmds.append(self._send_queue.popleft())
+
+                with self._sock_lock:
+                    sock = self._sock
+                if sock is None:
+                    while self._inflight and not self._closed:
+                        self._writer_cond.wait()
+                    if self._closed:
+                        self._settle_cmds_error_locked(
+                            cmds,
+                            ConnectionError(f"WorkerClient {self.name} closed"),
+                            record_async=False,
+                        )
+                        break
+
+            if sock is None:
+                first_cmd = cmds[0]
+                new_sock: socket.socket | None = None
+                try:
+                    new_sock = self._connect()
+                    self._session_registered = False
+                    if (
+                        self.session_id is not None
+                        and self._session_supported
+                        and first_cmd.req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
+                    ):
+                        self._register_session_on_sock(new_sock)
+                except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+                    if new_sock is not None:
+                        try:
+                            new_sock.close()
+                        except OSError:
+                            pass
+                    with self._state_lock:
+                        if len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
+                            cmds[0].attempt = 1
+                            self._send_queue.appendleft(cmds[0])
+                            self._writer_cond.notify()
+                        else:
+                            self._settle_cmds_error_locked(
+                                cmds,
+                                ConnectionError(
+                                    f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
+                                ),
+                            )
+                    continue
+                except Exception as exc:
+                    if new_sock is not None:
+                        try:
+                            new_sock.close()
+                        except OSError:
+                            pass
+                    with self._state_lock:
+                        self._settle_cmds_error_locked(cmds, exc)
+                    continue
+                with self._state_lock:
+                    if self._closed:
+                        self._settle_cmds_error_locked(
+                            cmds,
+                            ConnectionError(f"WorkerClient {self.name} closed"),
+                            record_async=False,
+                        )
+                        is_closed = True
+                    else:
+                        is_closed = False
+                if is_closed:
+                    try:
+                        new_sock.close()
+                    except OSError:
+                        pass
+                    break
+                with self._sock_lock:
+                    self._sock = new_sock
+                    sock = new_sock
+
+            with self._state_lock:
+                self._wire_seq_counter += 1
+                wire_seq = self._wire_seq_counter
+                batch_ok = self._batch_supported
+            is_batch = len(cmds) > 1 and batch_ok
+            if is_batch:
+                wire_req: dict[str, Any] = {
+                    "cmd": RpcCommand.BATCH,
+                    "seq": wire_seq,
+                    "commands": [c.req for c in cmds],
+                }
+                wire_payload = b""
+            else:
+                if len(cmds) > 1:
+                    with self._state_lock:
+                        for c in reversed(cmds[1:]):
+                            self._send_queue.appendleft(c)
+                        cmds = [cmds[0]]
+                wire_req = dict(cmds[0].req)
+                wire_req["seq"] = wire_seq
+                wire_payload = cmds[0].payload
+
+            t0 = time.perf_counter()
+            try:
+                tx_bytes = send_frame_counted(sock, wire_req, wire_payload)
+            except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+                with self._sock_lock:
+                    if self._sock is sock:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                        self._sock = None
+                        self._session_registered = False
+                with self._state_lock:
+                    if len(self._inflight) == 0 and len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
+                        cmds[0].attempt = 1
+                        self._send_queue.appendleft(cmds[0])
+                        self._writer_cond.notify()
+                    else:
+                        self._settle_cmds_error_locked(
+                            cmds,
+                            ConnectionError(
+                                f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
+                            ),
+                        )
+                continue
+
+            frame = _InflightFrame(
+                wire_seq=wire_seq,
+                sock=sock,
+                cmds=cmds,
+                is_batch=is_batch,
+                tx_bytes=tx_bytes,
+                payload_bytes=len(wire_payload),
+                sent_at=t0,
+            )
+            with self._state_lock:
+                self._inflight.append(frame)
+                self._reader_cond.notify()
+
+    def _reader_loop(self) -> None:
+        """Background reader loop consuming pipelined responses in strict FIFO order."""
+        while True:
+            with self._state_lock:
+                while not self._inflight and not self._closed:
+                    self._reader_cond.wait()
+                if self._closed and not self._inflight:
+                    break
+                frame = self._inflight[0]
+
+            try:
+                resp, resp_payload, rx_bytes = recv_frame_counted(frame.sock)
+            except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+                with self._sock_lock:
+                    if self._sock is frame.sock:
+                        try:
+                            frame.sock.close()
+                        except OSError:
+                            pass
+                        self._sock = None
+                        self._session_registered = False
+                with self._state_lock:
+                    popped: list[_InflightFrame] = []
+                    while self._inflight and self._inflight[0].sock is frame.sock:
+                        popped.append(self._inflight.popleft())
+                    if (
+                        len(popped) == 1
+                        and len(popped[0].cmds) == 1
+                        and popped[0].cmds[0].sync
+                        and popped[0].cmds[0].attempt == 0
+                        and not self._closed
+                    ):
+                        retry_cmd = popped[0].cmds[0]
+                        retry_cmd.attempt = 1
+                        self._send_queue.appendleft(retry_cmd)
+                        self._writer_cond.notify_all()
+                        self._reader_cond.notify_all()
+                    else:
+                        conn_err = ConnectionError(
+                            f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
+                        )
+                        for f in popped:
+                            self._settle_cmds_error_locked(f.cmds, conn_err)
+                        self._writer_cond.notify_all()
+                continue
+
+            elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
+            ok = bool(resp.get("ok", False))
+            observer: RpcObserver | None = None
+            primary_cmd = RpcCommand.BATCH if frame.is_batch else RpcCommand(frame.cmds[0].req["cmd"])
+            legacy_batch_fallback = (
+                frame.is_batch
+                and not ok
+                and "Unknown RPC command" in str(resp.get("error", ""))
+            )
+
+            with self._state_lock:
+                if self._inflight and self._inflight[0] is frame:
+                    self._inflight.popleft()
+                if legacy_batch_fallback:
+                    self._batch_supported = False
+                    for c in reversed(frame.cmds):
+                        self._send_queue.appendleft(c)
+                    self._writer_cond.notify_all()
+                    self._reader_cond.notify_all()
+                    continue
+
+                self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
+                self.tx_bytes_total += frame.tx_bytes
+                self.rx_bytes_total += rx_bytes
+                self.rpc_count += 1
+                self.commands_sent += len(frame.cmds)
+                if frame.is_batch:
+                    self.batches_sent += 1
+                    self.batched_commands += len(frame.cmds)
+                payload_total = frame.payload_bytes + len(resp_payload)
+                if payload_total >= 4096 and elapsed_s > 0.0:
+                    self.last_bandwidth_mb_s = round(
+                        (frame.tx_bytes + rx_bytes) / (1024.0 * 1024.0) / elapsed_s,
+                        2,
+                    )
+                ev = resp.get("evicted", resp.get("evictions", 0))
+                if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and primary_cmd != RpcCommand.INFO:
+                    self.evictions_observed += ev
+                if not frame.is_batch and frame.cmds[0].req.get("cmd") == RpcCommand.REGISTER_SESSION and ok:
+                    self._session_registered = True
+                if frame.is_batch:
+                    self._batch_confirmed = True
+                    self._writer_cond.notify_all()
+                if ok:
+                    observer = self.rpc_observer
+
+            if observer is not None:
+                observer(
+                    self.name,
+                    primary_cmd,
+                    frame.payload_bytes,
+                    len(resp_payload),
+                    resp,
+                )
+
+            with self._state_lock:
+                if ok:
+                    self._settle_cmds_ok_locked(frame.cmds, resp, resp_payload)
+                else:
+                    if frame.is_batch:
+                        raw_idx = resp.get("failed_index", 0)
+                        failed_idx = (
+                            int(raw_idx)
+                            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(frame.cmds)
+                            else 0
+                        )
+                        failed_cmd = frame.cmds[failed_idx]
+                    else:
+                        failed_cmd = frame.cmds[0]
+                    w_err = WorkerError(
+                        self.name,
+                        str(resp.get("error", "unknown error")),
+                        str(resp.get("traceback", "")),
+                        op_name=failed_cmd.op_name,
+                        call_site=failed_cmd.call_site,
+                    )
+                    self._settle_cmds_error_locked(frame.cmds, w_err)
+
+    def _call_via_pipeline(
+        self,
+        req: dict[str, Any],
+        payload: bytes = b"",
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+        is_heartbeat: bool = False,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Submit a synchronous RPC through the active pipeline and wait for its result.
+
+        Args:
+            req: Command header dictionary.
+            payload: Optional binary payload bytes.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional originating Python call site.
+            is_heartbeat: When ``True``, bypass FIFO sequence tracking and async error state.
+
+        Returns:
+            Tuple of ``(response_header_dict, response_payload_bytes)``.
+        """
+        done_evt = threading.Event()
+        with self._state_lock:
+            if self._closed:
+                raise ConnectionError(f"WorkerClient {self.name} is closed")
+            if is_heartbeat:
+                cmd_seq = 0
+            else:
+                self._cmd_seq_counter += 1
+                cmd_seq = self._cmd_seq_counter
+            cmd = _QueuedCommand(
+                cmd_seq=cmd_seq,
+                req=req,
+                payload=payload,
+                op_name=op_name,
+                call_site=call_site,
+                batchable=False,
+                sync=True,
+                is_heartbeat=is_heartbeat,
+                done_event=done_evt,
+            )
+            if is_heartbeat:
+                self._send_queue.appendleft(cmd)
+            else:
+                self._send_queue.append(cmd)
+                if cmd_seq > self._flush_target_seq:
+                    self._flush_target_seq = cmd_seq
+            self._pending_cmd_count += 1
+            self._pending_payload_bytes += len(payload)
+            self._writer_cond.notify()
+        done_evt.wait()
+        if cmd.error is not None:
+            raise cmd.error
+        assert cmd.result is not None
+        return cmd.result
+
+    def _call_direct_or_pipeline(
+        self,
+        req: dict[str, Any],
+        payload: bytes = b"",
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+        flush_first: bool = True,
+        is_heartbeat: bool = False,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Execute a synchronous RPC via direct socket or the active async pipeline.
+
+        Args:
+            req: Command header dictionary.
+            payload: Optional binary payload bytes.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional originating Python call site.
+            flush_first: Drain pending async commands before running when ``True``.
+            is_heartbeat: When ``True``, execute out-of-band without disturbing FIFO queues.
+
+        Returns:
+            Tuple of ``(response_header_dict, response_payload_bytes)``.
+        """
+        if flush_first:
+            self.flush()
+        with self._lock:
+            with self._state_lock:
+                use_pipeline = self._pipeline_started
+            if not use_pipeline:
+                return self._send_and_recv_direct_locked(
+                    req,
+                    payload,
+                    op_name=op_name,
+                    call_site=call_site,
+                )
+        return self._call_via_pipeline(
+            req,
+            payload,
+            op_name=op_name,
+            call_site=call_site,
+            is_heartbeat=is_heartbeat,
+        )
 
     def register_session(
         self,
@@ -427,7 +1101,7 @@ class WorkerClient:
         if self.session_id is None or not self._session_supported:
             return None
         req: dict[str, Any] = {
-            "cmd": "REGISTER_SESSION",
+            "cmd": RpcCommand.REGISTER_SESSION,
             "session_id": self.session_id,
             "lease_ttl_s": self.lease_ttl_s,
             "ephemeral": self.ephemeral,
@@ -437,7 +1111,11 @@ class WorkerClient:
         if self.hostname is not None:
             req["hostname"] = self.hostname
         try:
-            resp, _ = self._send_and_recv(req, op_name="densor::register_session")
+            resp, _ = self._call_direct_or_pipeline(
+                req,
+                op_name="densor::register_session",
+                flush_first=False,
+            )
             self._session_registered = True
             return resp
         except WorkerError as exc:
@@ -459,7 +1137,7 @@ class WorkerClient:
         if self.session_id is None or not self._session_supported:
             return None
         req: dict[str, Any] = {
-            "cmd": "HEARTBEAT",
+            "cmd": RpcCommand.HEARTBEAT,
             "session_id": self.session_id,
             "lease_ttl_s": self.lease_ttl_s,
             "ephemeral": self.ephemeral,
@@ -469,7 +1147,12 @@ class WorkerClient:
         if self.hostname is not None:
             req["hostname"] = self.hostname
         try:
-            resp, _ = self._send_and_recv(req, op_name="densor::heartbeat")
+            resp, _ = self._call_direct_or_pipeline(
+                req,
+                op_name="densor::heartbeat",
+                flush_first=False,
+                is_heartbeat=True,
+            )
             return resp
         except WorkerError as exc:
             if "Unknown RPC command" in exc.remote_error:
@@ -485,14 +1168,15 @@ class WorkerClient:
         """
         if self.session_id is None or not self._session_supported:
             return None
-        with self._lock:
+        with self._sock_lock:
             has_conn = self._sock is not None or self._session_registered
         if not has_conn:
             return None
         try:
-            resp, _ = self._send_and_recv(
-                {"cmd": "UNREGISTER_SESSION", "session_id": self.session_id},
+            resp, _ = self._call_direct_or_pipeline(
+                {"cmd": RpcCommand.UNREGISTER_SESSION, "session_id": self.session_id},
                 op_name="densor::unregister_session",
+                flush_first=False,
             )
             self._session_registered = False
             return resp
@@ -506,16 +1190,16 @@ class WorkerClient:
             Round-trip duration in milliseconds.
         """
         t0 = time.perf_counter()
-        self.call({"cmd": "PING"})
+        self.call({"cmd": RpcCommand.PING})
         return round((time.perf_counter() - t0) * 1000.0, 2)
 
     def wire_stats(self) -> dict[str, Any]:
-        """Return cumulative RPC, RTT, bandwidth, and eviction statistics.
+        """Return cumulative RPC, batching, RTT, bandwidth, and eviction statistics.
 
         Returns:
             Dictionary of client-observed network telemetry.
         """
-        with self._lock:
+        with self._state_lock:
             return {
                 "name": self.name,
                 "endpoint": f"{self.host}:{self.port}",
@@ -524,6 +1208,9 @@ class WorkerClient:
                 "tx_bytes_total": self.tx_bytes_total,
                 "rx_bytes_total": self.rx_bytes_total,
                 "rpc_count": self.rpc_count,
+                "commands_sent": self.commands_sent,
+                "batches_sent": self.batches_sent,
+                "batched_commands": self.batched_commands,
                 "evictions_observed": self.evictions_observed,
             }
 
@@ -534,8 +1221,8 @@ class WorkerClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
-    ) -> Future[tuple[dict[str, Any], bytes]]:
-        """Enqueue an RPC onto this worker's FIFO background executor.
+    ) -> None:
+        """Enqueue an RPC onto this worker's FIFO async pipeline without blocking.
 
         Args:
             req: Command header dictionary.
@@ -543,47 +1230,67 @@ class WorkerClient:
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
 
-        Returns:
-            :class:`concurrent.futures.Future` resolving to ``(resp, payload)``.
+        Raises:
+            ConnectionError: If the client has already been closed.
         """
         resolved_site = call_site if call_site is not None else capture_call_site()
-        with self._pending_lock:
-            if self._async_pool is None:
-                self._async_pool = ThreadPoolExecutor(
-                    max_workers=1,
-                    thread_name_prefix=f"densor-async-{self.name}",
+        self._ensure_pipeline()
+        payload_len = len(payload)
+        with self._state_lock:
+            while not self._closed and (
+                self._pending_cmd_count >= self.max_inflight
+                or (
+                    self._pending_cmd_count > 0
+                    and self._pending_payload_bytes + payload_len > self.max_inflight_bytes
                 )
-            fut = self._async_pool.submit(
-                self._send_and_recv,
-                req,
-                payload,
+            ):
+                self._caller_cond.wait(timeout=0.05)
+            if self._closed:
+                raise ConnectionError(f"WorkerClient {self.name} is closed")
+            self._cmd_seq_counter += 1
+            cmd = _QueuedCommand(
+                cmd_seq=self._cmd_seq_counter,
+                req=req,
+                payload=payload,
                 op_name=op_name,
                 call_site=resolved_site,
+                batchable=(payload_len == 0),
             )
-            self._pending.append(fut)
-            return fut
+            self._send_queue.append(cmd)
+            self._pending_cmd_count += 1
+            self._pending_payload_bytes += payload_len
+            self._writer_cond.notify()
+
+    def request_flush(self) -> int:
+        """Signal the writer loop to flush all currently queued commands without waiting.
+
+        Returns:
+            Sequence watermark covering all commands queued prior to this call.
+        """
+        with self._state_lock:
+            if not self._pipeline_started:
+                return 0
+            target = self._cmd_seq_counter
+            if target > self._flush_target_seq:
+                self._flush_target_seq = target
+                self._writer_cond.notify()
+            return target
 
     def flush(self) -> None:
-        """Drain all queued async RPCs for this worker and surface any error.
+        """Drain all queued async RPCs for this worker and surface any deferred error.
 
         Raises:
-            Exception: Re-raises the first exception observed among pending RPCs.
+            Exception: Re-raises the first deferred exception observed among async RPCs.
         """
-        first_exc: Exception | None = None
-        while True:
-            with self._pending_lock:
-                if not self._pending:
-                    break
-                batch = self._pending
-                self._pending = []
-            for fut in batch:
-                try:
-                    fut.result()
-                except Exception as exc:
-                    if first_exc is None:
-                        first_exc = exc
-        if first_exc is not None:
-            raise first_exc
+        target_seq = self.request_flush()
+        with self._state_lock:
+            if self._pipeline_started:
+                while not self._closed and self._completed_cmd_seq < target_seq:
+                    self._caller_cond.wait(timeout=0.5)
+            err = self._async_error
+            self._async_error = None
+        if err is not None:
+            raise err
 
     def call(
         self,
@@ -605,8 +1312,13 @@ class WorkerClient:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
         """
         resolved_site = call_site if call_site is not None else capture_call_site()
-        self.flush()
-        return self._send_and_recv(req, payload, op_name=op_name, call_site=resolved_site)
+        return self._call_direct_or_pipeline(
+            req,
+            payload,
+            op_name=op_name,
+            call_site=resolved_site,
+            flush_first=True,
+        )
 
     def info(self) -> dict[str, Any]:
         """Query live memory, tiering, and session telemetry via an ``INFO`` RPC.
@@ -614,7 +1326,7 @@ class WorkerClient:
         Returns:
             Worker telemetry dictionary augmented with ``"endpoint"``.
         """
-        resp, _ = self.call({"cmd": "INFO"})
+        resp, _ = self.call({"cmd": RpcCommand.INFO})
         resp["endpoint"] = f"{self.host}:{self.port}"
         return resp
 
@@ -867,11 +1579,13 @@ class ClusterClient:
         return _await_all_futures(futures)
 
     def flush(self) -> None:
-        """Drain pending async queues on all workers and raise the first failure.
+        """Drain pending async queues across all workers in parallel and raise the first error.
 
         Raises:
             Exception: First exception raised by any queued RPC.
         """
+        for w in self.workers:
+            w.request_flush()
         first_exc: Exception | None = None
         for w in self.workers:
             try:
@@ -883,17 +1597,18 @@ class ClusterClient:
             raise first_exc
 
     def info(self) -> list[dict[str, Any]]:
-        """Fetch live ``INFO`` telemetry from all workers in parallel.
+        """Flush pending async queues and fetch live ``INFO`` telemetry from all workers.
 
         Returns:
             List of per-worker telemetry dictionaries.
         """
+        self.flush()
         return self.map_workers(lambda _idx, w: w.info())
 
     def synchronize(self) -> None:
         """Flush async queues and issue ``SYNC`` barriers on all workers."""
         self.flush()
-        self.map_workers(lambda _idx, w: w.call({"cmd": "SYNC"}))
+        self.map_workers(lambda _idx, w: w.call({"cmd": RpcCommand.SYNC}))
 
     def close(self) -> None:
         """Close all worker clients and shut down the cluster thread pool."""

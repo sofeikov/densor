@@ -13,6 +13,23 @@ from typing import Any
 import torch
 
 from ..client import WorkerClient, WorkerError
+from ..enums import (
+    Backend,
+    MemoryTier,
+    OpPath,
+    ProbeAction,
+    RpcCommand,
+    SessionStatus,
+    ShardSource,
+    ShardTierSummary,
+    TelemetrySource,
+    TierFilter,
+    TopologyEdgeKind,
+    TopologyLayout,
+    TopologyNodeKind,
+    TransportKind,
+    WorkerStatus,
+)
 from ..runtime import RUNTIME, DensorRuntime, discover_endpoints
 from ..smi import ClusterPoller, collect_snapshot
 
@@ -31,7 +48,7 @@ def _is_loopback(host: str) -> bool:
     return host.strip().lower() in _LOOPBACK_HOSTS
 
 
-def _telemetry_source(backend: str, status: str) -> str:
+def _telemetry_source(backend: Backend | str, status: WorkerStatus | str) -> TelemetrySource:
     """Return a display label describing the telemetry source for a worker.
 
     Args:
@@ -39,16 +56,16 @@ def _telemetry_source(backend: str, status: str) -> str:
         status: Worker connection status (``"online"``, ``"offline"``, etc.).
 
     Returns:
-        Telemetry source label string.
+        Telemetry source enum value.
     """
-    if status == "offline":
-        return "offline"
-    b = backend.lower()
-    if b == "cuda":
-        return "nvidia-smi"
-    if b == "mps":
-        return "ioreg+mps"
-    return "cpu"
+    if status == WorkerStatus.OFFLINE:
+        return TelemetrySource.OFFLINE
+    b = str(backend).lower()
+    if b == Backend.CUDA:
+        return TelemetrySource.NVIDIA_SMI
+    if b == Backend.MPS:
+        return TelemetrySource.IOREG_MPS
+    return TelemetrySource.CPU
 
 
 class DashboardState:
@@ -192,7 +209,7 @@ class DashboardState:
             if rtt is None:
                 rtt = rs.get("rtt_ms") if rs.get("rtt_ms") is not None else ps.get("rtt_ms")
             w["rtt_ms"] = rtt
-            if isinstance(rtt, (int, float)) and w.get("status") in ("online", "local"):
+            if isinstance(rtt, (int, float)) and w.get("status") in (WorkerStatus.ONLINE, WorkerStatus.LOCAL):
                 rtts.append(float(rtt))
 
             bw = rs.get("bandwidth_mb_s")
@@ -224,11 +241,11 @@ class DashboardState:
         ctrl_id = f"controller:{self.runtime.session_id}"
         ctrl_node = {
             "id": ctrl_id,
-            "kind": "controller",
+            "kind": TopologyNodeKind.CONTROLLER,
             "label": f"Controller ({self.runtime._hostname})",
             "subtitle": f"densor:0 · PID {os.getpid()}",
-            "backend": "controller",
-            "status": "online",
+            "backend": Backend.CONTROLLER,
+            "status": WorkerStatus.ONLINE,
             "endpoint": None,
             "metrics": {
                 "session_id": self.runtime.session_id,
@@ -243,18 +260,25 @@ class DashboardState:
         for idx, w in enumerate(workers):
             w_name = str(w.get("name") or f"worker-{idx}")
             w_id = f"worker:{idx}:{w_name}"
-            w_status = str(w.get("status") or "offline")
+            try:
+                w_status = WorkerStatus(str(w.get("status") or WorkerStatus.OFFLINE))
+            except ValueError:
+                w_status = WorkerStatus.OFFLINE
+            try:
+                w_backend = Backend(str(w.get("backend") or Backend.UNKNOWN).lower())
+            except ValueError:
+                w_backend = Backend.UNKNOWN
             host = str(w.get("host") or "")
             endpoint = str(w.get("endpoint") or "")
-            transport = "loopback" if (_is_loopback(host) or endpoint == "local") else "tcp"
+            transport = TransportKind.LOOPBACK if (_is_loopback(host) or endpoint == "local") else TransportKind.TCP
 
             nodes.append(
                 {
                     "id": w_id,
-                    "kind": "worker",
+                    "kind": TopologyNodeKind.WORKER,
                     "label": w_name,
                     "subtitle": str(w.get("device_name") or w.get("backend") or "Unknown"),
-                    "backend": str(w.get("backend") or "unknown").lower(),
+                    "backend": w_backend,
                     "status": w_status,
                     "endpoint": endpoint or None,
                     "metrics": {
@@ -273,9 +297,9 @@ class DashboardState:
                     "id": f"ctrl->{w_id}",
                     "source": ctrl_id,
                     "target": w_id,
-                    "kind": "control",
+                    "kind": TopologyEdgeKind.CONTROL,
                     "bidirectional": True,
-                    "status": "offline" if w_status == "offline" else "online",
+                    "status": WorkerStatus.OFFLINE if w_status == WorkerStatus.OFFLINE else WorkerStatus.ONLINE,
                     "rtt_ms": w.get("rtt_ms"),
                     "bandwidth_mb_s": w.get("bandwidth_mb_s"),
                     "transport": transport,
@@ -283,7 +307,7 @@ class DashboardState:
             )
 
         return {
-            "layout": "hub-and-spoke",
+            "layout": TopologyLayout.HUB_AND_SPOKE,
             "nodes": nodes,
             "edges": edges,
         }
@@ -310,7 +334,7 @@ class DashboardState:
             client: WorkerClient = poller.clients[idx]
             ep_meta = poller.endpoints[idx]
             try:
-                resp, _ = client.call({"cmd": "LIST_SHARDS"})
+                resp, _ = client.call({"cmd": RpcCommand.LIST_SHARDS})
                 resp.setdefault("worker", ep_meta["name"])
                 resp["endpoint"] = f"{client.host}:{client.port}"
                 return resp
@@ -329,7 +353,7 @@ class DashboardState:
         self,
         *,
         worker: str | None = None,
-        tier: str | None = None,
+        tier: TierFilter | str | None = None,
         dtype: str | None = None,
         session: str | None = None,
     ) -> dict[str, Any]:
@@ -351,21 +375,30 @@ class DashboardState:
 
         by_name_sid: dict[tuple[str, int], dict[str, Any]] = {}
         by_ep_sid: dict[tuple[str, int], dict[str, Any]] = {}
-        backend_by_name: dict[str, str] = {}
-        backend_by_ep: dict[str, str] = {}
+        backend_by_name: dict[str, Backend] = {}
+        backend_by_ep: dict[str, Backend] = {}
         for pw in poller_workers:
-            if pw.get("status") == "online":
+            if pw.get("status") == WorkerStatus.ONLINE:
                 pw_name = str(pw.get("name") or "")
                 pw_ep = str(pw.get("endpoint") or "")
-                pw_backend = str(pw.get("backend") or "")
-                if pw_name and pw_backend:
-                    backend_by_name[pw_name] = pw_backend
-                if pw_ep and pw_backend:
-                    backend_by_ep[pw_ep] = pw_backend
+                pw_backend_raw = str(pw.get("backend") or "").lower()
+                if pw_backend_raw:
+                    try:
+                        pw_backend = Backend(pw_backend_raw)
+                    except ValueError:
+                        pw_backend = Backend.UNKNOWN
+                    if pw_name:
+                        backend_by_name[pw_name] = pw_backend
+                    if pw_ep:
+                        backend_by_ep[pw_ep] = pw_backend
         for rep in worker_reports:
             w_name = str(rep.get("worker") or "")
             ep = str(rep.get("endpoint") or "")
-            backend = str(rep.get("backend") or "")
+            backend_raw = str(rep.get("backend") or "").lower()
+            try:
+                backend = Backend(backend_raw) if backend_raw else Backend.UNKNOWN
+            except ValueError:
+                backend = Backend.UNKNOWN
             if w_name:
                 backend_by_name[w_name] = backend
             if ep:
@@ -382,7 +415,7 @@ class DashboardState:
         merged_entries: list[dict[str, Any]] = []
 
         for entry in runtime_entries:
-            tiers: set[str] = set()
+            tiers: set[MemoryTier] = set()
             for sh in entry["shards"]:
                 w_name = str(sh.get("worker_name") or "")
                 ep = str(sh.get("endpoint") or "")
@@ -393,24 +426,34 @@ class DashboardState:
 
                 w_sh = by_ep_sid.get((ep, sid)) or by_name_sid.get((w_name, sid))
                 if w_sh is not None:
-                    sh["tier"] = str(w_sh.get("tier") or sh.get("tier") or "tier0")
+                    raw_tier = str(w_sh.get("tier") or sh.get("tier") or MemoryTier.TIER0)
                     sh["backend"] = w_sh.get("backend")
                     if w_sh.get("nbytes") is not None:
                         sh["nbytes"] = int(w_sh["nbytes"])
                 else:
+                    raw_tier = str(sh.get("tier") or MemoryTier.TIER0)
                     sh["backend"] = backend_by_ep.get(ep) or backend_by_name.get(w_name)
-                tiers.add(str(sh.get("tier") or "tier0"))
+                try:
+                    coerced_tier = MemoryTier(raw_tier)
+                except ValueError:
+                    coerced_tier = MemoryTier.TIER0
+                sh["tier"] = coerced_tier
+                tiers.add(coerced_tier)
 
             if tiers:
                 entry["tiers"] = sorted(tiers)
-                entry["tier"] = next(iter(tiers)) if len(tiers) == 1 else "mixed"
+                entry["tier"] = ShardTierSummary(next(iter(tiers))) if len(tiers) == 1 else ShardTierSummary.MIXED
             merged_entries.append(entry)
 
         remote_groups: dict[tuple[str, str], dict[str, Any]] = {}
         for rep in worker_reports:
             w_name = str(rep.get("worker") or "")
             ep = str(rep.get("endpoint") or "")
-            backend = str(rep.get("backend") or "")
+            backend_raw = str(rep.get("backend") or "").lower()
+            try:
+                backend = Backend(backend_raw) if backend_raw else Backend.UNKNOWN
+            except ValueError:
+                backend = Backend.UNKNOWN
             for sh in rep.get("shards", []):
                 sid = int(sh["shard_id"])
                 if (ep, sid) in known_worker_sids or (w_name, sid) in known_worker_sids:
@@ -427,6 +470,10 @@ class DashboardState:
                 start = sh.get("start")
                 end = sh.get("end")
                 rows = (int(end) - int(start)) if start is not None and end is not None else (sh_shape[0] if sh_shape else 0)
+                try:
+                    sh_tier = MemoryTier(str(sh.get("tier") or MemoryTier.TIER0))
+                except ValueError:
+                    sh_tier = MemoryTier.TIER0
                 sh_row = {
                     "worker_idx": None,
                     "worker_name": w_name,
@@ -438,7 +485,7 @@ class DashboardState:
                     "rows": rows,
                     "shape": sh_shape,
                     "nbytes": int(sh.get("nbytes") or 0),
-                    "tier": str(sh.get("tier") or "tier0"),
+                    "tier": sh_tier,
                 }
                 if grp is None:
                     grp = {
@@ -447,12 +494,12 @@ class DashboardState:
                         "dtype": str(sh.get("dtype") or "unknown"),
                         "nbytes": int(sh.get("nbytes") or 0),
                         "placement": "Remote",
-                        "tier": sh_row["tier"],
+                        "tier": ShardTierSummary(sh_row["tier"]),
                         "tiers": [sh_row["tier"]],
                         "session_id": sess,
                         "owner_pid": sh.get("owner_pid") or rep.get("pid"),
                         "created_at": sh.get("created_at") or 0.0,
-                        "source": "worker",
+                        "source": ShardSource.WORKER,
                         "shards": [sh_row],
                     }
                     remote_groups[group_key] = grp
@@ -461,9 +508,9 @@ class DashboardState:
                     grp["nbytes"] += int(sh.get("nbytes") or 0)
                     if len(grp["shards"]) > 1:
                         grp["placement"] = "Shard(dim=0)"
-                    tiers_set = {s["tier"] for s in grp["shards"]}
+                    tiers_set: set[MemoryTier] = {s["tier"] for s in grp["shards"]}
                     grp["tiers"] = sorted(tiers_set)
-                    grp["tier"] = next(iter(tiers_set)) if len(tiers_set) == 1 else "mixed"
+                    grp["tier"] = ShardTierSummary(next(iter(tiers_set))) if len(tiers_set) == 1 else ShardTierSummary.MIXED
 
         all_entries = merged_entries + list(remote_groups.values())
 
@@ -477,8 +524,8 @@ class DashboardState:
                     for s in e.get("shards", [])
                 )
             ]
-        if tier and tier != "all":
-            t_q = tier.strip().lower()
+        if tier and tier != TierFilter.ALL:
+            t_q = str(tier).strip().lower()
             all_entries = [e for e in all_entries if str(e.get("tier") or "").lower() == t_q]
         if dtype:
             d_q = dtype.strip().lower()
@@ -493,7 +540,7 @@ class DashboardState:
         tier1_shards = 0
         for e in all_entries:
             for sh in e.get("shards", []):
-                if sh.get("tier") == "tier1":
+                if sh.get("tier") == MemoryTier.TIER1:
                     tier1_bytes += int(sh.get("nbytes") or 0)
                     tier1_shards += 1
                 else:
@@ -503,7 +550,7 @@ class DashboardState:
         evictions_total = sum(
             int(w.get("evictions") or 0)
             for w in poller_workers
-            if w.get("status") == "online"
+            if w.get("status") == WorkerStatus.ONLINE
         )
 
         return {
@@ -523,7 +570,7 @@ class DashboardState:
         self,
         *,
         limit: int = 100,
-        path: str | None = None,
+        path: OpPath | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
         """Return recent ATen operations and dispatch statistics from the runtime.
@@ -557,7 +604,7 @@ class DashboardState:
                         "session_id": sid,
                         "pid": ws.get("owner_pid"),
                         "hostname": ws.get("hostname") or w_name or "remote",
-                        "status": ws.get("status") or "active",
+                        "status": ws.get("status") or SessionStatus.ACTIVE,
                         "is_local": False,
                         "started_at": ws.get("registered_at"),
                         "num_storages": None,
@@ -648,7 +695,7 @@ class DashboardState:
         worker_freed_bytes = 0
 
         if poller is not None:
-            req: dict[str, Any] = {"cmd": "GC", "empty_cache": bool(empty_cache)}
+            req: dict[str, Any] = {"cmd": RpcCommand.GC, "empty_cache": bool(empty_cache)}
             if session_id is not None:
                 req["session_id"] = session_id
 
@@ -673,7 +720,7 @@ class DashboardState:
                     }
                 except WorkerError:
                     try:
-                        resp, _ = client.call({"cmd": "FREE", "shard_ids": []})
+                        resp, _ = client.call({"cmd": RpcCommand.FREE, "shard_ids": []})
                         return {
                             "worker": ep_name,
                             "ok": True,
@@ -707,7 +754,7 @@ class DashboardState:
             "timestamp": time.time(),
         }
 
-    def run_probe(self, action: str, size_mb: int = 16) -> dict[str, Any]:
+    def run_probe(self, action: ProbeAction | str, size_mb: int = 16) -> dict[str, Any]:
         """Run a loopback diagnostic probe action (``alloc``, ``native_op``, ``fallback_op``, ``clear_probe``).
 
         Args:
@@ -727,11 +774,11 @@ class DashboardState:
         if self.runtime._cluster is None:
             self.runtime.connect(self._effective_endpoints())
 
-        if action == "clear_probe":
+        if action == ProbeAction.CLEAR_PROBE:
             gc_res = self.run_gc(empty_cache=True, release_demo=True)
             return {**gc_res, "action": action, "message": "Cleared probe tensors and ran GC"}
 
-        if action == "alloc":
+        if action == ProbeAction.ALLOC:
             clamped_mb = max(1, min(int(size_mb), 512))
             cols = 1024
             rows = max(2, (clamped_mb * 1024 * 1024) // (4 * cols))
@@ -752,7 +799,7 @@ class DashboardState:
                 "message": f"Allocated {actual_mb} MiB [{rows}x{cols}] on densor:0",
             }
 
-        if action == "native_op":
+        if action == ProbeAction.NATIVE_OP:
             a = torch.randn(256, 128, device="densor:0")
             b = torch.randn(128, 64, device="densor:0")
             out = (a @ b).relu().sum()
@@ -767,7 +814,7 @@ class DashboardState:
                 "message": f"Native GPU matmul + relu + sum = {val:.2f}",
             }
 
-        if action == "fallback_op":
+        if action == ProbeAction.FALLBACK_OP:
             x = torch.randn(32, 64, device="densor:0")
             sorted_vals, _ = torch.sort(x, dim=-1)
             normed = torch.nn.functional.layer_norm(sorted_vals, (64,))

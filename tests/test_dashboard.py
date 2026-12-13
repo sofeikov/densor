@@ -24,12 +24,24 @@ import torch
 
 import densor
 from densor import dashboard
+from densor.enums import (
+    Backend,
+    MemoryTier,
+    OpPath,
+    ProbeAction,
+    RpcCommand,
+    ShardTierSummary,
+    TopologyEdgeKind,
+    TopologyLayout,
+    TopologyNodeKind,
+    WorkerStatus,
+)
 from densor.worker import DensorWorker, _serve_client
 
 
 def _start_cpu_worker(name: str) -> tuple[DensorWorker, socket.socket, int, threading.Thread, threading.Event]:
     """Start an in-process CPU worker thread and return it alongside server handles."""
-    worker = DensorWorker(name=name, device=torch.device("cpu"))
+    worker = DensorWorker(name=name, device=torch.device(Backend.CPU))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -192,19 +204,19 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertEqual(cluster["unified"]["active_nodes"], 2)
                 self.assertIsNotNone(cluster["unified"]["avg_rtt_ms"])
                 for wk in cluster["workers"]:
-                    self.assertEqual(wk["status"], "online")
+                    self.assertEqual(wk["status"], WorkerStatus.ONLINE)
                     self.assertIsInstance(wk["rtt_ms"], float)
                     self.assertGreaterEqual(wk["num_shards"], 1)
 
                 topo = cluster["topology"]
-                self.assertEqual(topo["layout"], "hub-and-spoke")
-                ctrl_nodes = [n for n in topo["nodes"] if n["kind"] == "controller"]
-                wk_nodes = [n for n in topo["nodes"] if n["kind"] == "worker"]
+                self.assertEqual(topo["layout"], TopologyLayout.HUB_AND_SPOKE)
+                ctrl_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.CONTROLLER]
+                wk_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.WORKER]
                 self.assertEqual(len(ctrl_nodes), 1)
                 self.assertEqual(len(wk_nodes), 2)
                 self.assertEqual(len(topo["edges"]), 2)
                 ctrl_id = ctrl_nodes[0]["id"]
-                self.assertTrue(all(e["source"] == ctrl_id and e["kind"] == "control" for e in topo["edges"]))
+                self.assertTrue(all(e["source"] == ctrl_id and e["kind"] == TopologyEdgeKind.CONTROL for e in topo["edges"]))
                 self.assertEqual({e["target"] for e in topo["edges"]}, {n["id"] for n in wk_nodes})
 
                 # 4. GET /api/shards reflects live StorageEntry placements & Tier-0/Tier-1 residency
@@ -216,7 +228,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertEqual(x_entry["shape"], [16, 8])
                 self.assertEqual(x_entry["dtype"], "float32")
                 self.assertEqual(x_entry["placement"], "Shard(dim=0)")
-                self.assertEqual(x_entry["tier"], "tier0")
+                self.assertEqual(x_entry["tier"], MemoryTier.TIER0)
                 self.assertEqual(x_entry["owner_pid"], os.getpid())
                 self.assertEqual(len(x_entry["shards"]), 2)
                 self.assertEqual((x_entry["shards"][0]["start"], x_entry["shards"][0]["end"]), (0, 8))
@@ -225,7 +237,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 # Simulate Tier-1 offload eviction on worker 0 for one of x's shards
                 w0_shard_id = x_entry["shards"][0]["shard_id"]
                 with self.w0.lock:
-                    self.w0.shard_meta[w0_shard_id]["tier"] = "tier1"
+                    self.w0.shard_meta[w0_shard_id]["tier"] = MemoryTier.TIER1
                     self.w0.evictions = 3
 
                 code, cluster_ev = _http_json(f"{srv.url}/api/cluster")
@@ -235,7 +247,7 @@ class DashboardIntegrationTests(unittest.TestCase):
 
                 code, shards_ev = _http_json(f"{srv.url}/api/shards?tier=mixed")
                 self.assertEqual(code, 200)
-                self.assertTrue(any(e["storage_id"] == x_sid and e["tier"] == "mixed" for e in shards_ev["shards"]))
+                self.assertTrue(any(e["storage_id"] == x_sid and e["tier"] == ShardTierSummary.MIXED for e in shards_ev["shards"]))
                 self.assertGreater(shards_ev["tier_summary"]["tier1_bytes"], 0)
 
                 # 5. GET /api/ops/recent distinguishes native GPU vs CPU fallback
@@ -247,7 +259,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 code, ops_fb = _http_json(f"{srv.url}/api/ops/recent?path=cpu_fallback")
                 self.assertEqual(code, 200)
                 self.assertTrue(any("sort" in op["full_op"] for op in ops_fb["ops"]))
-                self.assertTrue(all(op["path"] == "cpu_fallback" for op in ops_fb["ops"]))
+                self.assertTrue(all(op["path"] == OpPath.CPU_FALLBACK for op in ops_fb["ops"]))
 
                 code, ops_nat = _http_json(f"{srv.url}/api/ops/recent?path=native")
                 self.assertEqual(code, 200)
@@ -298,7 +310,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 code, alloc_res = _http_json(
                     f"{srv.url}/api/probe",
                     method="POST",
-                    body={"action": "alloc", "size_mb": 1},
+                    body={"action": ProbeAction.ALLOC, "size_mb": 1},
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(alloc_res["ok"])
@@ -307,15 +319,15 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertGreaterEqual(shards["count"], 1)
 
-                code, nat_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": "native_op"})
+                code, nat_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": ProbeAction.NATIVE_OP})
                 self.assertEqual(code, 200)
                 self.assertTrue(nat_res["ok"])
 
-                code, fb_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": "fallback_op"})
+                code, fb_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": ProbeAction.FALLBACK_OP})
                 self.assertEqual(code, 200)
                 self.assertTrue(fb_res["ok"])
 
-                code, clr_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": "clear_probe"})
+                code, clr_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": ProbeAction.CLEAR_PROBE})
                 self.assertEqual(code, 200)
                 self.assertEqual(clr_res["remaining_storages"], 0)
 
@@ -329,18 +341,18 @@ class DashboardIntegrationTests(unittest.TestCase):
                 code, err = _http_json(
                     f"{srv_ro.url}/api/probe",
                     method="POST",
-                    body={"action": "alloc", "size_mb": 1},
+                    body={"action": ProbeAction.ALLOC, "size_mb": 1},
                 )
                 self.assertEqual(code, 403)
                 self.assertIn("detail", err)
 
     def test_legacy_worker_without_list_shards_or_gc_degrades_gracefully(self) -> None:
         """Verify dashboard endpoints tolerate workers lacking ``LIST_SHARDS`` or ``GC``."""
-        legacy_worker = DensorWorker(name="legacy-cpu", device=torch.device("cpu"))
+        legacy_worker = DensorWorker(name="legacy-cpu", device=torch.device(Backend.CPU))
         orig_handle = legacy_worker.handle
 
         def _legacy_handle(req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
-            if req["cmd"] in ("LIST_SHARDS", "GC"):
+            if req["cmd"] in (RpcCommand.LIST_SHARDS, RpcCommand.GC):
                 raise ValueError(f"Unknown RPC command: {req['cmd']}")
             return orig_handle(req, payload)
 

@@ -2,9 +2,68 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from ..enums import (
+        Backend,
+        ClusterMode,
+        MemoryTier,
+        OpPath,
+        ProbeAction,
+        SessionStatus,
+        ShardSource,
+        ShardTierSummary,
+        TelemetrySource,
+        TopologyEdgeKind,
+        TopologyLayout,
+        TopologyNodeKind,
+        TransportKind,
+        WorkerStatus,
+    )
+elif __package__:
+    from ..enums import (
+        Backend,
+        ClusterMode,
+        MemoryTier,
+        OpPath,
+        ProbeAction,
+        SessionStatus,
+        ShardSource,
+        ShardTierSummary,
+        TelemetrySource,
+        TopologyEdgeKind,
+        TopologyLayout,
+        TopologyNodeKind,
+        TransportKind,
+        WorkerStatus,
+    )
+else:
+    import importlib.util
+    from pathlib import Path
+
+    _enums_path = Path(__file__).resolve().parent.parent / "enums.py"
+    _enums_spec = importlib.util.spec_from_file_location("_densor_enums_isolated", _enums_path)
+    if _enums_spec is None or _enums_spec.loader is None:
+        raise RuntimeError(f"Failed to load enums module from {_enums_path}")
+    _enums_mod = importlib.util.module_from_spec(_enums_spec)
+    _enums_spec.loader.exec_module(_enums_mod)
+    Backend = _enums_mod.Backend
+    ClusterMode = _enums_mod.ClusterMode
+    MemoryTier = _enums_mod.MemoryTier
+    OpPath = _enums_mod.OpPath
+    ProbeAction = _enums_mod.ProbeAction
+    SessionStatus = _enums_mod.SessionStatus
+    ShardSource = _enums_mod.ShardSource
+    ShardTierSummary = _enums_mod.ShardTierSummary
+    TelemetrySource = _enums_mod.TelemetrySource
+    TopologyEdgeKind = _enums_mod.TopologyEdgeKind
+    TopologyLayout = _enums_mod.TopologyLayout
+    TopologyNodeKind = _enums_mod.TopologyNodeKind
+    TransportKind = _enums_mod.TransportKind
+    WorkerStatus = _enums_mod.WorkerStatus
 
 
 class _ExtensibleModel(BaseModel):
@@ -56,8 +115,8 @@ class WorkerInfo(_ExtensibleModel):
     endpoint: str
     host: str
     port: int
-    status: str
-    backend: str
+    status: WorkerStatus
+    backend: Backend
     device_name: str
     pid: int | None = None
     total_vram_bytes: int = 0
@@ -82,18 +141,18 @@ class WorkerInfo(_ExtensibleModel):
     bandwidth_mb_s: float | None = None
     tx_bytes_total: int = 0
     rx_bytes_total: int = 0
-    telemetry_source: str = "unknown"
+    telemetry_source: TelemetrySource = TelemetrySource.UNKNOWN
 
 
 class TopologyNode(_ExtensibleModel):
     """Controller or worker node rendered in the cluster topology graph."""
 
     id: str
-    kind: Literal["controller", "worker"]
+    kind: TopologyNodeKind
     label: str
     subtitle: str = ""
-    backend: str = "controller"
-    status: str = "online"
+    backend: Backend = Backend.CONTROLLER
+    status: WorkerStatus = WorkerStatus.ONLINE
     endpoint: str | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
 
@@ -104,18 +163,18 @@ class TopologyEdge(_ExtensibleModel):
     id: str
     source: str
     target: str
-    kind: Literal["control", "p2p"] = "control"
+    kind: TopologyEdgeKind = TopologyEdgeKind.CONTROL
     bidirectional: bool = True
-    status: str = "online"
+    status: WorkerStatus = WorkerStatus.ONLINE
     rtt_ms: float | None = None
     bandwidth_mb_s: float | None = None
-    transport: str = "tcp"
+    transport: TransportKind = TransportKind.TCP
 
 
 class TopologyGraph(_ExtensibleModel):
     """Cluster topology graph layout, nodes, and edges."""
 
-    layout: Literal["hub-and-spoke", "mesh", "dag"] = "hub-and-spoke"
+    layout: TopologyLayout = TopologyLayout.HUB_AND_SPOKE
     nodes: list[TopologyNode] = Field(default_factory=list)
     edges: list[TopologyEdge] = Field(default_factory=list)
 
@@ -125,7 +184,7 @@ class ClusterResponse(_ExtensibleModel):
 
     timestamp: float
     platform: str
-    mode: str
+    mode: ClusterMode
     unified: UnifiedPoolInfo
     workers: list[WorkerInfo]
     topology: TopologyGraph | None = None
@@ -139,14 +198,14 @@ class ShardPlacement(_ExtensibleModel):
     worker_idx: int | None = None
     worker_name: str
     endpoint: str = ""
-    backend: str | None = None
+    backend: Backend | None = None
     shard_id: int
     start: int | None = None
     end: int | None = None
     rows: int = 0
     shape: list[int] = Field(default_factory=list)
     nbytes: int = 0
-    tier: str = "tier0"
+    tier: MemoryTier = MemoryTier.TIER0
 
 
 class StorageShardEntry(_ExtensibleModel):
@@ -157,12 +216,12 @@ class StorageShardEntry(_ExtensibleModel):
     dtype: str
     nbytes: int
     placement: str
-    tier: str
-    tiers: list[str]
+    tier: ShardTierSummary
+    tiers: list[MemoryTier]
     session_id: str
     owner_pid: int | None = None
     created_at: float = 0.0
-    source: str = "runtime"
+    source: ShardSource = ShardSource.RUNTIME
     shards: list[ShardPlacement]
 
 
@@ -209,7 +268,7 @@ class OpRecord(_ExtensibleModel):
     op: str
     overload: str
     full_op: str
-    path: Literal["native", "cpu_fallback"]
+    path: OpPath
     latency_ms: float
     wire_bytes: int
     tx_bytes: int
@@ -236,7 +295,7 @@ class SessionInfo(_ExtensibleModel):
     session_id: str
     pid: int | None = None
     hostname: str = "unknown"
-    status: str = "active"
+    status: SessionStatus = SessionStatus.ACTIVE
     is_local: bool = False
     started_at: float | None = None
     uptime_s: float | None = None
@@ -295,7 +354,7 @@ class GcResponse(BaseModel):
 class ProbeRequest(BaseModel):
     """Loopback debug probe action payload."""
 
-    action: Literal["alloc", "native_op", "fallback_op", "clear_probe"]
+    action: ProbeAction
     size_mb: int = Field(default=16, ge=1, le=512)
 
 

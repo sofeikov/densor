@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 
+from densor.enums import Backend, RpcCommand, UnaryOp
 from densor.judge import (
     EXIT_FAILED,
     EXIT_OK,
@@ -56,7 +57,7 @@ class JudgeSuiteTests(unittest.TestCase):
             suites=("ops", "autograd", "eviction"),
             force_local=True,
             num_workers=1,
-            device="auto",
+            device=Backend.AUTO,
             seed=101,
             fuzz_cases=4,
             quick=True,
@@ -72,7 +73,7 @@ class JudgeSuiteTests(unittest.TestCase):
             suites=("ops", "autograd", "eviction"),
             force_local=True,
             num_workers=2,
-            device="auto",
+            device=Backend.AUTO,
             seed=202,
             fuzz_cases=4,
             quick=True,
@@ -83,7 +84,7 @@ class JudgeSuiteTests(unittest.TestCase):
 
     def test_forced_eviction_triggers_dma_and_frees_all_tiers(self) -> None:
         """Verify constrained VRAM budget forces Tier-1 eviction and cleans up shards."""
-        with LocalCluster(num_workers=2, device="cpu", vram_budget=1024 * 1024) as lc:
+        with LocalCluster(num_workers=2, device=Backend.CPU, vram_budget=1024 * 1024) as lc:
             results = run_eviction_suite(budget_spec="1MiB", quick=True)
             self.assertEqual(len(results), 3)
             for res in results:
@@ -119,7 +120,7 @@ class JudgeSuiteTests(unittest.TestCase):
                     "--port",
                     str(port0),
                     "--device",
-                    "cpu",
+                    Backend.CPU,
                     "--name",
                     "sub-cpu-0",
                     "--vram-budget",
@@ -138,7 +139,7 @@ class JudgeSuiteTests(unittest.TestCase):
                     "--port",
                     str(port1),
                     "--device",
-                    "cpu",
+                    Backend.CPU,
                     "--name",
                     "sub-cpu-1",
                     "--vram-budget",
@@ -184,12 +185,12 @@ class JudgeSuiteTests(unittest.TestCase):
 
     def test_fails_loudly_on_numerical_mismatch(self) -> None:
         """Verify judge flags numerical output mismatches as ``WRONG_RESULT``."""
-        with LocalCluster(num_workers=1, device="cpu") as lc:
+        with LocalCluster(num_workers=1, device=Backend.CPU) as lc:
             orig_handle = lc.workers[0].handle
 
             def _corrupt_relu(req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
                 resp, resp_payload = orig_handle(req, payload)
-                if req.get("cmd") == "UNARY" and req.get("op") == "relu":
+                if req.get("cmd") == RpcCommand.UNARY and req.get("op") == UnaryOp.RELU:
                     out_id = int(req["out_id"])
                     with lc.workers[0].lock:
                         lc.workers[0].shards[out_id].add_(42.0)
@@ -215,7 +216,7 @@ class JudgeSuiteTests(unittest.TestCase):
 
     def test_fails_loudly_on_shard_leak(self) -> None:
         """Verify judge flags lingering shards as ``SHARD_LEAK`` and fails CLI exit code."""
-        with LocalCluster(num_workers=1, device="cpu") as lc:
+        with LocalCluster(num_workers=1, device=Backend.CPU) as lc:
             baseline = capture_leak_baseline()
             leaked_tensor = torch.ones((4, 4), device="densor:0")
             leak = assert_no_leaks(baseline)
@@ -230,7 +231,7 @@ class JudgeSuiteTests(unittest.TestCase):
 
             def _leak_shard_on_unary(req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
                 resp, resp_payload = orig_handle(req, payload)
-                if req.get("cmd") == "UNARY":
+                if req.get("cmd") == RpcCommand.UNARY:
                     with lc.workers[0].lock:
                         lc.workers[0].shards[999999] = torch.zeros((8, 8))
                 return resp, resp_payload
@@ -260,7 +261,7 @@ class JudgeSuiteTests(unittest.TestCase):
                     "--num-workers",
                     "1",
                     "--device",
-                    "cpu",
+                    Backend.CPU,
                     "--suite",
                     "ops",
                     "--case",
@@ -279,7 +280,7 @@ class JudgeSuiteTests(unittest.TestCase):
 
     def test_runtime_edge_case_regressions(self) -> None:
         """Verify reduction, dtype promotion, scalar resize, and integer matmul edge cases."""
-        with LocalCluster(num_workers=2, device="auto"):
+        with LocalCluster(num_workers=2, device=Backend.AUTO):
             baseline = capture_leak_baseline()
 
             def _checks() -> None:

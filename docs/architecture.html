@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Architecture · densor</title>
-  <meta name="description" content="How Densor registers PrivateUse1 in PyTorch C++, manages virtual storage handles, and executes across CUDA and Apple MPS.">
+  <meta name="description" content="How Densor registers PrivateUse1 in PyTorch C++, shards across CUDA and Apple MPS, offloads Tier-0 VRAM to Tier-1 RAM, pipelines async TCP BATCH commands with shaperules sync barriers, and serves the debug dashboard.">
   <script>
     (function () {
       var t = null;
@@ -56,22 +56,22 @@
 
     <main id="main" class="article">
       <header class="article-head">
-        <p class="kicker">Chapter 1 of 3 <span class="minutes">6 min read</span></p>
+        <p class="kicker">Chapter 1 of 3 <span class="minutes">8 min read</span></p>
         <h1>The single-controller <code>PrivateUse1</code> backend</h1>
         <p class="standfirst">
-          PyTorch already ships with a reserved device slot for custom accelerators. By plugging a thin C++ shim into <code>PrivateUse1</code>, Densor intercepts operations at the ATen layer — above NVIDIA SASS and Apple Metal — so heterogeneous machines share one tensor abstraction.
+          PyTorch already ships with a reserved device slot for custom accelerators. By plugging a thin C++ shim into <code>PrivateUse1</code>, Densor intercepts operations at the ATen layer — above NVIDIA SASS and Apple Metal — and combines dim-0 sharding, Tier-0/Tier-1 LRU memory, native LLM kernels, and async TCP <code>BATCH</code> pipelining with <code>shaperules</code> sync barriers.
         </p>
       </header>
 
       <div class="prose">
         <h2 id="pipeline">Interactive pipeline</h2>
         <p>
-          Rather than running SPMD (<code>torchrun</code>) copies of your script on every host, one machine runs ordinary Python and acts as the controller. Each GPU machine runs a lightweight TCP daemon (<code>densor.worker</code>) holding local VRAM shards in a dictionary keyed by integer ID.
+          Rather than running SPMD (<code>torchrun</code>) copies of your script on every host, one machine runs ordinary Python and acts as the controller. Each GPU machine runs a lightweight TCP daemon (<code>densor.worker</code>) holding local VRAM shards in a dictionary keyed by integer ID, fed by full-duplex async queues and coalesced <code>BATCH</code> frames.
         </p>
 
         <figure class="widget">
           <div data-widget="dispatch-tracer"></div>
-          <figcaption>Interactive dispatch pipeline: click any stage or change the operation to see how Densor handles allocations, native kernels, autograd, CPU fallbacks, and GC cleanup.</figcaption>
+          <figcaption>Interactive dispatch pipeline: click any stage or select an operation (including async <code>BATCH</code> chains, native LLM <code>SDPA</code>, and <code>shaperules</code> sync barriers) to inspect C++ handles, wire payloads, and native vs CPU-fallback execution.</figcaption>
         </figure>
 
         <h2 id="cpp-shim">1. The C++ <code>PrivateUse1</code> extension</h2>
@@ -96,7 +96,18 @@
           <figcaption>Interactive shard planner: test tensor shapes beyond single-GPU VRAM (<code>16,303 MiB</code>) and observe the <code>float64</code> Apple MPS CPU fallback guard.</figcaption>
         </figure>
 
-        <h2 id="fallback">3. Native kernels + the 1,900-op cheat code</h2>
+        <h2 id="tiered-memory">3. Two-tier worker memory (Tier-0 VRAM &harr; Tier-1 pinned host RAM)</h2>
+        <p>
+          Discrete GPUs such as a 16 GiB RTX 5070 Ti hard-crash with <code>torch.OutOfMemoryError</code> once VRAM fills up, even while gigabytes of DDR5 system RAM sit idle. Instead of hardware CUDA UVM (which thrashes on 4 KB PCIe page faults), <code>densor/worker.py</code> manages each worker's shards inside a two-tier LRU <code>ShardStore</code>:
+        </p>
+        <ul>
+          <li><strong>Tier 0 (Hot VRAM) &amp; Tier 1 (Warm Pinned Host RAM):</strong> <code>ShardStore.tier0</code> is an <code>OrderedDict</code> ordered LRU &rarr; MRU; <code>ShardStore.tier1</code> holds page-locked host tensors (<code>pin_memory=True</code> on CUDA, falling back to pageable CPU memory if locked-memory limits are hit).</li>
+          <li><strong>Backend-aware default policies:</strong> CUDA workers automatically enable Tier-1 offloading with a <code>0.85 &times; total_vram</code> Tier-0 high-water mark (<code>--vram-budget</code> / <code>DENSOR_CUDA_VRAM_BUDGET</code>) and a <code>0.75 &times; host_ram</code> Tier-1 capacity budget (<code>--ram-budget</code> / <code>DENSOR_CUDA_RAM_BUDGET</code>, e.g., 16 GiB VRAM + 48 GiB DDR5 on a 64 GiB host; pass <code>0</code> to disable). Apple Silicon MPS workers skip Tier-1 offloading by default because macOS already uses unified memory, honoring explicit positive <code>--vram-budget</code> values for <code>densor.judge</code> stress testing.</li>
+          <li><strong>Bulk async DMA paging &amp; pinning:</strong> Before <code>UNARY</code>, <code>BINARY</code>, <code>MM</code>, <code>REDUCE</code>, <code>INPLACE_INIT</code>, or <code>COPY_SHARD</code>, <code>ensure_in_vram</code> / <code>ensure_many_in_vram</code> promote needed shards from Tier 1 &rarr; Tier 0 with bulk <code>non_blocking=True</code> H2D DMA (while protecting active operands from circular eviction) and spill LRU shards via single-copy pinned D2H DMA plus batched <code>empty_cache()</code>. <code>GET</code> and <code>GET_SLICE</code> read directly from Tier 1 without thrashing Tier 0.</li>
+          <li><strong>OOM recovery, oversized shards &amp; telemetry:</strong> If a kernel raises <code>torch.OutOfMemoryError</code>, the worker flushes caches, evicts another LRU shard, and retries; single shards larger than <code>vram_budget</code> allocate directly in Tier 1 and execute on worker CPU without OOMing. During <code>AdamW</code> training, untouched <code>exp_avg</code> / <code>exp_avg_sq</code> states naturally sink to Tier-1 RAM and promote once during <code>optimizer.step()</code>. Worker replies (including aggregated counters inside multi-op <code>BATCH</code> frames) report <code>evictions</code> and DMA byte deltas to <code>densor.profile()</code>, <code>densor-smi</code>, and <code>/api/shards</code>.</li>
+        </ul>
+
+        <h2 id="fallback">4. Native LLM kernels + the 1,900-op cheat code + <code>densor.strict()</code></h2>
         <p>
           PyTorch exposes nearly 2,000 ATen operators. Implementing all of them by hand would take months, so Densor splits dispatch into two paths:
         </p>
@@ -110,28 +121,38 @@
           <p>PyTorch 2.8/2.9 dispatches ops like <code>x @ w</code> and <code>torch.isfinite(x)</code> to <code>aten::mm.out</code> and <code>aten::abs.out</code>, passing an empty pre-allocated <code>out</code> tensor resized via <code>aten::resize_</code>. Registering <code>resize_</code> in C++ and matching <code>overload_name</code> explicitly in Python keeps every <code>.out</code> op zero-leak and accurate.</p>
         </div>
 
-        <h2 id="wire">4. Pickle-free heterogeneous wire protocol</h2>
+        <h2 id="wire">5. Pickle-free heterogeneous wire protocol</h2>
         <p>
           Because <code>pickle</code> and <code>torch.save</code> embed device tags and version-specific internals, <code>densor/protocol.py</code> uses raw length-prefixed framing:
         </p>
         <pre class="code"><code>[ 8B uint64 header_len ][ 8B uint64 payload_len ][ JSON header ][ raw uint8 tensor bytes ]</code></pre>
         <p>
-          Tensors serialize via <code>t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()</code>, which works identically for 0-D scalars, <code>bfloat16</code>, <code>float16</code>, and <code>bool</code> across little-endian <code>arm64</code> (PyTorch 2.8) and <code>x86_64</code> (PyTorch 2.9.1+cu128).
+          Tensors serialize via <code>t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()</code>, which works identically for 0-D scalars, <code>bfloat16</code>, <code>float16</code>, and <code>bool</code> across little-endian <code>arm64</code> (PyTorch 2.8) and <code>x86_64</code> (PyTorch 2.9.1+cu128). Header prefixes and small payloads (&le; 64 KiB) are coalesced into a single <code>sendall()</code> call.
         </p>
 
-        <h2 id="dx">5. Safe <code>print()</code>, profiling &amp; async debug tracebacks</h2>
+        <h2 id="async-batching">6. Async fire-and-forget pipelining, <code>BATCH</code> coalescing &amp; sync barriers</h2>
+        <p>
+          Because PyTorch already knows output shapes, dtypes, and shard IDs on the controller, <code>DensorRuntime</code> pipelines tensor ops asynchronously by default (opt out with <code>DENSOR_ASYNC=0</code>) without waiting for per-op TCP round-trips:
+        </p>
         <ul>
-          <li><strong>Corner-only <code>print()</code> (<code>densor/formatting.py</code>):</strong> Hooks <code>torch._tensor_str._str</code> for <code>densor</code> tensors with <code>numel &gt; 1024</code>, sending targeted <code>GET_SLICE</code> RPCs (per-dim <code>ranges</code> for base views or <code>flat_offsets</code> for strided views) only to shards overlapping the printed corners and appending a <code>placement=</code> shard/tier summary.</li>
-          <li><strong>Execution profiler (<code>densor/profiler.py</code>):</strong> <code>with densor.profile():</code> tracks native GPU vs <code>_cpu_fallback</code> op counts, per-op fallback latency and gather/scatter bytes, Tier-1 ↔ Tier-0 DMA spill deltas, and wire payload totals.</li>
-          <li><strong>Call-site attribution (<code>DENSOR_DEBUG=1</code>):</strong> Captures the originating non-framework Python frame <code>(file, lineno, line)</code> on the caller thread before enqueuing sync or <code>DENSOR_ASYNC=1</code> FIFO worker RPCs, so <code>WorkerError</code> reports the exact Python line that launched a failing op.</li>
+          <li><strong>Full-duplex per-worker writer/reader loops (<code>densor/client.py</code>):</strong> On first async dispatch, each <code>WorkerClient</code> lazily starts dedicated <code>_writer_loop</code> and <code>_reader_loop</code> daemon threads with monotonic sequence IDs and configurable in-flight backpressure (<code>DENSOR_ASYNC_MAX_INFLIGHT=4096</code>, <code>DENSOR_ASYNC_MAX_INFLIGHT_BYTES=64MiB</code>). Out-of-band <code>HEARTBEAT</code> frames interleave safely without disturbing FIFO completion tracking.</li>
+          <li><strong>Flush-aware TCP <code>BATCH</code> micro-batching (<code>densor/worker.py</code>):</strong> Consecutive zero-payload commands (<code>ALLOC_EMPTY</code>, <code>INPLACE_INIT</code>, <code>UNARY</code>, <code>BINARY</code>, <code>COPY_SHARD</code>, <code>FREE</code>, co-located <code>MM</code>/<code>addmm</code>) coalesce up to <code>DENSOR_BATCH_MAX_SIZE=64</code> (with a <code>DENSOR_BATCH_LINGER_US=200</code> &micro;s window that cancels immediately on flush) into a single <code>BATCH</code> RPC frame. Workers execute batches under an <code>RLock</code> with stop-on-error <code>failed_index</code> attribution and serialize the initial probe so legacy workers without <code>BATCH</code> fall back cleanly in order.</li>
+          <li><strong>Explicit &amp; <code>shaperules</code>-driven sync barriers (<code>densor/sync_barriers.py</code>):</strong> Worker queues drain in parallel via <code>ClusterClient.flush()</code> only on host synchronization points — <code>densor.synchronize()</code>, <code>.cpu()</code> (<code>aten::_copy_from</code> / non-densor <code>_to_copy</code>), <code>.item()</code> (<code>aten::_local_scalar_dense</code>), <code>aten::equal</code>, <code>densor.cluster_info()</code>, <code>print()</code>, and data-dependent-shape ops (<code>nonzero</code>, <code>argwhere</code>, <code>masked_select</code>, boolean-mask <code>index</code>, <code>unique</code>, <code>bincount</code>) classified via <code>shaperules.library("torch")</code>. Any deferred worker exception surfaces deterministically on the next barrier.</li>
         </ul>
 
-        <h2 id="telemetry">6. Runtime instrumentation &amp; embedded dashboard</h2>
+        <h2 id="dx">7. Safe <code>print()</code>, profiling &amp; async debug tracebacks</h2>
+        <ul>
+          <li><strong>Corner-only <code>print()</code> (<code>densor/formatting.py</code>):</strong> Hooks <code>torch._tensor_str._str</code> for <code>densor</code> tensors with <code>numel &gt; 1024</code>, flushing async queues and sending targeted <code>GET_SLICE</code> RPCs (per-dim <code>ranges</code> for base views or <code>flat_offsets</code> for strided views) only to shards overlapping the printed corners and appending a <code>placement=</code> shard/tier summary.</li>
+          <li><strong>Execution profiler (<code>densor/profiler.py</code>):</strong> <code>with densor.profile():</code> tracks native GPU vs <code>_cpu_fallback</code> op counts, per-op fallback latency and gather/scatter bytes, Tier-1 &harr; Tier-0 DMA spill deltas, and wire payload totals (synchronizing pipelined batches before detaching).</li>
+          <li><strong>Call-site attribution (<code>DENSOR_DEBUG=1</code>):</strong> Captures the originating non-framework Python frame <code>(file, lineno, line)</code> on the caller thread before enqueuing sync or async worker RPCs, so <code>WorkerError</code> reports the exact Python line that launched a failing op — including mid-<code>BATCH</code> failures via <code>failed_index</code>.</li>
+        </ul>
+
+        <h2 id="telemetry">8. Runtime instrumentation &amp; embedded dashboard</h2>
         <p>
           <code>DensorRuntime</code> and <code>WorkerClient</code> track per-op dispatch path (<code>native</code> vs. <code>cpu_fallback</code>), round-trip latency, and framed wire bytes in a bounded 500-op ring buffer alongside active <code>StorageEntry</code> shard placements. Calling <code>densor.serve_dashboard(port=7700)</code> or running <code>python -m densor.dashboard</code> exposes those live structures via the modular <code>densor/dashboard/</code> FastAPI + Uvicorn package (<code>APIRouter</code>, <code>lifespan</code>, Pydantic v2 schemas, pre-compiled React + TypeScript + Vite + Tailwind v4 frontend from <code>frontend/</code> bundled into <code>densor/dashboard/static/</code>, SSE <code>/api/events</code>, OpenAPI <code>/docs</code>, and JSON endpoints). See <a href="quickstart.html#dashboard">Embedded debug dashboard</a>.
         </p>
 
-        <h2 id="session-leases">7. Session-lease heartbeat GC (crash recovery)</h2>
+        <h2 id="session-leases">9. Session-lease heartbeat GC (crash recovery)</h2>
         <p>
           While the C++ deleter frees tensors during normal execution, a hard controller crash (<code>kill -9</code> / <code>SIGKILL</code>, SSH drop, or laptop sleep) would leave remote GPU shards stranded without a lease boundary. Densor pairs every controller with an automatic worker-side lease:
         </p>
@@ -142,15 +163,14 @@
           <li><strong>Graceful exit &amp; telemetry:</strong> Normal shutdown sends <code>UNREGISTER_SESSION</code> for instant cleanup, while worker <code>INFO</code> exposes <code>session_count</code>, per-session <code>bytes</code> (<code>session_bytes</code>), and cumulative <code>reaped_sessions</code>/<code>reaped_shards</code>/<code>reaped_bytes</code>.</li>
         </ul>
 
-        <h2 id="tiered-memory">8. Tier-0 VRAM ↔ Tier-1 pinned host RAM unified memory</h2>
+        <h2 id="design-docs">10. Architecture design documents</h2>
         <p>
-          Discrete GPUs such as a 16 GiB RTX 5070 Ti hard-crash with <code>torch.OutOfMemoryError</code> once VRAM fills up, even while gigabytes of DDR5 system RAM sit idle. Instead of hardware CUDA UVM (which thrashes on 4 KB PCIe page faults), <code>densor/worker.py</code> manages each worker's shards inside a two-tier LRU <code>ShardStore</code> (see <a href="https://github.com/sofeikov/densor/blob/main/docs/design/unified-tiered-memory.md">unified-tiered-memory.md</a>):
+          Every major Densor subsystem starts with an engineering design document committed under <code>docs/design/</code> before implementation:
         </p>
         <ul>
-          <li><strong>Tier 0 (Hot VRAM) &amp; Tier 1 (Warm Pinned Host RAM):</strong> <code>ShardStore.tier0</code> is an <code>OrderedDict</code> ordered LRU → MRU; <code>ShardStore.tier1</code> holds page-locked host tensors (<code>pin_memory=True</code> on CUDA, falling back to pageable CPU memory if locked-memory limits are hit).</li>
-          <li><strong>Backend-aware default policies:</strong> CUDA workers automatically enable Tier-1 offloading with a <code>0.85 × total_vram</code> Tier-0 high-water mark and a <code>0.75 × host_ram</code> Tier-1 capacity budget (for example 16 GiB VRAM + 48 GiB DDR5 on a 64 GiB host; pass <code>--vram-budget 0</code> / <code>--ram-budget 0</code> to opt out). Apple Silicon MPS workers skip Tier-1 offloading by default because macOS already uses unified memory, honoring explicit positive <code>--vram-budget</code> values for <code>densor.judge</code> stress testing.</li>
-          <li><strong>Bulk async DMA paging &amp; pre-op headroom:</strong> Before <code>UNARY</code>, <code>BINARY</code>, <code>MM</code>, <code>REDUCE</code>, <code>INPLACE_INIT</code>, or <code>COPY_SHARD</code>, <code>ensure_in_vram</code> / <code>ensure_many_in_vram</code> promote needed shards from Tier 1 → Tier 0 with bulk <code>non_blocking=True</code> H2D DMA and evict LRU shards via single-copy pinned D2H DMA plus batched <code>empty_cache()</code>. <code>GET</code> and <code>GET_SLICE</code> read directly from Tier 1 without thrashing Tier 0.</li>
-          <li><strong>OOM recovery, oversized tensors &amp; automatic ZeRO-Offload:</strong> If a kernel raises <code>torch.OutOfMemoryError</code>, the worker flushes caches, evicts another LRU shard, and retries; single shards larger than <code>vram_budget</code> allocate directly in Tier 1 and execute on worker CPU without OOMing. During <code>AdamW</code> training, untouched <code>exp_avg</code> / <code>exp_avg_sq</code> states naturally sink to Tier-1 RAM and promote once during <code>optimizer.step()</code>.</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0003-async-dispatch-and-batching.md"><code>docs/design/0003-async-dispatch-and-batching.md</code></a> — Full-duplex async pipelining, flush-aware TCP <code>BATCH</code> coalescing, <code>shaperules</code> data-dependent sync barriers, and legacy-worker fallback.</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/unified-tiered-memory.md"><code>docs/design/unified-tiered-memory.md</code></a> — Two-tier <code>ShardStore</code> (Tier-0 VRAM &harr; Tier-1 pinned host RAM LRU paging, bulk async DMA, and OOM retry recovery).</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/issue-5-llm-core-ops.md"><code>docs/design/issue-5-llm-core-ops.md</code></a> — Native distributed LLM core ops (<code>bmm</code>, <code>layer_norm</code>, <code>rms_norm</code>, <code>softmax</code>, <code>SDPA</code>, <code>cross_entropy</code>, <code>embedding</code>, <code>_fused_adamw_</code>) and <code>densor.strict()</code>.</li>
         </ul>
       </div>
 
@@ -166,12 +186,14 @@
         <li><a href="#pipeline">Interactive pipeline</a></li>
         <li><a href="#cpp-shim">C++ PrivateUse1 extension</a></li>
         <li><a href="#sharding">Dim-0 sharding &amp; VRAM pool</a></li>
-        <li><a href="#fallback">Native kernels + CPU fallback</a></li>
+        <li><a href="#tiered-memory">Tier-0 / Tier-1 memory</a></li>
+        <li><a href="#fallback">Native LLM ops &amp; strict()</a></li>
         <li><a href="#wire">Pickle-free wire protocol</a></li>
+        <li><a href="#async-batching">Async pipelining &amp; BATCH</a></li>
         <li><a href="#dx">Safe print, profiling &amp; debug</a></li>
         <li><a href="#telemetry">Runtime instrumentation</a></li>
         <li><a href="#session-leases">Session-lease heartbeat GC</a></li>
-        <li><a href="#tiered-memory">Tier-0 ↔ Tier-1 unified memory</a></li>
+        <li><a href="#design-docs">Architecture design docs</a></li>
       </ul>
     </aside>
   </div>

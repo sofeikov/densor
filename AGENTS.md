@@ -1,17 +1,28 @@
 # Densor Project Rules
 
+## Design-Doc-First Workflow
+
+For any non-trivial feature, architectural change, or GitHub issue implementation in this repository, write the design document **first** and then implement it in the **same PR**, unless explicitly instructed otherwise.
+
+- **Location & naming:** Place design documents under `docs/design/<issue-or-slug>.md` (for example `docs/design/0003-async-dispatch-and-batching.md`) and commit the design document as the initial commit on the feature branch before writing implementation code.
+- **Required contents:** Cover problem/motivation, wire/API/runtime design, concurrency and error-propagation invariants, edge cases, backward compatibility, and the verification plan.
+- **Keep in sync:** If implementation details evolve during the PR, update the design document in the same PR before marking it ready for review.
+
 ## GitHub Pages Documentation Rule
 
-Every time a user-facing change is made in this repository—including CLI commands or flags, Python APIs, installation or build steps, monitoring tools (such as `densor-smi`), cluster scripts, architecture changes, or observable runtime behavior—you **must** update the corresponding GitHub Pages documentation under `docs/` (deployed automatically from `docs/` by `.github/workflows/pages.yml`) alongside `README.md` in the same PR.
+The GitHub Pages site under `docs/` (deployed automatically from `docs/` by `.github/workflows/pages.yml`) is the **complete, canonical public description of the project**. Every shipped subsystem, runtime/wire behavior, CLI command and flag, environment variable, Python API, verification benchmark/proof, interactive widget, and slide deck entry must be thoroughly and accurately described there alongside `README.md` in the same PR whenever any user-facing, behavioral, architectural, or performance change is made.
+
+A single-line mention in one file is **not** sufficient. Whenever a PR modifies user-facing APIs, CLI tools, runtime architecture, memory/GC/dispatch mechanics, benchmarks, or roadmap capabilities, audit **every** page and asset below and update all affected files in the same PR:
 
 ### GitHub Pages Map
 
-- `docs/index.html` — Landing page overview, hero examples, and feature cards.
-- `docs/quickstart.html` — Installation, build commands, cluster launch, CLI reference, and Python API reference.
+- `docs/index.html` — Landing page overview, hero metrics, complete platform capabilities grid, code examples, and engineering-note cards.
+- `docs/architecture.html` — Full system architecture (`PrivateUse1` C++ backend, dim-0 sharding, Tier-0/Tier-1 LRU memory, native LLM kernels + `densor.strict()`, wire protocol, async pipelining & TCP `BATCH` coalescing, `shaperules` sync barriers, safe `print()` / profiler / `DENSOR_DEBUG`, dashboard telemetry, session-lease GC, and links to `docs/design/`).
 - `docs/nvml-shim.html` — Linux NVML `nvidia-smi` shim internals and cross-platform `densor-smi` CLI usage.
-- `docs/architecture.html` — `PrivateUse1` C++ backend, runtime sharding, transport, and execution design.
-- `docs/proof.html` — Measured benchmarks and live allocation proof.
-- `docs/slides.html` — 5-slide deck (update when core narrative or capabilities change).
+- `docs/proof.html` — Measured hardware allocation proofs, async/`BATCH` throughput & error-barrier verification, `densor.judge` & LLM strict-mode verification, and design boundaries.
+- `docs/quickstart.html` — Installation, build commands, cluster launch, every CLI (`densor-smi`, `densor-dashboard`, `densor-judge`, `densor.worker`), environment variables, and full Python API reference.
+- `docs/slides.html` (and root `slides.html`, kept identical except for the `← Docs` footer link in `docs/slides.html`) — 5-slide deck reflecting current shipped capabilities and accurate roadmap (never leave shipped features listed under "Next Steps").
+- `docs/assets/widgets.js` — Interactive figures (`dispatch-tracer`, `vram-pool`, `nvml-router`, `proof-explorer`) kept accurate whenever dispatch, batching, memory, or telemetry change.
 
 ## CI/CD Speed & Test Efficiency Rules
 
@@ -71,3 +82,7 @@ All Python modules across `densor/`, `nvml_shim/`, `scripts/`, and `tests/` must
 - Never use bare `print(...)` calls in `densor/`, `nvml_shim/`, or `scripts/`.
 - Use `densor.logging_utils.get_logger(__name__)` (or standard-library `logging` for zero-dependency build scripts like `nvml_shim/generate_shim.py`) with appropriate severity levels (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
 - Reserve `typer.echo` / `sys.stdout.write` strictly for primary structured or formatted CLI stdout output (e.g. `--json`, `densor-smi` tables, `densor-judge` reports), and write directly to user-supplied `TextIO` streams when provided.
+
+### 4. Typed Enums for Backends, Commands, Ops, and Modes (No Magic String Literals)
+- Define and import canonical `StrEnum` types from `densor.enums` (`Backend`, `RpcCommand`, `InplaceInitOp`, `UnaryOp`, `BinaryOp`, `TernaryOp`, `ReduceOp`, `MatmulOp`, `IndexSelectMode`, `MemoryTier`, `StrictMode`, `WorkerStatus`, `TelemetrySource`, `TopologyNodeKind`, `TopologyEdgeKind`, `TopologyLayout`, `TransportKind`, `ClusterMode`, `ShardTierSummary`, `TierFilter`, `ShardSource`, `OpPath`, `SessionStatus`, `ProbeAction`, and command sets such as `SESSION_COMMANDS`, `SESSION_LIFECYCLE_COMMANDS`, and `CONTROL_NO_DELAY_COMMANDS`) rather than repeating raw string literals across `densor/`, `scripts/`, and `tests/`.
+- Whenever a new backend, RPC command, worker op, memory tier, or telemetry/execution mode is added, add its member to `densor/enums.py`, reference the enum member in all comparisons, dispatch tables, RPC payloads, and tests, and **type-annotate all fields, Pydantic schemas, class/dataclass attributes, function/method parameters, return types, and typed collections with the enum type itself** (never `str` with an enum default; only widen to `EnumType | str` when an external/CLI/PyTorch boundary legitimately accepts arbitrary non-enum strings such as `"cuda:0"`).

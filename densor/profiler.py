@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TextIO
 
+from .enums import SESSION_COMMANDS, RpcCommand
 from .logging_utils import ensure_logging, get_logger
 
 if TYPE_CHECKING:
@@ -271,14 +272,15 @@ class DensorProfiler:
         Returns:
             Always ``False`` so any raised exception propagates normally.
         """
-        self._runtime.unregister_profiler(self)
-
-        if self._sync and self._runtime._cluster is not None:
-            try:
-                self._runtime.synchronize()
-            except Exception:
-                if exc_type is None:
-                    raise
+        try:
+            if self._sync and self._runtime._cluster is not None:
+                try:
+                    self._runtime.synchronize()
+                except Exception:
+                    if exc_type is None:
+                        raise
+        finally:
+            self._runtime.unregister_profiler(self)
 
         self.result.elapsed_ms = (time.perf_counter() - self._t0) * 1000.0
 
@@ -362,7 +364,7 @@ class DensorProfiler:
     def record_rpc(
         self,
         worker_name: str,
-        cmd: str,
+        cmd: RpcCommand,
         tx_bytes: int,
         rx_bytes: int,
         resp: dict[str, Any],
@@ -377,7 +379,7 @@ class DensorProfiler:
             resp: Parsed JSON response header dictionary.
         """
         del worker_name
-        if cmd in ("REGISTER_SESSION", "HEARTBEAT", "UNREGISTER_SESSION"):
+        if cmd in SESSION_COMMANDS:
             return
         with self._lock:
             self.result.rpc_count += 1

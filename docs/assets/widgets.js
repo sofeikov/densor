@@ -25,38 +25,68 @@ function mountDispatchTracer(root) {
       stages: [
         "Controller calls aten::empty.memory_format + aten::normal_ on device='densor:0'.",
         "csrc/densor_backend.cpp allocates DensorStorageMeta{sid, 1GiB} (0 B local VRAM) and calls on_alloc.",
-        "runtime.py splits dim 0 into [0:8192] (Worker 0) and [8192:16384] (Worker 1), issuing ALLOC_EMPTY.",
-        "Two tiny JSON frames (~160 B each) cross Tailscale / SSH -R to launch parallel GPU fills.",
-        "RTX 5070 Ti allocates 512 MiB CUDA VRAM; Apple M1 Pro allocates 512 MiB Metal VRAM simultaneously."
+        "runtime.py splits dim 0 into [0:8192] (Worker 0) and [8192:16384] (Worker 1), queuing ALLOC_EMPTY + INPLACE_INIT asynchronously.",
+        "Consecutive zero-payload ops coalesce into a TCP BATCH frame (!QQ + JSON) over Tailscale / SSH -R with session tags.",
+        "RTX 5070 Ti allocates 512 MiB Tier-0 CUDA VRAM; Apple M1 Pro allocates 512 MiB Tier-0 Metal VRAM simultaneously."
       ]
     },
     add: {
-      label: "z = x + y  (both on densor:0)",
+      label: "z = x + y  (async pipelined)",
       kind: "Native Distributed (Zero Copy)",
       verdictCls: "good",
-      wireBytes: "~190 B (RPC headers only, 0 B payload)",
+      wireBytes: "~190 B coalesced in BATCH (0 B payload)",
       cudaWork: "torch.add(shard_a, shard_b) in RTX 5070 Ti VRAM",
       mpsWork: "torch.add(shard_a, shard_b) in Apple M1 Pro VRAM",
       stages: [
         "PyTorch dispatches aten::add.Tensor (or add.out) on PrivateUse1.",
         "densor_boxed_fallback converts Tensor args via torch::jit::toPyObject and invokes Python runtime.",
-        "runtime.py checks _shards_match_split(x, y): both split [0:M/2] and [M/2:M] identically.",
-        "BINARY('add') RPC sent in parallel over persistent TCP_NODELAY sockets — zero tensor data moves.",
-        "Each GPU runs native elementwise add on its local shard and stores output shard in VRAM."
+        "runtime.py checks _resolve_shard_views(x, y): matching [0:M/2] and [M/2:M] shards; queues BINARY('add') without waiting for TCP RTT.",
+        "_writer_loop coalesces consecutive elementwise RPCs (up to 64/frame) into one TCP BATCH frame.",
+        "Each GPU runs native add on its local shard (promoting from Tier-1 RAM if evicted) and stores output in VRAM."
+      ]
+    },
+    batch: {
+      label: "500-op chain (async pipelining + TCP BATCH)",
+      kind: "Async Pipelined (>= 10x Faster)",
+      verdictCls: "good",
+      wireBytes: ">= 10x fewer TCP frames (up to 64 ops / BATCH)",
+      cudaWork: "Executes BATCH sub-commands sequentially under RLock",
+      mpsWork: "Executes BATCH sub-commands sequentially under RLock",
+      stages: [
+        "Python issues 500 elementwise + linear ops on densor:0; O(1) static shapes keep shaperules async fast-path green.",
+        "C++ allocates metadata handles and returns immediately; no per-op TCP wait occurs on the controller thread.",
+        "WorkerClient._writer_loop lingers up to 200 us (cancelled immediately on flush) and packs <= 64 ops per BATCH frame.",
+        "Wire frames drop >= 10x across Tailscale/SSH while cmd_seq=0 HEARTBEAT frames interleave out-of-band.",
+        "Workers run every BATCH under RLock with stop-on-error failed_index attribution; ClusterClient.flush() drains in parallel on barrier."
+      ]
+    },
+    sdpa: {
+      label: "F.scaled_dot_product_attention(q, k, v) (strict mode)",
+      kind: "Native LLM Core Op (Zero Fallback)",
+      verdictCls: "good",
+      wireBytes: "~260 B (RPC headers only, 0 B Q/K/V transfer)",
+      cudaWork: "Native CUDA Flash/math SDPA forward + backward shard-local",
+      mpsWork: "Native Apple MPS SDPA forward + backward shard-local",
+      stages: [
+        "Controller calls F.scaled_dot_product_attention inside with densor.strict('error'):.",
+        "densor/llm_ops.py intercepts CompositeImplicitAutograd SDPA on AutogradPrivateUse1 before PyTorch decomposes it.",
+        "_resolve_shard_views keeps Q/K/V batch/head slices shard-local with 0 B cross-node data movement.",
+        "Controller pipelines SDPA_FWD (and analytical SDPA_BWD on backward) cleanly without hitting _cpu_fallback.",
+        "Both GPUs run native attention in parallel and pass densor.strict('error') + densor.profile() with 0 fallback ops."
       ]
     },
     mm: {
       label: "out = x @ w  ([128, 64] @ [64, 32])",
       kind: "Native Distributed Matmul",
       verdictCls: "good",
-      wireBytes: "8.2 KiB (broadcast RHS w once; output stays sharded)",
+      wireBytes: "8.2 KiB (or 0 B when co-located shard)",
       cudaWork: "torch.mm(x[0:64], w) via cuBLAS on RTX 5070 Ti",
       mpsWork: "torch.mm(x[64:128], w) via Metal MPS on Apple M1 Pro",
       stages: [
         "PyTorch calls aten::mm (or aten::mm.out with pre-allocated empty output).",
         "densor_boxed_fallback hands args to runtime._handle_mm; _resolve_out_shards aligns output shards.",
-        "runtime.py gathers RHS w (8 KiB) as raw uint8 bytes and fans out MM RPC to both workers.",
-        "Payload carries w once per worker; output rows [0:64] and [64:128] never leave GPU VRAM.",
+        "runtime.py dispatches MM asynchronously (or zero-payload co-located addmm inside BATCH when bias/weight shards match).",
+        "RHS w (8 KiB) broadcasts per worker; output rows [0:64] and [64:128] never leave GPU VRAM.",
         "RTX 5070 Ti computes top half; Apple M1 Pro computes bottom half in parallel."
       ]
     },
@@ -65,44 +95,59 @@ function mountDispatchTracer(root) {
       kind: "Autograd + Native Backward",
       verdictCls: "good",
       wireBytes: "~24 KiB (small linear weights + reduced scalar)",
-      cudaWork: "addmm + relu + partial sum + threshold_backward + mm grad",
-      mpsWork: "addmm + relu + partial sum + threshold_backward + mm grad",
+      cudaWork: "addmm + relu + partial sum + threshold_backward + MM_PARTIAL",
+      mpsWork: "addmm + relu + partial sum + threshold_backward + MM_PARTIAL",
       stages: [
         "PyTorch AutogradPrivateUse1 records forward graph above PrivateUse1; backward() triggers reverse ATen ops.",
         "DensorHooksInterface + DensorGeneratorImpl satisfy PyTorch's C++ autograd engine checks.",
-        "threshold_backward.grad_input and mm.out run natively on workers; scalars reduce to 1-elem partials.",
-        "Gradients travel back as compact RPCs; intermediates are queued in C++ densor_deleter on drop.",
-        "All gradients match CPU reference (torch.allclose atol=1e-3); freed intermediates drop VRAM via FREE."
+        "threshold_backward and MM_PARTIAL (A^T @ B) run natively on workers; transposed-A grads reduce compact partials.",
+        "Backward ops pipeline via async TCP BATCH; freed intermediates enter C++ g_freed_ids immediately on refcount 0.",
+        "All gradients match CPU reference (torch.allclose atol=1e-3); loss.item() acts as sync barrier and surfaces any error."
+      ]
+    },
+    nonzero: {
+      label: "idx = torch.nonzero(x > 0) (shaperules barrier)",
+      kind: "Data-Dependent Sync Barrier",
+      verdictCls: "np",
+      wireBytes: "Parallel flush + gather output-shape metadata",
+      cudaWork: "Drains pending async BATCH queue before reading data",
+      mpsWork: "Drains pending async BATCH queue before reading data",
+      stages: [
+        "Controller dispatches torch.nonzero(x > 0) after earlier async ops on x.",
+        "densor/sync_barriers.py queries shaperules.library('torch') + fast-path cache and flags nonzero as data-dependent shape.",
+        "ClusterClient.flush() drains all in-flight async BATCH queues in parallel and raises any deferred WorkerError.",
+        "runtime._cpu_fallback evaluates exact output shape deterministically once all prior worker writes have committed.",
+        "Result index tensor is scattered/allocated on densor:0 and subsequent async pipelining resumes transparently."
       ]
     },
     svd: {
       label: "U, S, Vh = torch.linalg.svd(small_mat)",
       kind: "Universal CPU Fallback (~1,900 Ops)",
       verdictCls: "np",
-      wireBytes: "2x tensor size (gather inputs -> CPU compute -> scatter)",
-      cudaWork: "GET shard -> waits -> PUT result shard",
-      mpsWork: "GET shard -> waits -> PUT result shard",
+      wireBytes: "2x tensor size (flush -> gather CPU -> scatter)",
+      cudaWork: "Flush + GET shard -> waits -> PUT result shard",
+      mpsWork: "Flush + GET shard -> waits -> PUT result shard",
       stages: [
-        "PyTorch dispatches aten::_linalg_svd (no custom distributed kernel written).",
+        "PyTorch dispatches aten::_linalg_svd (no custom distributed kernel written; blocked if densor.strict('error') is active).",
         "densor_boxed_fallback forwards op_name + overload + args to runtime.on_fallback.",
-        "runtime._cpu_fallback inspects op._schema.arguments (splitting positional vs kwarg_only) and gathers shards.",
+        "runtime._cpu_fallback flushes active async queues, inspects op._schema.arguments, and gathers shards.",
         "CPU executes vanilla PyTorch torch.ops.aten._linalg_svd and wraps output tensors via make_empty_unmaterialized.",
-        "Result shards (U, S, Vh) scatter back to RTX 5070 Ti and Apple M1 Pro VRAM transparently."
+        "Result shards (U, S, Vh) scatter back to RTX 5070 Ti and Apple M1 Pro VRAM via async PUT."
       ]
     },
     del: {
       label: "del x; gc.collect()",
-      kind: "GIL-Free C++ Deleter GC",
+      kind: "GIL-Free Deleter + Session-Lease GC",
       verdictCls: "hot",
-      wireBytes: "~96 B (batched FREE + empty_cache)",
+      wireBytes: "~96 B (coalesced FREE + empty_cache)",
       cudaWork: "del shards[sid]; torch.cuda.empty_cache()",
       mpsWork: "del shards[sid]; torch.mps.empty_cache()",
       stages: [
         "Python drops the last reference to tensor x; c10::StorageImpl refcount hits 0.",
         "C++ densor_deleter(void* ctx) runs WITHOUT acquiring the GIL and pushes storage_id to g_freed_ids.",
-        "50 ms background sweeper (or next dispatch / synchronize()) calls _C.drain_freed_storage_ids().",
-        "Batched FREE(shard_ids) RPC sent to Worker 0 and Worker 1.",
-        "Both workers delete tensor shards and call empty_cache(), returning VRAM to nvidia-smi and Metal."
+        "50 ms background sweeper (alongside 3s HEARTBEAT session leases) drains _C.drain_freed_storage_ids().",
+        "FREE(shard_ids) coalesces directly into the worker TCP stream alongside pending BATCH frames.",
+        "Both workers delete Tier-0/Tier-1 shards and reclaim VRAM; SIGKILLed controllers are auto-reaped after lease TTL."
       ]
     }
   };
@@ -164,9 +209,9 @@ function mountDispatchTracer(root) {
     const hostSub = host === "mac" ? "PyTorch 2.8.0 (Python script)" : "PyTorch 2.9.1+cu128 (Python script)";
     fillNode(n0, "Stage 1", hostTitle, hostSub, 0);
     fillNode(n1, "Stage 2", "C++ PrivateUse1 (_C)", "DensorAllocator + densor_boxed_fallback", 1);
-    fillNode(n2, "Stage 3", "Python Runtime", "ShardRegistry + 50ms GC sweeper", 2);
+    fillNode(n2, "Stage 3", "Python Runtime & Async Queue", "ShardRegistry + BATCH coalescer + shaperules", 2);
 
-    wire.textContent = `Stage 4 · TCP Wire (!QQ + JSON + uint8 raw bytes) — ${op.wireBytes}`;
+    wire.textContent = `Stage 4 · Async TCP Wire (!QQ + JSON + BATCH + uint8 bytes) — ${op.wireBytes}`;
     wire.classList.toggle("active", stageIdx === 3);
 
     fillNode(w0, "Stage 5a · Worker 0 (:7701)", "Ubuntu RTX 5070 Ti (CUDA 13.2)", op.cudaWork, 4);

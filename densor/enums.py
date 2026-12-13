@@ -1,0 +1,309 @@
+"""Canonical ``StrEnum`` definitions for backends, RPC commands, worker ops, and modes."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class Backend(StrEnum):
+    """Execution device and telemetry backend identifiers across workers and monitoring."""
+
+    CUDA = "cuda"
+    MPS = "mps"
+    CPU = "cpu"
+    AUTO = "auto"
+    CONTROLLER = "controller"
+    OFFLINE = "offline"
+    UNKNOWN = "unknown"
+
+
+class RpcCommand(StrEnum):
+    """TCP RPC command identifiers exchanged between the controller and Densor workers."""
+
+    PING = "PING"
+    INFO = "INFO"
+    BATCH = "BATCH"
+    REGISTER_SESSION = "REGISTER_SESSION"
+    HEARTBEAT = "HEARTBEAT"
+    UNREGISTER_SESSION = "UNREGISTER_SESSION"
+    LIST_SHARDS = "LIST_SHARDS"
+    GC = "GC"
+    SYNC = "SYNC"
+    ALLOC_EMPTY = "ALLOC_EMPTY"
+    PUT = "PUT"
+    GET = "GET"
+    GET_SLICE = "GET_SLICE"
+    FREE = "FREE"
+    COPY_SHARD = "COPY_SHARD"
+    COPY_VIEW = "COPY_VIEW"
+    INPLACE_INIT = "INPLACE_INIT"
+    UNARY = "UNARY"
+    BINARY = "BINARY"
+    TERNARY = "TERNARY"
+    REDUCE = "REDUCE"
+    REDUCE_TO_SHARD = "REDUCE_TO_SHARD"
+    MM = "MM"
+    MM_PARTIAL = "MM_PARTIAL"
+    BMM = "BMM"
+    CAT = "CAT"
+    INDEX_SELECT = "INDEX_SELECT"
+    EMBEDDING_BWD = "EMBEDDING_BWD"
+    LAYER_NORM_FWD = "LAYER_NORM_FWD"
+    LAYER_NORM_BWD = "LAYER_NORM_BWD"
+    RMS_NORM_FWD = "RMS_NORM_FWD"
+    RMS_NORM_BWD = "RMS_NORM_BWD"
+    SOFTMAX = "SOFTMAX"
+    SOFTMAX_BWD = "SOFTMAX_BWD"
+    SDPA_FWD = "SDPA_FWD"
+    SDPA_BWD = "SDPA_BWD"
+    NLL_LOSS_FWD = "NLL_LOSS_FWD"
+    NLL_LOSS_BWD = "NLL_LOSS_BWD"
+    FUSED_ADAMW = "FUSED_ADAMW"
+
+
+SESSION_COMMANDS: frozenset[RpcCommand] = frozenset(
+    {
+        RpcCommand.REGISTER_SESSION,
+        RpcCommand.HEARTBEAT,
+        RpcCommand.UNREGISTER_SESSION,
+    }
+)
+SESSION_LIFECYCLE_COMMANDS: frozenset[RpcCommand] = frozenset(
+    {
+        RpcCommand.REGISTER_SESSION,
+        RpcCommand.UNREGISTER_SESSION,
+    }
+)
+CONTROL_NO_DELAY_COMMANDS: frozenset[RpcCommand] = SESSION_COMMANDS | frozenset({RpcCommand.INFO})
+
+
+class InplaceInitOp(StrEnum):
+    """Supported worker ``INPLACE_INIT`` operation names."""
+
+    ZERO = "zero_"
+    FILL = "fill_"
+    NORMAL = "normal_"
+    UNIFORM = "uniform_"
+
+
+class UnaryOp(StrEnum):
+    """Supported worker ``UNARY`` operation names."""
+
+    RELU = "relu"
+    NEG = "neg"
+    ABS = "abs"
+    EXP = "exp"
+    LOG = "log"
+    SIN = "sin"
+    COS = "cos"
+    TANH = "tanh"
+    SIGMOID = "sigmoid"
+    SQRT = "sqrt"
+    RSQRT = "rsqrt"
+    ISNEGINF = "isneginf"
+    TRIL = "tril"
+    TRIU = "triu"
+    GELU = "gelu"
+    SILU = "silu"
+    MUL_SCALAR = "mul_scalar"
+    ADD_SCALAR = "add_scalar"
+    SUB_SCALAR = "sub_scalar"
+    DIV_SCALAR = "div_scalar"
+    POW_SCALAR = "pow_scalar"
+    CLAMP = "clamp"
+    CAST = "cast"
+
+
+class BinaryOp(StrEnum):
+    """Supported worker ``BINARY`` operation names."""
+
+    ADD = "add"
+    SUB = "sub"
+    MUL = "mul"
+    DIV = "div"
+    LERP_SCALAR = "lerp_scalar"
+    THRESHOLD_BACKWARD = "threshold_backward"
+    SILU_BACKWARD = "silu_backward"
+    GELU_BACKWARD = "gelu_backward"
+    SIGMOID_BACKWARD = "sigmoid_backward"
+    TANH_BACKWARD = "tanh_backward"
+
+
+class TernaryOp(StrEnum):
+    """Supported worker ``TERNARY`` operation names."""
+
+    ADDCMUL = "addcmul"
+    ADDCDIV = "addcdiv"
+    WHERE = "where"
+
+
+class ReduceOp(StrEnum):
+    """Supported worker ``REDUCE`` and ``REDUCE_TO_SHARD`` operation names."""
+
+    SUM = "sum"
+    MEAN = "mean"
+    AMAX = "amax"
+    AMIN = "amin"
+    ALL = "all"
+
+
+class MatmulOp(StrEnum):
+    """Supported worker ``MM`` operation names."""
+
+    MM = "mm"
+    ADDMM = "addmm"
+
+
+class IndexSelectMode(StrEnum):
+    """Execution modes for worker ``INDEX_SELECT`` RPCs."""
+
+    LOCAL = "local"
+    VOCAB_PARTIAL = "vocab_partial"
+
+
+class MemoryTier(StrEnum):
+    """Storage tier identifiers for worker shard placement."""
+
+    TIER0 = "tier0"
+    TIER1 = "tier1"
+
+
+class StrictMode(StrEnum):
+    """Fallback guard modes accepted by ``densor.strict(...)`` and ``DENSOR_STRICT``."""
+
+    OFF = "off"
+    WARN = "warn"
+    ERROR = "error"
+
+
+class WorkerStatus(StrEnum):
+    """Availability status values for cluster and local workers."""
+
+    ONLINE = "online"
+    OFFLINE = "offline"
+    LOCAL = "local"
+
+
+class TelemetrySource(StrEnum):
+    """Hardware telemetry collector source identifiers for a worker."""
+
+    NVIDIA_SMI = "nvidia-smi"
+    IOREG_MPS = "ioreg+mps"
+    CPU = "cpu"
+    OFFLINE = "offline"
+    UNKNOWN = "unknown"
+
+
+class TopologyNodeKind(StrEnum):
+    """Node role classifications in the cluster topology graph."""
+
+    CONTROLLER = "controller"
+    WORKER = "worker"
+
+
+class TopologyEdgeKind(StrEnum):
+    """Link classifications connecting cluster topology graph nodes."""
+
+    CONTROL = "control"
+    P2P = "p2p"
+
+
+class TopologyLayout(StrEnum):
+    """Layout algorithm identifiers for the cluster topology graph."""
+
+    HUB_AND_SPOKE = "hub-and-spoke"
+    MESH = "mesh"
+    DAG = "dag"
+
+
+class TransportKind(StrEnum):
+    """Underlying transport protocols for controller-to-worker links."""
+
+    TCP = "tcp"
+    LOOPBACK = "loopback"
+
+
+class ClusterMode(StrEnum):
+    """Collection source modes for cluster snapshots and the debug dashboard."""
+
+    CLUSTER = "cluster"
+    LOCAL = "local"
+    STATE_FILE = "state-file"
+
+
+class ShardTierSummary(StrEnum):
+    """Aggregate memory tier residency labels across a sharded logical tensor."""
+
+    TIER0 = "tier0"
+    TIER1 = "tier1"
+    MIXED = "mixed"
+
+
+class TierFilter(StrEnum):
+    """Supported tier filter values for ``GET /api/shards`` queries."""
+
+    ALL = "all"
+    TIER0 = "tier0"
+    TIER1 = "tier1"
+    MIXED = "mixed"
+
+
+class ShardSource(StrEnum):
+    """Origin subsystem reporting a tracked tensor storage entry."""
+
+    RUNTIME = "runtime"
+    WORKER = "worker"
+
+
+class OpPath(StrEnum):
+    """Execution dispatch paths recorded in the runtime operation ring buffer."""
+
+    NATIVE = "native"
+    CPU_FALLBACK = "cpu_fallback"
+
+
+class SessionStatus(StrEnum):
+    """Controller and worker session lease lifecycle statuses."""
+
+    ACTIVE = "active"
+    UNTRACKED = "untracked"
+
+
+class ProbeAction(StrEnum):
+    """Supported loopback diagnostic probe actions for ``POST /api/probe``."""
+
+    ALLOC = "alloc"
+    NATIVE_OP = "native_op"
+    FALLBACK_OP = "fallback_op"
+    CLEAR_PROBE = "clear_probe"
+
+
+__all__ = [
+    "Backend",
+    "BinaryOp",
+    "CONTROL_NO_DELAY_COMMANDS",
+    "ClusterMode",
+    "IndexSelectMode",
+    "InplaceInitOp",
+    "MatmulOp",
+    "MemoryTier",
+    "OpPath",
+    "ProbeAction",
+    "ReduceOp",
+    "RpcCommand",
+    "SESSION_COMMANDS",
+    "SESSION_LIFECYCLE_COMMANDS",
+    "SessionStatus",
+    "ShardSource",
+    "ShardTierSummary",
+    "StrictMode",
+    "TelemetrySource",
+    "TernaryOp",
+    "TierFilter",
+    "TopologyEdgeKind",
+    "TopologyLayout",
+    "TopologyNodeKind",
+    "TransportKind",
+    "UnaryOp",
+    "WorkerStatus",
+]
