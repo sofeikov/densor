@@ -132,7 +132,7 @@ with densor.strict("error"), densor.profile() as prof:
       <div class="cards">
         <a class="card" href="architecture.html#cpp-shim">
           <h3>C++ <code>PrivateUse1</code> &amp; Dim-0 Sharding</h3>
-          <p>Zero-VRAM virtual storage handles (<code>DensorStorageMeta*</code>), GIL-free C++ deleter GC, autograd/RNG hooks, and automatic dim-0 sharding across CUDA and Apple MPS.</p>
+          <p>Zero-VRAM virtual storage handles (<code>DensorStorageMeta*</code>), GIL-free C++ deleter GC, co-tenant <code>CUDA</code>/<code>MPS</code> autograd executor, and automatic dim-0 sharding.</p>
           <span class="more">C++ backend &amp; sharding →</span>
         </a>
         <a class="card" href="architecture.html#async-batching">

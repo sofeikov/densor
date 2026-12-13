@@ -200,7 +200,7 @@ Sun Dec 13 19:31:48 2026
           </table>
         </div>
         <p style="font-size:.9rem;color:var(--muted)">
-          Tier-0 &harr; Tier-1 pinned DDR5 DMA on RTX 5070 Ti (256 MiB shard): <code>118.88 ms</code> evict phase, <code>280.71 ms</code> promote + evict (<strong>3.56 GiB/s</strong> combined DMA). Native <code>cuda:0</code> / <code>mps:0</code> Transformer baselines run in isolated subprocesses because PyTorch hits an internal autograd assertion (<code>opt_ready_stream &amp;&amp; opt_parent_stream</code>) if multi-branch CUDA/MPS backward runs after <code>PrivateUse1</code> registration in the same process.
+          Tier-0 &harr; Tier-1 pinned DDR5 DMA on RTX 5070 Ti (256 MiB shard): <code>118.88 ms</code> evict phase, <code>280.71 ms</code> promote + evict (<strong>3.56 GiB/s</strong> combined DMA). Note: in the v0.2 snapshot, native <code>cuda:0</code> / <code>mps:0</code> Transformer baselines ran in isolated subprocesses due to PyTorch's <code>opt_ready_stream &amp;&amp; opt_parent_stream</code> assertion when <code>PrivateUse1</code> was registered; issue <code>#45</code> fixed same-process co-tenancy via <code>cotenant_run_backward</code> so <code>scripts/benchmark_overhead.py</code> now runs native baselines directly in-process.
         </p>
 
         <h2 id="qwen-diagnostic">Real Qwen Bring-Up &amp; v0.3 Blocker Diagnostic</h2>
