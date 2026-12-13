@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib.util
 import io
 import json
 import os
+from pathlib import Path
+import re
 import socket
+import subprocess
 import threading
 import time
 import unittest
@@ -116,24 +120,24 @@ class DashboardIntegrationTests(unittest.TestCase):
                 code, ctype, html = _http_text(f"{srv.url}/")
                 self.assertEqual(code, 200)
                 self.assertIn("text/html", ctype)
-                self.assertIn("Cluster Topology", html)
-                self.assertIn("/static/app.css", html)
-                self.assertIn("/static/app.js", html)
+                self.assertIn("densor · Cluster Debug Dashboard", html)
+                self.assertIn('<div id="root">', html)
 
-                code, css_ctype, css_txt = _http_text(f"{srv.url}/static/app.css")
+                css_match = re.search(r'<link[^>]+rel="stylesheet"[^>]+href="(/static/[^"]+)"', html)
+                js_match = re.search(r'<script[^>]+type="module"[^>]+src="(/static/[^"]+)"', html)
+                self.assertIsNotNone(css_match, f"Missing stylesheet link in {html}")
+                self.assertIsNotNone(js_match, f"Missing module script in {html}")
+                assert css_match is not None and js_match is not None
+
+                code, css_ctype, css_txt = _http_text(f"{srv.url}{css_match.group(1)}")
                 self.assertEqual(code, 200)
                 self.assertIn("text/css", css_ctype)
                 self.assertIn("--hot", css_txt)
 
-                code, js_ctype, js_txt = _http_text(f"{srv.url}/static/app.js")
+                code, js_ctype, js_txt = _http_text(f"{srv.url}{js_match.group(1)}")
                 self.assertEqual(code, 200)
                 self.assertIn("javascript", js_ctype)
                 self.assertIn("EventSource", js_txt)
-
-                code, topo_ctype, topo_txt = _http_text(f"{srv.url}/static/topology.js")
-                self.assertEqual(code, 200)
-                self.assertIn("javascript", topo_ctype)
-                self.assertIn("DensorTopology", topo_txt)
 
                 code, health = _http_json(f"{srv.url}/api/health")
                 self.assertEqual(code, 200)
@@ -413,6 +417,44 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertIn("--port", buf.getvalue())
         self.assertTrue(dashboard._is_loopback("127.0.0.1"))
         self.assertFalse(dashboard._is_loopback("0.0.0.0"))
+
+    def test_export_dashboard_schema_openapi(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "export_dashboard_schema.py"
+        if importlib.util.find_spec("typer") is not None:
+            spec = importlib.util.spec_from_file_location("export_dashboard_schema", script_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            doc = mod.build_openapi_document()
+        else:
+            proc = subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "--no-project",
+                    "--with",
+                    "pydantic",
+                    "--with",
+                    "typer",
+                    "python",
+                    str(script_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            doc = json.loads(proc.stdout)
+        self.assertEqual(doc["openapi"], "3.1.0")
+        schemas = doc["components"]["schemas"]
+        for name in (
+            "DashboardSnapshot",
+            "ClusterResponse",
+            "TopologyGraph",
+            "ShardsResponse",
+            "OpsRecentResponse",
+            "SessionsResponse",
+        ):
+            self.assertIn(name, schemas)
 
 
 if __name__ == "__main__":

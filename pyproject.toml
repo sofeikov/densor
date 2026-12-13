@@ -29,4 +29,4 @@ densor-judge = "densor.judge:main"
 include = ["densor*"]
 
 [tool.setuptools.package-data]
-"densor.dashboard" = ["static/*"]
+"densor.dashboard" = ["static/*", "static/**/*"]

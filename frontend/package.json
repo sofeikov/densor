@@ -1,0 +1,27 @@
+{
+  "name": "densor-dashboard-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "gen:types": "uv run --no-project --with pydantic --with typer python ../scripts/export_dashboard_schema.py --output .cache/openapi.json && bunx openapi-typescript .cache/openapi.json -o src/api/schema.d.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/bun": "^1.4.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "openapi-typescript": "^7.13.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.0",
+    "vite": "^8.4.2"
+  }
+}

@@ -24,6 +24,7 @@ jobs:
       pull-requests: read
     outputs:
       tests: ${{ steps.scope.outputs.tests }}
+      frontend: ${{ steps.scope.outputs.frontend }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,6 +69,42 @@ jobs:
         run: |
           py=$(uv python find 3.12)
           find densor nvml_shim scripts tests -name '*.py' -print0 | xargs -0 "$py" -m py_compile
+
+  frontend:
+    needs: scope
+    if: needs.scope.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+          python-version: "3.12"
+      - name: Restore Bun cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('frontend/bun.lock') }}
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: bun install --frozen-lockfile
+      - name: Regenerate OpenAPI TypeScript types
+        working-directory: frontend
+        run: bun run gen:types
+      - name: Typecheck frontend
+        working-directory: frontend
+        run: bun run typecheck
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: bun test
+      - name: Build production dashboard bundle
+        working-directory: frontend
+        run: bun run build
+      - name: Check generated types and static bundle for drift
+        run: |
+          git diff --exit-code -- frontend/src/api/schema.d.ts densor/dashboard/static
+          test -z "$(git status --porcelain -- densor/dashboard/static frontend/src/api/schema.d.ts)"
 
   linux-unit:
     needs: scope
