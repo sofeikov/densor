@@ -138,6 +138,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
          ▼
   C++ PrivateUse1 Extension (csrc/densor_backend.cpp)
   ├─ DensorAllocator -> opaque DensorStorageMeta* (0 bytes local VRAM)
+  ├─ Co-tenant autograd executor -> safe native cuda:0/mps:0 + densor:0 backward
   └─ TORCH_LIBRARY_IMPL(_, PrivateUse1) -> densor_boxed_fallback
          │
          ▼

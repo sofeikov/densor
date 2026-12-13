@@ -9,8 +9,6 @@ import os
 import platform
 import socket
 import statistics
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -543,117 +541,6 @@ def _bench_transformer_target(
     }
 
 
-def _bench_native_transformer_subprocess(
-    *,
-    label: str,
-    device_str: str,
-    n_layers: int,
-    dim: int,
-    n_heads: int,
-    mlp_dim: int,
-    vocab_size: int,
-    batch_size: int,
-    seq_len: int,
-    iters: int,
-) -> dict[str, Any]:
-    """Run the native ``cuda:0`` / ``mps:0`` Transformer baseline in an isolated subprocess.
-
-    PyTorch hits an internal autograd assertion (``opt_ready_stream && opt_parent_stream``)
-    when multi-branch ``cuda:0`` / ``mps:0`` backward runs in a process that has already
-    registered a ``PrivateUse1`` guard via ``import densor``. Spawning a fresh Python
-    subprocess without importing ``densor`` yields clean uncontaminated native timings.
-
-    Args:
-        label: Human-readable row label.
-        device_str: Native accelerator string (``"cuda:0"`` or ``"mps:0"``).
-        n_layers: Number of decoder layers.
-        dim: Hidden dimension.
-        n_heads: Number of attention heads.
-        mlp_dim: SwiGLU intermediate dimension.
-        vocab_size: Vocabulary size.
-        batch_size: Microbatch size.
-        seq_len: Sequence length.
-        iters: Number of timed iterations after warmup.
-
-    Returns:
-        Dictionary of native Transformer step timings.
-    """
-    sync_call = "torch.cuda.synchronize()" if device_str.startswith(Backend.CUDA) else "torch.mps.synchronize()"
-    script = f"""
-import json, statistics, time, torch, torch.nn as nn, torch.nn.functional as F
-class _RMSNorm(nn.Module):
-    def __init__(self, d):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(d))
-    def forward(self, x):
-        return F.rms_norm(x, (int(x.shape[-1]),), self.weight, 1e-6)
-class _Block(nn.Module):
-    def __init__(self, d, h, m):
-        super().__init__()
-        self.h, self.hd = h, d // h
-        self.norm1, self.norm2 = _RMSNorm(d), _RMSNorm(d)
-        self.qkv = nn.Linear(d, 3 * d, bias=False)
-        self.proj = nn.Linear(d, d, bias=False)
-        self.w_gate = nn.Linear(d, m, bias=False)
-        self.w_up = nn.Linear(d, m, bias=False)
-        self.w_down = nn.Linear(m, d, bias=False)
-    def forward(self, x):
-        b, s, d = x.shape
-        q, k, v = self.qkv(self.norm1(x)).view(b, s, 3, self.h, self.hd).unbind(dim=2)
-        a = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True)
-        x = x + self.proj(a.transpose(1, 2).contiguous().view(b, s, d))
-        h2 = self.norm2(x)
-        return x + self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
-class _Model(nn.Module):
-    def __init__(self, v, d, l, h, m):
-        super().__init__()
-        self.emb = nn.Embedding(v, d)
-        self.layers = nn.ModuleList([_Block(d, h, m) for _ in range(l)])
-        self.norm_f = _RMSNorm(d)
-        self.head = nn.Linear(d, v, bias=False)
-    def forward(self, idx):
-        h = self.emb(idx)
-        for layer in self.layers:
-            h = layer(h)
-        return self.head(self.norm_f(h))
-torch.manual_seed(7)
-dev = torch.device({device_str!r})
-model = _Model({vocab_size}, {dim}, {n_layers}, {n_heads}, {mlp_dim}).to(dev)
-opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
-idx = torch.randint(0, {vocab_size}, ({batch_size}, {seq_len}), device=dev)
-targets = torch.randint(0, {vocab_size}, ({batch_size}, {seq_len}), device=dev)
-{sync_call}
-for _ in range(2):
-    opt.zero_grad(set_to_none=True)
-    loss = F.cross_entropy(model(idx).view(-1, {vocab_size}), targets.view(-1))
-    loss.backward()
-    opt.step()
-    {sync_call}
-ts = []
-for _ in range({iters}):
-    t0 = time.perf_counter()
-    opt.zero_grad(set_to_none=True)
-    loss = F.cross_entropy(model(idx).view(-1, {vocab_size}), targets.view(-1))
-    loss.backward()
-    opt.step()
-    {sync_call}
-    ts.append((time.perf_counter() - t0) * 1000.0)
-print(json.dumps({{"median_step_ms": round(statistics.median(ts), 2), "mean_step_ms": round(statistics.mean(ts), 2)}}))
-"""
-    raw = subprocess.check_output([sys.executable, "-c", script], text=True, timeout=120.0)
-    parsed = json.loads(raw.strip().splitlines()[-1])
-    return {
-        "mode": label,
-        "n_layers": n_layers,
-        "dim": dim,
-        "batch_size": batch_size,
-        "seq_len": seq_len,
-        "median_step_ms": parsed["median_step_ms"],
-        "mean_step_ms": parsed["mean_step_ms"],
-        "profile": None,
-    }
-
-
 def benchmark_transformer(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
     """Compare 1-layer and 4-layer Transformer train steps across native GPU and densor.
 
@@ -676,7 +563,7 @@ def benchmark_transformer(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
         if local_gpu is not None:
             try:
                 rows.append(
-                    _bench_native_transformer_subprocess(
+                    _bench_transformer_target(
                         label=f"native ({local_gpu})",
                         device_str=local_gpu,
                         n_layers=cfg.n_layers,
@@ -689,7 +576,7 @@ def benchmark_transformer(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
                         iters=cfg.iters,
                     )
                 )
-            except (RuntimeError, subprocess.CalledProcessError) as exc:
+            except RuntimeError as exc:
                 logger.warning("Native %s Transformer baseline failed on %s: %s", local_gpu, cfg.name, exc)
                 rows.append(
                     {

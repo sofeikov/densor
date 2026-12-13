@@ -55,3 +55,33 @@ def drain_freed_storage_ids() -> list[int]:
     Returns:
         List of storage identifier integers freed since the previous drain.
     """
+
+
+def cotenant_run_backward(
+    tensors: Sequence[Any],
+    grad_tensors: Sequence[Any],
+    keep_graph: bool,
+    create_graph: bool,
+    inputs: Sequence[Any],
+    allow_unused: bool,
+    accumulate_grad: bool,
+) -> tuple[Any, ...] | None:
+    """Run co-tenant autograd backward when non-PrivateUse1 accelerators are present.
+
+    Returns ``None`` immediately when the reachable autograd graph only involves
+    ``PrivateUse1`` (``densor``) or ``CPU`` tensors so PyTorch's native
+    ``ImperativeEngine`` executes unmodified.
+
+    Args:
+        tensors: Output tensors or ``GradientEdge`` instances to differentiate.
+        grad_tensors: Upstream gradients matching ``tensors``.
+        keep_graph: Whether to retain saved tensors and graph state.
+        create_graph: Whether to build a higher-order derivative graph.
+        inputs: Optional target tensors or ``GradientEdge`` instances.
+        allow_unused: Whether unused ``inputs`` are tolerated.
+        accumulate_grad: Whether to accumulate gradients into leaf ``.grad`` fields.
+
+    Returns:
+        Captured gradient tuple (empty when ``accumulate_grad`` is ``True``), or
+        ``None`` when native PyTorch engine execution should be used.
+    """

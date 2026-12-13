@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from . import _C, device_module
+from .autograd_cotenant import install_cotenant_autograd_hook
 from .client import WorkerError
 from .enums import (
     Backend,
@@ -66,6 +67,7 @@ def _register_backend() -> None:
 
     RUNTIME.bind_c_module(_C)
     _C.set_callbacks(RUNTIME.on_alloc, RUNTIME.on_fallback)
+    install_cotenant_autograd_hook(_C)
     register_native_llm_ops(RUNTIME)
     install_tensor_str_hook()
 
