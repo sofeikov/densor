@@ -1025,6 +1025,7 @@ class DensorWorker:
 
             if cmd == "FREE":
                 freed = 0
+                freed_bytes = 0
                 shard_ids = req.get("shard_ids", [])
                 for sid in shard_ids:
                     sid_int = int(sid)
@@ -1034,8 +1035,9 @@ class DensorWorker:
                     self._discard_tier1_locked(sid_int)
                     if t is not None:
                         freed += 1
+                        freed_bytes += self._nbytes(t)
                         t = None
-                if freed > 0 or len(shard_ids) == 0 or req.get("empty_cache"):
+                if len(shard_ids) == 0 or req.get("empty_cache") or freed_bytes >= 1024 * 1024:
                     self._release_gpu_memory_locked()
                 return {"ok": True, "freed": freed}, b""
 
