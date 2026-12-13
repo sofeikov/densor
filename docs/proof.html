@@ -116,6 +116,46 @@
           <li><code>nn.Linear(64, 32).to("densor:0")</code> forward + <code>.backward()</code> matched the CPU reference (<code>out = 1354.1453</code>, <code>torch.allclose</code> at <code>1e-3</code> across output, input grad, weight grad, and bias grad) on both hosts.</li>
         </ul>
 
+        <h2 id="tiered-proof">Proof 3 — 32 GiB Tier-0 VRAM + Tier-1 pinned RAM + MPS</h2>
+        <p>
+          Allocating eight 4 GiB <code>float32</code> tensors (<strong>32.0 GiB total</strong>, <code>16.0 GiB</code> per worker) exceeds the RTX 5070 Ti's 85% Tier-0 high-water cap (<code>14,116,913,152</code> bytes), automatically spilling two 2 GiB shards (<code>4,294,967,296</code> bytes, 100% page-locked via <code>pin_memory=True</code>) to Ubuntu DDR5 Tier-1 RAM while Mac M1 Pro holds <code>16.0 GiB</code> in unified MPS memory. Touching tensor 0 afterward promotes it back over bulk async H2D DMA (<code>promotions=1</code>, <code>(xs[0] * 2.0).sum() == 2147483648.0</code>, diff <code>0.0</code>), and dropping references returns both nodes to <code>0</code> shards and <code>0</code> Tier-0/Tier-1 bytes:
+        </p>
+        <pre class="code"><code>Sun Dec 13 19:31:47 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0  On |                  N/A |
+|  0%   39C    P1             51W /  300W |   12945MiB /  16303MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+|   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
+| N/A   N/A    P0            N/A  /  N/A  |   32777MiB /  65362MiB |     10%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
+Sun Dec 13 19:31:48 2026                                                                   
++-----------------------------------------------------------------------------------------+
+| DENSOR-SMI 0.1.0    Device: densor:0    Mode: CLUSTER (2/2 online)                      |
++-----------------------------------------+------------------------+----------------------+
+| Idx  Device / Worker            Backend | Tier-0 VRAM (Used/Tot) |  Tier-1 RAM / Status |
+|      Endpoint / Shards                  |  Alloc / Driver Detail | Util / Evict / State |
++=========================================+========================+======================+
+|   0  NVIDIA GeForce RTX 5070 Ti    CUDA |    12288MiB / 16303MiB |   4096MiB / 23500MiB |
+|      ubuntu-rtx5070ti (100.68.1... sh:8 |      pt:12.0G sh:16.0G |       0% ev:2 ONLINE |
++-----------------------------------------+------------------------+----------------------+
+|   1  Apple M1 Pro (MPS)             MPS |    16392MiB / 25559MiB |        Unified (MPS) |
+|      mac-mps (127.0.0.1:7702)      sh:8 |     mps:16.0G io:1164M |          64%  ONLINE |
++-----------------------------------------+------------------------+----------------------+
+|   *  Densor Unified (densor:0)  UNIFIED |    28680MiB / 41862MiB |   4096MiB / 23500MiB |
+|      2/2 nodes, 16 shards               | Pool:32.0GiB / 63.8GiB |       64% ev:2 50.1% |
++-----------------------------------------+------------------------+----------------------+
+| Host: Apple M1 Pro (14c GPU) | Host RAM: 22259MiB / 32768MiB | IOAccel: 1164M           |
++-----------------------------------------------------------------------------------------+</code></pre>
+
         <h2 id="walls">Why <code>densor:0</code> instead of spoofing <code>cuda:0</code>?</h2>
         <p>
           Making PyTorch select literal <code>torch.device("cuda:0")</code> across an NVIDIA GPU and an Apple Silicon GPU hits two hard physical and software walls:
@@ -141,6 +181,7 @@
         <li><a href="#explorer">Interactive telemetry</a></li>
         <li><a href="#tables">Full measurements</a></li>
         <li><a href="#autograd">Correctness &amp; autograd</a></li>
+        <li><a href="#tiered-proof">32 GiB tiered unified proof</a></li>
         <li><a href="#walls">Why not cuda:0?</a></li>
       </ul>
     </aside>

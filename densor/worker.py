@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import traceback
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, field
@@ -292,20 +293,41 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         """
         return sum(self.nbytes(t) for t in self.tier1.values())
 
+    def _is_tensor_pinned(self, tensor: torch.Tensor) -> bool:
+        """Return whether ``tensor`` resides in page-locked host memory for ``self.device``.
+
+        Because importing ``densor`` registers ``PrivateUse1`` as PyTorch's active
+        accelerator, bare ``tensor.is_pinned()`` queries ``densor`` rather than
+        CUDA on worker processes; passing ``self.device`` for CUDA avoids false
+        ``False`` readings.
+
+        Args:
+            tensor: Host CPU tensor to inspect.
+
+        Returns:
+            ``True`` if ``tensor`` is pinned for ``self.device``.
+        """
+        try:
+            if self.backend == "cuda":
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    return bool(tensor.is_pinned(self.device))
+            return bool(tensor.is_pinned())
+        except TypeError:
+            try:
+                return bool(tensor.is_pinned())
+            except Exception:
+                return False
+        except Exception:
+            return False
+
     def tier1_pinned_bytes(self) -> int:
         """Return total byte footprint of Tier-1 shards backed by pinned host memory.
 
         Returns:
             Sum of page-locked Tier-1 shard bytes.
         """
-        total = 0
-        for t in self.tier1.values():
-            try:
-                if t.is_pinned():
-                    total += self.nbytes(t)
-            except Exception:
-                pass
-        return total
+        return sum(self.nbytes(t) for t in self.tier1.values() if self._is_tensor_pinned(t))
 
     def tier_of(self, sid: int) -> str:
         """Return the current memory tier label for ``sid``.
@@ -512,11 +534,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 if dev.type == "cpu" and self.backend == "cpu":
                     dev_t = cpu_t.detach().clone()
                 else:
-                    is_pinned = False
-                    try:
-                        is_pinned = bool(cpu_t.is_pinned())
-                    except Exception:
-                        is_pinned = False
+                    is_pinned = self._is_tensor_pinned(cpu_t)
                     dev_t = cpu_t.to(device=dev, non_blocking=(dev.type == "cuda" and is_pinned))
                 break
             except Exception as exc:
@@ -618,12 +636,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         self._check_ram_budget(max(0, new_bytes - old_tier1_bytes))
         if tensor.device.type == "cpu":
             if self.backend == "cuda" and new_bytes > 0:
-                already_pinned = False
-                try:
-                    already_pinned = bool(tensor.is_pinned())
-                except Exception:
-                    already_pinned = False
-                if already_pinned:
+                if self._is_tensor_pinned(tensor):
                     cpu_t = tensor.detach()
                 else:
                     try:

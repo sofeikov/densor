@@ -36,21 +36,59 @@ loss = (lin(a).relu() * 1.5).sum()
 loss.backward()
 ```
 
-### 2. Watch real `/usr/bin/nvidia-smi` on Ubuntu
+### 2. Watch real `/usr/bin/nvidia-smi` on Ubuntu (and `densor-smi` on macOS)
+
+Allocating **32 GiB** across an **Ubuntu RTX 5070 Ti (16 GiB VRAM + 23.5 GiB Tier-1 pinned DDR5)** and a **Mac M1 Pro (25.5 GiB MPS)** automatically spills 4 GiB to pinned host RAM once CUDA passes its 85% high-water mark, while `/usr/bin/nvidia-smi` displays the unified **65,362 MiB (63.8 GiB)** pool live:
 
 ```text
+Sun Dec 13 19:31:47 2026       
 +-----------------------------------------------------------------------------------------+
 | NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
 +-----------------------------------------+------------------------+----------------------+
 | GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
 | Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
 |=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0 Off |                  N/A |
-|  0%   32C    P1             40W /  300W |    2094MiB /  16303MiB |      0%      Default |
+|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0  On |                  N/A |
+|  0%   39C    P1             51W /  300W |   12945MiB /  16303MiB |      0%      Default |
+|                                         |                        |                  N/A |
 +-----------------------------------------+------------------------+----------------------+
 |   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
-| N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
+| N/A   N/A    P0            N/A  /  N/A  |   32777MiB /  65362MiB |     10%      Default |
+|                                         |                        |                  N/A |
 +-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|    0   N/A  N/A            5742      G   /usr/bin/gnome-shell                    249MiB |
+|    0   N/A  N/A            6024      G   /usr/bin/Xwayland                         4MiB |
+|    0   N/A  N/A            6777    C+G   ...88185955192 --disable-logging         27MiB |
+|    0   N/A  N/A          125064      C   ...eikov/densor/.venv/bin/python      12556MiB |
++-----------------------------------------------------------------------------------------+
+```
+
+```text
+Sun Dec 13 19:31:48 2026                                                                   
++-----------------------------------------------------------------------------------------+
+| DENSOR-SMI 0.1.0    Device: densor:0    Mode: CLUSTER (2/2 online)                      |
++-----------------------------------------+------------------------+----------------------+
+| Idx  Device / Worker            Backend | Tier-0 VRAM (Used/Tot) |  Tier-1 RAM / Status |
+|      Endpoint / Shards                  |  Alloc / Driver Detail | Util / Evict / State |
++=========================================+========================+======================+
+|   0  NVIDIA GeForce RTX 5070 Ti    CUDA |    12288MiB / 16303MiB |   4096MiB / 23500MiB |
+|      ubuntu-rtx5070ti (100.68.1... sh:8 |      pt:12.0G sh:16.0G |       0% ev:2 ONLINE |
++-----------------------------------------+------------------------+----------------------+
+|   1  Apple M1 Pro (MPS)             MPS |    16392MiB / 25559MiB |        Unified (MPS) |
+|      mac-mps (127.0.0.1:7702)      sh:8 |     mps:16.0G io:1164M |          64%  ONLINE |
++-----------------------------------------+------------------------+----------------------+
+|   *  Densor Unified (densor:0)  UNIFIED |    28680MiB / 41862MiB |   4096MiB / 23500MiB |
+|      2/2 nodes, 16 shards               | Pool:32.0GiB / 63.8GiB |       64% ev:2 50.1% |
++-----------------------------------------+------------------------+----------------------+
+| Host: Apple M1 Pro (14c GPU) | Host RAM: 22259MiB / 32768MiB | IOAccel: 1164M           |
++-----------------------------------------------------------------------------------------+
 ```
 
 ---
