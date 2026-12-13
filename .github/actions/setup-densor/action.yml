@@ -25,12 +25,12 @@ runs:
       shell: bash
       run: |
         uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch
-        uv pip install --python .venv/bin/python numpy fastapi uvicorn setuptools wheel ninja pytest pytest-xdist
+        uv pip install --python .venv/bin/python numpy fastapi uvicorn typer setuptools wheel ninja pytest pytest-xdist
 
     - name: Install PyTorch and dependencies (macOS)
       if: runner.os == 'macOS'
       shell: bash
-      run: uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools wheel ninja pytest pytest-xdist
+      run: uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer setuptools wheel ninja pytest pytest-xdist
 
     - name: Compute C++ extension cache key
       id: ext-key

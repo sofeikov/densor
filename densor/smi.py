@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
@@ -13,10 +12,16 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Annotated, Any
 
+import typer
+
+from .cli_utils import run_typer_cli
 from .client import WorkerClient
+from .logging_utils import configure_logging, get_logger
 from .runtime import discover_endpoints
+
+logger = get_logger(__name__)
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
@@ -33,6 +38,7 @@ _NON_DELEGATING_FLAGS = frozenset(
         "--count",
         "-c",
         "--no-clear",
+        "--log-level",
         "-h",
         "--help",
     }
@@ -43,6 +49,7 @@ _NON_DELEGATING_PREFIXES = (
     "--state-file=",
     "--timeout=",
     "--count=",
+    "--log-level=",
 )
 
 
@@ -310,8 +317,8 @@ def probe_host_ram(platform_name: str | None = None) -> tuple[int, int]:
                 )
             used_b = min(max(total_b - avail_b, 0), total_b)
             return used_b, total_b
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping NVML state refresh: %s", exc)
     return 0, 0
 
 
@@ -347,8 +354,8 @@ def probe_local_macos_gpu() -> dict[str, Any] | None:
             ioreg_alloc = int(m_alloc.group(1))
         if m_util:
             util_gpu = min(max(int(m_util.group(1)), 0), 100)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping NVML state refresh: %s", exc)
 
     if device_name == "Apple Silicon GPU":
         try:
@@ -370,8 +377,8 @@ def probe_local_macos_gpu() -> dict[str, Any] | None:
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             mps_available = True
             mps_rec_max = int(torch.mps.recommended_max_memory())
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping NVML state refresh: %s", exc)
 
     host_ram_used, host_ram_total = probe_host_ram("darwin")
     return {
@@ -824,8 +831,8 @@ def maybe_refresh_nvml_state_file(
         tmp_path = state_path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp_path, state_path)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping NVML state refresh: %s", exc)
 
 
 def _should_skip_nvml_delegation(argv: list[str]) -> bool:
@@ -956,108 +963,64 @@ def _try_delegate_linux_nvml(argv: list[str]) -> int | None:
         return 0
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="densor-smi",
-        description="Cross-platform Densor unified GPU + tiered memory monitor (macOS MPS & Linux CUDA)",
-    )
-    parser.add_argument(
-        "command",
-        nargs="?",
-        choices=["watch"],
-        help="Optional subcommand: 'watch' refreshes live until interrupted",
-    )
-    parser.add_argument(
-        "watch_interval",
-        nargs="?",
-        type=float,
-        help="Refresh interval in seconds when using 'watch' (default: 1.0)",
-    )
-    parser.add_argument(
-        "-l",
-        "--loop",
-        "-n",
-        "--interval",
-        dest="interval",
-        type=float,
-        default=None,
-        help="Refresh continuously every N seconds (supports fractional intervals)",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON (compact NDJSON stream when used with -l / watch)",
-    )
-    parser.add_argument(
-        "--table",
-        action="store_true",
-        help="Force Python cross-platform table even when Linux NVML nvidia-smi shim is available",
-    )
-    parser.add_argument(
-        "--no-nvml",
-        action="store_true",
-        help="Disable Linux NVML nvidia-smi delegation",
-    )
-    parser.add_argument(
-        "--workers",
-        default=None,
-        help="Override worker endpoints ([name=]host:port,... or JSON array)",
-    )
-    parser.add_argument(
-        "--state-file",
-        default=None,
-        help="Read telemetry snapshot from an NVML cluster state JSON file instead of polling workers",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=float,
-        default=2.0,
-        help="Per-worker RPC timeout in seconds (default: 2.0)",
-    )
-    parser.add_argument(
-        "-c",
-        "--count",
-        type=int,
-        default=None,
-        help="Maximum number of refresh iterations before exiting",
-    )
-    parser.add_argument(
-        "--no-clear",
-        action="store_true",
-        help="Do not emit ANSI clear-screen escapes during TTY live refresh",
-    )
-    return parser
+app = typer.Typer(
+    name="densor-smi",
+    help="Cross-platform Densor unified GPU + tiered memory monitor (macOS MPS & Linux CUDA).",
+    add_completion=False,
+    rich_markup_mode=None,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 
 
-def main(argv: list[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
+def _execute_smi(
+    *,
+    interval: float | None,
+    json_output: bool,
+    table: bool,
+    no_nvml: bool,
+    workers: str | None,
+    state_file: str | None,
+    timeout: float,
+    count: int | None,
+    no_clear: bool,
+    log_level: str,
+) -> int:
+    """Validate CLI options and run the densor-smi snapshot or refresh loop.
 
-    delegated_rc = _try_delegate_linux_nvml(raw_argv)
-    if delegated_rc is not None:
-        return delegated_rc
+    Args:
+        interval: Refresh interval in seconds, or ``None`` for single-shot mode.
+        json_output: Emit JSON (or compact NDJSON stream during loop mode).
+        table: Unused flag retained for Linux non-delegation CLI compatibility.
+        no_nvml: Unused flag retained for Linux non-delegation CLI compatibility.
+        workers: Optional worker endpoint override string.
+        state_file: Optional NVML state JSON file path.
+        timeout: Per-worker RPC timeout in seconds.
+        count: Optional maximum number of refresh iterations.
+        no_clear: Disable ANSI screen clearing during TTY live refresh.
+        log_level: Logging severity level name.
 
-    parser = _build_parser()
-    args = parser.parse_args(raw_argv)
+    Returns:
+        Exit code (``0`` on normal completion or interrupt).
 
-    interval: float | None = args.interval
-    if args.command == "watch" and interval is None:
-        interval = args.watch_interval if args.watch_interval is not None else 1.0
-    elif args.watch_interval is not None and args.command != "watch":
-        parser.error(f"unrecognized arguments: {args.watch_interval}")
+    Raises:
+        typer.BadParameter: If ``interval <= 0`` or ``count < 1``.
+    """
+    del table, no_nvml
+    configure_logging(level=log_level)
 
     if interval is not None and interval <= 0:
-        parser.error("refresh interval must be > 0")
-    if args.count is not None and args.count < 1:
-        parser.error("--count must be >= 1")
+        raise typer.BadParameter("refresh interval must be > 0", param_hint="--interval")
+    if count is not None and count < 1:
+        raise typer.BadParameter("--count must be >= 1", param_hint="--count")
 
     poller: ClusterPoller | None = None
-    if args.state_file is None:
-        endpoints = parse_workers_spec(args.workers) if args.workers else discover_endpoints()
-        poller = ClusterPoller(endpoints, timeout=args.timeout)
+    if state_file is None:
+        endpoints = parse_workers_spec(workers) if workers else discover_endpoints()
+        poller = ClusterPoller(endpoints, timeout=timeout)
 
-    is_loop = interval is not None or (args.count is not None and args.count > 1)
+    is_loop = interval is not None or (count is not None and count > 1)
     effective_interval = interval if interval is not None else 1.0
-    use_ansi = is_loop and not args.json and not args.no_clear and sys.stdout.isatty()
+    use_ansi = is_loop and not json_output and not no_clear and sys.stdout.isatty()
 
     try:
         if use_ansi:
@@ -1067,27 +1030,27 @@ def main(argv: list[str] | None = None) -> int:
         iteration = 0
         while True:
             t0 = time.monotonic()
-            snapshot = collect_snapshot(poller=poller, state_file=args.state_file)
-            if args.json:
+            snapshot = collect_snapshot(poller=poller, state_file=state_file)
+            if json_output:
                 if is_loop:
                     sys.stdout.write(json.dumps(snapshot, separators=(",", ":")) + "\n")
                 else:
                     sys.stdout.write(json.dumps(snapshot, indent=2) + "\n")
                 sys.stdout.flush()
             else:
-                table = render_table(snapshot)
+                rendered = render_table(snapshot)
                 if use_ansi:
-                    sys.stdout.write("\033[2J\033[H" + table + "\n")
+                    sys.stdout.write("\033[2J\033[H" + rendered + "\n")
                 else:
                     if iteration > 0:
                         sys.stdout.write("\n")
-                    sys.stdout.write(table + "\n")
+                    sys.stdout.write(rendered + "\n")
                 sys.stdout.flush()
 
             iteration += 1
             if not is_loop:
                 break
-            if args.count is not None and iteration >= args.count:
+            if count is not None and iteration >= count:
                 break
 
             elapsed = time.monotonic() - t0
@@ -1104,6 +1067,258 @@ def main(argv: list[str] | None = None) -> int:
             poller.close()
 
     return 0
+
+
+def _pick_option(
+    ctx: typer.Context,
+    root_opts: dict[str, Any],
+    name: str,
+    value: Any,
+) -> Any:
+    """Resolve an option value preferring explicit subcommand args over root args.
+
+    Args:
+        ctx: Active Typer/Click subcommand context.
+        root_opts: Option values captured on the root CLI callback.
+        name: Parameter name on the subcommand function.
+        value: Value passed to the subcommand parameter.
+
+    Returns:
+        Explicit subcommand value when supplied on the subcommand, otherwise the
+        root value if present, falling back to ``value``.
+    """
+    source = ctx.get_parameter_source(name)
+    if source is not None and getattr(source, "name", None) != "DEFAULT":
+        return value
+    return root_opts.get(name, value)
+
+
+@app.callback(
+    invoke_without_command=True,
+    help="Cross-platform Densor unified GPU + tiered memory monitor (macOS MPS & Linux CUDA).",
+)
+def smi_root(
+    ctx: typer.Context,
+    interval: Annotated[
+        float | None,
+        typer.Option(
+            "-l",
+            "--loop",
+            "-n",
+            "--interval",
+            help="Refresh continuously every N seconds (supports fractional intervals).",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit structured JSON (compact NDJSON stream when used with -l / watch).",
+        ),
+    ] = False,
+    table: Annotated[
+        bool,
+        typer.Option(
+            "--table",
+            help="Force Python cross-platform table even when Linux NVML nvidia-smi shim is available.",
+        ),
+    ] = False,
+    no_nvml: Annotated[
+        bool,
+        typer.Option("--no-nvml", help="Disable Linux NVML nvidia-smi delegation."),
+    ] = False,
+    workers: Annotated[
+        str | None,
+        typer.Option("--workers", help="Override worker endpoints ([name=]host:port,... or JSON array)."),
+    ] = None,
+    state_file: Annotated[
+        str | None,
+        typer.Option(
+            "--state-file",
+            help="Read telemetry snapshot from an NVML cluster state JSON file instead of polling workers.",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-worker RPC timeout in seconds."),
+    ] = 2.0,
+    count: Annotated[
+        int | None,
+        typer.Option("-c", "--count", help="Maximum number of refresh iterations before exiting."),
+    ] = None,
+    no_clear: Annotated[
+        bool,
+        typer.Option("--no-clear", help="Do not emit ANSI clear-screen escapes during TTY live refresh."),
+    ] = False,
+    log_level: Annotated[
+        str,
+        typer.Option(
+            "--log-level",
+            envvar="DENSOR_LOG_LEVEL",
+            help="Logging level (DEBUG, INFO, WARNING, ERROR).",
+        ),
+    ] = "WARNING",
+) -> None:
+    """Display unified Densor GPU and tiered memory status, or forward options to ``watch``.
+
+    Args:
+        ctx: Typer command invocation context.
+        interval: Optional refresh interval in seconds.
+        json_output: Emit structured JSON or NDJSON stream instead of a table.
+        table: Force Python table rendering instead of Linux NVML delegation.
+        no_nvml: Disable Linux NVML delegation.
+        workers: Explicit worker endpoints override string.
+        state_file: Optional NVML cluster state JSON file path.
+        timeout: Per-worker RPC timeout in seconds.
+        count: Maximum number of refresh iterations.
+        no_clear: Suppress ANSI clear-screen escapes during TTY loops.
+        log_level: Logging severity level name.
+    """
+    opts = {
+        "interval": interval,
+        "json_output": json_output,
+        "table": table,
+        "no_nvml": no_nvml,
+        "workers": workers,
+        "state_file": state_file,
+        "timeout": timeout,
+        "count": count,
+        "no_clear": no_clear,
+        "log_level": log_level,
+    }
+    ctx.obj = opts
+    if ctx.invoked_subcommand is not None:
+        return
+    rc = _execute_smi(**opts)
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+@app.command(
+    "watch",
+    help="Continuously refresh Densor GPU and tiered memory telemetry until interrupted.",
+)
+def watch_command(
+    ctx: typer.Context,
+    watch_interval: Annotated[
+        float | None,
+        typer.Argument(help="Refresh interval in seconds (default: 1.0)."),
+    ] = None,
+    interval: Annotated[
+        float | None,
+        typer.Option(
+            "-l",
+            "--loop",
+            "-n",
+            "--interval",
+            help="Refresh continuously every N seconds (supports fractional intervals).",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit structured JSON (compact NDJSON stream when used with -l / watch).",
+        ),
+    ] = False,
+    table: Annotated[
+        bool,
+        typer.Option(
+            "--table",
+            help="Force Python cross-platform table even when Linux NVML nvidia-smi shim is available.",
+        ),
+    ] = False,
+    no_nvml: Annotated[
+        bool,
+        typer.Option("--no-nvml", help="Disable Linux NVML nvidia-smi delegation."),
+    ] = False,
+    workers: Annotated[
+        str | None,
+        typer.Option("--workers", help="Override worker endpoints ([name=]host:port,... or JSON array)."),
+    ] = None,
+    state_file: Annotated[
+        str | None,
+        typer.Option(
+            "--state-file",
+            help="Read telemetry snapshot from an NVML cluster state JSON file instead of polling workers.",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-worker RPC timeout in seconds."),
+    ] = 2.0,
+    count: Annotated[
+        int | None,
+        typer.Option("-c", "--count", help="Maximum number of refresh iterations before exiting."),
+    ] = None,
+    no_clear: Annotated[
+        bool,
+        typer.Option("--no-clear", help="Do not emit ANSI clear-screen escapes during TTY live refresh."),
+    ] = False,
+    log_level: Annotated[
+        str,
+        typer.Option(
+            "--log-level",
+            envvar="DENSOR_LOG_LEVEL",
+            help="Logging level (DEBUG, INFO, WARNING, ERROR).",
+        ),
+    ] = "WARNING",
+) -> None:
+    """Run live-refreshing ``densor-smi`` telemetry loop.
+
+    Args:
+        ctx: Typer subcommand context carrying optional root callback options.
+        watch_interval: Optional positional refresh interval in seconds.
+        interval: Optional flag-specified refresh interval in seconds.
+        json_output: Emit compact NDJSON frames instead of a table.
+        table: Force Python table rendering instead of Linux NVML delegation.
+        no_nvml: Disable Linux NVML delegation.
+        workers: Explicit worker endpoints override string.
+        state_file: Optional NVML cluster state JSON file path.
+        timeout: Per-worker RPC timeout in seconds.
+        count: Maximum number of refresh iterations.
+        no_clear: Suppress ANSI clear-screen escapes during TTY loops.
+        log_level: Logging severity level name.
+    """
+    root_opts = ctx.obj if isinstance(ctx.obj, dict) else {}
+    resolved_interval = _pick_option(ctx, root_opts, "interval", interval)
+    effective_interval = (
+        resolved_interval
+        if resolved_interval is not None
+        else (watch_interval if watch_interval is not None else 1.0)
+    )
+    rc = _execute_smi(
+        interval=effective_interval,
+        json_output=bool(_pick_option(ctx, root_opts, "json_output", json_output)),
+        table=bool(_pick_option(ctx, root_opts, "table", table)),
+        no_nvml=bool(_pick_option(ctx, root_opts, "no_nvml", no_nvml)),
+        workers=_pick_option(ctx, root_opts, "workers", workers),
+        state_file=_pick_option(ctx, root_opts, "state_file", state_file),
+        timeout=float(_pick_option(ctx, root_opts, "timeout", timeout)),
+        count=_pick_option(ctx, root_opts, "count", count),
+        no_clear=bool(_pick_option(ctx, root_opts, "no_clear", no_clear)),
+        log_level=str(_pick_option(ctx, root_opts, "log_level", log_level)),
+    )
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for ``densor-smi`` and ``python -m densor.smi``.
+
+    Args:
+        argv: Optional list of CLI arguments. Uses ``sys.argv[1:]`` when ``None``.
+
+    Returns:
+        Process exit code (``0`` on success or interrupt, non-zero on error).
+    """
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    delegated_rc = _try_delegate_linux_nvml(raw_argv)
+    if delegated_rc is not None:
+        return delegated_rc
+
+    return run_typer_cli(app, argv=raw_argv, prog_name="densor-smi")
 
 
 if __name__ == "__main__":

@@ -1,21 +1,44 @@
 #!/usr/bin/env python3
-"""Poll all densor workers and publish aggregated VRAM state for the NVML nvidia-smi shim."""
+"""Poll all densor workers and publish aggregated VRAM state for the NVML ``nvidia-smi`` shim."""
 
 from __future__ import annotations
 
-import argparse
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
 import time
+from typing import Annotated, Any
 
-from typing import Any
+import typer
 
+from densor.cli_utils import run_typer_cli
 from densor.client import ClusterClient
+from densor.logging_utils import configure_logging, get_logger
 from densor.runtime import discover_endpoints
+
+logger = get_logger("densor.nvml_shim.state_updater")
+
+app = typer.Typer(
+    name="densor-state-updater",
+    help="Poll densor workers and publish aggregated cluster state for the NVML shim.",
+    add_completion=False,
+    rich_markup_mode=None,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 
 
 def _worker_int(info: dict[str, Any], primary: str, fallback: str | None = None) -> int:
+    """Extract an integer field from worker telemetry with an optional fallback key.
+
+    Args:
+        info: Per-worker telemetry dictionary.
+        primary: Preferred dictionary key.
+        fallback: Secondary dictionary key checked when ``primary`` is ``None``.
+
+    Returns:
+        Integer value of the selected field, defaulting to ``0``.
+    """
     val = info.get(primary)
     if val is None and fallback is not None:
         val = info.get(fallback)
@@ -25,7 +48,15 @@ def _worker_int(info: dict[str, Any], primary: str, fallback: str | None = None)
 def build_cluster_state_payload(
     infos: list[dict[str, Any]], now: float | None = None
 ) -> dict[str, Any]:
-    """Aggregate worker INFO responses into the NVML shim state JSON payload."""
+    """Aggregate worker INFO responses into the NVML shim state JSON payload.
+
+    Args:
+        infos: List of per-worker telemetry dictionaries.
+        now: Optional Unix timestamp override for deterministic tests.
+
+    Returns:
+        JSON-serializable dictionary matching ``shim_overrides.c`` expectations.
+    """
     tier0_total = sum(_worker_int(i, "tier0_total", "total_vram") for i in infos)
     tier0_used = sum(_worker_int(i, "tier0_used", "used_vram") for i in infos)
     tier1_total = sum(_worker_int(i, "tier1_total") for i in infos)
@@ -67,43 +98,83 @@ def build_cluster_state_payload(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Densor NVML state updater")
-    parser.add_argument("--out", default="/tmp/densor_cluster_state.json")
-    parser.add_argument("--interval", type=float, default=0.5)
-    args = parser.parse_args()
+@app.command(help="Poll densor workers and write the NVML shim state JSON file.")
+def run_state_updater(
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Output path for the NVML cluster state JSON file."),
+    ] = Path("/tmp/densor_cluster_state.json"),
+    interval: Annotated[
+        float,
+        typer.Option("--interval", help="Polling interval in seconds."),
+    ] = 0.5,
+    log_level: Annotated[
+        str,
+        typer.Option(
+            "--log-level",
+            envvar="DENSOR_LOG_LEVEL",
+            help="Logging level (DEBUG, INFO, WARNING, ERROR).",
+        ),
+    ] = "INFO",
+) -> None:
+    """Continuously poll workers and atomically refresh the NVML state JSON file.
 
-    out_path = Path(args.out)
-    tmp_path = out_path.with_suffix(".json.tmp")
+    Args:
+        out: Destination JSON path read by ``libnvidia-ml.so.1``.
+        interval: Polling period in seconds.
+        log_level: Logging severity level name.
+    """
+    configure_logging(level=log_level)
+    tmp_path = out.with_suffix(".json.tmp")
     cluster: ClusterClient | None = None
+    logger.info("Starting NVML state updater writing to %s every %.2fs", out, interval)
 
-    while True:
-        try:
-            endpoints = discover_endpoints()
-            if cluster is None or len(cluster.workers) != len(endpoints):
-                if cluster is not None:
-                    cluster.close()
-                cluster = ClusterClient(endpoints)
-
-            infos = cluster.info()
-            payload = build_cluster_state_payload(infos)
-            tmp_path.write_text(json.dumps(payload))
-            os.replace(tmp_path, out_path)
-        except Exception as exc:
-            err_payload = {
-                "name": "Densor Unified (CUDA+MPS)",
-                "total_bytes": 41862 * 1024 * 1024,
-                "used_bytes": 0,
-                "util_gpu": 0,
-                "error": str(exc),
-            }
+    try:
+        while True:
             try:
-                tmp_path.write_text(json.dumps(err_payload))
-                os.replace(tmp_path, out_path)
-            except Exception:
-                pass
-        time.sleep(args.interval)
+                endpoints = discover_endpoints()
+                if cluster is None or len(cluster.workers) != len(endpoints):
+                    if cluster is not None:
+                        cluster.close()
+                    cluster = ClusterClient(endpoints)
+
+                infos = cluster.info()
+                payload = build_cluster_state_payload(infos)
+                tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+                os.replace(tmp_path, out)
+            except Exception as exc:
+                logger.warning("Failed to refresh worker telemetry for %s: %s", out, exc)
+                err_payload = {
+                    "name": "Densor Unified (CUDA+MPS)",
+                    "total_bytes": 41862 * 1024 * 1024,
+                    "used_bytes": 0,
+                    "util_gpu": 0,
+                    "error": str(exc),
+                }
+                try:
+                    tmp_path.write_text(json.dumps(err_payload), encoding="utf-8")
+                    os.replace(tmp_path, out)
+                except Exception as write_exc:
+                    logger.error("Failed to write fallback error state to %s: %s", out, write_exc)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        logger.info("NVML state updater shutting down on interrupt")
+    finally:
+        if cluster is not None:
+            cluster.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``nvml_shim/state_updater.py``.
+
+    Args:
+        argv: Optional sequence of CLI arguments. Uses ``sys.argv[1:]`` when ``None``.
+
+    Returns:
+        Process exit code (``0`` on clean exit or interrupt, non-zero on error).
+    """
+    return run_typer_cli(app, argv=argv, prog_name="densor-state-updater")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

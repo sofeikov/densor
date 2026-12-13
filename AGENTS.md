@@ -47,3 +47,25 @@ Treat CI wall time as a first-class engineering constraint. Every PR and push to
 - When adding new top-level directories, keep `.github/scripts/ci-scope.sh` accurate so docs-only PRs continue skipping build/test jobs.
 - Keep macOS CI bounded to at most 2 concurrent jobs (`macos-unit` and `macos-judge`) with `-n 3` workers each so the 10-core `densor-mac` host and MPS GPU are never oversubscribed.
 - Never route pull requests from forks or release tags onto `densor-mac` (enforced by `.github/workflows/pick-runner.yml`).
+
+## Python Code Quality, CLI & Logging Rules
+
+All Python modules across `densor/`, `nvml_shim/`, `scripts/`, and `tests/` must follow these standards:
+
+### 1. Function Type Annotations & Docstrings
+- Include `from __future__ import annotations` at the top of Python modules (keeping runtime-evaluated annotations such as `Annotated`, `Path`, and `typer` imported unconditionally for Typer CLIs).
+- Annotate **every** function and method (public APIs, internal helpers, class methods, properties, and CLI commands) with complete parameter and return type annotations.
+- Document **every** function and method with a Google-style docstring that includes:
+  - A concise summary line (plus extended behavioral context when helpful).
+  - `Args:` explaining every parameter (excluding `self` and `cls`).
+  - `Returns:` explaining the return value whenever the return type is not `None`.
+  - `Raises:` documenting notable exceptions raised by the function.
+
+### 2. CLI Interfaces with Typer (No `argparse`)
+- Never import or use `argparse` anywhere in `densor/`, `nvml_shim/`, or `scripts/`.
+- Build all CLI entry points using `typer` (`typer.Typer`, `Annotated[..., typer.Option(...)]`, `Annotated[..., typer.Argument(...)]`) at module top level (never nested inside `main()`), configured with `add_completion=False`, `rich_markup_mode=None`, and `context_settings={"help_option_names": ["-h", "--help"]}`.
+
+### 3. Structured Logging (No Bare `print()`)
+- Never use bare `print(...)` calls in `densor/`, `nvml_shim/`, or `scripts/`.
+- Use `densor.logging_utils.get_logger(__name__)` (or standard-library `logging` for zero-dependency build scripts like `nvml_shim/generate_shim.py`) with appropriate severity levels (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
+- Reserve `typer.echo` / `sys.stdout.write` strictly for primary structured or formatted CLI stdout output (e.g. `--json`, `densor-smi` tables, `densor-judge` reports), and write directly to user-supplied `TextIO` streams when provided.

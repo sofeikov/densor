@@ -13,6 +13,7 @@ from . import _C
 from . import device_module
 from .client import WorkerError
 from .formatting import install_tensor_str_hook
+from .logging_utils import configure_logging, get_logger
 from .profiler import ProfileResult, profile
 from .runtime import RUNTIME
 
@@ -79,7 +80,7 @@ def empty_cache() -> None:
 
 
 def print_status() -> None:
-    """Print unified virtual GPU VRAM status across all nodes."""
+    """Log unified virtual GPU VRAM status across all connected cluster nodes."""
     device_module.print_status()
 
 
@@ -115,6 +116,8 @@ __all__ = [
     "synchronize",
     "empty_cache",
     "print_status",
+    "configure_logging",
+    "get_logger",
     "default",
     "profile",
     "ProfileResult",

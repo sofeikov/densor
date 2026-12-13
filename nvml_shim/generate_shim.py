@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 import subprocess
+
+logger = logging.getLogger(__name__)
 
 
 def _find_real_nvml() -> str:
@@ -184,8 +187,9 @@ def main() -> None:
     asm_lines.append("")
     asm_lines.append('    .section .note.GNU-stack,"",@progbits')
     (out_dir / "trampolines.S").write_text("\n".join(asm_lines) + "\n")
-    print(f"Generated sym_init.c and trampolines.S for {len(symbols)} NVML symbols ({len(OVERRIDDEN)} overridden)")
+    logger.info("Generated sym_init.c and trampolines.S for %d NVML symbols (%d overridden)", len(symbols), len(OVERRIDDEN))
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     main()
