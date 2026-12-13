@@ -187,7 +187,7 @@ class WorkerError(RuntimeError):
         )
 
 
-RpcObserver = Callable[[str, str, int, int, dict[str, Any]], None]
+RpcObserver = Callable[[str, RpcCommand, int, int, dict[str, Any]], None]
 
 _DEFAULT_BATCH_MAX_SIZE = 64
 _DEFAULT_BATCH_LINGER_US = 200.0
@@ -593,7 +593,7 @@ class WorkerClient:
                 if observer is not None:
                     observer(
                         self.name,
-                        str(req.get("cmd", "")),
+                        RpcCommand(req["cmd"]),
                         len(payload),
                         len(resp_payload),
                         resp,
@@ -898,7 +898,7 @@ class WorkerClient:
             elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
             ok = bool(resp.get("ok", False))
             observer: RpcObserver | None = None
-            primary_cmd_name = RpcCommand.BATCH if frame.is_batch else str(frame.cmds[0].req.get("cmd", ""))
+            primary_cmd = RpcCommand.BATCH if frame.is_batch else RpcCommand(frame.cmds[0].req["cmd"])
             legacy_batch_fallback = (
                 frame.is_batch
                 and not ok
@@ -931,7 +931,7 @@ class WorkerClient:
                         2,
                     )
                 ev = resp.get("evicted", resp.get("evictions", 0))
-                if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and primary_cmd_name != RpcCommand.INFO:
+                if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and primary_cmd != RpcCommand.INFO:
                     self.evictions_observed += ev
                 if not frame.is_batch and frame.cmds[0].req.get("cmd") == RpcCommand.REGISTER_SESSION and ok:
                     self._session_registered = True
@@ -944,7 +944,7 @@ class WorkerClient:
             if observer is not None:
                 observer(
                     self.name,
-                    primary_cmd_name,
+                    primary_cmd,
                     frame.payload_bytes,
                     len(resp_payload),
                     resp,

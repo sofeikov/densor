@@ -11,6 +11,7 @@ import torch
 import torch._tensor_str as _tensor_str_mod
 import torch.utils._python_dispatch
 
+from .enums import MemoryTier
 from .profiler import format_bytes
 
 if TYPE_CHECKING:
@@ -195,7 +196,7 @@ def _format_corner_tensor(
 def _format_placement_summary(
     entry: StorageEntry,
     runtime: DensorRuntime,
-    fetched_tiers: dict[int, str],
+    fetched_tiers: dict[int, MemoryTier],
 ) -> str:
     """Summarize worker shard placement and memory tier residency for display.
 

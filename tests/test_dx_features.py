@@ -25,8 +25,8 @@ class _SpyWorker(DensorWorker):
 
     def __init__(self, name: str, device: torch.device) -> None:
         super().__init__(name=name, device=device)
-        self.recorded_rpcs: list[tuple[str, dict[str, Any], int]] = []
-        self.fail_cmd: str | None = None
+        self.recorded_rpcs: list[tuple[RpcCommand, dict[str, Any], int]] = []
+        self.fail_cmd: RpcCommand | None = None
         self.fail_message: str = "injected worker failure"
         self.tier1_shards: set[int] = set()
 
@@ -36,7 +36,7 @@ class _SpyWorker(DensorWorker):
 
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Handle an RPC request while supporting fault injection and recording."""
-        cmd = req["cmd"]
+        cmd = RpcCommand(req["cmd"])
         if self.fail_cmd is not None and cmd == self.fail_cmd:
             raise RuntimeError(self.fail_message)
         resp, resp_payload = super().handle(req, payload)

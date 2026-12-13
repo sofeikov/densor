@@ -18,7 +18,7 @@ import typer
 
 from .cli_utils import run_typer_cli
 from .client import WorkerClient
-from .enums import Backend
+from .enums import Backend, ClusterMode, WorkerStatus
 from .logging_utils import configure_logging, get_logger
 from .runtime import discover_endpoints
 
@@ -168,13 +168,17 @@ def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str,
     host = ep["host"]
     port = int(ep["port"])
     endpoint = raw.get("endpoint") or f"{host}:{port}"
+    try:
+        backend = Backend(str(raw.get("backend") or Backend.UNKNOWN).lower())
+    except ValueError:
+        backend = Backend.UNKNOWN
     return {
         "name": raw.get("name") or ep.get("name") or endpoint,
         "endpoint": endpoint,
         "host": host,
         "port": port,
-        "status": "online",
-        "backend": str(raw.get("backend") or Backend.UNKNOWN).lower(),
+        "status": WorkerStatus.ONLINE,
+        "backend": backend,
         "device_name": str(raw.get("device_name") or raw.get("backend") or "Unknown"),
         "pid": raw.get("pid"),
         "total_vram_bytes": total_vram,
@@ -230,7 +234,7 @@ def _offline_worker_info(ep: dict[str, Any], error: str) -> dict[str, Any]:
         "endpoint": endpoint,
         "host": host,
         "port": port,
-        "status": Backend.OFFLINE,
+        "status": WorkerStatus.OFFLINE,
         "backend": Backend.OFFLINE,
         "device_name": "Worker Offline",
         "pid": None,
@@ -506,7 +510,7 @@ def probe_local_macos_gpu() -> dict[str, Any] | None:
     }
 
 
-def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[str, ...]) -> dict[str, Any]:
+def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[WorkerStatus, ...]) -> dict[str, Any]:
     """Aggregate unified ``densor:0`` totals across worker rows matching ``active_statuses``.
 
     Args:
@@ -539,7 +543,7 @@ def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[s
         "torch_allocated_bytes": sum(_as_int(r.get("torch_allocated_bytes")) for r in active),
         "shard_bytes": sum(_as_int(r.get("shard_bytes")) for r in active),
         "active_nodes": len(active),
-        "configured_nodes": sum(1 for r in rows if r.get("status") != "local"),
+        "configured_nodes": sum(1 for r in rows if r.get("status") != WorkerStatus.LOCAL),
     }
 
 
@@ -558,14 +562,18 @@ def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
     for idx, w in enumerate(raw.get("workers", [])):
         total_vram = _as_int(w.get("total_vram"))
         used_vram = _as_int(w.get("used_vram"))
+        try:
+            w_backend = Backend(str(w.get("backend") or Backend.UNKNOWN).lower())
+        except ValueError:
+            w_backend = Backend.UNKNOWN
         workers.append(
             {
                 "name": w.get("name") or f"worker-{idx}",
                 "endpoint": w.get("endpoint") or "state-file",
                 "host": "state-file",
                 "port": 0,
-                "status": "online",
-                "backend": str(w.get("backend") or Backend.UNKNOWN).lower(),
+                "status": WorkerStatus.ONLINE,
+                "backend": w_backend,
                 "device_name": str(w.get("device_name") or w.get("backend") or "Unknown"),
                 "pid": w.get("pid"),
                 "total_vram_bytes": total_vram,
@@ -593,7 +601,7 @@ def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
         )
 
     if workers:
-        unified = _compute_unified_totals(workers, ("online",))
+        unified = _compute_unified_totals(workers, (WorkerStatus.ONLINE,))
     else:
         total_b = _as_int(raw.get("total_bytes"))
         used_b = _as_int(raw.get("used_bytes"))
@@ -625,7 +633,7 @@ def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
     return {
         "timestamp": float(raw.get("updated_at") or time.time()),
         "platform": sys.platform,
-        "mode": "state-file",
+        "mode": ClusterMode.STATE_FILE,
         "unified": unified,
         "workers": workers,
         "local_host": None,
@@ -672,7 +680,7 @@ def collect_snapshot(
 
     if local_host is not None:
         for w in workers:
-            if w["status"] == "online" and w["backend"] == Backend.MPS and _is_local_host(w.get("host", "")):
+            if w["status"] == WorkerStatus.ONLINE and w["backend"] == Backend.MPS and _is_local_host(w.get("host", "")):
                 if w["host_ram_total_bytes"] == 0:
                     w["host_ram_total_bytes"] = local_host["host_ram_total_bytes"]
                     w["host_ram_used_bytes"] = local_host["host_ram_used_bytes"]
@@ -683,15 +691,16 @@ def collect_snapshot(
                 if w["util_gpu"] == 0:
                     w["util_gpu"] = local_host["util_gpu"]
 
-    online_count = sum(1 for w in workers if w["status"] == "online")
+    online_count = sum(1 for w in workers if w["status"] == WorkerStatus.ONLINE)
     has_local_mps = local_host is not None and (
         bool(local_host.get("mps_available"))
         or _as_int(local_host.get("mps_recommended_max_bytes")) > 0
         or _as_int(local_host.get("ioreg_in_use_bytes")) > 0
     )
 
+    mode: ClusterMode
     if online_count == 0 and has_local_mps and local_host is not None:
-        mode = "local"
+        mode = ClusterMode.LOCAL
         dev_name = str(local_host.get("device_name") or "Apple Silicon GPU")
         if "(MPS)" not in dev_name:
             dev_name = f"{dev_name} (MPS)"
@@ -704,7 +713,7 @@ def collect_snapshot(
             "endpoint": "local",
             "host": "127.0.0.1",
             "port": 0,
-            "status": "local",
+            "status": WorkerStatus.LOCAL,
             "backend": Backend.MPS,
             "device_name": dev_name,
             "pid": None,
@@ -728,11 +737,11 @@ def collect_snapshot(
             "error": None,
         }
         rows = [local_row, *workers]
-        unified = _compute_unified_totals(rows, ("local",))
+        unified = _compute_unified_totals(rows, (WorkerStatus.LOCAL,))
     else:
-        mode = "cluster"
+        mode = ClusterMode.CLUSTER
         rows = workers
-        unified = _compute_unified_totals(rows, ("online",))
+        unified = _compute_unified_totals(rows, (WorkerStatus.ONLINE,))
 
     return {
         "timestamp": time.time(),
@@ -855,13 +864,13 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
 
     unified = snapshot.get("unified", {})
     workers = snapshot.get("workers", [])
-    mode = str(snapshot.get("mode") or "cluster")
+    mode = str(snapshot.get("mode") or ClusterMode.CLUSTER)
     active_nodes = _as_int(unified.get("active_nodes"))
     configured_nodes = _as_int(unified.get("configured_nodes"), len(workers))
 
-    if mode == "local":
+    if mode == ClusterMode.LOCAL:
         mode_desc = "LOCAL MPS"
-    elif mode == "state-file":
+    elif mode == ClusterMode.STATE_FILE:
         mode_desc = f"STATE-FILE ({active_nodes} nodes)"
     else:
         mode_desc = f"CLUSTER ({active_nodes}/{configured_nodes} online)"
@@ -877,7 +886,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
     ]
 
     for idx, w in enumerate(workers):
-        status = str(w.get("status") or Backend.OFFLINE)
+        status = str(w.get("status") or WorkerStatus.OFFLINE)
         backend = str(w.get("backend") or Backend.UNKNOWN).lower()
         tag = _trunc(backend.upper(), 7)
         dev_name = str(w.get("device_name") or "Unknown")
@@ -887,7 +896,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
         endpoint = str(w.get("endpoint") or "")
         shards = _as_int(w.get("num_shards"))
 
-        if status == Backend.OFFLINE:
+        if status == WorkerStatus.OFFLINE:
             col1_l2 = f"     {_trunc(f'{w_name} ({endpoint})', 34)}"
             col2_l1 = "N/A"
             col2_l2 = _trunc(str(w.get("error") or "unreachable"), 22)
@@ -918,7 +927,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
             else:
                 col3_l1 = _fmt_pair(t1_used, t1_total, 20)
 
-            state_lbl = "LOCAL" if status == "local" else "ONLINE"
+            state_lbl = "LOCAL" if status == WorkerStatus.LOCAL else "ONLINE"
             util = _as_int(w.get("util_gpu"))
             ev = _as_int(w.get("evictions"))
             if ev > 0:
@@ -942,7 +951,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
     u_util = _as_int(unified.get("util_gpu"))
     u_ev = _as_int(unified.get("evictions"))
 
-    if mode == "local":
+    if mode == ClusterMode.LOCAL:
         nodes_summary = f"local MPS, {u_shards} shards"
     else:
         nodes_summary = f"{active_nodes}/{configured_nodes} nodes, {u_shards} shards"
@@ -1000,7 +1009,7 @@ def maybe_refresh_nvml_state_file(
         endpoints = discover_endpoints()
         with ClusterPoller(endpoints, timeout=timeout) as poller:
             workers = poller.poll()
-        online = [w for w in workers if w["status"] == "online"]
+        online = [w for w in workers if w["status"] == WorkerStatus.ONLINE]
         if not online:
             return
 

@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TextIO
 
-from .enums import SESSION_COMMANDS
+from .enums import SESSION_COMMANDS, RpcCommand
 from .logging_utils import ensure_logging, get_logger
 
 if TYPE_CHECKING:
@@ -364,7 +364,7 @@ class DensorProfiler:
     def record_rpc(
         self,
         worker_name: str,
-        cmd: str,
+        cmd: RpcCommand,
         tx_bytes: int,
         rx_bytes: int,
         resp: dict[str, Any],

@@ -150,7 +150,7 @@ class SessionLeaseTests(unittest.TestCase):
     def _add_worker(
         self,
         name: str,
-        device_str: str = Backend.CPU,
+        device_str: Backend | str = Backend.CPU,
         *,
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.05,

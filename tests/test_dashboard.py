@@ -24,7 +24,18 @@ import torch
 
 import densor
 from densor import dashboard
-from densor.enums import Backend, MemoryTier, RpcCommand
+from densor.enums import (
+    Backend,
+    MemoryTier,
+    OpPath,
+    ProbeAction,
+    RpcCommand,
+    ShardTierSummary,
+    TopologyEdgeKind,
+    TopologyLayout,
+    TopologyNodeKind,
+    WorkerStatus,
+)
 from densor.worker import DensorWorker, _serve_client
 
 
@@ -193,19 +204,19 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertEqual(cluster["unified"]["active_nodes"], 2)
                 self.assertIsNotNone(cluster["unified"]["avg_rtt_ms"])
                 for wk in cluster["workers"]:
-                    self.assertEqual(wk["status"], "online")
+                    self.assertEqual(wk["status"], WorkerStatus.ONLINE)
                     self.assertIsInstance(wk["rtt_ms"], float)
                     self.assertGreaterEqual(wk["num_shards"], 1)
 
                 topo = cluster["topology"]
-                self.assertEqual(topo["layout"], "hub-and-spoke")
-                ctrl_nodes = [n for n in topo["nodes"] if n["kind"] == "controller"]
-                wk_nodes = [n for n in topo["nodes"] if n["kind"] == "worker"]
+                self.assertEqual(topo["layout"], TopologyLayout.HUB_AND_SPOKE)
+                ctrl_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.CONTROLLER]
+                wk_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.WORKER]
                 self.assertEqual(len(ctrl_nodes), 1)
                 self.assertEqual(len(wk_nodes), 2)
                 self.assertEqual(len(topo["edges"]), 2)
                 ctrl_id = ctrl_nodes[0]["id"]
-                self.assertTrue(all(e["source"] == ctrl_id and e["kind"] == "control" for e in topo["edges"]))
+                self.assertTrue(all(e["source"] == ctrl_id and e["kind"] == TopologyEdgeKind.CONTROL for e in topo["edges"]))
                 self.assertEqual({e["target"] for e in topo["edges"]}, {n["id"] for n in wk_nodes})
 
                 # 4. GET /api/shards reflects live StorageEntry placements & Tier-0/Tier-1 residency
@@ -236,7 +247,7 @@ class DashboardIntegrationTests(unittest.TestCase):
 
                 code, shards_ev = _http_json(f"{srv.url}/api/shards?tier=mixed")
                 self.assertEqual(code, 200)
-                self.assertTrue(any(e["storage_id"] == x_sid and e["tier"] == "mixed" for e in shards_ev["shards"]))
+                self.assertTrue(any(e["storage_id"] == x_sid and e["tier"] == ShardTierSummary.MIXED for e in shards_ev["shards"]))
                 self.assertGreater(shards_ev["tier_summary"]["tier1_bytes"], 0)
 
                 # 5. GET /api/ops/recent distinguishes native GPU vs CPU fallback
@@ -248,7 +259,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 code, ops_fb = _http_json(f"{srv.url}/api/ops/recent?path=cpu_fallback")
                 self.assertEqual(code, 200)
                 self.assertTrue(any("sort" in op["full_op"] for op in ops_fb["ops"]))
-                self.assertTrue(all(op["path"] == "cpu_fallback" for op in ops_fb["ops"]))
+                self.assertTrue(all(op["path"] == OpPath.CPU_FALLBACK for op in ops_fb["ops"]))
 
                 code, ops_nat = _http_json(f"{srv.url}/api/ops/recent?path=native")
                 self.assertEqual(code, 200)
@@ -299,7 +310,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 code, alloc_res = _http_json(
                     f"{srv.url}/api/probe",
                     method="POST",
-                    body={"action": "alloc", "size_mb": 1},
+                    body={"action": ProbeAction.ALLOC, "size_mb": 1},
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(alloc_res["ok"])
@@ -308,15 +319,15 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertGreaterEqual(shards["count"], 1)
 
-                code, nat_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": "native_op"})
+                code, nat_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": ProbeAction.NATIVE_OP})
                 self.assertEqual(code, 200)
                 self.assertTrue(nat_res["ok"])
 
-                code, fb_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": "fallback_op"})
+                code, fb_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": ProbeAction.FALLBACK_OP})
                 self.assertEqual(code, 200)
                 self.assertTrue(fb_res["ok"])
 
-                code, clr_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": "clear_probe"})
+                code, clr_res = _http_json(f"{srv.url}/api/probe", method="POST", body={"action": ProbeAction.CLEAR_PROBE})
                 self.assertEqual(code, 200)
                 self.assertEqual(clr_res["remaining_storages"], 0)
 
@@ -330,7 +341,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 code, err = _http_json(
                     f"{srv_ro.url}/api/probe",
                     method="POST",
-                    body={"action": "alloc", "size_mb": 1},
+                    body={"action": ProbeAction.ALLOC, "size_mb": 1},
                 )
                 self.assertEqual(code, 403)
                 self.assertIn("detail", err)

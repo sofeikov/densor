@@ -20,7 +20,7 @@ import torch
 
 from densor import smi
 from densor.client import WorkerClient
-from densor.enums import Backend, RpcCommand
+from densor.enums import Backend, ClusterMode, RpcCommand, WorkerStatus
 from densor.worker import DensorWorker, _serve_client
 
 _GIB = 1024 * 1024 * 1024
@@ -54,7 +54,7 @@ class RenderTableTests(unittest.TestCase):
         snapshot = {
             "timestamp": 1797166035.0,
             "platform": "darwin",
-            "mode": "cluster",
+            "mode": ClusterMode.CLUSTER,
             "unified": {
                 "device": "densor:0",
                 "name": "Densor Unified (CUDA+MPS)",
@@ -76,7 +76,7 @@ class RenderTableTests(unittest.TestCase):
                 {
                     "name": "ubuntu-rtx5070ti",
                     "endpoint": "100.68.165.35:7701",
-                    "status": "online",
+                    "status": WorkerStatus.ONLINE,
                     "backend": Backend.CUDA,
                     "device_name": "NVIDIA GeForce RTX 5070 Ti",
                     "tier0_total_bytes": 16 * _GIB,
@@ -93,7 +93,7 @@ class RenderTableTests(unittest.TestCase):
                 {
                     "name": "mac-mps",
                     "endpoint": "127.0.0.1:7702",
-                    "status": "online",
+                    "status": WorkerStatus.ONLINE,
                     "backend": Backend.MPS,
                     "device_name": "Apple M1 Pro (MPS)",
                     "tier0_total_bytes": 25 * _GIB,
@@ -129,7 +129,7 @@ class RenderTableTests(unittest.TestCase):
         snapshot = {
             "timestamp": 1797166035.0,
             "platform": "darwin",
-            "mode": "cluster",
+            "mode": ClusterMode.CLUSTER,
             "unified": {
                 "device": "densor:0",
                 "name": "Densor Unified (CUDA+MPS)",
@@ -149,7 +149,7 @@ class RenderTableTests(unittest.TestCase):
                 {
                     "name": "very-long-super-node-hostname-in-datacenter-rack-42",
                     "endpoint": "192.168.100.200:7701",
-                    "status": "online",
+                    "status": WorkerStatus.ONLINE,
                     "backend": Backend.CUDA,
                     "device_name": "NVIDIA H200 SXM 141GB Ultra Long Name Edition",
                     "tier0_total_bytes": 4 * _TIB,
@@ -166,7 +166,7 @@ class RenderTableTests(unittest.TestCase):
                 {
                     "name": "unreachable-mac-worker-with-really-long-name",
                     "endpoint": "10.0.0.99:7702",
-                    "status": "offline",
+                    "status": WorkerStatus.OFFLINE,
                     "backend": Backend.OFFLINE,
                     "device_name": "Worker Offline",
                     "error": "ConnectionRefusedError: [Errno 61] Connection refused after very long details",
@@ -196,7 +196,7 @@ class RenderTableTests(unittest.TestCase):
         }
         with mock.patch.object(smi, "probe_local_macos_gpu", return_value=fake_local):
             snapshot = smi.collect_snapshot(poller=None, include_local_probe=True)
-        self.assertEqual(snapshot["mode"], "local")
+        self.assertEqual(snapshot["mode"], ClusterMode.LOCAL)
         self.assertEqual(snapshot["unified"]["tier0_total_bytes"], 25 * _GIB)
         self.assertEqual(snapshot["unified"]["tier0_used_bytes"], 700 * _MIB)
         rendered = smi.render_table(snapshot, now_str="Sun Dec 13 12:47:15 2026")
@@ -442,7 +442,7 @@ class LinuxDelegationAndStateFileTests(unittest.TestCase):
             with contextlib.redirect_stdout(buf_json):
                 self.assertEqual(smi.main(["--state-file", tf_path, "--json"]), 0)
             parsed = json.loads(buf_json.getvalue())
-            self.assertEqual(parsed["mode"], "state-file")
+            self.assertEqual(parsed["mode"], ClusterMode.STATE_FILE)
             self.assertEqual(parsed["unified"]["pool_total_bytes"], 89 * _GIB)
             self.assertEqual(parsed["unified"]["pool_used_bytes"], 13 * _GIB)
 

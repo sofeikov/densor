@@ -29,7 +29,7 @@ class _SpyWorker(DensorWorker):
             device: Execution device.
         """
         super().__init__(name=name, device=device)
-        self.recorded_cmds: list[str] = []
+        self.recorded_cmds: list[RpcCommand] = []
 
     def clear_recorded(self) -> None:
         """Clear previously recorded RPC command names."""
@@ -45,7 +45,7 @@ class _SpyWorker(DensorWorker):
         Returns:
             Tuple of ``(response_header, response_payload)``.
         """
-        self.recorded_cmds.append(str(req["cmd"]))
+        self.recorded_cmds.append(RpcCommand(req["cmd"]))
         return super().handle(req, payload)
 
 

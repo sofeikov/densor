@@ -176,19 +176,134 @@ class StrictMode(StrEnum):
     ERROR = "error"
 
 
+class WorkerStatus(StrEnum):
+    """Availability status values for cluster and local workers."""
+
+    ONLINE = "online"
+    OFFLINE = "offline"
+    LOCAL = "local"
+
+
+class TelemetrySource(StrEnum):
+    """Hardware telemetry collector source identifiers for a worker."""
+
+    NVIDIA_SMI = "nvidia-smi"
+    IOREG_MPS = "ioreg+mps"
+    CPU = "cpu"
+    OFFLINE = "offline"
+    UNKNOWN = "unknown"
+
+
+class TopologyNodeKind(StrEnum):
+    """Node role classifications in the cluster topology graph."""
+
+    CONTROLLER = "controller"
+    WORKER = "worker"
+
+
+class TopologyEdgeKind(StrEnum):
+    """Link classifications connecting cluster topology graph nodes."""
+
+    CONTROL = "control"
+    P2P = "p2p"
+
+
+class TopologyLayout(StrEnum):
+    """Layout algorithm identifiers for the cluster topology graph."""
+
+    HUB_AND_SPOKE = "hub-and-spoke"
+    MESH = "mesh"
+    DAG = "dag"
+
+
+class TransportKind(StrEnum):
+    """Underlying transport protocols for controller-to-worker links."""
+
+    TCP = "tcp"
+    LOOPBACK = "loopback"
+
+
+class ClusterMode(StrEnum):
+    """Collection source modes for cluster snapshots and the debug dashboard."""
+
+    CLUSTER = "cluster"
+    LOCAL = "local"
+    STATE_FILE = "state-file"
+
+
+class ShardTierSummary(StrEnum):
+    """Aggregate memory tier residency labels across a sharded logical tensor."""
+
+    TIER0 = "tier0"
+    TIER1 = "tier1"
+    MIXED = "mixed"
+
+
+class TierFilter(StrEnum):
+    """Supported tier filter values for ``GET /api/shards`` queries."""
+
+    ALL = "all"
+    TIER0 = "tier0"
+    TIER1 = "tier1"
+    MIXED = "mixed"
+
+
+class ShardSource(StrEnum):
+    """Origin subsystem reporting a tracked tensor storage entry."""
+
+    RUNTIME = "runtime"
+    WORKER = "worker"
+
+
+class OpPath(StrEnum):
+    """Execution dispatch paths recorded in the runtime operation ring buffer."""
+
+    NATIVE = "native"
+    CPU_FALLBACK = "cpu_fallback"
+
+
+class SessionStatus(StrEnum):
+    """Controller and worker session lease lifecycle statuses."""
+
+    ACTIVE = "active"
+    UNTRACKED = "untracked"
+
+
+class ProbeAction(StrEnum):
+    """Supported loopback diagnostic probe actions for ``POST /api/probe``."""
+
+    ALLOC = "alloc"
+    NATIVE_OP = "native_op"
+    FALLBACK_OP = "fallback_op"
+    CLEAR_PROBE = "clear_probe"
+
+
 __all__ = [
     "Backend",
     "BinaryOp",
     "CONTROL_NO_DELAY_COMMANDS",
+    "ClusterMode",
     "IndexSelectMode",
     "InplaceInitOp",
     "MatmulOp",
     "MemoryTier",
+    "OpPath",
+    "ProbeAction",
     "ReduceOp",
     "RpcCommand",
     "SESSION_COMMANDS",
     "SESSION_LIFECYCLE_COMMANDS",
+    "SessionStatus",
+    "ShardSource",
+    "ShardTierSummary",
     "StrictMode",
+    "TelemetrySource",
     "TernaryOp",
+    "TierFilter",
+    "TopologyEdgeKind",
+    "TopologyLayout",
+    "TopologyNodeKind",
+    "TransportKind",
     "UnaryOp",
+    "WorkerStatus",
 ]

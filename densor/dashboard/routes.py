@@ -6,12 +6,13 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 import anyio
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 
+from ..enums import OpPath, TierFilter
 from .schemas import (
     ClusterResponse,
     DashboardSnapshot,
@@ -104,7 +105,7 @@ def get_cluster(state: Annotated[DashboardState, Depends(get_dashboard_state)]) 
 def get_shards(
     state: Annotated[DashboardState, Depends(get_dashboard_state)],
     worker: Annotated[str | None, Query()] = None,
-    tier: Annotated[str | None, Query()] = None,
+    tier: Annotated[TierFilter | None, Query()] = None,
     dtype: Annotated[str | None, Query()] = None,
     session: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
@@ -127,7 +128,7 @@ def get_shards(
 def get_ops_recent(
     state: Annotated[DashboardState, Depends(get_dashboard_state)],
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
-    path: Annotated[Literal["native", "cpu_fallback"] | None, Query()] = None,
+    path: Annotated[OpPath | None, Query()] = None,
     q: Annotated[str | None, Query()] = None,
     query: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:

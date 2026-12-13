@@ -48,7 +48,7 @@ def run_judge(
     endpoints: list[dict[str, Any]] | None = None,
     force_local: bool = False,
     num_workers: int = 2,
-    device: str = Backend.AUTO,
+    device: Backend | str = Backend.AUTO,
     seed: int | None = None,
     fuzz_cases: int = 40,
     quick: bool = False,

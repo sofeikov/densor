@@ -8,6 +8,18 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * Backend
+         * @description Execution device and telemetry backend identifiers across workers and monitoring.
+         * @enum {string}
+         */
+        Backend: "cuda" | "mps" | "cpu" | "auto" | "controller" | "offline" | "unknown";
+        /**
+         * ClusterMode
+         * @description Collection source modes for cluster snapshots and the debug dashboard.
+         * @enum {string}
+         */
+        ClusterMode: "cluster" | "local" | "state-file";
+        /**
          * ClusterResponse
          * @description Full ``/api/cluster`` snapshot payload.
          */
@@ -19,8 +31,7 @@ export interface components {
             local_host: {
                 [key: string]: unknown;
             } | null;
-            /** Mode */
-            mode: string;
+            mode: components["schemas"]["ClusterMode"];
             /** Platform */
             platform: string;
             /**
@@ -119,6 +130,18 @@ export interface components {
             uptime_s: number;
         };
         /**
+         * MemoryTier
+         * @description Storage tier identifiers for worker shard placement.
+         * @enum {string}
+         */
+        MemoryTier: "tier0" | "tier1";
+        /**
+         * OpPath
+         * @description Execution dispatch paths recorded in the runtime operation ring buffer.
+         * @enum {string}
+         */
+        OpPath: "native" | "cpu_fallback";
+        /**
          * OpRecord
          * @description Single ATen dispatch entry from the runtime ring buffer.
          */
@@ -147,11 +170,7 @@ export interface components {
             output_shape: string[];
             /** Overload */
             overload: string;
-            /**
-             * Path
-             * @enum {string}
-             */
-            path: "native" | "cpu_fallback";
+            path: components["schemas"]["OpPath"];
             /** Rx Bytes */
             rx_bytes: number;
             /** Seq */
@@ -207,15 +226,17 @@ export interface components {
             timestamp: number;
         };
         /**
+         * ProbeAction
+         * @description Supported loopback diagnostic probe actions for ``POST /api/probe``.
+         * @enum {string}
+         */
+        ProbeAction: "alloc" | "native_op" | "fallback_op" | "clear_probe";
+        /**
          * ProbeRequest
          * @description Loopback debug probe action payload.
          */
         ProbeRequest: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "alloc" | "native_op" | "fallback_op" | "clear_probe";
+            action: components["schemas"]["ProbeAction"];
             /**
              * Size Mb
              * @default 16
@@ -311,11 +332,8 @@ export interface components {
              * @default null
              */
             started_at: number | null;
-            /**
-             * Status
-             * @default active
-             */
-            status: string;
+            /** @default active */
+            status: components["schemas"]["SessionStatus"];
             /**
              * Uptime S
              * @default null
@@ -326,6 +344,12 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * SessionStatus
+         * @description Controller and worker session lease lifecycle statuses.
+         * @enum {string}
+         */
+        SessionStatus: "active" | "untracked";
         /**
          * SessionsResponse
          * @description Response payload for ``GET /api/sessions``.
@@ -343,11 +367,8 @@ export interface components {
          * @description Per-worker slice placement metadata for a single tensor shard.
          */
         ShardPlacement: {
-            /**
-             * Backend
-             * @default null
-             */
-            backend: string | null;
+            /** @default null */
+            backend: components["schemas"]["Backend"] | null;
             /**
              * End
              * @default null
@@ -377,11 +398,8 @@ export interface components {
              * @default null
              */
             start: number | null;
-            /**
-             * Tier
-             * @default tier0
-             */
-            tier: string;
+            /** @default tier0 */
+            tier: components["schemas"]["MemoryTier"];
             /**
              * Worker Idx
              * @default null
@@ -392,6 +410,18 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * ShardSource
+         * @description Origin subsystem reporting a tracked tensor storage entry.
+         * @enum {string}
+         */
+        ShardSource: "runtime" | "worker";
+        /**
+         * ShardTierSummary
+         * @description Aggregate memory tier residency labels across a sharded logical tensor.
+         * @enum {string}
+         */
+        ShardTierSummary: "tier0" | "tier1" | "mixed";
         /**
          * ShardsResponse
          * @description Response payload for ``GET /api/shards``.
@@ -434,20 +464,22 @@ export interface components {
             shape: number[];
             /** Shards */
             shards: components["schemas"]["ShardPlacement"][];
-            /**
-             * Source
-             * @default runtime
-             */
-            source: string;
+            /** @default runtime */
+            source: components["schemas"]["ShardSource"];
             /** Storage Id */
             storage_id: number | string;
-            /** Tier */
-            tier: string;
+            tier: components["schemas"]["ShardTierSummary"];
             /** Tiers */
-            tiers: string[];
+            tiers: components["schemas"]["MemoryTier"][];
         } & {
             [key: string]: unknown;
         };
+        /**
+         * TelemetrySource
+         * @description Hardware telemetry collector source identifiers for a worker.
+         * @enum {string}
+         */
+        TelemetrySource: "nvidia-smi" | "ioreg+mps" | "cpu" | "offline" | "unknown";
         /**
          * TierSummary
          * @description Aggregate byte and shard counts split by Tier-0 VRAM vs Tier-1 RAM.
@@ -491,12 +523,8 @@ export interface components {
             bidirectional: boolean;
             /** Id */
             id: string;
-            /**
-             * Kind
-             * @default control
-             * @enum {string}
-             */
-            kind: "control" | "p2p";
+            /** @default control */
+            kind: components["schemas"]["TopologyEdgeKind"];
             /**
              * Rtt Ms
              * @default null
@@ -504,21 +532,21 @@ export interface components {
             rtt_ms: number | null;
             /** Source */
             source: string;
-            /**
-             * Status
-             * @default online
-             */
-            status: string;
+            /** @default online */
+            status: components["schemas"]["WorkerStatus"];
             /** Target */
             target: string;
-            /**
-             * Transport
-             * @default tcp
-             */
-            transport: string;
+            /** @default tcp */
+            transport: components["schemas"]["TransportKind"];
         } & {
             [key: string]: unknown;
         };
+        /**
+         * TopologyEdgeKind
+         * @description Link classifications connecting cluster topology graph nodes.
+         * @enum {string}
+         */
+        TopologyEdgeKind: "control" | "p2p";
         /**
          * TopologyGraph
          * @description Cluster topology graph layout, nodes, and edges.
@@ -526,27 +554,26 @@ export interface components {
         TopologyGraph: {
             /** Edges */
             edges?: components["schemas"]["TopologyEdge"][];
-            /**
-             * Layout
-             * @default hub-and-spoke
-             * @enum {string}
-             */
-            layout: "hub-and-spoke" | "mesh" | "dag";
+            /** @default hub-and-spoke */
+            layout: components["schemas"]["TopologyLayout"];
             /** Nodes */
             nodes?: components["schemas"]["TopologyNode"][];
         } & {
             [key: string]: unknown;
         };
         /**
+         * TopologyLayout
+         * @description Layout algorithm identifiers for the cluster topology graph.
+         * @enum {string}
+         */
+        TopologyLayout: "hub-and-spoke" | "mesh" | "dag";
+        /**
          * TopologyNode
          * @description Controller or worker node rendered in the cluster topology graph.
          */
         TopologyNode: {
-            /**
-             * Backend
-             * @default controller
-             */
-            backend: string;
+            /** @default controller */
+            backend: components["schemas"]["Backend"];
             /**
              * Endpoint
              * @default null
@@ -554,22 +581,15 @@ export interface components {
             endpoint: string | null;
             /** Id */
             id: string;
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "controller" | "worker";
+            kind: components["schemas"]["TopologyNodeKind"];
             /** Label */
             label: string;
             /** Metrics */
             metrics?: {
                 [key: string]: unknown;
             };
-            /**
-             * Status
-             * @default online
-             */
-            status: string;
+            /** @default online */
+            status: components["schemas"]["WorkerStatus"];
             /**
              * Subtitle
              * @default
@@ -578,6 +598,18 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * TopologyNodeKind
+         * @description Node role classifications in the cluster topology graph.
+         * @enum {string}
+         */
+        TopologyNodeKind: "controller" | "worker";
+        /**
+         * TransportKind
+         * @description Underlying transport protocols for controller-to-worker links.
+         * @enum {string}
+         */
+        TransportKind: "tcp" | "loopback";
         /**
          * UnifiedPoolInfo
          * @description Aggregated unified ``densor:0`` memory pool and wire telemetry.
@@ -711,8 +743,7 @@ export interface components {
          * @description Per-worker GPU/CPU memory, tiering, and network link telemetry.
          */
         WorkerInfo: {
-            /** Backend */
-            backend: string;
+            backend: components["schemas"]["Backend"];
             /**
              * Bandwidth Mb S
              * @default null
@@ -788,13 +819,9 @@ export interface components {
              * @default 0
              */
             shard_bytes: number;
-            /** Status */
-            status: string;
-            /**
-             * Telemetry Source
-             * @default unknown
-             */
-            telemetry_source: string;
+            status: components["schemas"]["WorkerStatus"];
+            /** @default unknown */
+            telemetry_source: components["schemas"]["TelemetrySource"];
             /**
              * Tier0 Total Bytes
              * @default 0
@@ -848,6 +875,12 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * WorkerStatus
+         * @description Availability status values for cluster and local workers.
+         * @enum {string}
+         */
+        WorkerStatus: "online" | "offline" | "local";
     };
     responses: never;
     parameters: never;

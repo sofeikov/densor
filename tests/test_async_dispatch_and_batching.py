@@ -53,13 +53,13 @@ class _InstrumentedWorker(DensorWorker):
         """
         super().__init__(name=name, device=device, vram_budget=vram_budget)
         self.frame_delay_s: float = frame_delay_s
-        self.fail_cmd: str | None = None
+        self.fail_cmd: RpcCommand | None = None
         self.fail_on_call_num: int | None = None
         self.fail_message: str = "injected async failure"
         self.reject_batch: bool = False
-        self.top_level_cmds: list[str] = []
-        self.executed_cmds: list[str] = []
-        self._cmd_counts: dict[str, int] = {}
+        self.top_level_cmds: list[RpcCommand] = []
+        self.executed_cmds: list[RpcCommand] = []
+        self._cmd_counts: dict[RpcCommand, int] = {}
         self._inside_batch: bool = False
 
     def reset_stats(self) -> None:
@@ -85,7 +85,7 @@ class _InstrumentedWorker(DensorWorker):
             ValueError: When ``reject_batch`` is active and a ``BATCH`` arrives.
             RuntimeError: When fault injection triggers for ``req["cmd"]``.
         """
-        cmd = str(req["cmd"])
+        cmd = RpcCommand(req["cmd"])
         is_top_level = not self._inside_batch
         if is_top_level:
             self.top_level_cmds.append(cmd)

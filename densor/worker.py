@@ -34,6 +34,7 @@ from .enums import (
     MemoryTier,
     ReduceOp,
     RpcCommand,
+    SessionStatus,
     TernaryOp,
     UnaryOp,
 )
@@ -127,7 +128,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         sync_fn: Callable[[], None] | None = None,
         empty_cache_fn: Callable[[], None] | None = None,
         target_device_fn: Callable[[torch.dtype], torch.device] | None = None,
-        on_tier_change: Callable[[int, str], None] | None = None,
+        on_tier_change: Callable[[int, MemoryTier], None] | None = None,
     ) -> None:
         """Initialize the tiered shard store and resolve backend-specific tier budgets.
 
@@ -161,7 +162,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         self._target_device_fn: Callable[[torch.dtype], torch.device] = (
             target_device_fn if target_device_fn is not None else (lambda _dt: self.device)
         )
-        self._on_tier_change: Callable[[int, str], None] | None = on_tier_change
+        self._on_tier_change: Callable[[int, MemoryTier], None] | None = on_tier_change
         self._warned_pin_failure: bool = False
 
         vb = int(vram_budget) if vram_budget is not None else None
@@ -727,7 +728,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         return self.tier1.pop(sid, None)
 
 
-def _select_device(requested: str) -> torch.device:
+def _select_device(requested: Backend | str) -> torch.device:
     """Resolve a requested device string into a concrete :class:`torch.device`.
 
     Args:
@@ -1133,7 +1134,7 @@ class DensorWorker:
         """
         self.store.tier1_to_tier0_bytes = int(value)
 
-    def _on_shard_tier_change_locked(self, sid: int, tier: str) -> None:
+    def _on_shard_tier_change_locked(self, sid: int, tier: MemoryTier) -> None:
         """Synchronize ``shard_meta`` and legacy override sets when ``ShardStore`` moves ``sid``.
 
         Args:
@@ -1416,7 +1417,7 @@ class DensorWorker:
         req: dict[str, Any] | None = None,
         *,
         src_sid: int | None = None,
-        tier: str | None = None,
+        tier: MemoryTier | None = None,
     ) -> None:
         """Store ownership, slice range, and tier metadata for shard ``sid``.
 
@@ -1502,7 +1503,7 @@ class DensorWorker:
                 "registered_at": lease.registered_at,
                 "last_heartbeat_at": lease.last_heartbeat_at,
                 "expires_in_s": round(max(0.0, lease.expires_at_mono - now_mono), 3),
-                "status": "active",
+                "status": SessionStatus.ACTIVE,
             }
         for sid, tensor in self.shards.items():
             meta = self.shard_meta.get(sid, {})
@@ -1520,7 +1521,7 @@ class DensorWorker:
                     "registered_at": None,
                     "last_heartbeat_at": None,
                     "expires_in_s": None,
-                    "status": "untracked" if session_id == "untracked" else "active",
+                    "status": SessionStatus.UNTRACKED if session_id == SessionStatus.UNTRACKED else SessionStatus.ACTIVE,
                 }
                 by_session[session_id] = new_entry
                 entry = new_entry
@@ -1988,7 +1989,7 @@ class DensorWorker:
 
     def _exec_unary_op(
         self,
-        op: str,
+        op: UnaryOp,
         x: torch.Tensor,
         req: dict[str, Any],
         *,
@@ -2063,7 +2064,7 @@ class DensorWorker:
 
     @staticmethod
     def _exec_binary_op(
-        op: str,
+        op: BinaryOp,
         a: torch.Tensor,
         b: torch.Tensor,
         req: dict[str, Any],
@@ -2120,7 +2121,10 @@ class DensorWorker:
         Raises:
             ValueError: If ``req["op"]`` is not a supported reduction operation.
         """
-        op = req["op"]
+        try:
+            op = ReduceOp(req["op"])
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"Unknown REDUCE op: {req.get('op')}") from exc
         dim = req.get("dim")
         keepdim = bool(req.get("keepdim", False))
         out_dtype = name_to_dtype(req["dtype"]) if req.get("dtype") else None
@@ -2324,7 +2328,7 @@ class DensorWorker:
 
     def _handle_shape_index_cmd_locked(
         self,
-        cmd: str,
+        cmd: RpcCommand,
         req: dict[str, Any],
         payload: bytes,
     ) -> tuple[dict[str, Any], bytes] | None:
@@ -2374,7 +2378,10 @@ class DensorWorker:
 
         if cmd == RpcCommand.INDEX_SELECT:
             in_id = int(req["in_id"])
-            mode = req.get("mode", IndexSelectMode.LOCAL)
+            try:
+                mode = IndexSelectMode(req.get("mode", IndexSelectMode.LOCAL))
+            except ValueError as exc:
+                raise ValueError(f"Unknown INDEX_SELECT mode: {req.get('mode')}") from exc
             in_view = req.get("in_view")
             idx_id = req.get("index_id")
             protect = {in_id} | ({int(idx_id)} if idx_id is not None else set())
@@ -2498,7 +2505,7 @@ class DensorWorker:
 
     def _handle_norm_softmax_cmd_locked(
         self,
-        cmd: str,
+        cmd: RpcCommand,
         req: dict[str, Any],
         payload: bytes,
     ) -> tuple[dict[str, Any], bytes] | None:
@@ -2695,7 +2702,7 @@ class DensorWorker:
 
     def _handle_attention_loss_opt_cmd_locked(
         self,
-        cmd: str,
+        cmd: RpcCommand,
         req: dict[str, Any],
         payload: bytes,
     ) -> tuple[dict[str, Any], bytes] | None:
@@ -3047,7 +3054,10 @@ class DensorWorker:
         Raises:
             ValueError: If the command or any required argument is invalid.
         """
-        cmd = req["cmd"]
+        try:
+            cmd = RpcCommand(req["cmd"])
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"Unknown RPC command: {req.get('cmd')}") from exc
 
         if cmd == RpcCommand.PING:
             return {"ok": True, "name": self.name, "backend": self.backend}, b""
@@ -3402,38 +3412,44 @@ class DensorWorker:
 
             if cmd == RpcCommand.INPLACE_INIT:
                 sid = int(req["shard_id"])
-                op = req["op"]
+                try:
+                    init_op = InplaceInitOp(req["op"])
+                except (KeyError, ValueError) as exc:
+                    raise ValueError(f"Unknown INPLACE_INIT op: {req.get('op')}") from exc
                 t, stats = self.store.ensure_in_vram(sid, protect={sid})
-                if op == InplaceInitOp.ZERO:
+                if init_op == InplaceInitOp.ZERO:
                     t.zero_()
-                elif op == InplaceInitOp.FILL:
+                elif init_op == InplaceInitOp.FILL:
                     t.fill_(req["value"])
-                elif op == InplaceInitOp.NORMAL:
+                elif init_op == InplaceInitOp.NORMAL:
                     t.normal_(mean=float(req.get("mean", 0.0)), std=float(req.get("std", 1.0)))
-                elif op == InplaceInitOp.UNIFORM:
+                elif init_op == InplaceInitOp.UNIFORM:
                     t.uniform_(float(req.get("a", 0.0)), float(req.get("b", 1.0)))
                 else:
-                    raise ValueError(f"Unknown INPLACE_INIT op: {op}")
+                    raise ValueError(f"Unknown INPLACE_INIT op: {init_op}")
                 resp = {"ok": True, **stats.to_rpc_fields()}
                 return resp, b""
 
             if cmd == RpcCommand.UNARY:
                 in_id = int(req["in_id"])
                 out_id = int(req["out_id"])
-                op = req["op"]
+                try:
+                    unary_op = UnaryOp(req["op"])
+                except (KeyError, ValueError) as exc:
+                    raise ValueError(f"Unknown UNARY op: {req.get('op')}") from exc
                 in_view = req.get("in_view")
                 inplace = bool(req.get("inplace", False))
                 x, base_x, stats = self._promote_with_view_locked(in_id, in_view, {in_id})
                 if inplace and in_view is not None and not base_x.is_contiguous():
                     raise ValueError("In-place UNARY on a view requires contiguous base shard storage")
                 in_tier1 = in_id in self.store.tier1
-                out_elem_sz = torch.empty((), dtype=name_to_dtype(req["dtype"])).element_size() if op == UnaryOp.CAST else x.element_size()
+                out_elem_sz = torch.empty((), dtype=name_to_dtype(req["dtype"])).element_size() if unary_op == UnaryOp.CAST else x.element_size()
                 est_out_bytes = 0 if (inplace and out_id == in_id) else int(x.numel() * out_elem_sz)
 
                 if in_tier1 or (not inplace and self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
                     base_cpu = base_x if base_x.device.type == Backend.CPU else base_x.detach().to(Backend.CPU)
                     x_cpu = self._materialize_view(base_cpu, in_view)
-                    out = self._exec_unary_op(op, x_cpu, req, cpu_target=True)
+                    out = self._exec_unary_op(unary_op, x_cpu, req, cpu_target=True)
                     keep_tier1 = self.store.tier1_enabled and (
                         (in_tier1 and inplace and out_id == in_id) or not self.store.fits_in_tier0(self._nbytes(out))
                     )
@@ -3460,7 +3476,7 @@ class DensorWorker:
                 def _run_unary_gpu() -> tuple[torch.Tensor, torch.Tensor]:
                     cur_base = self.store[in_id]
                     cur_x = self._materialize_view(cur_base, in_view)
-                    return self._exec_unary_op(op, cur_x, req, cpu_target=False), cur_base
+                    return self._exec_unary_op(unary_op, cur_x, req, cpu_target=False), cur_base
 
                 try:
                     (out, cur_base), oom_stats = self._run_with_oom_retry_locked(
@@ -3482,7 +3498,7 @@ class DensorWorker:
                     if self.store.tier1_enabled and _is_oom_error(exc):
                         base_cpu = self.store[in_id].detach().to(Backend.CPU)
                         x_cpu = self._materialize_view(base_cpu, in_view)
-                        out = self._exec_unary_op(op, x_cpu, req, cpu_target=True)
+                        out = self._exec_unary_op(unary_op, x_cpu, req, cpu_target=True)
                         store_t = base_cpu if (inplace and in_view is not None and out_id == in_id) else out
                         return self._store_and_resp_locked(
                             out_id,
@@ -3501,7 +3517,10 @@ class DensorWorker:
                 a_id = req.get("a_id")
                 b_id = req.get("b_id")
                 out_id = int(req["out_id"])
-                op = req["op"]
+                try:
+                    bin_op = BinaryOp(req["op"])
+                except (KeyError, ValueError) as exc:
+                    raise ValueError(f"Unknown BINARY op: {req.get('op')}") from exc
                 inplace = bool(req.get("inplace", False))
                 a_view = req.get("a_view")
                 b_view = req.get("b_view")
@@ -3545,7 +3564,7 @@ class DensorWorker:
                         b_cpu = self._materialize_view(b_cpu_base, b_view)
                     else:
                         b_cpu = unpack_tensor(payload, req["b_shape"], req["b_dtype"])
-                    out = self._exec_binary_op(op, a_cpu, b_cpu, req)
+                    out = self._exec_binary_op(bin_op, a_cpu, b_cpu, req)
                     keep_tier1 = self.store.tier1_enabled and (
                         (a_id is not None and (int(a_id) in self.store.tier1) and inplace and out_id == int(a_id))
                         or not self.store.fits_in_tier0(self._nbytes(out))
@@ -3592,7 +3611,7 @@ class DensorWorker:
                         cur_b = unpack_tensor(payload, req["b_shape"], req["b_dtype"]).to(device=cur_a.device)
                     if cur_a.device != cur_b.device:
                         cur_b = cur_b.to(cur_a.device)
-                    return self._exec_binary_op(op, cur_a, cur_b, req), cur_a_base
+                    return self._exec_binary_op(bin_op, cur_a, cur_b, req), cur_a_base
 
                 try:
                     (out, cur_a_base), oom_stats = self._run_with_oom_retry_locked(
@@ -3628,7 +3647,7 @@ class DensorWorker:
                             b_cpu = self._materialize_view(self.shards[int(b_id)].detach().to(Backend.CPU), b_view)
                         else:
                             b_cpu = unpack_tensor(payload, req["b_shape"], req["b_dtype"])
-                        out = self._exec_binary_op(op, a_cpu, b_cpu, req)
+                        out = self._exec_binary_op(bin_op, a_cpu, b_cpu, req)
                         store_t = (
                             a_cpu_base
                             if (inplace and a_view is not None and a_id is not None and out_id == int(a_id) and a_cpu_base is not None)
@@ -3652,7 +3671,10 @@ class DensorWorker:
                 b_id = req.get("b_id")
                 c_id = req.get("c_id")
                 out_id = int(req["out_id"])
-                op = req["op"]
+                try:
+                    ternary_op = TernaryOp(req["op"])
+                except (KeyError, ValueError) as exc:
+                    raise ValueError(f"Unknown TERNARY op: {req.get('op')}") from exc
                 inplace = bool(req.get("inplace", False))
                 a_view = req.get("a_view")
                 protect = {int(s) for s in (a_id, b_id, c_id) if s is not None}
@@ -3697,16 +3719,16 @@ class DensorWorker:
                 if c.device != a.device:
                     c = c.to(a.device)
 
-                if op == TernaryOp.ADDCMUL:
+                if ternary_op == TernaryOp.ADDCMUL:
                     val = req.get("value", 1)
                     out = a.addcmul_(b, c, value=val) if inplace else torch.addcmul(a, b, c, value=val)
-                elif op == TernaryOp.ADDCDIV:
+                elif ternary_op == TernaryOp.ADDCDIV:
                     val = req.get("value", 1)
                     out = a.addcdiv_(b, c, value=val) if inplace else torch.addcdiv(a, b, c, value=val)
-                elif op == TernaryOp.WHERE:
+                elif ternary_op == TernaryOp.WHERE:
                     out = torch.where(a, b, c)
                 else:
-                    raise ValueError(f"Unknown TERNARY op: {op}")
+                    raise ValueError(f"Unknown TERNARY op: {ternary_op}")
 
                 src_sid = int(a_id) if a_id is not None else ref_sid
                 store_t = a_base if (inplace and a_view is not None and a_id is not None and out_id == int(a_id)) else out
@@ -3753,7 +3775,10 @@ class DensorWorker:
                 b_id = req.get("b_id")
                 bias_id = req.get("bias_id")
                 out_id = int(req["out_id"])
-                op = req.get("op", MatmulOp.MM)
+                try:
+                    mm_op = MatmulOp(req.get("op", MatmulOp.MM))
+                except ValueError as exc:
+                    raise ValueError(f"Unknown MM op: {req.get('op')}") from exc
                 a_view = req.get("a_view")
                 b_view = req.get("b_view")
                 bias_view = req.get("bias_view")
@@ -3790,14 +3815,14 @@ class DensorWorker:
                     return unpack_tensor(bias_raw, req["bias_shape"], req["bias_dtype"]).to(device=target_dev)
 
                 def _run_mm_on(a_cur: torch.Tensor, b_cur: torch.Tensor, target_dev: torch.device) -> torch.Tensor:
-                    if op == MatmulOp.MM:
+                    if mm_op == MatmulOp.MM:
                         return torch.mm(a_cur, b_cur)
-                    if op == MatmulOp.ADDMM:
+                    if mm_op == MatmulOp.ADDMM:
                         bias = _resolve_bias(target_dev, a_cur.dtype)
                         beta = req.get("beta", 1)
                         alpha = req.get("alpha", 1)
                         return torch.addmm(bias, a_cur, b_cur, beta=beta, alpha=alpha)
-                    raise ValueError(f"Unknown MM op: {op}")
+                    raise ValueError(f"Unknown MM op: {mm_op}")
 
                 if any_tier1 or (self.store.tier1_enabled and not self.store.fits_in_tier0(est_out_bytes)):
                     a_cpu = self._materialize_view(

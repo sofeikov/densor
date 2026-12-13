@@ -18,7 +18,7 @@ from densor.runtime import discover_endpoints
 from densor.worker import DensorWorker, _select_device, _serve_client
 
 
-def _pick_worker_devices(num_workers: int, requested: str) -> list[torch.device]:
+def _pick_worker_devices(num_workers: int, requested: Backend | str) -> list[torch.device]:
     """Select PyTorch execution devices for ephemeral local judge workers.
 
     Args:
@@ -58,7 +58,7 @@ class LocalCluster:
         self,
         *,
         num_workers: int = 2,
-        device: str = Backend.AUTO,
+        device: Backend | str = Backend.AUTO,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
         name_prefix: str = "judge",
@@ -78,7 +78,7 @@ class LocalCluster:
         if num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers}")
         self.num_workers: int = num_workers
-        self.device: str = device
+        self.device: Backend | str = device
         self.vram_budget: int | None = vram_budget
         self.ram_budget: int | None = ram_budget
         self.name_prefix: str = name_prefix
@@ -198,7 +198,7 @@ def resolve_cluster(
     endpoints: list[dict[str, Any]] | None = None,
     force_local: bool = False,
     num_workers: int = 2,
-    device: str = Backend.AUTO,
+    device: Backend | str = Backend.AUTO,
 ) -> Generator[tuple[list[dict[str, Any]], str], None, None]:
     """Connect to an explicit/discovered cluster or spin up a :class:`LocalCluster` fallback.
 

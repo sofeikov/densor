@@ -26,8 +26,12 @@ from .enums import (
     InplaceInitOp,
     MatmulOp,
     MemoryTier,
+    OpPath,
     ReduceOp,
     RpcCommand,
+    SessionStatus,
+    ShardSource,
+    ShardTierSummary,
     StrictMode,
     TernaryOp,
     UnaryOp,
@@ -245,7 +249,7 @@ class ShardSpec:
     shard_id: int
     start: int
     end: int
-    tier: str = MemoryTier.TIER0
+    tier: MemoryTier = MemoryTier.TIER0
 
 
 @dataclass
@@ -574,7 +578,7 @@ class DensorRuntime:
     def _on_rpc_complete(
         self,
         worker_name: str,
-        cmd: str,
+        cmd: RpcCommand,
         tx_bytes: int,
         rx_bytes: int,
         resp: dict[str, Any],
@@ -943,7 +947,7 @@ class DensorRuntime:
         *,
         op_name: str,
         overload_name: str,
-        path: str,
+        path: OpPath,
         t0: float,
         tx0: int,
         rx0: int,
@@ -997,7 +1001,7 @@ class DensorRuntime:
         with self._op_lock:
             self._op_history.append(entry)
             self._op_stats["total"] += 1
-            if path == "native":
+            if path == OpPath.NATIVE:
                 self._op_stats["native"] += 1
             else:
                 self._op_stats["cpu_fallback"] += 1
@@ -1056,7 +1060,7 @@ class DensorRuntime:
             self._record_op(
                 op_name="densor::alloc",
                 overload_name="default",
-                path="native",
+                path=OpPath.NATIVE,
                 t0=t0,
                 tx0=tx0,
                 rx0=rx0,
@@ -1119,7 +1123,7 @@ class DensorRuntime:
         results = self._dispatch_rpc(items, fire_and_forget=False)
         for sh, (resp, _) in zip(entry.shards, results, strict=True):
             if "tier" in resp:
-                sh.tier = str(resp["tier"])
+                sh.tier = MemoryTier(resp["tier"])
         if len(results) == 1:
             resp, raw = results[0]
             return unpack_tensor(raw, resp["shape"], resp["dtype"])
@@ -1130,7 +1134,7 @@ class DensorRuntime:
         self,
         t: torch.Tensor,
         edgeitems: int,
-    ) -> tuple[torch.Tensor | None, Any, StorageEntry, dict[int, str]]:
+    ) -> tuple[torch.Tensor | None, Any, StorageEntry, dict[int, MemoryTier]]:
         """Fetch only edge/corner elements of ``t`` for fast ``print()`` formatting.
 
         Args:
@@ -1175,10 +1179,10 @@ class DensorRuntime:
                         )
                     )
             results = self._dispatch_rpc(items, fire_and_forget=False, op_name="densor::print_slice")
-            fetched_tiers: dict[int, str] = {}
+            fetched_tiers: dict[int, MemoryTier] = {}
             parts: list[torch.Tensor] = []
             for sh, (resp, raw) in zip(touched_shards, results, strict=True):
-                tier = str(resp.get("tier", sh.tier))
+                tier = MemoryTier(resp["tier"]) if "tier" in resp else sh.tier
                 sh.tier = tier
                 fetched_tiers[sh.shard_id] = tier
                 parts.append(unpack_tensor(raw, resp["shape"], resp["dtype"]))
@@ -1250,10 +1254,10 @@ class DensorRuntime:
             items.append((sh.worker_idx, req, b""))
 
         results = self._dispatch_rpc(items, fire_and_forget=False, op_name="densor::print_slice")
-        fetched_tiers = {}
+        fetched_tiers: dict[int, MemoryTier] = {}
         shard_vecs: dict[int, list[Any]] = {}
         for (sh, _, _), (resp, raw) in zip(shard_list, results, strict=True):
-            tier = str(resp.get("tier", sh.tier))
+            tier = MemoryTier(resp["tier"]) if "tier" in resp else sh.tier
             sh.tier = tier
             fetched_tiers[sh.shard_id] = tier
             vec = unpack_tensor(raw, resp["shape"], resp["dtype"])
@@ -4452,7 +4456,7 @@ class DensorRuntime:
         tx0, rx0 = self._wire_bytes_snapshot()
         ev0 = self._evictions_snapshot()
         in_shapes, in_dtype = _summarize_tensor_meta(args)
-        path = "native"
+        path: OpPath = OpPath.NATIVE
         out: Any = None
         err: str | None = None
 
@@ -4482,7 +4486,7 @@ class DensorRuntime:
                         prof.record_native_op(full_op, elapsed_ms)
                 return res
 
-            path = "cpu_fallback"
+            path = OpPath.CPU_FALLBACK
             strict_mode = self._strict_mode
             if strict_mode == StrictMode.ERROR:
                 raise StrictFallbackError(op_name, overload_name or "default", in_shapes)
@@ -4545,7 +4549,7 @@ class DensorRuntime:
         tx0, rx0 = self._wire_bytes_snapshot()
         ev0 = self._evictions_snapshot()
         in_shapes, in_dtype = _summarize_tensor_meta(args)
-        path = "native"
+        path: OpPath = OpPath.NATIVE
         out: Any = None
         err: str | None = None
 
@@ -4575,7 +4579,7 @@ class DensorRuntime:
                         prof.record_native_op(full_op, elapsed_ms)
                 return res
 
-            path = "cpu_fallback"
+            path = OpPath.CPU_FALLBACK
             strict_mode = self._strict_mode
             if strict_mode == StrictMode.ERROR:
                 raise StrictFallbackError(op_name, overload_name or "default", in_shapes)
@@ -5191,12 +5195,12 @@ class DensorRuntime:
         for entry in sorted(entries, key=lambda e: e.storage_id):
             elem_size = _dtype_nbytes(entry.dtype_name)
             shard_rows: list[dict[str, Any]] = []
-            tiers: set[str] = set()
+            tiers: set[MemoryTier] = set()
             for sh in entry.shards:
                 sh_shape = list(self._shard_shape(entry.base_shape, sh))
                 sh_nbytes = _num_elements(tuple(sh_shape)) * elem_size
                 w_info = worker_meta[sh.worker_idx] if sh.worker_idx < len(worker_meta) else {}
-                tier = sh.tier or MemoryTier.TIER0
+                tier = sh.tier
                 tiers.add(tier)
                 shard_rows.append(
                     {
@@ -5214,11 +5218,11 @@ class DensorRuntime:
                     }
                 )
             if not tiers:
-                tier_summary = MemoryTier.TIER0
+                tier_summary = ShardTierSummary.TIER0
             elif len(tiers) == 1:
-                tier_summary = next(iter(tiers))
+                tier_summary = ShardTierSummary(next(iter(tiers)))
             else:
-                tier_summary = "mixed"
+                tier_summary = ShardTierSummary.MIXED
             rows.append(
                 {
                     "storage_id": entry.storage_id,
@@ -5231,7 +5235,7 @@ class DensorRuntime:
                     "session_id": entry.session_id or self.session_id,
                     "owner_pid": owner_pid,
                     "created_at": entry.created_at,
-                    "source": "runtime",
+                    "source": ShardSource.RUNTIME,
                     "shards": shard_rows,
                 }
             )
@@ -5240,7 +5244,7 @@ class DensorRuntime:
     def recent_ops(
         self,
         limit: int = 100,
-        path: str | None = None,
+        path: OpPath | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
         """Return newest-first ring-buffer ATen ops and aggregate dispatch stats.
@@ -5257,7 +5261,7 @@ class DensorRuntime:
             items = list(self._op_history)
             stats = dict(self._op_stats)
 
-        if path in ("native", "cpu_fallback"):
+        if path in (OpPath.NATIVE, OpPath.CPU_FALLBACK):
             filtered = [op for op in items if op["path"] == path]
         else:
             filtered = items
@@ -5319,7 +5323,7 @@ class DensorRuntime:
             "session_id": self.session_id,
             "pid": os.getpid(),
             "hostname": self._hostname,
-            "status": "active",
+            "status": SessionStatus.ACTIVE,
             "is_local": True,
             "started_at": self._started_at,
             "uptime_s": round(max(0.0, now - self._started_at), 1),
