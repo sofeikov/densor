@@ -909,9 +909,9 @@ class DensorRuntime:
         Returns:
             ``True`` when ``t`` matches ``entry``'s shape, offset 0, contiguity, and dtype.
         """
-        return (
+        return bool(
             tuple(t.shape) == entry.base_shape
-            and t.storage_offset() == 0
+            and int(t.storage_offset()) == 0
             and t.is_contiguous()
             and dtype_to_name(t.dtype) == entry.dtype_name
         )
