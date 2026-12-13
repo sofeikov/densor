@@ -361,6 +361,7 @@ class WorkerClient:
         self._session_supported: bool = True
         self._session_registered: bool = False
         self._batch_supported: bool = True
+        self._batch_confirmed: bool = False
         self._lock: threading.Lock = threading.Lock()
         self._sock_lock: threading.Lock = threading.Lock()
         self._sock: socket.socket | None = None
@@ -671,7 +672,10 @@ class WorkerClient:
         while True:
             cmds: list[_QueuedCommand] = []
             with self._state_lock:
-                while not self._send_queue and not self._closed:
+                while not self._closed and (
+                    not self._send_queue
+                    or (not self._batch_confirmed and any(f.is_batch for f in self._inflight))
+                ):
                     self._writer_cond.wait()
                 if self._closed:
                     break
@@ -930,6 +934,9 @@ class WorkerClient:
                     self.evictions_observed += ev
                 if not frame.is_batch and frame.cmds[0].req.get("cmd") == "REGISTER_SESSION" and ok:
                     self._session_registered = True
+                if frame.is_batch:
+                    self._batch_confirmed = True
+                    self._writer_cond.notify_all()
                 if ok:
                     observer = self.rpc_observer
 
