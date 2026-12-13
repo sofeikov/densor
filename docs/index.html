@@ -62,12 +62,12 @@
           <div class="metric-lbl">Measured on both GPUs from one 1 GiB allocation</div>
         </div>
         <div class="metric-cell">
-          <div class="metric-val" style="color:var(--np)">&ge; 10&times; faster</div>
-          <div class="metric-lbl">Default-on async pipelining &amp; 64-op TCP <code>BATCH</code> coalescing</div>
+          <div class="metric-val" style="color:var(--np)">29.6&times;&ndash;33.5&times;</div>
+          <div class="metric-lbl">Measured async <code>BATCH</code> speedup over sync across WAN</div>
         </div>
         <div class="metric-cell">
-          <div class="metric-val" style="color:var(--hot)">413 symbols</div>
-          <div class="metric-lbl">Wrapped in <code>libnvidia-ml.so.1</code> + cross-platform <code>densor-smi</code></div>
+          <div class="metric-val" style="color:var(--hot)">31.02 GiB</div>
+          <div class="metric-lbl">Strict zero-fallback LoRA train step (<code>cuda:0</code> OOMs at 14.1 GiB)</div>
         </div>
       </div>
     </section>
@@ -177,8 +177,8 @@ with densor.strict("error"), densor.profile() as prof:
           <span class="more">Chapter 2 →</span>
         </a>
         <a class="card" href="proof.html">
-          <h3>3. Bidirectional Proof</h3>
-          <p>Measured 1 GiB allocation telemetry on both Mac &amp; Ubuntu, &ge; 10&times; async <code>BATCH</code> speedup verification, <code>densor.judge</code> &amp; Transformer strict-mode parity, and design walls.</p>
+          <h3>3. Live Proof &amp; Benchmarks</h3>
+          <p>Bidirectional 1 GiB proof, <code>29.6&times;&ndash;33.5&times;</code> async <code>BATCH</code> &amp; <code>3.56 GiB/s</code> DMA timings, <strong>31.02 GiB</strong> Never-OOM LoRA step, and real Qwen bring-up diagnostics.</p>
           <span class="more">Chapter 3 →</span>
         </a>
         <a class="card" href="quickstart.html">

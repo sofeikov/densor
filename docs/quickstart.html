@@ -101,6 +101,15 @@ chmod +x build.sh densor-smi
 # Prove 1 GiB allocation from Mac:
 .venv/bin/python scripts/prove_allocation.py
 
+# Benchmark transport RTT/BW, sync vs async BATCH, Transformer step, and Tier-1 DMA:
+.venv/bin/python scripts/benchmark_overhead.py
+
+# Prove >16 GiB PLE + Transformer + LoRA forward/backward/AdamW under strict mode:
+.venv/bin/python scripts/prove_never_oom_llm.py
+
+# Audit Qwen4-35B-A3B-FP8 metadata and profile a real Qwen checkpoint (controller w/ HF deps):
+.venv/bin/python scripts/diagnose_qwen.py
+
 # Monitor unified VRAM + Tier-1 RAM live on macOS or Ubuntu:
 .venv/bin/densor-smi
 .venv/bin/densor-smi -l 1            # or: .venv/bin/densor-smi watch

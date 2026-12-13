@@ -589,10 +589,10 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
 |    0   N/A  N/A   1271308   C   .../densor/.venv/bin/python           812MiB  |
 +-------------------------------------------------------------------------------+</pre>
           <p>
-            <strong>Correctness &amp; performance verified in CI (Linux + macOS):</strong><br/>
-            • <code style="font-family:var(--mono)">nn.Linear(64, 32).to("densor:0")</code> fwd + bwd = <code style="color:#4ade80">1354.1453</code> (<code style="font-family:var(--mono)">allclose</code>)<br/>
-            • Multi-layer Transformer + <code style="font-family:var(--mono)">_fused_adamw_</code> passes <code style="font-family:var(--mono)">densor.strict("error")</code> (0 fallbacks)<br/>
-            • 500-op async <code style="font-family:var(--mono)">BATCH</code> chain &ge; <code style="color:#4ade80">10&times;</code> speedup + <code style="font-family:var(--mono)">densor.judge</code> zero-leak &amp; LRU eviction checks
+            <strong>v0.2 Verified on Hardware &amp; CI (Linux + macOS):</strong><br/>
+            &bull; <strong>31.02 GiB</strong> PLE+Decoder+LoRA step (<code style="font-family:var(--mono)">cuda:0</code> OOMs @ 14.1 GiB) runs in 82.6s (<code style="color:#4ade80">0 fallbacks</code>)<br/>
+            &bull; Async <code style="font-family:var(--mono)">BATCH</code> speeds up 500-op chain <code style="color:#4ade80">29.6&times;&ndash;33.5&times;</code>; Tier-1 DMA hits <code style="color:#4ade80">3.56 GiB/s</code><br/>
+            &bull; <code style="font-family:var(--mono)">Qwen2.5-0.5B</code> matches <code style="font-family:var(--mono)">cuda:0</code> tokens 100% + <code style="font-family:var(--mono)">densor.judge</code> zero-leak CI
           </p>
         </div>
       </div>
@@ -617,11 +617,11 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
         </div>
 
         <div class="card">
-          <h3><span class="pill densor">Honest Tradeoffs &amp; Current Roadmap</span></h3>
+          <h3><span class="pill densor">Honest Tradeoffs &amp; v0.3 Roadmap</span></h3>
           <ul>
-            <li><strong>MPS Heterogeneity:</strong> MPS lacks <code style="font-family:var(--mono)">float64</code> (worker routes f64 shards to Mac CPU automatically) and uses different matmul reduction order (<code style="font-family:var(--mono)">allclose</code> passes, not bit-exact).</li>
-            <li><strong>Fallback &amp; Tight VRAM Guards:</strong> Exotic unimplemented ops hit <code style="font-family:var(--mono)">_cpu_fallback</code> unless blocked by <code style="font-family:var(--mono)">densor.strict("error")</code>; oversized shards automatically spill Tier-0 &harr; Tier-1 RAM via LRU eviction.</li>
-            <li><strong>Next Steps:</strong> VRAM-proportional / adaptive sharding (61% MPS / 39% CUDA to unlock the full ~41.9 GiB pool), multi-dim tensor-parallel all-reduce, and zero-copy / RDMA transport.</li>
+            <li><strong>Measured WAN Ceiling:</strong> Tailscale/SSH <code style="font-family:var(--mono)">-R</code> tops out at <code style="font-family:var(--mono)">35&ndash;55 MB/s</code> (<code style="font-family:var(--mono)">2.8&ndash;3.45 ms</code> RTT); 50/50 <code style="font-family:var(--mono)">_handle_mm</code> RHS gathers dominate dense LLM time (<code style="font-family:var(--mono)">1.98 GB/pass</code> on Qwen2.5-0.5B).</li>
+            <li><strong>Co-Tenancy &amp; Qwen4 Gaps:</strong> Importing <code style="font-family:var(--mono)">densor</code> triggers a PyTorch autograd stream assert on native multi-branch CUDA/MPS; Qwen4-35B-FP8 needs <code style="font-family:var(--mono)">Float8_e4m3fn</code>, <code style="font-family:var(--mono)">convolution_overrideable</code>, and <code style="font-family:var(--mono)">.out</code> RoPE overloads.</li>
+            <li><strong>v0.3 Next Steps:</strong> Zero-gather placement algebra (<code style="font-family:var(--mono)">#4</code>) to unlock &gt;53.6 GB asymmetric pools, lazy DAG prefetch/fusion (<code style="font-family:var(--mono)">#9</code>), P2P data plane (<code style="font-family:var(--mono)">#10</code>), parallel safetensors (<code style="font-family:var(--mono)">#12</code>), and HF <code style="font-family:var(--mono)">device_map</code> (<code style="font-family:var(--mono)">#23</code>).</li>
           </ul>
         </div>
       </div>
