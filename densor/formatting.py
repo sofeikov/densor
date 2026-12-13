@@ -282,7 +282,8 @@ def format_densor_tensor(
         elif inp.requires_grad:
             suffixes.append("requires_grad=True")
 
-        if self.has_names():
+        has_names_fn = getattr(self, "has_names", None)
+        if callable(has_names_fn) and has_names_fn():
             suffixes.append(f"names={self.names}")
 
         if tangent is not None:
