@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import argparse
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import gc
 import itertools
@@ -15,13 +15,18 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any
+from typing import Annotated, Any
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import torch
+import typer
 
+from .cli_utils import run_typer_cli
+from .logging_utils import configure_logging, get_logger
 from .protocol import dtype_to_name, name_to_dtype, pack_tensor, recv_frame, send_frame, unpack_tensor
+
+logger = get_logger(__name__)
 
 
 def _select_device(requested: str) -> torch.device:
@@ -604,7 +609,15 @@ class DensorWorker:
         return freed_shards, freed_bytes
 
     def reap_expired_sessions(self, *, now_mono: float | None = None) -> dict[str, Any]:
-        """Free all shards owned by sessions whose lease TTL has elapsed."""
+        """Free all shards owned by sessions whose lease TTL has elapsed.
+
+        Args:
+            now_mono: Optional monotonic timestamp override used in tests.
+
+        Returns:
+            Dictionary containing ``reaped_sessions``, ``freed_shards``,
+            ``freed_bytes``, and ``session_ids``.
+        """
         check_mono = time.monotonic() if now_mono is None else float(now_mono)
         with self.lock:
             expired = [
@@ -619,10 +632,12 @@ class DensorWorker:
             self.reaped_shards += freed_shards
             self.reaped_bytes += freed_bytes
         if freed_shards > 0:
-            print(
-                f"[densor.worker] name={self.name} reaped {len(expired)} expired session(s): "
-                f"freed {freed_shards} shard(s) ({freed_bytes} bytes)",
-                flush=True,
+            logger.info(
+                "Worker %s reaped %d expired session(s): freed %d shard(s) (%d bytes)",
+                self.name,
+                len(expired),
+                freed_shards,
+                freed_bytes,
             )
         return {
             "reaped_sessions": len(expired),
@@ -632,7 +647,15 @@ class DensorWorker:
         }
 
     def on_connection_closed(self, conn_id: int) -> dict[str, Any]:
-        """Drop a closed socket and immediately reap ephemeral sessions with no open connections."""
+        """Drop a closed socket and immediately reap ephemeral sessions with no open connections.
+
+        Args:
+            conn_id: Numeric connection identifier assigned by ``_serve_client``.
+
+        Returns:
+            Dictionary containing ``reaped_sessions``, ``freed_shards``,
+            ``freed_bytes``, and ``session_ids``.
+        """
         with self.lock:
             to_reap: list[str] = []
             for sess_id, lease in list(self.sessions.items()):
@@ -647,10 +670,12 @@ class DensorWorker:
             self.reaped_shards += freed_shards
             self.reaped_bytes += freed_bytes
         if freed_shards > 0:
-            print(
-                f"[densor.worker] name={self.name} reaped {len(to_reap)} ephemeral session(s) on disconnect: "
-                f"freed {freed_shards} shard(s) ({freed_bytes} bytes)",
-                flush=True,
+            logger.info(
+                "Worker %s reaped %d ephemeral session(s) on disconnect: freed %d shard(s) (%d bytes)",
+                self.name,
+                len(to_reap),
+                freed_shards,
+                freed_bytes,
             )
         return {
             "reaped_sessions": len(to_reap),
@@ -1270,57 +1295,104 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
             pass
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Densor heterogeneous GPU worker")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=7701)
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--name", default=socket.gethostname())
-    parser.add_argument(
-        "--vram-budget",
-        default=None,
-        help="Optional Tier-0 VRAM byte budget before LRU eviction to Tier-1 CPU RAM (e.g. 128MiB)",
-    )
-    parser.add_argument(
-        "--ram-budget",
-        default=None,
-        help="Optional Tier-1 host RAM byte budget advertised in worker telemetry (e.g. 48GiB)",
-    )
-    parser.add_argument(
-        "--default-lease-ttl",
-        type=float,
-        default=float(os.environ.get("DENSOR_LEASE_TTL_S", "15.0")),
-        help="Default controller session lease TTL in seconds before reaping orphaned shards",
-    )
-    parser.add_argument(
-        "--reap-interval",
-        type=float,
-        default=float(os.environ.get("DENSOR_REAP_INTERVAL_S", "0.5")),
-        help="Worker background reaper check interval in seconds",
-    )
-    args = parser.parse_args()
+app = typer.Typer(
+    name="densor-worker",
+    help="Densor heterogeneous GPU worker.",
+    add_completion=False,
+    rich_markup_mode=None,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 
-    device = _select_device(args.device)
-    vram_budget = parse_byte_size(args.vram_budget) if args.vram_budget is not None else None
-    ram_budget = parse_byte_size(args.ram_budget) if args.ram_budget is not None else None
+
+@app.command(help="Start the Densor heterogeneous GPU worker TCP daemon.")
+def run_worker(
+    host: Annotated[str, typer.Option("--host", help="Bind address for the worker TCP server.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="TCP port to listen on.")] = 7701,
+    device: Annotated[str, typer.Option("--device", help="Execution device (auto, cpu, mps, cuda:0).")] = "auto",
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="Human-readable worker name (defaults to local hostname)."),
+    ] = None,
+    vram_budget: Annotated[
+        str | None,
+        typer.Option(
+            "--vram-budget",
+            help="Optional Tier-0 VRAM byte budget before LRU eviction to Tier-1 CPU RAM (e.g. 128MiB).",
+        ),
+    ] = None,
+    ram_budget: Annotated[
+        str | None,
+        typer.Option(
+            "--ram-budget",
+            help="Optional Tier-1 host RAM byte budget advertised in worker telemetry (e.g. 48GiB).",
+        ),
+    ] = None,
+    default_lease_ttl: Annotated[
+        float,
+        typer.Option(
+            "--default-lease-ttl",
+            envvar="DENSOR_LEASE_TTL_S",
+            help="Default controller session lease TTL in seconds before reaping orphaned shards.",
+        ),
+    ] = 15.0,
+    reap_interval: Annotated[
+        float,
+        typer.Option(
+            "--reap-interval",
+            envvar="DENSOR_REAP_INTERVAL_S",
+            help="Worker background reaper check interval in seconds.",
+        ),
+    ] = 0.5,
+    log_level: Annotated[
+        str,
+        typer.Option(
+            "--log-level",
+            envvar="DENSOR_LOG_LEVEL",
+            help="Logging level (DEBUG, INFO, WARNING, ERROR).",
+        ),
+    ] = "INFO",
+) -> None:
+    """Start the Densor worker TCP daemon and serve incoming controller RPCs.
+
+    Args:
+        host: Bind address for the worker TCP listener.
+        port: TCP port to listen on.
+        device: Requested device specification (``auto``, ``cpu``, ``mps``, or ``cuda:0``).
+        name: Worker display name; defaults to ``socket.gethostname()`` when omitted.
+        vram_budget: Optional Tier-0 VRAM cap string (for example ``"128MiB"``).
+        ram_budget: Optional Tier-1 RAM cap string (for example ``"48GiB"``).
+        default_lease_ttl: Default controller session lease TTL in seconds.
+        reap_interval: Background session-reaper polling interval in seconds.
+        log_level: Logging severity level name.
+    """
+    configure_logging(level=log_level)
+
+    resolved_name = name if name is not None else socket.gethostname()
+    selected_device = _select_device(device)
+    parsed_vram_budget = parse_byte_size(vram_budget) if vram_budget is not None else None
+    parsed_ram_budget = parse_byte_size(ram_budget) if ram_budget is not None else None
     worker = DensorWorker(
-        name=args.name,
-        device=device,
-        vram_budget=vram_budget,
-        ram_budget=ram_budget,
-        default_lease_ttl_s=args.default_lease_ttl,
-        reap_interval_s=args.reap_interval,
+        name=resolved_name,
+        device=selected_device,
+        vram_budget=parsed_vram_budget,
+        ram_budget=parsed_ram_budget,
+        default_lease_ttl_s=default_lease_ttl,
+        reap_interval_s=reap_interval,
     )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((args.host, args.port))
+    srv.bind((host, port))
     srv.listen(64)
 
-    print(
-        f"[densor.worker] name={worker.name} device={worker.device} ({worker.device_name}) "
-        f"listening on {args.host}:{args.port} (lease_ttl={worker.default_lease_ttl_s:.1f}s)",
-        flush=True,
+    logger.info(
+        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs)",
+        worker.name,
+        worker.device,
+        worker.device_name,
+        host,
+        port,
+        worker.default_lease_ttl_s,
     )
 
     try:
@@ -1329,11 +1401,23 @@ def main() -> None:
             t = threading.Thread(target=_serve_client, args=(conn, worker), daemon=True)
             t.start()
     except KeyboardInterrupt:
-        pass
+        logger.info("Worker %s shutting down on interrupt", worker.name)
     finally:
         worker.close()
         srv.close()
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``python -m densor.worker``.
+
+    Args:
+        argv: Optional sequence of CLI arguments. Uses ``sys.argv[1:]`` when ``None``.
+
+    Returns:
+        Process exit code (``0`` on clean exit, non-zero on CLI parse or runtime error).
+    """
+    return run_typer_cli(app, argv=argv, prog_name="densor-worker")
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

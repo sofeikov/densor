@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Any, TextIO
 
+from .logging_utils import ensure_logging, get_logger
+
 if TYPE_CHECKING:
     from .runtime import DensorRuntime
+
+logger = get_logger(__name__)
 
 
 def format_bytes(nbytes: int) -> str:
@@ -229,7 +232,13 @@ class DensorProfiler:
             self.result.tier1_used_bytes = tier1_used
 
         if self._print_summary and exc_type is None:
-            print(self.summary(top_k=self._top_k), file=self._stream or sys.stdout)
+            summary_text = self.summary(top_k=self._top_k)
+            if self._stream is not None:
+                self._stream.write(summary_text + "\n")
+                self._stream.flush()
+            else:
+                ensure_logging()
+                logger.info("\n%s", summary_text)
         return False
 
     def record_native_op(self, op_name: str, elapsed_ms: float) -> None:

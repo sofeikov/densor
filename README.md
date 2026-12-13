@@ -118,7 +118,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 ```bash
 # On Mac (PyTorch + MPS) and on Ubuntu (PyTorch + CUDA)
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools ninja
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer setuptools ninja
 .venv/bin/python setup.py build_ext --inplace
 DENSOR_SKIP_EXT_BUILD=1 uv pip install --python .venv/bin/python --no-deps --no-build-isolation --config-settings editable_mode=compat -e .
 

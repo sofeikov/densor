@@ -70,10 +70,10 @@ cd densor
 uv venv --python 3.12 .venv
 
 # On macOS (MPS):
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools ninja
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer setuptools ninja
 
 # On Ubuntu Linux (CUDA):
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn setuptools ninja
+uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn typer setuptools ninja
 
 # Compile densor._C once (single-arch on macOS) and install editable on both machines:
 .venv/bin/python setup.py build_ext --inplace
@@ -204,7 +204,8 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
               <tr><td class="mono">--quick / -x, --fail-fast</td><td>Run fast smoke subset or stop on first failure.</td></tr>
               <tr><td class="mono">--workers / --local / --num-workers</td><td>Target explicit workers or launch ephemeral loopback workers.</td></tr>
               <tr><td class="mono">--eviction-budget &lt;size&gt;</td><td>Simulated Tier-0 VRAM cap for forced eviction stress tests (e.g. <code>2MiB</code>, <code>128MiB</code>).</td></tr>
-              <tr><td class="mono">--json [PATH]</td><td>Emit structured JSON report to stdout or write to <code>PATH</code>.</td></tr>
+              <tr><td class="mono">--json / --json-out &lt;path&gt;</td><td>Emit structured JSON report to stdout (<code>--json</code>) or write JSON to <code>&lt;path&gt;</code> (<code>--json-out PATH</code> or legacy <code>--json PATH</code>).</td></tr>
+              <tr><td class="mono">--log-level &lt;level&gt;</td><td>Set CLI logging verbosity (<code>DEBUG</code>, <code>INFO</code>, <code>WARNING</code>, <code>ERROR</code>; also <code>DENSOR_LOG_LEVEL</code>).</td></tr>
             </tbody>
           </table>
         </div>
@@ -241,7 +242,8 @@ with densor.profile() as prof:
               <tr><td class="mono">DENSOR_LEASE_TTL_S / DENSOR_HEARTBEAT_INTERVAL_S / DENSOR_EPHEMERAL_SESSION</td><td>Override session lease TTL (default <code>15.0s</code>), heartbeat period (default <code>3.0s</code>), or immediate disconnect reaping (<code>1</code>).</td></tr>
               <tr><td class="mono">python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB --default-lease-ttl 15 --reap-interval 0.5</td><td>Configure worker Tier-0 VRAM eviction budget, Tier-1 RAM budget, default lease TTL, and reaper polling cadence.</td></tr>
               <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, <code>torch_allocated</code>, shard count, and OS telemetry per node.</td></tr>
-              <tr><td class="mono">densor.print_status()</td><td>Prints unified pool totals and per-worker breakdown.</td></tr>
+              <tr><td class="mono">densor.print_status()</td><td>Logs unified pool totals and per-worker breakdown via <code>densor.device_module</code>.</td></tr>
+              <tr><td class="mono">densor.configure_logging(level="INFO") / DENSOR_LOG_LEVEL</td><td>Configure structured <code>stderr</code> logging for Densor CLIs and applications (<code>DEBUG</code>, <code>INFO</code>, <code>WARNING</code>, <code>ERROR</code>).</td></tr>
               <tr><td class="mono">densor.profile(print_summary=True, top_k=10, stream=None, sync=True)</td><td>Context manager reporting native GPU %, top <code>_cpu_fallback</code> ops, Tier-1 DMA bytes, and network payload.</td></tr>
               <tr><td class="mono">print(tensor) / repr(tensor)</td><td>Corner-only <code>GET_SLICE</code> summarization for <code>numel &gt; 1024</code> with shard &amp; tier placement summary.</td></tr>
               <tr><td class="mono">DENSOR_DEBUG=1</td><td>Captures originating <code>(file, lineno, line)</code> on RPCs so <code>WorkerError</code> reports exact call sites.</td></tr>

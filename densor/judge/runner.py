@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-import sys
 import time
 from typing import Any, Callable, Sequence, TextIO
 
 import densor
+from densor.logging_utils import ensure_logging, get_logger
 
 from .autograd import run_autograd_suite
 from .cluster import resolve_cluster
@@ -15,6 +15,8 @@ from .eviction import DEFAULT_EVICTION_BUDGET, run_eviction_suite
 from .leaks import capture_leak_baseline
 from .ops import run_ops_suite
 from .tolerances import CaseResult, JudgeReport, SuiteSummary
+
+logger = get_logger(__name__)
 
 ALL_SUITES: tuple[str, ...] = ("ops", "autograd", "eviction")
 
@@ -53,13 +55,29 @@ def run_judge(
         if s not in ALL_SUITES:
             raise ValueError(f"Unknown judge suite {s!r}; expected one of {ALL_SUITES}")
 
-    out_stream = stream if stream is not None else sys.stdout
+    if verbose and stream is None:
+        ensure_logging()
     t_start = time.perf_counter()
 
     def _on_case(res: CaseResult) -> None:
-        if verbose:
-            tag = "PASS" if res.ok else "FAIL"
-            print(f"  [{tag}] {res.name} ({res.elapsed_ms:.1f} ms)", file=out_stream, flush=True)
+        """Emit per-case progress to ``stream`` or structured logging.
+
+        Args:
+            res: Completed test case result.
+        """
+        tag = "PASS" if res.ok else "FAIL"
+        line = f"  [{tag}] {res.name} ({res.elapsed_ms:.1f} ms)"
+        if stream is not None:
+            if verbose:
+                stream.write(line + "\n")
+                stream.flush()
+        elif verbose:
+            if res.ok:
+                logger.info("%s", line)
+            else:
+                logger.warning("%s", line)
+        else:
+            logger.debug("%s", line)
 
     with resolve_cluster(
         endpoints=endpoints,
@@ -68,9 +86,16 @@ def run_judge(
         device=device,
     ) as (_eps, mode):
         cluster_infos = densor.cluster_info()
-        if verbose:
-            nodes_str = ", ".join(f"{w['name']}({w['backend']})" for w in cluster_infos)
-            print(f"[densor.judge] mode={mode} seed={resolved_seed} nodes=[{nodes_str}]", file=out_stream, flush=True)
+        nodes_str = ", ".join(f"{w['name']}({w['backend']})" for w in cluster_infos)
+        header = f"[densor.judge] mode={mode} seed={resolved_seed} nodes=[{nodes_str}]"
+        if stream is not None:
+            if verbose:
+                stream.write(header + "\n")
+                stream.flush()
+        elif verbose:
+            logger.info("%s", header)
+        else:
+            logger.debug("%s", header)
 
         baseline = capture_leak_baseline()
         suite_summaries: list[SuiteSummary] = []
