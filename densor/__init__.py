@@ -12,9 +12,10 @@ import torch
 from . import _C, device_module
 from .client import WorkerError
 from .formatting import install_tensor_str_hook
+from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
 from .profiler import ProfileResult, profile
-from .runtime import RUNTIME
+from .runtime import RUNTIME, StrictFallbackError, _StrictModeGuard
 
 if TYPE_CHECKING:
     from .dashboard import DashboardServer
@@ -39,6 +40,7 @@ def _register_backend() -> None:
 
     RUNTIME.bind_c_module(_C)
     _C.set_callbacks(RUNTIME.on_alloc, RUNTIME.on_fallback)
+    register_native_llm_ops(RUNTIME)
     install_tensor_str_hook()
 
     def _cleanup() -> None:
@@ -97,6 +99,34 @@ def empty_cache() -> None:
 def print_status() -> None:
     """Log unified virtual GPU VRAM status across all connected cluster nodes."""
     device_module.print_status()
+
+
+def strict(mode: str = "error") -> _StrictModeGuard:
+    """Set the CPU-fallback guard mode (``'off'``, ``'warn'``, or ``'error'``).
+
+    Can be called directly (``densor.strict("error")``) or used as a context
+    manager (``with densor.strict():`` or ``with densor.strict("warn"):``)
+    that restores the previous mode on exit.
+
+    Args:
+        mode: Guard behavior when an op hits ``_cpu_fallback`` (defaults to ``"error"``).
+
+    Returns:
+        A :class:`_StrictModeGuard` context manager restoring the prior mode on exit.
+
+    Raises:
+        ValueError: If ``mode`` is not ``"off"``, ``"warn"``, or ``"error"``.
+    """
+    return _StrictModeGuard(RUNTIME, mode)
+
+
+def get_strict_mode() -> str:
+    """Return the active CPU-fallback strict mode (``'off'``, ``'warn'``, or ``'error'``).
+
+    Returns:
+        Active strict mode string.
+    """
+    return RUNTIME.get_strict_mode()
 
 
 def serve_dashboard(*args: Any, **kwargs: Any) -> DashboardServer:
@@ -160,6 +190,9 @@ __all__ = [
     "configure_logging",
     "get_logger",
     "default",
+    "strict",
+    "get_strict_mode",
+    "StrictFallbackError",
     "profile",
     "ProfileResult",
     "WorkerError",

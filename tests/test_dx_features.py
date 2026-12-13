@@ -264,8 +264,8 @@ class ProfilerTests(_ClusterTestBase):
             y = h @ w
             _ = y.sum()
             sorted_vals, _ = torch.sort(y, dim=-1)
-            normed = torch.nn.functional.layer_norm(sorted_vals, (6,))
-            _ = normed.relu()
+            cum_vals = torch.cumsum(sorted_vals, dim=-1)
+            _ = cum_vals.relu()
 
         self.assertGreater(prof.native_ops, 0)
         self.assertGreaterEqual(prof.fallback_ops, 2)
@@ -277,10 +277,7 @@ class ProfilerTests(_ClusterTestBase):
 
         fb_names = [stat.op_name for stat in prof.fallback_breakdown]
         self.assertTrue(any("sort" in name for name in fb_names), fb_names)
-        self.assertTrue(
-            any("layer_norm" in name or "native_batch_norm" in name for name in fb_names),
-            fb_names,
-        )
+        self.assertTrue(any("cumsum" in name for name in fb_names), fb_names)
         for stat in prof.fallback_breakdown:
             self.assertGreaterEqual(stat.calls, 1)
             self.assertGreater(stat.total_ms, 0.0)

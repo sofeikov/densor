@@ -218,9 +218,9 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
           </table>
         </div>
 
-        <h2 id="debugging">Profiling &amp; debugging</h2>
+        <h2 id="debugging">Profiling, strict mode &amp; debugging</h2>
         <p>
-          Densor ships three built-in developer-experience guardrails for multi-GPU and tiered-memory workloads:
+          Densor ships four built-in developer-experience guardrails for multi-GPU, LLM, and tiered-memory workloads:
         </p>
         <pre class="code"><code>import torch, densor
 
@@ -228,12 +228,18 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
 x = torch.randn(16384, 16384, device="densor:0")
 print(x)  # shows size=(16384, 16384), placement='2 shards: ...@tier0 (1.0 GiB)'
 
-# 2. Profile native GPU % vs _cpu_fallback ops, Tier-1 DMA spills, and network payload
+# 2. Enforce zero CPU fallbacks across Transformer fwd + bwd + AdamW with densor.strict()
+with densor.strict("error"), densor.profile() as prof:
+    out = transformer_block(x)   # raises StrictFallbackError on any _cpu_fallback op
+    out.sum().backward()
+# Or log warnings without aborting: with densor.strict("warn"): ...
+
+# 3. Profile native GPU % vs _cpu_fallback ops, Tier-1 DMA spills, and network payload
 with densor.profile() as prof:
     y = torch.relu(x)
     vals, _ = torch.sort(y, dim=-1)  # flags fallback time &amp; gather/scatter bytes
 
-# 3. Capture originating Python lines across async or remote worker failures:
+# 4. Capture originating Python lines across async or remote worker failures:
 #    DENSOR_ASYNC=1 DENSOR_DEBUG=1 python train.py
 #    -&gt; WorkerError on mac-mps during aten::mm (enqueued at train.py:42 -&gt; "y = x @ w")</code></pre>
 
@@ -253,6 +259,8 @@ with densor.profile() as prof:
               <tr><td class="mono">densor.print_status()</td><td>Logs unified pool totals and per-worker breakdown via <code>densor.device_module</code>.</td></tr>
               <tr><td class="mono">densor.configure_logging(level="INFO") / DENSOR_LOG_LEVEL</td><td>Configure structured <code>stderr</code> logging for Densor CLIs and applications (<code>DEBUG</code>, <code>INFO</code>, <code>WARNING</code>, <code>ERROR</code>).</td></tr>
               <tr><td class="mono">densor.profile(print_summary=True, top_k=10, stream=None, sync=True)</td><td>Context manager reporting native GPU %, top <code>_cpu_fallback</code> ops, Tier-1 DMA bytes, and network payload.</td></tr>
+              <tr><td class="mono">densor.strict(mode="error") / densor.get_strict_mode()</td><td>Setter and context manager (<code>"off"</code>, <code>"warn"</code>, or <code>"error"</code>) logging or raising <code>StrictFallbackError</code> whenever an op hits <code>_cpu_fallback</code>.</td></tr>
+              <tr><td class="mono">densor.StrictFallbackError / DENSOR_STRICT</td><td>Exception raised in <code>strict("error")</code> mode carrying <code>op_name</code>, <code>overload_name</code>, and <code>full_op</code>; set default mode via <code>DENSOR_STRICT</code>.</td></tr>
               <tr><td class="mono">print(tensor) / repr(tensor)</td><td>Corner-only <code>GET_SLICE</code> summarization for <code>numel &gt; 1024</code> with shard &amp; tier placement summary.</td></tr>
               <tr><td class="mono">DENSOR_DEBUG=1</td><td>Captures originating <code>(file, lineno, line)</code> on RPCs so <code>WorkerError</code> reports exact call sites.</td></tr>
               <tr><td class="mono">DENSOR_ASYNC=1</td><td>Enables per-worker FIFO fire-and-forget RPC pipelining flushed at sync barriers.</td></tr>

@@ -63,7 +63,7 @@ Densor flips the constraint: **what if you stop caring about network bandwidth a
 
 - **True Heterogeneous Bridging:** Runs simultaneously across `macOS arm64` (`torch 2.8.0` + Metal MPS) and `Ubuntu x86_64` (`torch 2.9.1+cu128` + NVIDIA CUDA) — different OSes, CPU architectures, GPU vendors, and PyTorch minor versions.
 - **First-Class PyTorch Device (`PrivateUse1`):** Not a fragile Python `Tensor` subclass wrapper. `x.device` is literally `device(type='densor', index=0)`, `model.to("densor")` works natively, and PyTorch's C++ autograd engine records and dispatches `backward()` automatically.
-- **100% Op Coverage on Day One:** Core ops (`normal_`, elementwise math, reductions, `mm`, `addmm`, `threshold_backward`) run natively in parallel across CUDA & MPS VRAM. All other ~1,900 ATen ops transparently route through a schema-aware CPU fallback.
+- **100% Op Coverage + Native LLM Core Ops:** Elementwise math, reductions, `mm`/`addmm` (including transposed-`A` partial weight grads), `bmm`, shard-preserving views (`view`, `slice`, `select`, `permute`, `transpose`, `cat`, `index_select`), `embedding` (+ backward), `native_layer_norm`, `rms_norm`, `_softmax`/`_log_softmax`, `scaled_dot_product_attention` (batch- & head-sharded with zero cross-node comm), `nll_loss`/`cross_entropy`, and `AdamW`/`_fused_adamw_` run natively in parallel across CUDA & MPS VRAM. All other ~1,900 ATen ops transparently route through a schema-aware CPU fallback, and `densor.strict("error" | "warn" | "off")` catches any unexpected fallback immediately.
 - **Zero-Leak C++ Deleter & Crash-Safe Session Leases:** `DensorAllocator` returns opaque `DensorStorageMeta*` handles; when Python or autograd drops a tensor, the C++ deleter queues its ID for batched `FREE` + `empty_cache()` RPCs across every GPU. If a controller is `SIGKILL`ed or disconnects, a 3s `HEARTBEAT` session-lease GC (`REGISTER_SESSION` with 15s default TTL, or immediate `ephemeral=True` TCP disconnect reaping) automatically frees orphaned shards and empties VRAM caches.
 - **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU live with `EXIT=0`.
 
@@ -178,7 +178,7 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 ./scripts/stop_cluster.sh
 ```
 
-### 4. Safe `print()`, `densor.profile()`, and `DENSOR_DEBUG=1`
+### 4. Safe `print()`, `densor.profile()`, `densor.strict()`, and `DENSOR_DEBUG=1`
 
 ```python
 import torch, densor
@@ -187,10 +187,12 @@ import torch, densor
 x = torch.randn(16384, 16384, device="densor:0")
 print(x)  # annotates size=(16384, 16384) and placement='2 shards: ...@tier0'
 
-# Profile native GPU % vs _cpu_fallback ops, Tier-1 DMA spills, and network I/O
-with densor.profile() as prof:
-    y = torch.relu(x)
-    vals, _ = torch.sort(y, dim=-1)  # flagged with exact ms & gather/scatter bytes
+# Guard against silent CPU fallbacks during Transformer training or profiling
+with densor.strict("error"), densor.profile() as prof:
+    y = block(x)                  # raises StrictFallbackError if any op hits _cpu_fallback
+    loss = y.sum()
+    loss.backward()
+# densor.strict("warn") logs the exact op_name.overload instead of raising
 
 # Capture originating Python call sites for async or remote worker errors
 # DENSOR_ASYNC=1 DENSOR_DEBUG=1 python train.py
@@ -203,7 +205,7 @@ with densor.profile() as prof:
 
 - **UX-first prototype, not speed-first:** Shipping tensors over TCP and falling back to controller CPU for unimplemented ops trades latency for 100% PyTorch transparency.
 - **Why `densor:0` instead of `cuda:0`?** Literal `cuda:0` dispatches precompiled NVIDIA PTX/SASS and flat 64-bit VRAM pointers — Apple Metal cannot execute SASS, and Ethernet isn't NVLink. Intercepting one level higher at ATen (`PrivateUse1`) unlocks true cross-vendor execution.
-- **Next up:** VRAM-proportional sharding (61% MPS / 39% CUDA to use the full ~41.9 GiB pool), native distributed `bmm`/`softmax`/`layer_norm`, and multi-node discovery.
+- **Next up:** VRAM-proportional sharding (61% MPS / 39% CUDA to use the full ~41.9 GiB pool), async tensor-level weight prefetching, and multi-node discovery.
 
 ## License
 
