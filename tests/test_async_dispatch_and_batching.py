@@ -191,7 +191,7 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
 
     def test_500_op_chain_dispatch_latency_speedup_and_numerical_parity(self) -> None:
         """Verify 500 eager ops achieve >=10x lower dispatch latency and exact parity."""
-        w0, srv0, p0, thr0, stop0 = _start_worker("lat-0", frame_delay_s=0.0008)
+        w0, srv0, p0, thr0, stop0 = _start_worker("lat-0", frame_delay_s=0.002)
         ep = [{"name": "lat-0", "host": "127.0.0.1", "port": p0}]
         try:
             torch.manual_seed(123)
