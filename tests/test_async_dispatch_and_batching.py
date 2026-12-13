@@ -229,7 +229,7 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
             w0.reset_stats()
 
             # 2. Async fire-and-forget + TCP BATCH coalescing (default enabled)
-            with patch.dict(os.environ, {"DENSOR_ASYNC": "1", "DENSOR_BATCH_MAX_SIZE": "64", "DENSOR_BATCH_LINGER_US": "200"}):
+            with patch.dict(os.environ, {"DENSOR_ASYNC": "1", "DENSOR_BATCH_MAX_SIZE": "64", "DENSOR_BATCH_LINGER_US": "2000"}):
                 densor.connect(ep)
                 x_async = x_cpu.to("densor:0")
                 w_async = w_cpu.to("densor:0")
