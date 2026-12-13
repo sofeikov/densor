@@ -125,7 +125,7 @@ alias nvidia-smi="$HOME/densor/nvml_shim/densor-smi"
 
         <h2 id="live-tiered-output">Live output: CUDA + MPS + Tier-1 pinned RAM (32 GiB allocated)</h2>
         <p>
-          Captured live while allocating <strong>32 GiB</strong> across an Ubuntu RTX 5070 Ti (16,303 MiB VRAM + 23,500 MiB Tier-1 pinned DDR5) and a Mac M1 Pro (25,559 MiB unified MPS). Once CUDA exceeds its 85% high-water mark, 4,096 MiB automatically spills to pinned host RAM while GPU 1 in <code>nvidia-smi</code> and the unified row in <code>densor-smi</code> both reflect the combined <strong>65,362 MiB (63.8 GiB)</strong> pool:
+          Captured live while allocating <strong>32 GiB</strong> across an Ubuntu RTX 5070 Ti (16,303 MiB VRAM + 23,500 MiB Tier-1 pinned DDR5) and a Mac M1 Pro (25,559 MiB unified MPS). Once CUDA exceeds its 85% high-water mark, 4,096 MiB automatically spills to pinned host RAM while GPU 1 in <code>nvidia-smi</code> and the unified row in <code>densor-smi</code> both reflect the combined <strong>65,362 MiB (63.8 GiB)</strong> pool (and during the <a href="proof.html#lora-proof">31.02 GiB PLE + LoRA training step</a>, GPU 1 similarly reported <code>32,337 MiB / 65,362 MiB</code> at <code>70%</code> utilization):
         </p>
         <pre class="code"><code>Sun Dec 13 19:31:47 2026       
 +-----------------------------------------------------------------------------------------+

@@ -119,7 +119,13 @@ Allocating **one** `1 GiB` float32 tensor (`x = torch.randn(16384, 16384, device
 | **Ubuntu** (`torch 2.9.1+cu128`) | Ubuntu RTX 5070 Ti (`cuda`) | `9.1 → 521.1 MiB` (`+512.0 MiB`) | `1582 → 2094 MiB` (`+512 MiB`) | `0` shards |
 | **Ubuntu** (`torch 2.9.1+cu128`) | Mac M1 Pro (`mps`) | `0.0 → 512.0 MiB` (`+512.0 MiB`) | `driver: 0.7 → 512.7 MiB` · `ioreg: +579.1 MiB` | `0` shards |
 
-Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` and `nn.Linear(64, 32).to("densor:0")` forward + `.backward()` matching CPU PyTorch (`out = 1354.1453`, `torch.allclose` on outputs and all gradients). See [the full proof report](https://sofeikov.github.io/densor/proof.html).
+Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` and `nn.Linear(64, 32).to("densor:0")` forward + `.backward()` matching CPU PyTorch (`out = 1354.1453`, `torch.allclose` on outputs and all gradients). See [the full proof report](https://sofeikov.github.io/densor/proof.html) and [the Milestone v0.2 Validation Report](docs/reports/v0.2-validation-report.md).
+
+### Milestone v0.2 Validation Highlights (31.02 GiB LoRA + Overhead + Qwen)
+
+- **31.02 GiB "Never OOM" PLE + Transformer + LoRA (`scripts/prove_never_oom_llm.py`):** A 16.65B-param `bfloat16` PLE + 8L Decoder + rank-8 LoRA model crashes single-GPU `cuda:0` with `torch.OutOfMemoryError` at `14.125 GiB`, yet materializes on `densor:0` in `4.09 s` and runs Forward + LoRA Backward + `AdamW.step()` in `82.62 s` under `densor.strict("error")` (`991` native ops, `0` fallbacks, `max_lora_delta=1.17e-2`, `12.29 GiB` RTX 5070 Ti Tier-0 + `3.22 GiB` Tier-1 DDR5 + `16.06 GiB` Mac MPS, `67` evictions / `56` promotions, `0` leaked shards).
+- **Async `BATCH` & Tier-0↔Tier-1 DMA (`scripts/benchmark_overhead.py`):** Pipelined `BATCH` execution speeds up a 500-op chain by **29.6×** from Ubuntu (`14,220.67 ms → 479.60 ms`) and **33.5×** from macOS (`15,875.74 ms → 473.56 ms`), completely hiding the `2.80–3.45 ms` WAN RTT. RTX 5070 Ti Tier-0 ↔ Tier-1 pinned DDR5 DMA measures **3.56 GiB/s** (`280.71 ms` for `1.07 GB`).
+- **Real Qwen Bring-Up (`scripts/diagnose_qwen.py`):** `Qwen/Qwen2.5-0.5B` matches native `cuda:0` greedy tokens **100%** (`" I'm trying to use"`, `0` leaked shards), while exposing `1.98 GB/pass` RHS weight gathers in `_handle_mm` (over the `35–55 MB/s` cross-host TCP link) and `.out` RoPE fallbacks (`mul.out`, `neg.out`, `add.out`, `argmax.out`). Auditing `Qwen/Qwen4-35B-A3B-FP8` (`60.16 GB`) pinpoints `Float8_e4m3fn`, the `53.60 GB` 50/50 sharding ceiling, missing `convolution_overrideable`, naive CPU RAM init, and HF `device_map="densor:0"` as clear v0.3 targets.
 
 ---
 
@@ -186,6 +192,15 @@ export DENSOR_REMOTE=user@your-gpu-host
 # Prove 1 GiB allocation hits BOTH GPUs simultaneously
 .venv/bin/python scripts/prove_allocation.py
 
+# Benchmark transport RTT/BW, sync vs async BATCH, Transformer step, and Tier-1 DMA
+.venv/bin/python scripts/benchmark_overhead.py
+
+# Run the >16 GiB PLE + Transformer + LoRA Never-OOM proof under densor.strict("error")
+.venv/bin/python scripts/prove_never_oom_llm.py
+
+# Audit Qwen4-35B-A3B-FP8 metadata and profile a real HuggingFace Qwen checkpoint
+.venv/bin/python scripts/diagnose_qwen.py
+
 # Monitor unified VRAM + Tier-1 RAM live on macOS or Ubuntu (zero SIP changes)
 .venv/bin/densor-smi                 # macOS table or Linux nvidia-smi via nvml_shim
 .venv/bin/densor-smi -l 1            # live 1s refresh (or `densor-smi watch`)
@@ -250,9 +265,9 @@ with densor.strict("error"), densor.profile() as prof:
 
 ## Honest Tradeoffs & Roadmap
 
-- **UX-first prototype, not speed-first:** Shipping tensors over TCP and falling back to controller CPU for unimplemented ops trades latency for 100% PyTorch transparency.
+- **UX-first prototype, not speed-first:** Shipping tensors over TCP and falling back to controller CPU for unimplemented ops trades latency for 100% PyTorch transparency. Over Tailscale / SSH `-R` (`2.80–3.45 ms` RTT, `35–55 MB/s`), dense 50/50 `_handle_mm` weight gathers dominate latency (`27.07 s` vs `12.23 ms` native CUDA on `4L-d1024`).
 - **Why `densor:0` instead of `cuda:0`?** Literal `cuda:0` dispatches precompiled NVIDIA PTX/SASS and flat 64-bit VRAM pointers — Apple Metal cannot execute SASS, and Ethernet isn't NVLink. Intercepting one level higher at ATen (`PrivateUse1`) unlocks true cross-vendor execution.
-- **Next up:** VRAM-proportional sharding (61% MPS / 39% CUDA to use the full ~41.9 GiB pool), async tensor-level weight prefetching, and multi-node discovery.
+- **Next up (v0.3):** Capacity-weighted & zero-gather placement algebra (`#4` — eliminating `_handle_mm` RHS transfers and unlocking >`53.6 GB` asymmetric pools), native `.out` overloads + `convolution_overrideable` + `Float8_e4m3fn`, lazy DAG fusion & prefetching (`#9`), P2P data plane (`#10`), parallel `safetensors` streaming (`#12`), and HuggingFace `device_map="densor:0"` (`#23`). See [docs/reports/v0.2-validation-report.md](docs/reports/v0.2-validation-report.md).
 
 ## License
 
