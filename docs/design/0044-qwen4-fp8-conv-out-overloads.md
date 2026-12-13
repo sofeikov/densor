@@ -2,7 +2,7 @@
 
 - **Issue:** [#44 — Qwen4 / HF LLM runtime gaps: Float8_e4m3fn dtype, PrivateUse1 convolution_overrideable, and native .out overloads](https://github.com/sofeikov/densor/issues/44)
 - **Milestone:** [#8 — Milestone v0.3: Lazy Graph Fusion, Prefetching & P2P Data Plane ("Actually Fast")](https://github.com/sofeikov/densor/issues/8)
-- **Status:** Accepted (Design-First Commit)
+- **Status:** Implemented
 
 ---
 
@@ -66,7 +66,8 @@ During Milestone v0.2 real-model bring-up (`scripts/diagnose_qwen.py`, documente
 - **Batch-Parallel Native Execution (`RpcCommand.CONV_FWD`, `RpcCommand.CONV_BWD`):**
   - When `input` (and `grad_output` in backward) is batched (`ndim >= 3` for 1D/2D/3D conv) and sharded along `dim=0` (batch dimension) with `N >= 1`:
     - **Co-located 1-worker fast path:** Reference `weight_id` / `bias_id` directly on the worker (zero payload bytes) and, for backward, store `grad_input`, `grad_weight`, and `grad_bias` directly on the worker (`fire_and_forget=True`!).
-    - **Multi-worker batch-sharded path:** Forward broadcasts `weight` (and optional `bias`) to each worker holding batch slices of `input`, runs `torch.ops.aten.convolution.default`, and stores local output slices (`fire_and_forget=True`). Backward runs `torch.ops.aten.convolution_backward.default` on each worker's batch slice, stores `grad_input` shards locally (`gi_id`), returns partial `grad_weight` / `grad_bias` bytes, and sums partials in `float32` on the controller before casting to `weight.dtype` and wrapping on `densor`.
+    - **Multi-worker batch-sharded path:** Forward broadcasts `weight` (and optional `bias`) to each worker holding batch slices of `input`, runs `torch.ops.aten.convolution.default`, and stores local output slices (`fire_and_forget=True`). Backward runs `torch.ops.aten.convolution_backward.default` on each worker's batch slice (using local `go_id` when splits match or slicing expanded/0-stride `grad_output` such as `sum().backward()`), stores `grad_input` shards locally (`gi_id`), returns partial `grad_weight` / `grad_bias` bytes, and sums partials in `float32` on the controller before casting to `weight.dtype` and wrapping on `densor`.
+    - **Unbatched / `N=1` channel-sharded inputs:** When `F.conv1d` unsqueezes an unbatched `[C, L]` tensor across 2 workers into `[1, C, 1, L]` (`in_views is None` with `input_t.shape[0] == 1`), the runtime executes `aten::convolution` / `aten::convolution_backward` natively via controller gather/wrap so unbatched convolutions still succeed under `densor.strict("error")`.
 
 ### 3.3 Native `.out` Overloads, Strided `out_view`, Comparisons, `argmax`/`argmin`, `arange`, `cumsum`
 
@@ -75,8 +76,9 @@ During Milestone v0.2 real-model bring-up (`scripts/diagnose_qwen.py`, documente
   - `_is_non_overlapping_strided(out)` verifies all dimensions with `size > 1` have strictly positive, non-overlapping strides (`next_stride >= prev_stride * prev_size` when sorted ascending).
   - `_resolve_out_views` returns `[{"shard", "view": None, ...}]` for contiguous base views (rebinding/resizing if needed) and falls back to `_resolve_shard_views(out)` when `out` is a non-overlapping strided view matching `ref_views`'s split and expected shape/dtype.
   - Worker `_write_result_to_out_locked` writes `res` into `self._materialize_view(self.shards[out_id], out_view).copy_(...)` when `out_view` is present, protecting `out_id` from eviction during computation so aliased `out=x` works safely.
-- **Same-`dim=0` Trailing Broadcast (`_handle_binary` Case 1):**
-  - Allow `len(a_shape) == len(b_shape) >= 1 and a_shape[0] == b_shape[0]` with broadcastable trailing dimensions (`out_shape[0] == a_shape[0]`) and `_views_match_split(a_views, b_views)`, covering RoPE `q * cos` and `rotate_half(q) * sin` for arbitrary batch sizes `B >= 1`.
+- **Same-`dim=0` Trailing & 0-Stride Broadcast (`_handle_binary`):**
+  - Case 1 allows `len(a_shape) == len(b_shape) >= 1 and a_shape[0] == b_shape[0]` with broadcastable trailing dimensions (`out_shape[0] == a_shape[0]`) and `_views_match_split(a_views, b_views)`, covering RoPE `q * cos` and `rotate_half(q) * sin` for arbitrary batch sizes `B >= 1`.
+  - `_can_broadcast_small` and Cases 2/3 also handle 0-stride dim-0 expanded operands (such as `SumBackward0` scalar expansions during `.backward()`), slicing `[:1]` before packing.
 - **Scalar & Tensor Comparisons (`eq`, `ne`, `lt`, `le`, `gt`, `ge`):**
   - `UnaryOp.{EQ,NE,LT,LE,GT,GE}_SCALAR` and `BinaryOp.{EQ,NE,LT,LE,GT,GE}` producing `torch.bool` outputs, wired for `.Scalar`, `.Scalar_out`, `.Tensor`, and `.Tensor_out` overloads.
 - **`.out` Overload Coverage in `_dispatch_native`:**

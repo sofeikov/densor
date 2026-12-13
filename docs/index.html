@@ -141,8 +141,8 @@ with densor.strict("error"), densor.profile() as prof:
           <span class="more">Async wire architecture →</span>
         </a>
         <a class="card" href="architecture.html#fallback">
-          <h3>Native LLM Core Ops &amp; <code>densor.strict()</code></h3>
-          <p>Native distributed <code>bmm</code>, <code>layer_norm</code>, <code>rms_norm</code>, <code>softmax</code>, <code>SDPA</code>, <code>cross_entropy</code>, <code>embedding</code>, and <code>_fused_adamw_</code>, plus 1,900-op CPU fallback and strict guards.</p>
+          <h3>Native LLM, FP8 &amp; Conv Core Ops</h3>
+          <p>Native distributed <code>Float8_e4m3fn</code>/<code>_scaled_mm</code>, <code>convolution_overrideable</code>, strided <code>.out</code> RoPE/mask/<code>argmax</code> ops, <code>bmm</code>, <code>rms_norm</code>, <code>SDPA</code>, and <code>_fused_adamw_</code> with <code>densor.strict()</code> guards.</p>
           <span class="more">Kernels &amp; strict mode →</span>
         </a>
         <a class="card" href="architecture.html#tiered-memory">

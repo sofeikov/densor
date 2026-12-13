@@ -237,9 +237,9 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
 x = torch.randn(16384, 16384, device="densor:0")
 print(x)  # shows size=(16384, 16384), placement='2 shards: ...@tier0 (1.0 GiB)'
 
-# 2. Enforce zero CPU fallbacks across Transformer fwd + bwd + AdamW with densor.strict()
+# 2. Enforce zero CPU fallbacks across Transformer / Qwen RoPE, conv1d, FP8 (_scaled_mm), argmax &amp; AdamW
 with densor.strict("error"), densor.profile() as prof:
-    out = transformer_block(x)   # raises StrictFallbackError on any _cpu_fallback op
+    out = transformer_block(x)   # supports .out overloads (including strided out_views), conv1d/2d/3d, float8_e4m3fn
     out.sum().backward()
 # Or log warnings without aborting: with densor.strict("warn"): ...
 

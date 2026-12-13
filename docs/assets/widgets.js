@@ -38,7 +38,7 @@ function mountDispatchTracer(root) {
       cudaWork: "torch.add(shard_a, shard_b) in RTX 5070 Ti VRAM",
       mpsWork: "torch.add(shard_a, shard_b) in Apple M1 Pro VRAM",
       stages: [
-        "PyTorch dispatches aten::add.Tensor on PrivateUse1 (note: .out overloads like add.out/mul.out still hit _cpu_fallback in v0.2).",
+        "PyTorch dispatches aten::add.Tensor (or aten::add.out with strided/contiguous out_view) on PrivateUse1.",
         "densor_boxed_fallback converts Tensor args via torch::jit::toPyObject and invokes Python runtime.",
         "runtime.py checks _resolve_shard_views(x, y): matching [0:M/2] and [M/2:M] shards; queues BINARY('add') without waiting for TCP RTT.",
         "_writer_loop coalesces consecutive elementwise RPCs (up to 64/frame) into one TCP BATCH frame.",
