@@ -36,7 +36,7 @@ jobs:
           python-version: "3.12"
 
       - name: Create virtual environment
-        run: uv venv --python 3.12 .venv
+        run: uv venv --clear --python 3.12 .venv
 
       - name: Install PyTorch and dependencies (Linux CPU)
         if: runner.os == 'Linux'
