@@ -118,9 +118,13 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 ```bash
 # On Mac (PyTorch + MPS) and on Ubuntu (PyTorch + CUDA)
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools ninja
 .venv/bin/python setup.py build_ext --inplace
-uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
+DENSOR_SKIP_EXT_BUILD=1 uv pip install --python .venv/bin/python --no-deps --no-build-isolation --config-settings editable_mode=compat -e .
+
+# Run the test suite in parallel:
+uv pip install --python .venv/bin/python pytest pytest-xdist
+.venv/bin/pytest -n auto tests
 ```
 
 ### 2. Build the `nvidia-smi` NVML shim on Ubuntu

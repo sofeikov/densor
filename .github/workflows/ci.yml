@@ -13,58 +13,130 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-
+  scope:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      tests: ${{ steps.scope.outputs.tests }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v4
         with:
-          enable-cache: true
+          sparse-checkout: .github/scripts
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          files=""
+          limit=0
+          if [ "$EVENT" = pull_request ]; then
+            limit=3000
+            files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename') || files=""
+          elif [ "$EVENT" = push ] && [[ ! "$BEFORE" =~ ^0+$ ]]; then
+            limit=300
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$SHA" --jq '.files[].filename') || files=""
+          fi
+          count=$(grep -c . <<< "$files" || true)
+          if [ "$count" -ge "$limit" ]; then files=""; fi
+          echo "$count changed paths"
+          .github/scripts/ci-scope.sh <<< "$files" | tee -a "$GITHUB_OUTPUT"
+
+  runner:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
+  lint:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
           python-version: "3.12"
-
-      - name: Create virtual environment
-        run: uv venv --clear --python 3.12 .venv
-
-      - name: Install PyTorch and dependencies (Linux CPU)
-        if: runner.os == 'Linux'
-        run: |
-          uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch
-          uv pip install --python .venv/bin/python numpy fastapi uvicorn setuptools wheel ninja
-
-      - name: Install PyTorch and dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: uv pip install --python .venv/bin/python torch numpy fastapi uvicorn setuptools wheel ninja
-
-      - name: Build C++ extension and install editable package
-        run: |
-          .venv/bin/python setup.py build_ext --inplace
-          uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
-
       - name: Syntax-check Python sources
-        run: find densor nvml_shim scripts tests -name '*.py' -print0 | xargs -0 .venv/bin/python -m py_compile
-
-      - name: Run unit and integration tests
-        run: .venv/bin/python -m unittest discover -s tests -v
-
-      - name: Smoke-test densor-smi, densor-dashboard, and densor-judge CLIs
         run: |
-          .venv/bin/densor-smi --help
-          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json
-          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
-          ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5
-          .venv/bin/densor-dashboard --help
-          .venv/bin/densor-judge --help
-          .venv/bin/python -m densor.judge --local --quick
+          py=$(uv python find 3.12)
+          find densor nvml_shim scripts tests -name '*.py' -print0 | xargs -0 "$py" -m py_compile
+
+  linux-unit:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-densor
+        with:
+          is-self-hosted: "false"
+      - name: Run unit and integration tests in parallel
+        run: .venv/bin/pytest -n auto --durations=10 tests --ignore=tests/test_judge.py
+      - name: Smoke-test CLI entry points in parallel
+        run: |
+          set -e
+          pids=()
+          .venv/bin/densor-smi --help >/dev/null & pids+=($!)
+          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json >/dev/null & pids+=($!)
+          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
+          ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
+          .venv/bin/densor-dashboard --help >/dev/null & pids+=($!)
+          .venv/bin/densor-judge --help >/dev/null & pids+=($!)
+          .venv/bin/densor-judge --local --num-workers 1 --device cpu --suite ops --case ops/unary/relu --quick & pids+=($!)
+          for pid in "${pids[@]}"; do wait "$pid"; done
+
+  linux-judge:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-densor
+        with:
+          is-self-hosted: "false"
+      - name: Run densor.judge suite in parallel
+        run: .venv/bin/pytest -n auto --durations=10 tests/test_judge.py
+
+  macos-unit:
+    needs: [runner, scope]
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ${{ needs.runner.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-densor
+        with:
+          is-self-hosted: ${{ needs.runner.outputs.runner == 'densor-mac' }}
+      - name: Run unit and integration tests in parallel
+        run: .venv/bin/pytest -n 3 --durations=10 tests --ignore=tests/test_judge.py
+      - name: Smoke-test CLI entry points in parallel
+        run: |
+          set -e
+          pids=()
+          .venv/bin/densor-smi --help >/dev/null & pids+=($!)
+          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json >/dev/null & pids+=($!)
+          .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
+          ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
+          .venv/bin/densor-dashboard --help >/dev/null & pids+=($!)
+          .venv/bin/densor-judge --help >/dev/null & pids+=($!)
+          .venv/bin/densor-judge --local --num-workers 1 --device cpu --suite ops --case ops/unary/relu --quick & pids+=($!)
+          for pid in "${pids[@]}"; do wait "$pid"; done
+
+  macos-judge:
+    needs: [runner, scope]
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ${{ needs.runner.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-densor
+        with:
+          is-self-hosted: ${{ needs.runner.outputs.runner == 'densor-mac' }}
+      - name: Run densor.judge suite in parallel
+        run: .venv/bin/pytest -n 3 --durations=10 tests/test_judge.py

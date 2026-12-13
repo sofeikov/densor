@@ -157,8 +157,8 @@ class SessionLeaseTests(unittest.TestCase):
         return c
 
     def test_sigkill_controller_reaps_orphaned_shards_within_lease_ttl(self) -> None:
-        _, ep0 = self._add_worker("cpu-0", default_lease_ttl_s=1.2, reap_interval_s=0.05)
-        _, ep1 = self._add_worker("cpu-1", default_lease_ttl_s=1.2, reap_interval_s=0.05)
+        _, ep0 = self._add_worker("cpu-0", default_lease_ttl_s=0.6, reap_interval_s=0.03)
+        _, ep1 = self._add_worker("cpu-1", default_lease_ttl_s=0.6, reap_interval_s=0.03)
         c0 = self._poll_client(ep0)
         c1 = self._poll_client(ep1)
 
@@ -174,7 +174,7 @@ densor.synchronize()
 print(json.dumps({"session_id": densor.RUNTIME.session_id, "pid": os.getpid()}), flush=True)
 time.sleep(60)
 """
-        proc, ready = _spawn_controller(self.endpoints, child_script, lease_ttl_s=1.2)
+        proc, ready = _spawn_controller(self.endpoints, child_script, lease_ttl_s=0.6)
         sess_id = ready["session_id"]
         try:
             for client in (c0, c1):
@@ -211,21 +211,21 @@ time.sleep(60)
             self.assertEqual(i1["session_count"], 0)
             self.assertGreaterEqual(i0["reaped_sessions"], 1)
             self.assertGreaterEqual(i1["reaped_sessions"], 1)
-            self.assertLessEqual(elapsed, 1.8)
+            self.assertLessEqual(elapsed, 1.5)
         finally:
             _cleanup_proc(proc)
 
     def test_active_controller_heartbeat_keeps_shards_alive_past_ttl(self) -> None:
-        w0, ep0 = self._add_worker("cpu-0", reap_interval_s=0.05)
-        w1, ep1 = self._add_worker("cpu-1", reap_interval_s=0.05)
+        w0, ep0 = self._add_worker("cpu-0", reap_interval_s=0.03)
+        w1, ep1 = self._add_worker("cpu-1", reap_interval_s=0.03)
         c0 = self._poll_client(ep0)
         c1 = self._poll_client(ep1)
 
-        densor.connect(self.endpoints, lease_ttl_s=0.6, heartbeat_interval_s=0.15)
+        densor.connect(self.endpoints, lease_ttl_s=0.4, heartbeat_interval_s=0.1)
         x = torch.arange(64, dtype=torch.float32, device="densor:0").reshape(16, 4)
         densor.synchronize()
 
-        time.sleep(1.3)
+        time.sleep(0.75)
 
         i0 = c0.info()
         i1 = c1.info()
@@ -275,8 +275,8 @@ time.sleep(60)
             _cleanup_proc(proc)
 
     def test_multi_session_isolation_preserves_live_controller_shards(self) -> None:
-        _, ep0 = self._add_worker("cpu-0", reap_interval_s=0.05)
-        _, ep1 = self._add_worker("cpu-1", reap_interval_s=0.05)
+        _, ep0 = self._add_worker("cpu-0", reap_interval_s=0.03)
+        _, ep1 = self._add_worker("cpu-1", reap_interval_s=0.03)
         c0 = self._poll_client(ep0)
         c1 = self._poll_client(ep1)
 
@@ -292,7 +292,7 @@ densor.synchronize()
 print(json.dumps({"session_id": densor.RUNTIME.session_id}), flush=True)
 time.sleep(60)
 """
-        proc, ready = _spawn_controller(self.endpoints, child_script, lease_ttl_s=0.8)
+        proc, ready = _spawn_controller(self.endpoints, child_script, lease_ttl_s=0.5)
         dead_sess = ready["session_id"]
         try:
             self.assertEqual(c0.info()["session_count"], 2)
@@ -423,7 +423,7 @@ time.sleep(60)
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "MPS backend required")
     def test_mps_1gib_sigkill_releases_vram_within_lease_ttl(self) -> None:
-        _, ep_mps = self._add_worker("mps-0", device_str="mps", default_lease_ttl_s=1.2, reap_interval_s=0.05)
+        _, ep_mps = self._add_worker("mps-0", device_str="mps", default_lease_ttl_s=0.6, reap_interval_s=0.03)
         c_mps = self._poll_client(ep_mps)
 
         child_script = """
@@ -434,7 +434,7 @@ densor.synchronize()
 print(json.dumps({"session_id": densor.RUNTIME.session_id}), flush=True)
 time.sleep(60)
 """
-        proc, _ = _spawn_controller([ep_mps], child_script, lease_ttl_s=1.2)
+        proc, _ = _spawn_controller([ep_mps], child_script, lease_ttl_s=0.6)
         try:
             info_live = c_mps.info()
             self.assertEqual(info_live["num_shards"], 1)
@@ -458,7 +458,7 @@ time.sleep(60)
             self.assertEqual(cur["shard_bytes"], 0)
             self.assertEqual(cur["torch_allocated"], 0)
             self.assertEqual(cur["session_count"], 0)
-            self.assertLessEqual(elapsed, 1.8)
+            self.assertLessEqual(elapsed, 1.5)
         finally:
             _cleanup_proc(proc)
 
