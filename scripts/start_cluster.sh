@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REMOTE_HOST="${DENSOR_REMOTE:-}"
+if [[ -z "$REMOTE_HOST" ]]; then
+    echo "Usage: DENSOR_REMOTE=user@gpu-host $0" >&2
+    exit 1
+fi
+REMOTE_IP="${REMOTE_HOST#*@}"
+MAC_PORT="${DENSOR_MAC_PORT:-7702}"
+CUDA_PORT="${DENSOR_CUDA_PORT:-7701}"
+
+"$ROOT_DIR/scripts/stop_cluster.sh" >/dev/null 2>&1 || true
+
+mkdir -p "$HOME/.densor"
+
+echo "[1/5] Starting local Mac MPS worker on 127.0.0.1:${MAC_PORT}..."
+nohup "$ROOT_DIR/.venv/bin/python" -m densor.worker \
+    --host 127.0.0.1 --port "$MAC_PORT" --device mps --name mac-mps \
+    </dev/null >/tmp/densor_mac_worker.log 2>&1 &
+echo $! > "$HOME/.densor/mac_worker.pid"
+
+echo "[2/5] Opening SSH reverse tunnel (${REMOTE_HOST}:${MAC_PORT} -> Mac:${MAC_PORT})..."
+ssh -fN \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 \
+    -R "${MAC_PORT}:127.0.0.1:${MAC_PORT}" \
+    "$REMOTE_HOST" </dev/null >/dev/null 2>&1
+
+echo "[3/5] Syncing source files to ${REMOTE_HOST}:~/densor..."
+rsync -az \
+    --exclude '.venv' \
+    --exclude 'build' \
+    --exclude '*.so' \
+    --exclude '*.so.1' \
+    --exclude 'nvml_shim/sym_init.c' \
+    --exclude 'nvml_shim/trampolines.S' \
+    --exclude '__pycache__' \
+    --exclude '.git' \
+    "$ROOT_DIR/" "${REMOTE_HOST}:~/densor/"
+
+echo "[4/5] Starting Ubuntu CUDA worker (${CUDA_PORT}) and NVML state updater..."
+ssh "$REMOTE_HOST" "bash -lc '
+    cd ~/densor
+    mkdir -p ~/.densor
+    cat > ~/.densor/cluster.json <<EOF
+{\"workers\": [
+  {\"name\": \"ubuntu-rtx5070ti\", \"host\": \"127.0.0.1\", \"port\": ${CUDA_PORT}},
+  {\"name\": \"mac-mps\", \"host\": \"127.0.0.1\", \"port\": ${MAC_PORT}}
+]}
+EOF
+    PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python -m densor.worker \
+        --host 0.0.0.0 --port ${CUDA_PORT} --device cuda:0 --name ubuntu-rtx5070ti \
+        </dev/null >/tmp/densor_cuda_worker.log 2>&1 &
+    echo \$! > ~/.densor/cuda_worker.pid
+
+    PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python ~/densor/nvml_shim/state_updater.py \
+        --interval 0.35 </dev/null >/tmp/densor_state_updater.log 2>&1 &
+    echo \$! > ~/.densor/state_updater.pid
+'"
+
+echo "[5/5] Writing local ~/.densor/cluster.json and verifying cluster..."
+cat > "$HOME/.densor/cluster.json" <<EOF
+{"workers": [
+  {"name": "ubuntu-rtx5070ti", "host": "${REMOTE_IP}", "port": ${CUDA_PORT}},
+  {"name": "mac-mps", "host": "127.0.0.1", "port": ${MAC_PORT}}
+]}
+EOF
+
+for i in $(seq 1 20); do
+    if "$ROOT_DIR/.venv/bin/python" -c "import densor; infos = densor.cluster_info(); assert len(infos) == 2" 2>/dev/null; then
+        break
+    fi
+    sleep 0.5
+done
+
+"$ROOT_DIR/.venv/bin/python" -c "import densor; densor.print_status()"

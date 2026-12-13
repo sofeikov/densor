@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "torch"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "densor"
+version = "0.1.0"
+description = "Transparent heterogeneous distributed tensor PrivateUse1 PyTorch backend (CUDA + MPS)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+]
+
+[tool.setuptools.packages.find]
+include = ["densor*"]

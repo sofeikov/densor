@@ -1,0 +1,466 @@
+"""Heterogeneous GPU worker daemon (CUDA / MPS / CPU) for densor."""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import traceback
+from typing import Any
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import torch
+
+from .protocol import dtype_to_name, name_to_dtype, pack_tensor, recv_frame, send_frame, unpack_tensor
+
+
+def _select_device(requested: str) -> torch.device:
+    if requested != "auto":
+        return torch.device(requested)
+    if torch.cuda.is_available():
+        return torch.device("cuda:0")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _query_nvidia_smi() -> dict[str, int] | None:
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        if not out:
+            return None
+        first_line = out.splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) >= 4:
+            return {
+                "smi_name": parts[0],
+                "smi_used_bytes": int(parts[1]) * 1024 * 1024,
+                "smi_total_bytes": int(parts[2]) * 1024 * 1024,
+                "util_gpu": int(parts[3]),
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _query_ioreg_gpu() -> dict[str, int]:
+    info: dict[str, int] = {}
+    try:
+        out = subprocess.check_output(
+            ["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
+            text=True,
+            timeout=2.0,
+        )
+        m_in_use = re.search(r'"In use system memory"=(\d+)', out)
+        m_alloc = re.search(r'"Alloc system memory"=(\d+)', out)
+        m_util = re.search(r'"Device Utilization %"=(\d+)', out)
+        if m_in_use:
+            info["ioreg_in_use"] = int(m_in_use.group(1))
+        if m_alloc:
+            info["ioreg_alloc"] = int(m_alloc.group(1))
+        if m_util:
+            info["util_gpu"] = int(m_util.group(1))
+    except Exception:
+        pass
+    return info
+
+
+def _get_mac_chip_name() -> str:
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            timeout=1.0,
+        ).strip()
+        if out:
+            return f"{out} (MPS)"
+    except Exception:
+        pass
+    return "Apple Silicon GPU (MPS)"
+
+
+class DensorWorker:
+    """In-memory GPU shard store and ATen kernel executor."""
+
+    def __init__(self, name: str, device: torch.device) -> None:
+        self.name = name
+        self.device = device
+        self.backend = device.type
+        self.shards: dict[int, torch.Tensor] = {}
+        self.lock = threading.Lock()
+        if self.backend == "cuda":
+            self.device_name = torch.cuda.get_device_name(self.device)
+        elif self.backend == "mps":
+            self.device_name = _get_mac_chip_name()
+        else:
+            self.device_name = "CPU"
+
+    def _target_device(self, dtype: torch.dtype) -> torch.device:
+        # Apple MPS does not support float64; fall back transparently to CPU for f64 shards.
+        if self.backend == "mps" and dtype == torch.float64:
+            return torch.device("cpu")
+        return self.device
+
+    def _sync_device(self) -> None:
+        if self.backend == "cuda":
+            torch.cuda.synchronize(self.device)
+        elif self.backend == "mps":
+            torch.mps.synchronize()
+
+    def _empty_cache(self) -> None:
+        if self.backend == "cuda":
+            torch.cuda.empty_cache()
+        elif self.backend == "mps":
+            torch.mps.empty_cache()
+
+    def _info(self) -> dict[str, Any]:
+        with self.lock:
+            num_shards = len(self.shards)
+            shard_bytes = sum(t.numel() * t.element_size() for t in self.shards.values())
+            if self.backend == "cuda":
+                free_b, total_b = torch.cuda.mem_get_info(self.device)
+                torch_alloc = int(torch.cuda.memory_allocated(self.device))
+                torch_res = int(torch.cuda.memory_reserved(self.device))
+                used_vram = int(total_b - free_b)
+                driver_vram = torch_res
+            elif self.backend == "mps":
+                total_b = int(torch.mps.recommended_max_memory())
+                torch_alloc = int(torch.mps.current_allocated_memory())
+                driver_vram = int(torch.mps.driver_allocated_memory())
+                torch_res = driver_vram
+                used_vram = max(torch_alloc, driver_vram)
+            else:
+                total_b = 8 * 1024 * 1024 * 1024
+                torch_alloc = shard_bytes
+                torch_res = shard_bytes
+                driver_vram = shard_bytes
+                used_vram = shard_bytes
+
+        util_gpu = 0
+        ioreg_in_use = 0
+        ioreg_alloc = 0
+        if self.backend == "cuda":
+            smi = _query_nvidia_smi()
+            if smi:
+                used_vram = smi["smi_used_bytes"]
+                total_b = smi["smi_total_bytes"]
+                util_gpu = smi["util_gpu"]
+        elif self.backend == "mps":
+            io = _query_ioreg_gpu()
+            ioreg_in_use = io.get("ioreg_in_use", 0)
+            ioreg_alloc = io.get("ioreg_alloc", 0)
+            util_gpu = io.get("util_gpu", 0)
+
+        return {
+            "ok": True,
+            "name": self.name,
+            "backend": self.backend,
+            "device_name": self.device_name,
+            "total_vram": total_b,
+            "used_vram": used_vram,
+            "driver_vram": driver_vram,
+            "torch_allocated": torch_alloc,
+            "torch_reserved": torch_res,
+            "shard_bytes": shard_bytes,
+            "num_shards": num_shards,
+            "util_gpu": util_gpu,
+            "ioreg_in_use": ioreg_in_use,
+            "ioreg_alloc": ioreg_alloc,
+            "pid": os.getpid(),
+        }
+
+    def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+        cmd = req["cmd"]
+
+        if cmd == "PING":
+            return {"ok": True, "name": self.name, "backend": self.backend}, b""
+
+        if cmd == "INFO":
+            return self._info(), b""
+
+        with self.lock:
+            if cmd == "ALLOC_EMPTY":
+                sid = int(req["shard_id"])
+                shape = tuple(int(d) for d in req["shape"])
+                dtype = name_to_dtype(req["dtype"])
+                dev = self._target_device(dtype)
+                self.shards[sid] = torch.empty(shape, dtype=dtype, device=dev)
+                return {"ok": True}, b""
+
+            if cmd == "PUT":
+                sid = int(req["shard_id"])
+                shape = tuple(int(d) for d in req["shape"])
+                dtype = name_to_dtype(req["dtype"])
+                cpu_t = unpack_tensor(payload, shape, req["dtype"])
+                dev = self._target_device(dtype)
+                self.shards[sid] = cpu_t.to(device=dev)
+                self._sync_device()
+                return {"ok": True}, b""
+
+            if cmd == "GET":
+                sid = int(req["shard_id"])
+                t = self.shards[sid]
+                self._sync_device()
+                raw = pack_tensor(t)
+                return {
+                    "ok": True,
+                    "shape": list(t.shape),
+                    "dtype": dtype_to_name(t.dtype),
+                }, raw
+
+            if cmd == "FREE":
+                freed = 0
+                for sid in req.get("shard_ids", []):
+                    if int(sid) in self.shards:
+                        del self.shards[int(sid)]
+                        freed += 1
+                if freed > 0:
+                    gc.collect()
+                    self._empty_cache()
+                    self._sync_device()
+                return {"ok": True, "freed": freed}, b""
+
+            if cmd == "COPY_SHARD":
+                src_id = int(req["src_id"])
+                dst_id = int(req["dst_id"])
+                src = self.shards[src_id]
+                self.shards[dst_id] = src.clone()
+                return {"ok": True}, b""
+
+            if cmd == "INPLACE_INIT":
+                sid = int(req["shard_id"])
+                op = req["op"]
+                t = self.shards[sid]
+                if op == "zero_":
+                    t.zero_()
+                elif op == "fill_":
+                    t.fill_(req["value"])
+                elif op == "normal_":
+                    t.normal_(mean=float(req.get("mean", 0.0)), std=float(req.get("std", 1.0)))
+                elif op == "uniform_":
+                    t.uniform_(float(req.get("a", 0.0)), float(req.get("b", 1.0)))
+                else:
+                    raise ValueError(f"Unknown INPLACE_INIT op: {op}")
+                self._sync_device()
+                return {"ok": True}, b""
+
+            if cmd == "UNARY":
+                in_id = int(req["in_id"])
+                out_id = int(req["out_id"])
+                op = req["op"]
+                x = self.shards[in_id]
+                inplace = bool(req.get("inplace", False))
+
+                if op == "relu":
+                    out = x.relu_() if inplace else torch.relu(x)
+                elif op == "neg":
+                    out = x.neg_() if inplace else torch.neg(x)
+                elif op == "abs":
+                    out = x.abs_() if inplace else torch.abs(x)
+                elif op == "exp":
+                    out = x.exp_() if inplace else torch.exp(x)
+                elif op == "log":
+                    out = x.log_() if inplace else torch.log(x)
+                elif op == "sin":
+                    out = x.sin_() if inplace else torch.sin(x)
+                elif op == "cos":
+                    out = x.cos_() if inplace else torch.cos(x)
+                elif op == "tanh":
+                    out = x.tanh_() if inplace else torch.tanh(x)
+                elif op == "sigmoid":
+                    out = x.sigmoid_() if inplace else torch.sigmoid(x)
+                elif op == "sqrt":
+                    out = x.sqrt_() if inplace else torch.sqrt(x)
+                elif op == "gelu":
+                    out = torch.nn.functional.gelu(x, approximate=req.get("approximate", "none"))
+                elif op == "silu":
+                    out = torch.nn.functional.silu(x)
+                elif op == "mul_scalar":
+                    out = x.mul_(req["scalar"]) if inplace else x * req["scalar"]
+                elif op == "add_scalar":
+                    out = x.add_(req["scalar"], alpha=req.get("alpha", 1)) if inplace else x + req["scalar"] * req.get("alpha", 1)
+                elif op == "sub_scalar":
+                    out = x.sub_(req["scalar"], alpha=req.get("alpha", 1)) if inplace else x - req["scalar"] * req.get("alpha", 1)
+                elif op == "div_scalar":
+                    out = x.div_(req["scalar"]) if inplace else x / req["scalar"]
+                elif op == "pow_scalar":
+                    out = torch.pow(x, req["scalar"])
+                elif op == "clamp":
+                    out = torch.clamp(x, min=req.get("min"), max=req.get("max"))
+                elif op == "cast":
+                    target_dt = name_to_dtype(req["dtype"])
+                    out = x.to(dtype=target_dt, device=self._target_device(target_dt))
+                else:
+                    raise ValueError(f"Unknown UNARY op: {op}")
+
+                self.shards[out_id] = out
+                return {
+                    "ok": True,
+                    "shape": list(out.shape),
+                    "dtype": dtype_to_name(out.dtype),
+                }, b""
+
+            if cmd == "BINARY":
+                a_id = int(req["a_id"])
+                b_id = req.get("b_id")
+                out_id = int(req["out_id"])
+                op = req["op"]
+                inplace = bool(req.get("inplace", False))
+                a = self.shards[a_id]
+                if b_id is not None:
+                    b = self.shards[int(b_id)]
+                else:
+                    b_cpu = unpack_tensor(payload, req["b_shape"], req["b_dtype"])
+                    b = b_cpu.to(device=a.device)
+
+                if a.device != b.device:
+                    b = b.to(a.device)
+
+                alpha = req.get("alpha", 1)
+                if op == "add":
+                    out = a.add_(b, alpha=alpha) if inplace else torch.add(a, b, alpha=alpha)
+                elif op == "sub":
+                    out = a.sub_(b, alpha=alpha) if inplace else torch.sub(a, b, alpha=alpha)
+                elif op == "mul":
+                    out = a.mul_(b) if inplace else torch.mul(a, b)
+                elif op == "div":
+                    out = a.div_(b) if inplace else torch.div(a, b)
+                elif op == "threshold_backward":
+                    out = torch.ops.aten.threshold_backward.default(a, b, req.get("threshold", 0))
+                else:
+                    raise ValueError(f"Unknown BINARY op: {op}")
+
+                self.shards[out_id] = out
+                return {
+                    "ok": True,
+                    "shape": list(out.shape),
+                    "dtype": dtype_to_name(out.dtype),
+                }, b""
+
+            if cmd == "REDUCE":
+                in_id = int(req["in_id"])
+                op = req["op"]
+                dim = req.get("dim")
+                keepdim = bool(req.get("keepdim", False))
+                x = self.shards[in_id]
+                if op == "sum":
+                    out_dtype = name_to_dtype(req["dtype"]) if req.get("dtype") else None
+                    if dim is None:
+                        out = torch.sum(x, dtype=out_dtype)
+                    else:
+                        out = torch.sum(x, dim=dim, keepdim=keepdim, dtype=out_dtype)
+                elif op == "amax":
+                    out = torch.amax(x, dim=dim, keepdim=keepdim) if dim is not None else torch.amax(x)
+                elif op == "amin":
+                    out = torch.amin(x, dim=dim, keepdim=keepdim) if dim is not None else torch.amin(x)
+                else:
+                    raise ValueError(f"Unknown REDUCE op: {op}")
+                self._sync_device()
+                return {
+                    "ok": True,
+                    "shape": list(out.shape),
+                    "dtype": dtype_to_name(out.dtype),
+                }, pack_tensor(out)
+
+            if cmd == "MM":
+                a_id = int(req["a_id"])
+                out_id = int(req["out_id"])
+                op = req.get("op", "mm")
+                a = self.shards[a_id]
+                b_nbytes = int(req["b_nbytes"])
+                b_raw = payload[:b_nbytes]
+                b = unpack_tensor(b_raw, req["b_shape"], req["b_dtype"]).to(device=a.device)
+                if op == "mm":
+                    out = torch.mm(a, b)
+                elif op == "addmm":
+                    bias_raw = payload[b_nbytes:]
+                    bias = unpack_tensor(bias_raw, req["bias_shape"], req["bias_dtype"]).to(device=a.device)
+                    beta = req.get("beta", 1)
+                    alpha = req.get("alpha", 1)
+                    out = torch.addmm(bias, a, b, beta=beta, alpha=alpha)
+                else:
+                    raise ValueError(f"Unknown MM op: {op}")
+                self.shards[out_id] = out
+                return {
+                    "ok": True,
+                    "shape": list(out.shape),
+                    "dtype": dtype_to_name(out.dtype),
+                }, b""
+
+            if cmd == "SYNC":
+                self._sync_device()
+                return {"ok": True}, b""
+
+            raise ValueError(f"Unknown RPC command: {cmd}")
+
+
+def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
+    try:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        while True:
+            req, payload = recv_frame(conn)
+            try:
+                resp, resp_payload = worker.handle(req, payload)
+            except Exception as exc:
+                resp = {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "traceback": traceback.format_exc(),
+                }
+                resp_payload = b""
+            send_frame(conn, resp, resp_payload)
+    except (EOFError, ConnectionResetError, BrokenPipeError):
+        pass
+    finally:
+        conn.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Densor heterogeneous GPU worker")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=7701)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--name", default=socket.gethostname())
+    args = parser.parse_args()
+
+    device = _select_device(args.device)
+    worker = DensorWorker(name=args.name, device=device)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((args.host, args.port))
+    srv.listen(64)
+
+    print(
+        f"[densor.worker] name={worker.name} device={worker.device} ({worker.device_name}) "
+        f"listening on {args.host}:{args.port}",
+        flush=True,
+    )
+
+    try:
+        while True:
+            conn, _ = srv.accept()
+            t = threading.Thread(target=_serve_client, args=(conn, worker), daemon=True)
+            t.start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.close()
+
+
+if __name__ == "__main__":
+    main()

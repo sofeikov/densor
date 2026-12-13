@@ -1,0 +1,166 @@
+# Densor
+
+**One PyTorch device. Two machines' GPUs. Even `nvidia-smi` believes it.**
+
+[![PyTorch PrivateUse1](https://img.shields.io/badge/PyTorch-PrivateUse1%20Backend-ee4c2c?style=flat-square&logo=pytorch)](https://sofeikov.github.io/densor/architecture.html)
+[![CUDA + Apple MPS](https://img.shields.io/badge/GPUs-CUDA%2013.2%20%2B%20Apple%20MPS-76b900?style=flat-square)](https://sofeikov.github.io/densor/proof.html)
+[![NVML Shim](https://img.shields.io/badge/nvidia--smi-Unmodified%20Binary%20Shim-38bdf8?style=flat-square)](https://sofeikov.github.io/densor/nvml-shim.html)
+[![License: MIT](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)](LICENSE)
+
+> **Documentation:** [sofeikov.github.io/densor](https://sofeikov.github.io/densor/) · **Interactive 5-Slide Deck:** [sofeikov.github.io/densor/slides.html](https://sofeikov.github.io/densor/slides.html)
+
+Densor is a native PyTorch C++ `PrivateUse1` backend + userspace NVML proxy that fuses an **Ubuntu NVIDIA RTX 5070 Ti (CUDA 13.2)** and a **macOS Apple Silicon M1 Pro (MPS)** over TCP into a single addressable PyTorch accelerator: **`torch.device("densor:0")`** (**41,863 MiB** unified VRAM pool).
+
+No `torchrun`. No SPMD boilerplate. No rewriting your model. Just allocate a tensor on `densor:0` from *either* machine and watch both GPUs light up at the same time.
+
+---
+
+## What It Feels Like
+
+<table>
+<tr>
+<th width="50%">1. Write normal PyTorch (on Mac OR Linux)</th>
+<th width="50%">2. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</th>
+</tr>
+<tr>
+<td>
+
+```python
+import torch
+import densor  # registers PrivateUse1 as "densor"
+
+# 1 GiB allocation -> 512 MiB RTX 5070 Ti + 512 MiB Apple MPS
+x = torch.randn(16384, 16384, device="densor:0")
+
+# Or make every bare tensor allocation distributed
+with densor.default():
+    t = torch.tensor([1.0, 2.0, 3.0, 4.0])  # densor:0
+
+# Standard nn.Module + Autograd just work
+lin = torch.nn.Linear(64, 32).to("densor:0")
+loss = (lin(a).relu() * 1.5).sum()
+loss.backward()
+```
+
+</td>
+<td>
+
+```text
++-------------------------------------------------------+
+| NVIDIA-SMI 595.112.07    Driver: 595.112.07  CUDA 13.2|
+|===============================+=======================|
+| 0  NVIDIA GeForce RTX 5070 Ti |  2094MiB / 16303MiB   |
+|    Bus-Id: 00000000:01:00.0   |    0%   Default       |
++-------------------------------+-----------------------+
+| 1  Densor Unified (CUDA+MPS)  |  2607MiB / 41863MiB   |
+|    Bus-Id: 00000000:DE:00.0   |   57%   Default       |
++-------------------------------+-----------------------+
+```
+
+</td>
+</tr>
+</table>
+
+---
+
+## Why Densor Exists
+
+Most distributed tensor systems force you into **homogeneous Linux + NCCL + SPMD (`torchrun`)** and treat your laptop's Apple Silicon GPU as if it doesn't exist.
+
+Densor flips the constraint: **what if you stop caring about network bandwidth and optimize 100% for developer UX?**
+
+- **True Heterogeneous Bridging:** Runs simultaneously across `macOS arm64` (`torch 2.8.0` + Metal MPS) and `Ubuntu x86_64` (`torch 2.9.1+cu128` + NVIDIA CUDA) — different OSes, CPU architectures, GPU vendors, and PyTorch minor versions.
+- **First-Class PyTorch Device (`PrivateUse1`):** Not a fragile Python `Tensor` subclass wrapper. `x.device` is literally `device(type='densor', index=0)`, `model.to("densor")` works natively, and PyTorch's C++ autograd engine records and dispatches `backward()` automatically.
+- **100% Op Coverage on Day One:** Core ops (`normal_`, elementwise math, reductions, `mm`, `addmm`, `threshold_backward`) run natively in parallel across CUDA & MPS VRAM. All other ~1,900 ATen ops transparently route through a schema-aware CPU fallback.
+- **Zero-Leak C++ Deleter GC:** `DensorAllocator` returns opaque `DensorStorageMeta*` handles; when Python or autograd drops a tensor, the C++ deleter queues its ID for batched `FREE` + `empty_cache()` RPCs across every GPU.
+- **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU live with `EXIT=0`.
+
+---
+
+## Measured Bidirectional Proof
+
+Allocating **one** `1 GiB` float32 tensor (`x = torch.randn(16384, 16384, device="densor:0")`) simultaneously allocates **512 MiB on Ubuntu's RTX 5070 Ti** and **512 MiB on Mac's M1 Pro MPS** — regardless of which machine runs the Python script:
+
+| Initiated From | GPU Node | `torch_allocated` Delta | OS / Driver Telemetry (`nvidia-smi` / `ioreg`) | After `del x` |
+|---|---|---|---|---|
+| **macOS** (`torch 2.8.0`) | Ubuntu RTX 5070 Ti (`cuda`) | `0.0 → 512.0 MiB` (`+512.0 MiB`) | `1504 → 2018 MiB` (`+514 MiB`) | `0` shards |
+| **macOS** (`torch 2.8.0`) | Mac M1 Pro (`mps`) | `0.0 → 512.0 MiB` (`+512.0 MiB`) | `driver: 0.4 → 512.4 MiB` · `ioreg: +537.5 MiB` | `0` shards |
+| **Ubuntu** (`torch 2.9.1+cu128`) | Ubuntu RTX 5070 Ti (`cuda`) | `9.1 → 521.1 MiB` (`+512.0 MiB`) | `1582 → 2094 MiB` (`+512 MiB`) | `0` shards |
+| **Ubuntu** (`torch 2.9.1+cu128`) | Mac M1 Pro (`mps`) | `0.0 → 512.0 MiB` (`+512.0 MiB`) | `driver: 0.7 → 512.7 MiB` · `ioreg: +579.1 MiB` | `0` shards |
+
+Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` and `nn.Linear(64, 32).to("densor:0")` forward + `.backward()` matching CPU PyTorch (`out = 1354.1453`, `torch.allclose` on outputs and all gradients). See [the full proof report](https://sofeikov.github.io/densor/proof.html).
+
+---
+
+## Architecture at a Glance
+
+```text
+  User PyTorch Code (Mac OR Ubuntu)
+  x = torch.randn(16384, 16384, device="densor:0")
+         │
+         ▼
+  C++ PrivateUse1 Extension (csrc/densor_backend.cpp)
+  ├─ DensorAllocator -> opaque DensorStorageMeta* (0 bytes local VRAM)
+  └─ TORCH_LIBRARY_IMPL(_, PrivateUse1) -> densor_boxed_fallback
+         │
+         ▼
+  Python Runtime & Shard Table (densor/runtime.py)
+  ├─ Dim-0 shard splitter + 50 ms C++ deleter GC sweeper
+  └─ Native distributed kernels + schema-aware CPU fallback
+         │
+         ▼  Raw TCP (!QQ + JSON + uint8 bytes, zero pickle)
+   ┌─────┴───────────────────────────┐
+   ▼                                 ▼
+  Worker 0: Ubuntu CUDA (7701)      Worker 1: macOS MPS (7702)
+  NVIDIA RTX 5070 Ti (16,303 MiB)   Apple M1 Pro (25,559 MiB)
+  └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi
+```
+
+---
+
+## Quickstart
+
+### 1. Build the C++ `PrivateUse1` backend on both machines
+
+```bash
+# On Mac (PyTorch + MPS) and on Ubuntu (PyTorch + CUDA)
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python torch numpy setuptools
+.venv/bin/python setup.py build_ext --inplace
+uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
+```
+
+### 2. Build the `nvidia-smi` NVML shim on Ubuntu
+
+```bash
+cd nvml_shim && chmod +x build.sh densor-smi && ./build.sh
+```
+
+### 3. Launch the heterogeneous cluster & run the live proof
+
+```bash
+# From Mac (requires passwordless SSH to your Linux GPU host)
+export DENSOR_REMOTE=user@your-gpu-host
+./scripts/start_cluster.sh
+
+# Prove 1 GiB allocation hits BOTH GPUs simultaneously
+.venv/bin/python scripts/prove_allocation.py
+
+# Watch GPU 1: Densor Unified live on Ubuntu
+ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
+
+# Stop workers and SSH tunnel when finished
+./scripts/stop_cluster.sh
+```
+
+---
+
+## Honest Tradeoffs & Roadmap
+
+- **UX-first prototype, not speed-first:** Shipping tensors over TCP and falling back to controller CPU for unimplemented ops trades latency for 100% PyTorch transparency.
+- **Why `densor:0` instead of `cuda:0`?** Literal `cuda:0` dispatches precompiled NVIDIA PTX/SASS and flat 64-bit VRAM pointers — Apple Metal cannot execute SASS, and Ethernet isn't NVLink. Intercepting one level higher at ATen (`PrivateUse1`) unlocks true cross-vendor execution.
+- **Next up:** VRAM-proportional sharding (61% MPS / 39% CUDA to use the full ~41.9 GiB pool), native distributed `bmm`/`softmax`/`layer_norm`, and multi-node discovery.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,15 @@
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*$py.class
+densor/_C*.so
+nvml_shim/libnvidia-ml.so*
+nvml_shim/sym_init.c
+nvml_shim/trampolines.S
+.DS_Store
+*.pid
+/tmp/
