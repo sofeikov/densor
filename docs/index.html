@@ -1,88 +1,97 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Densor — Unified Heterogeneous GPU Virtualization for PyTorch</title>
-  <link rel="stylesheet" href="assets/style.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Densor: One PyTorch device across CUDA and Apple Silicon</title>
+  <meta name="description" content="A PyTorch PrivateUse1 backend and userspace NVML shim that fuses an NVIDIA RTX 5070 Ti and an Apple M1 Pro into torch.device('densor:0').">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("theme"); } catch (e) {}
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/widgets.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
+
   <header class="topbar">
-    <a class="brand" href="index.html"><span class="brand-dot"></span>Densor</a>
-    <nav class="top-links">
-      <a href="quickstart.html">Quickstart</a>
+    <a class="wordmark" href="index.html"><span class="wordmark-dot"></span>densor</a>
+    <nav class="topnav" aria-label="Site">
+      <a href="quickstart.html">Get started</a>
       <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">NVML Shim</a>
-      <a href="proof.html">Live Proof</a>
-      <a class="btn-pill" href="slides.html">5-Slide Deck →</a>
+      <a href="nvml-shim.html">NVML shim</a>
+      <a href="proof.html">Live proof</a>
+      <a href="slides.html">5-slide deck</a>
       <a href="https://github.com/sofeikov/densor">GitHub</a>
     </nav>
+    <button class="theme-toggle" type="button" aria-label="Switch between light and dark">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path class="sun" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1m0-14.2L17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+    </button>
   </header>
 
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="sidebar-label">Documentation</div>
-      <a class="active" href="index.html">Overview</a>
-      <a href="quickstart.html">Quickstart &amp; API</a>
-      <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">nvidia-smi NVML Shim</a>
-      <a href="proof.html">Bidirectional Proof</a>
-      <div class="sidebar-label">Presentation</div>
-      <a href="slides.html">Interactive 5-Slide Deck</a>
-    </aside>
+  <main id="main" class="home">
+    <section class="home-hero">
+      <p class="kicker">PyTorch PrivateUse1 Backend + NVML Virtualization</p>
+      <h1>One PyTorch device. Two machines' GPUs.</h1>
+      <p class="standfirst">
+        Densor fuses an Ubuntu <strong>NVIDIA GeForce RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch device — <code>torch.device("densor:0")</code> — and makes the unmodified <code>/usr/bin/nvidia-smi</code> binary display the pooled VRAM live.
+      </p>
+      <div class="hero-actions">
+        <a class="btn primary" href="quickstart.html">Get started</a>
+        <a class="btn" href="proof.html">Read the live proof</a>
+        <a class="btn" href="slides.html">Open 5-slide deck</a>
+      </div>
 
-    <main>
-      <section class="hero">
-        <div class="eyebrow">PyTorch PrivateUse1 Backend + NVML Virtualization</div>
-        <h1>One PyTorch Device.<br />Two Machines' GPUs.</h1>
-        <p class="lead">
-          Densor fuses an Ubuntu <strong>NVIDIA RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch accelerator: <code>torch.device("densor:0")</code> — and makes the unmodified <code>/usr/bin/nvidia-smi</code> binary display the combined pool live.
-        </p>
-        <div style="display:flex; gap:12px; flex-wrap:wrap;">
-          <a class="btn-pill" href="quickstart.html">Get Started</a>
-          <a class="btn-pill" href="proof.html">Inspect Live Proof</a>
-          <a class="btn-pill" href="slides.html">Open 5-Slide Deck</a>
+      <div class="metrics-strip">
+        <div class="metric-cell">
+          <div class="metric-val" style="color:var(--hot)">41,863 MiB</div>
+          <div class="metric-lbl">Unified virtual VRAM pool (16,303 CUDA + 25,559 MPS)</div>
         </div>
-
-        <div class="stats">
-          <div class="stat">
-            <div class="stat-val" style="color:var(--accent)">41,863 MiB</div>
-            <div class="stat-lbl">Unified Virtual GPU Pool (16,303 CUDA + 25,559 MPS)</div>
-          </div>
-          <div class="stat">
-            <div class="stat-val" style="color:var(--accent-cuda)">512 + 512 MiB</div>
-            <div class="stat-lbl">Simultaneous VRAM delta per 1 GiB tensor allocation</div>
-          </div>
-          <div class="stat">
-            <div class="stat-val" style="color:var(--accent-mps)">413 Symbols</div>
-            <div class="stat-lbl">Wrapped in standalone <code>libnvidia-ml.so.1</code> shim</div>
-          </div>
+        <div class="metric-cell">
+          <div class="metric-val" style="color:var(--good)">+512 &amp; +512 MiB</div>
+          <div class="metric-lbl">Measured on both GPUs from one 1 GiB allocation</div>
         </div>
-      </section>
+        <div class="metric-cell">
+          <div class="metric-val" style="color:var(--np)">413 symbols</div>
+          <div class="metric-lbl">Wrapped in standalone <code>libnvidia-ml.so.1</code> shim</div>
+        </div>
+      </div>
+    </section>
 
-      <h2>Developer Experience First</h2>
+    <section class="home-section">
+      <h2>What it feels like</h2>
       <p>
-        Most distributed tensor libraries assume homogeneous Linux + NCCL + <code>torchrun</code> SPMD scripts. Densor optimizes purely for <strong>single-process UX across heterogeneous hardware</strong>:
+        There is no <code>torchrun</code>, no SPMD launcher, and no tensor-parallel model rewrite. Run normal single-process PyTorch from <em>either</em> machine and watch both GPUs allocate and compute together.
       </p>
 
-      <div class="card" style="margin-bottom: 18px;">
-        <h3><span class="badge densor">PyTorch</span> 1. Write normal PyTorch (on Mac OR Linux)</h3>
-        <pre><code>import torch, densor  # registers PrivateUse1 as "densor"
+      <h3>1. Write normal PyTorch (on Mac OR Linux)</h3>
+      <pre class="code"><code>import torch
+import densor  # registers PrivateUse1 as "densor"
 
 # 1 GiB allocation -&gt; 512 MiB RTX 5070 Ti + 512 MiB Apple MPS
 x = torch.randn(16384, 16384, device="densor:0")
 
+# Or make every bare tensor allocation distributed
 with densor.default():
-    t = torch.tensor([1.0, 2.0, 3.0, 4.0])  # densor:0
+    t = torch.tensor([1.0, 2.0, 3.0, 4.0])  # device='densor:0'
 
+# Standard nn.Module + Autograd just work
 lin = torch.nn.Linear(64, 32).to("densor:0")
 loss = (lin(a).relu() * 1.5).sum()
 loss.backward()</code></pre>
-      </div>
 
-      <div class="card" style="margin-bottom: 24px;">
-        <h3><span class="badge cuda">NVML</span> 2. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</h3>
-        <pre><code>+-----------------------------------------------------------------------------------------+
+      <h3>2. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</h3>
+      <pre class="code"><code>+-----------------------------------------------------------------------------------------+
 | NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
 +-----------------------------------------+------------------------+----------------------+
 | GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
@@ -94,34 +103,50 @@ loss.backward()</code></pre>
 |   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
 | N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
 +-----------------------------------------+------------------------+----------------------+</code></pre>
-        <p style="margin-bottom:0;">Runs the completely unmodified <code>/usr/bin/nvidia-smi</code> binary via a standalone <code>libnvidia-ml.so.1</code> proxy.</p>
-      </div>
+    </section>
 
-      <h2>Explore the Docs</h2>
-      <div class="grid-2">
-        <div class="card">
-          <h3><a href="architecture.html">Architecture Deep Dive →</a></h3>
-          <p>How <code>csrc/densor_backend.cpp</code> registers <code>PrivateUse1</code>, tracks opaque <code>DensorStorageMeta*</code> handles, runs C++ deleter GC, and bridges PyTorch 2.8 (macOS) ↔ 2.9.1+cu128 (Linux).</p>
-        </div>
-        <div class="card">
-          <h3><a href="nvml-shim.html">nvidia-smi NVML Shim →</a></h3>
-          <p>How 413 x86_64 assembly trampolines plus <code>nvmlInternalGetExportTable</code> function-pointer wrapping inject <code>GPU 1: Densor Unified</code> with exit code <code>0</code>.</p>
-        </div>
-        <div class="card">
-          <h3><a href="quickstart.html">Quickstart &amp; API Reference →</a></h3>
-          <p>Build the C++ extension on macOS and Ubuntu, launch the SSH-tunneled cluster, use <code>densor-smi</code>, and call <code>densor.*</code> / <code>torch.densor.*</code> APIs.</p>
-        </div>
-        <div class="card">
-          <h3><a href="proof.html">Measured Bidirectional Proof →</a></h3>
-          <p>Full before/during/after VRAM telemetry from both Mac-initiated and Ubuntu-initiated 1 GiB allocations, plus why <code>PrivateUse1</code> beats spoofing <code>cuda:0</code>.</p>
-        </div>
-      </div>
+    <section class="home-section">
+      <h2>Trace an operation end to end</h2>
+      <p>
+        Pick any PyTorch operation and controller host below to step through how <code>PrivateUse1</code> routes calls from Python down to NVIDIA CUDA and Apple Metal simultaneously.
+      </p>
+      <figure class="widget">
+        <div data-widget="dispatch-tracer"></div>
+        <figcaption>Click any pipeline stage or step through with Next/Prev to inspect C++ handles, wire payloads, and native vs CPU-fallback execution.</figcaption>
+      </figure>
+    </section>
 
-      <footer>
-        <span>Densor · MIT License</span>
-        <span>Built for PyTorch PrivateUse1 · CUDA + Apple Silicon MPS</span>
-      </footer>
-    </main>
-  </div>
+    <section class="home-section">
+      <h2>Read the engineering notes</h2>
+      <div class="cards">
+        <a class="card" href="architecture.html">
+          <h3>1. Architecture</h3>
+          <p><code>PrivateUse1</code> C++ allocator, GIL-free deleter GC, dim-0 sharding, and the 1,900-op CPU fallback cheat code.</p>
+          <span class="more">Chapter 1 →</span>
+        </a>
+        <a class="card" href="nvml-shim.html">
+          <h3>2. nvidia-smi NVML Shim</h3>
+          <p>How 413 x86_64 assembly trampolines and <code>nvmlInternalGetExportTable</code> wrapping trick the unmodified binary cleanly.</p>
+          <span class="more">Chapter 2 →</span>
+        </a>
+        <a class="card" href="proof.html">
+          <h3>3. Bidirectional Proof</h3>
+          <p>Every measured number from allocating 1 GiB on both Mac and Ubuntu, plus autograd accuracy and physics walls.</p>
+          <span class="more">Chapter 3 →</span>
+        </a>
+        <a class="card" href="quickstart.html">
+          <h3>Get Started &amp; API</h3>
+          <p>Build <code>densor._C</code> on macOS + Ubuntu, compile <code>libnvidia-ml.so.1</code>, launch the cluster, and run <code>prove_allocation.py</code>.</p>
+          <span class="more">Setup guide →</span>
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p><a href="index.html">densor</a> is MIT licensed. Every telemetry reading on this site was captured live across an Apple M1 Pro (MPS) and an NVIDIA RTX 5070 Ti (CUDA 13.2). Source on <a href="https://github.com/sofeikov/densor">GitHub</a>.</p>
+  </footer>
+
+  <script type="module" src="assets/site.js"></script>
 </body>
 </html>

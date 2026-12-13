@@ -1,130 +1,147 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Architecture — Densor Docs</title>
-  <link rel="stylesheet" href="assets/style.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture · densor</title>
+  <meta name="description" content="How Densor registers PrivateUse1 in PyTorch C++, manages virtual storage handles, and executes across CUDA and Apple MPS.">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("theme"); } catch (e) {}
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/widgets.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
+
   <header class="topbar">
-    <a class="brand" href="index.html"><span class="brand-dot"></span>Densor</a>
-    <nav class="top-links">
-      <a href="quickstart.html">Quickstart</a>
-      <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">NVML Shim</a>
-      <a href="proof.html">Live Proof</a>
-      <a class="btn-pill" href="slides.html">5-Slide Deck →</a>
+    <a class="wordmark" href="index.html"><span class="wordmark-dot"></span>densor</a>
+    <nav class="topnav" aria-label="Site">
+      <a href="quickstart.html">Get started</a>
+      <a href="architecture.html" aria-current="page">Architecture</a>
+      <a href="nvml-shim.html">NVML shim</a>
+      <a href="proof.html">Live proof</a>
+      <a href="slides.html">5-slide deck</a>
       <a href="https://github.com/sofeikov/densor">GitHub</a>
     </nav>
+    <button class="theme-toggle" type="button" aria-label="Switch between light and dark">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path class="sun" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1m0-14.2L17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+    </button>
   </header>
 
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="sidebar-label">Documentation</div>
-      <a href="index.html">Overview</a>
-      <a href="quickstart.html">Quickstart &amp; API</a>
-      <a class="active" href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">nvidia-smi NVML Shim</a>
-      <a href="proof.html">Bidirectional Proof</a>
-      <div class="sidebar-label">Presentation</div>
-      <a href="slides.html">Interactive 5-Slide Deck</a>
-    </aside>
+  <div class="shell">
+    <nav class="chapters" aria-label="Chapters">
+      <details open>
+        <summary>Chapters</summary>
+        <ol>
+          <li><a href="index.html"><span class="num">0</span>Overview</a></li>
+          <li><a href="architecture.html" aria-current="page"><span class="num">1</span>Architecture</a></li>
+          <li><a href="nvml-shim.html"><span class="num">2</span>nvidia-smi NVML shim</a></li>
+          <li><a href="proof.html"><span class="num">3</span>Bidirectional proof</a></li>
+          <li><a href="quickstart.html"><span class="num">4</span>Get started &amp; API</a></li>
+          <li><a href="slides.html"><span class="num">5</span>5-slide deck</a></li>
+        </ol>
+      </details>
+    </nav>
 
-    <main>
-      <div class="eyebrow">System Architecture</div>
-      <h1>How Densor Works</h1>
-      <p class="lead">
-        Densor sits directly inside PyTorch's C++ ATen dispatcher via <code>PrivateUse1</code>, turning a heterogeneous TCP cluster into a single virtual hardware device.
-      </p>
+    <main id="main" class="article">
+      <header class="article-head">
+        <p class="kicker">Chapter 1 of 3 <span class="minutes">6 min read</span></p>
+        <h1>The single-controller <code>PrivateUse1</code> backend</h1>
+        <p class="standfirst">
+          PyTorch already ships with a reserved device slot for custom accelerators. By plugging a thin C++ shim into <code>PrivateUse1</code>, Densor intercepts operations at the ATen layer — above NVIDIA SASS and Apple Metal — so heterogeneous machines share one tensor abstraction.
+        </p>
+      </header>
 
-      <div class="svg-wrap">
-        <svg viewBox="0 0 980 390" width="100%" xmlns="http://www.w3.org/2000/svg">
-          <defs>
-            <marker id="a1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-              <path d="M0,0 L8,4 L0,8 Z" fill="#a78bfa" />
-            </marker>
-            <marker id="a2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-              <path d="M0,0 L8,4 L0,8 Z" fill="#76b900" />
-            </marker>
-            <marker id="a3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-              <path d="M0,0 L8,4 L0,8 Z" fill="#38bdf8" />
-            </marker>
-          </defs>
-          <rect x="16" y="20" width="280" height="96" rx="12" fill="#192233" stroke="#a78bfa" stroke-width="2"/>
-          <text x="156" y="50" text-anchor="middle" fill="#e6edf7" font-size="15" font-weight="700">Controller Script (Mac or Linux)</text>
-          <text x="156" y="75" text-anchor="middle" fill="#d8c8ff" font-size="12" font-family="monospace">torch.randn(16384, 16384, device="densor:0")</text>
-          <text x="156" y="96" text-anchor="middle" fill="#93a4be" font-size="12">Autograd + ATen Dispatch</text>
+      <div class="prose">
+        <h2 id="pipeline">Interactive pipeline</h2>
+        <p>
+          Rather than running SPMD (<code>torchrun</code>) copies of your script on every host, one machine runs ordinary Python and acts as the controller. Each GPU machine runs a lightweight TCP daemon (<code>densor.worker</code>) holding local VRAM shards in a dictionary keyed by integer ID.
+        </p>
 
-          <rect x="344" y="20" width="290" height="96" rx="12" fill="#192233" stroke="#a78bfa" stroke-width="2"/>
-          <text x="489" y="50" text-anchor="middle" fill="#e6edf7" font-size="15" font-weight="700">C++ PrivateUse1 Extension (_C)</text>
-          <text x="489" y="75" text-anchor="middle" fill="#93a4be" font-size="12" font-family="monospace">DensorAllocator -&gt; DensorStorageMeta*</text>
-          <text x="489" y="96" text-anchor="middle" fill="#93a4be" font-size="12" font-family="monospace">densor_boxed_fallback (toPyObject/toIValue)</text>
+        <figure class="widget">
+          <div data-widget="dispatch-tracer"></div>
+          <figcaption>Interactive dispatch pipeline: click any stage or change the operation to see how Densor handles allocations, native kernels, autograd, CPU fallbacks, and GC cleanup.</figcaption>
+        </figure>
 
-          <rect x="682" y="20" width="282" height="96" rx="12" fill="#192233" stroke="#a78bfa" stroke-width="2"/>
-          <text x="823" y="50" text-anchor="middle" fill="#e6edf7" font-size="15" font-weight="700">Python Distributed Runtime</text>
-          <text x="823" y="75" text-anchor="middle" fill="#93a4be" font-size="12">ShardRegistry + 50ms GC Sweeper</text>
-          <text x="823" y="96" text-anchor="middle" fill="#93a4be" font-size="12">Native Kernels + CPU Fallback</text>
+        <h2 id="cpp-shim">1. The C++ <code>PrivateUse1</code> extension</h2>
+        <p>
+          Everything that touches PyTorch's C++ dispatcher lives in <code>csrc/densor_backend.cpp</code> (~410 lines, compiled cleanly on both macOS PyTorch 2.8 and Ubuntu PyTorch 2.9.1+cu128).
+        </p>
+        <ul>
+          <li><strong>Virtual storage instead of local VRAM:</strong> <code>DensorAllocator::allocate</code> allocates a 16-byte struct <code>DensorStorageMeta { uint64_t storage_id; size_t nbytes; }</code> and returns it inside a <code>c10::DataPtr</code>. The controller spends zero bytes of local GPU memory.</li>
+          <li><strong>GIL-free deleter queue:</strong> When a tensor's C++ refcount hits zero, <code>densor_deleter(void* ctx)</code> pushes <code>storage_id</code> into a mutex-protected <code>std::vector&lt;uint64_t&gt;</code> and deletes the metadata — never acquiring Python's GIL inside a C++ destructor, preventing interpreter-shutdown deadlocks.</li>
+          <li><strong>Hooks &amp; RNG for autograd:</strong> <code>DensorGuardImpl</code>, <code>DensorHooksInterface</code>, and <code>DensorGeneratorImpl</code> satisfy PyTorch's C++ autograd engine so <code>loss.backward()</code> executes without extra glue.</li>
+          <li><strong>Core metadata ops:</strong> <code>empty.memory_format</code>, <code>empty_strided</code>, <code>as_strided</code>, <code>view</code>, <code>_reshape_alias</code>, <code>alias</code>, and <code>resize_</code> run directly on <code>TensorImpl</code> and <code>StorageImpl</code>.</li>
+          <li><strong>One catch-all boxed fallback:</strong> <code>TORCH_LIBRARY_IMPL(_, PrivateUse1, m)</code> routes every remaining ATen operator through <code>densor_boxed_fallback</code> using <code>torch::jit::toPyObject</code> and <code>torch::jit::toIValue</code>.</li>
+        </ul>
 
-          <line x1="296" y1="68" x2="340" y2="68" stroke="#a78bfa" stroke-width="2" marker-end="url(#a1)"/>
-          <line x1="634" y1="68" x2="678" y2="68" stroke="#a78bfa" stroke-width="2" marker-end="url(#a1)"/>
+        <h2 id="sharding">2. Dim-0 sharding &amp; VRAM pooling</h2>
+        <p>
+          When <code>densor.runtime.on_alloc</code> receives a new <code>storage_id</code>, tensors with <code>ndim &gt;= 1</code> and <code>shape[0] &gt;= num_workers</code> are split along dimension 0 across connected workers. Explore how shape, dtype, and split ratio map onto the RTX 5070 Ti + M1 Pro pool:
+        </p>
 
-          <rect x="190" y="160" width="600" height="44" rx="10" fill="#0d131d" stroke="#253147" stroke-width="1.5"/>
-          <text x="490" y="187" text-anchor="middle" fill="#e6edf7" font-size="12.5" font-family="monospace">Framed TCP (!QQ + JSON + uint8 raw bytes, zero pickle) over Tailscale / SSH -R</text>
-          <line x1="823" y1="116" x2="620" y2="158" stroke="#a78bfa" stroke-width="2" marker-end="url(#a1)"/>
+        <figure class="widget">
+          <div data-widget="vram-pool"></div>
+          <figcaption>Interactive shard planner: test tensor shapes beyond single-GPU VRAM (<code>16,303 MiB</code>) and observe the <code>float64</code> Apple MPS CPU fallback guard.</figcaption>
+        </figure>
 
-          <rect x="30" y="246" width="420" height="122" rx="12" fill="#121925" stroke="#76b900" stroke-width="2"/>
-          <text x="50" y="276" fill="#76b900" font-size="14" font-weight="700">Worker 0 · Ubuntu x86_64 (:7701)</text>
-          <text x="50" y="300" fill="#e6edf7" font-size="12.5" font-family="monospace">NVIDIA RTX 5070 Ti · CUDA 13.2 · 16,303 MiB</text>
-          <text x="50" y="324" fill="#93a4be" font-size="12">Holds dim-0 rows [0 : M/2] (512 MiB per 1 GiB tensor)</text>
-          <text x="50" y="346" fill="#93a4be" font-size="12">PyTorch 2.9.1+cu128 · torch.cuda.empty_cache() on FREE</text>
+        <h2 id="fallback">3. Native kernels + the 1,900-op cheat code</h2>
+        <p>
+          PyTorch exposes nearly 2,000 ATen operators. Implementing all of them by hand would take months, so Densor splits dispatch into two paths:
+        </p>
+        <ol>
+          <li><strong>Native distributed execution:</strong> <code>_copy_from</code>, <code>_to_copy</code>, <code>zero_</code>, <code>fill_</code>, <code>normal_</code>, <code>uniform_</code>, unary elementwise ops (<code>relu</code>, <code>exp</code>, <code>gelu</code>, <code>silu</code>, scalar ops), matching binary ops (<code>add</code>, <code>sub</code>, <code>mul</code>, <code>div</code>, <code>threshold_backward</code>), reductions (<code>sum</code>, <code>mean</code>, <code>amax</code>, <code>amin</code>), and <code>mm</code>/<code>addmm</code> (including PyTorch's <code>.out</code> structured-kernel overloads) execute directly in CUDA and MPS VRAM.</li>
+          <li><strong>Schema-aware universal CPU fallback:</strong> For every other ATen op, <code>_cpu_fallback</code> inspects <code>torch.ops.&lt;ns&gt;.&lt;op&gt;.&lt;overload&gt;._schema.arguments</code> to separate positional arguments from <code>kwarg_only</code> parameters, gathers inputs to CPU (reconstructing views via <code>as_strided</code>), runs PyTorch CPU, writes back any <code>is_out</code>/<code>is_write</code> arguments, and re-shards outputs back to the workers.</li>
+        </ol>
 
-          <rect x="530" y="246" width="420" height="122" rx="12" fill="#121925" stroke="#38bdf8" stroke-width="2"/>
-          <text x="550" y="276" fill="#38bdf8" font-size="14" font-weight="700">Worker 1 · macOS arm64 (:7702)</text>
-          <text x="550" y="300" fill="#e6edf7" font-size="12.5" font-family="monospace">Apple M1 Pro (MPS) · Metal · 25,559 MiB max</text>
-          <text x="550" y="324" fill="#93a4be" font-size="12">Holds dim-0 rows [M/2 : M] (512 MiB per 1 GiB tensor)</text>
-          <text x="550" y="346" fill="#93a4be" font-size="12">PyTorch 2.8.0 · PYTORCH_ENABLE_MPS_FALLBACK=1 · f64-&gt;CPU</text>
+        <div class="callout takeaway">
+          <p class="callout-title">Lesson from structured kernels</p>
+          <p>PyTorch 2.8/2.9 dispatches ops like <code>x @ w</code> and <code>torch.isfinite(x)</code> to <code>aten::mm.out</code> and <code>aten::abs.out</code>, passing an empty pre-allocated <code>out</code> tensor resized via <code>aten::resize_</code>. Registering <code>resize_</code> in C++ and matching <code>overload_name</code> explicitly in Python keeps every <code>.out</code> op zero-leak and accurate.</p>
+        </div>
 
-          <line x1="360" y1="204" x2="260" y2="242" stroke="#76b900" stroke-width="2" marker-end="url(#a2)"/>
-          <line x1="620" y1="204" x2="720" y2="242" stroke="#38bdf8" stroke-width="2" marker-end="url(#a3)"/>
-        </svg>
+        <h2 id="wire">4. Pickle-free heterogeneous wire protocol</h2>
+        <p>
+          Because <code>pickle</code> and <code>torch.save</code> embed device tags and version-specific internals, <code>densor/protocol.py</code> uses raw length-prefixed framing:
+        </p>
+        <pre class="code"><code>[ 8B uint64 header_len ][ 8B uint64 payload_len ][ JSON header ][ raw uint8 tensor bytes ]</code></pre>
+        <p>
+          Tensors serialize via <code>t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()</code>, which works identically for 0-D scalars, <code>bfloat16</code>, <code>float16</code>, and <code>bool</code> across little-endian <code>arm64</code> (PyTorch 2.8) and <code>x86_64</code> (PyTorch 2.9.1+cu128).
+        </p>
       </div>
 
-      <h2>1. C++ <code>PrivateUse1</code> Shim (<code>csrc/densor_backend.cpp</code>)</h2>
-      <p>
-        PyTorch provides a first-class extension slot named <code>PrivateUse1</code>. When <code>densor</code> is imported, <code>densor/__init__.py</code> calls <code>torch.utils.rename_privateuse1_backend("densor")</code> and wires two Python callbacks into <code>densor._C</code>:
-      </p>
-      <ul>
-        <li><strong>Opaque <code>DensorAllocator</code>:</strong> Instead of allocating host or GPU memory on the controller, <code>allocate()</code> returns a tiny <code>DensorStorageMeta { uint64_t storage_id; size_t nbytes; }</code> wrapped in a <code>c10::DataPtr</code>.</li>
-        <li><strong>GIL-Free C++ Deleter GC:</strong> When any tensor's C++ refcount reaches <code>0</code> (including autograd intermediates), <code>densor_deleter</code> appends <code>storage_id</code> to a mutex-guarded vector without touching Python or the GIL — eliminating interpreter shutdown deadlocks.</li>
-        <li><strong>Core Metadata Ops in C++:</strong> <code>empty.memory_format</code>, <code>empty_strided</code>, <code>as_strided</code>, <code>view</code>, <code>_reshape_alias</code>, <code>alias</code>, and <code>resize_</code> execute directly on PyTorch's <code>TensorImpl</code> and <code>StorageImpl</code>.</li>
-        <li><strong>Single Catch-All Boxed Fallback:</strong> <code>TORCH_LIBRARY_IMPL(_, PrivateUse1, m)</code> routes every other ATen op through <code>densor_boxed_fallback</code>, converting <code>c10::IValue</code> arguments via <code>torch::jit::toPyObject</code> and return values back via <code>torch::jit::toIValue</code>.</li>
-      </ul>
-
-      <h2>2. Distributed Runtime &amp; The 1,900-Op Cheat Code</h2>
-      <p>
-        In <code>densor/runtime.py</code>, tensors with <code>ndim &gt;= 1</code> and <code>shape[0] &gt;= num_workers</code> are split evenly along dimension 0 across all workers; 0-D scalars and tiny tensors live on worker 0.
-      </p>
-      <ul>
-        <li><strong>Native GPU Execution:</strong> <code>_copy_from</code>, <code>_to_copy</code>, <code>zero_</code>, <code>fill_</code>, <code>normal_</code>, <code>uniform_</code>, unary ops (<code>relu</code>, <code>exp</code>, <code>gelu</code>, <code>silu</code>, scalar ops), binary ops (<code>add</code>, <code>sub</code>, <code>mul</code>, <code>div</code>, <code>threshold_backward</code>), reductions (<code>sum</code>, <code>mean</code>, <code>amax</code>, <code>amin</code>), and <code>mm</code>/<code>addmm</code> (including PyTorch <code>.out</code> structured kernel overloads) execute directly in CUDA &amp; MPS VRAM.</li>
-        <li><strong>Schema-Aware CPU Fallback:</strong> Any remaining ATen op resolves <code>torch.ops.&lt;ns&gt;.&lt;op&gt;.&lt;overload&gt;</code>, inspects <code>_schema.arguments</code> to split positional vs <code>kwarg_only</code> parameters, gathers inputs to CPU, executes the op, writes back any <code>is_out</code>/<code>is_write</code> arguments, and re-shards outputs.</li>
-        <li><strong>Background GC Sweeper:</strong> Drains freed storage IDs on every dispatch, inside <code>synchronize()</code>, and every 50 ms on a daemon thread, sending batched <code>FREE</code> commands followed by <code>torch.cuda.empty_cache()</code> / <code>torch.mps.empty_cache()</code>.</li>
-      </ul>
-
-      <h2>3. Pickle-Free Heterogeneous Wire Protocol</h2>
-      <p>
-        <code>densor/protocol.py</code> never uses <code>pickle</code> or <code>torch.save</code>, because they embed backend tags and PyTorch version internals that break between macOS PyTorch 2.8 and Linux PyTorch 2.9.1+cu128.
-      </p>
-      <pre><code>[ 8B uint64 header_len ][ 8B uint64 payload_len ][ JSON header ][ raw uint8 tensor bytes ]</code></pre>
-      <p>
-        Tensors are converted via <code>t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()</code>, which handles 0-D scalars, <code>bfloat16</code>, <code>float16</code>, and <code>bool</code> identically across <code>arm64</code> and <code>x86_64</code>. On Apple MPS, <code>float64</code> shards transparently fall back to worker CPU, and <code>PYTORCH_ENABLE_MPS_FALLBACK=1</code> covers missing Metal kernels.
-      </p>
-
-      <footer>
-        <span>Densor Architecture</span>
-        <a href="nvml-shim.html">Next: nvidia-smi NVML Shim →</a>
-      </footer>
+      <nav class="pager" aria-label="Chapter">
+        <a class="pager-prev" href="index.html"><span>Previous</span>Overview</a>
+        <a class="pager-next" href="nvml-shim.html"><span>Next</span>nvidia-smi NVML shim</a>
+      </nav>
     </main>
+
+    <aside class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <ul>
+        <li><a href="#pipeline">Interactive pipeline</a></li>
+        <li><a href="#cpp-shim">C++ PrivateUse1 extension</a></li>
+        <li><a href="#sharding">Dim-0 sharding &amp; VRAM pool</a></li>
+        <li><a href="#fallback">Native kernels + CPU fallback</a></li>
+        <li><a href="#wire">Pickle-free wire protocol</a></li>
+      </ul>
+    </aside>
   </div>
+
+  <footer class="footer">
+    <p><a href="index.html">densor</a> · MIT License · <a href="https://github.com/sofeikov/densor">GitHub</a></p>
+  </footer>
+
+  <script type="module" src="assets/site.js"></script>
 </body>
 </html>

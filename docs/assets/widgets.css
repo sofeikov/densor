@@ -1,0 +1,244 @@
+/* Interactive figures for Densor docs, styled after hotkernels/docsite/static/widgets.css. */
+
+figure.widget {
+  font-family: var(--sans);
+  margin: 2rem auto;
+  max-width: var(--wide);
+}
+figure.widget figcaption {
+  font-size: .86rem;
+  line-height: 1.5;
+  color: var(--muted);
+  margin-top: .65rem;
+}
+
+[data-widget].w {
+  background: var(--bg-raised);
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 1.15rem 1.25rem 1.25rem;
+  font-size: .9rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.w-controls {
+  display: flex; flex-wrap: wrap; gap: .65rem 1.1rem;
+  align-items: center; margin-bottom: 1rem;
+}
+.w-controls.bottom { margin: 1rem 0 0; }
+.w-label {
+  font-size: .72rem; font-weight: 700; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--muted); margin-right: .15rem;
+}
+.w-spacer { flex: 1; }
+
+.w-btn {
+  font: inherit; font-size: .82rem; font-weight: 650;
+  padding: .36rem .78rem; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--rule-strong); background: var(--bg-raised); color: var(--ink);
+}
+.w-btn:hover { border-color: var(--hot); }
+.w-btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.w-btn.primary:hover { background: var(--hot); border-color: var(--hot); color: #fff; }
+.w-btn:disabled { opacity: .42; cursor: default; border-color: var(--rule); }
+
+.w-seg {
+  display: inline-flex; flex-wrap: wrap;
+  border: 1px solid var(--rule-strong); border-radius: 8px; overflow: hidden;
+}
+.w-seg button {
+  font: inherit; font-size: .8rem; font-weight: 600;
+  padding: .36rem .72rem; border: 0;
+  border-right: 1px solid var(--rule-strong);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.w-seg button:last-child { border-right: 0; }
+.w-seg button:hover { color: var(--ink); }
+.w-seg button.on { background: var(--ink); color: var(--bg); }
+
+.w-select {
+  font: inherit; font-size: .84rem; padding: .36rem .65rem;
+  border-radius: 8px; border: 1px solid var(--rule-strong);
+  background: var(--bg-raised); color: var(--ink); max-width: 100%;
+}
+
+.w-readout {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 1px; background: var(--rule); border: 1px solid var(--rule);
+  border-radius: 10px; overflow: hidden; margin-top: 1rem;
+}
+.w-stat { background: var(--bg-raised); padding: .68rem .85rem; }
+.w-stat-v {
+  display: block; font-family: var(--mono); font-size: 1.15rem; font-weight: 720;
+  font-variant-numeric: tabular-nums; line-height: 1.25;
+}
+.w-stat-l { display: block; font-size: .75rem; color: var(--muted); margin-top: .15rem; }
+.w-stat.hot .w-stat-v { color: var(--hot); }
+.w-stat.np .w-stat-v { color: var(--np); }
+.w-stat.good .w-stat-v { color: var(--good); }
+.w-stat.bad .w-stat-v { color: var(--bad); }
+
+.w p { margin: 0; }
+.w p.w-note, .w p.w-verdict { margin: .9rem 0 0; }
+.w-note { font-size: .84rem; color: var(--muted); line-height: 1.5; }
+.w-note b, .w-note strong { color: var(--ink); }
+
+.w-verdict {
+  font-size: .92rem; font-weight: 650; padding: .6rem .85rem;
+  border-radius: 8px; background: var(--panel);
+}
+.w-verdict.good { background: var(--good-soft); color: var(--good); }
+.w-verdict.bad { background: var(--bad-soft); color: var(--bad); }
+.w-verdict.hot { background: var(--hot-soft); color: var(--hot); }
+.w-verdict.np { background: var(--np-soft); color: var(--np); }
+
+/* ---------------- Pipeline Architecture Widget (100% HTML/CSS, zero SVG overflow) ---------------- */
+
+.pipe-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .75rem;
+  align-items: stretch;
+}
+.pipe-node {
+  border: 1.5px solid var(--rule-strong);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: .75rem .85rem;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, transform .12s;
+  display: flex; flex-direction: column; gap: .3rem;
+}
+.pipe-node:hover { border-color: var(--hot); }
+.pipe-node.active {
+  border-color: var(--hot);
+  background: var(--hot-soft);
+  transform: translateY(-1px);
+}
+.pipe-node.cuda.active { border-color: var(--good); background: var(--good-soft); }
+.pipe-node.mps.active { border-color: var(--np); background: var(--np-soft); }
+
+.pipe-step {
+  font-family: var(--mono); font-size: .7rem; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+}
+.pipe-node.active .pipe-step { color: var(--hot); }
+.pipe-node.cuda.active .pipe-step { color: var(--good); }
+.pipe-node.mps.active .pipe-step { color: var(--np); }
+
+.pipe-title { font-weight: 720; font-size: .92rem; color: var(--ink); }
+.pipe-sub {
+  font-family: var(--mono); font-size: .76rem; color: var(--muted);
+  word-break: break-word;
+}
+
+.pipe-wire {
+  grid-column: 1 / -1;
+  text-align: center;
+  border: 1px dashed var(--rule-strong);
+  border-radius: 8px;
+  padding: .55rem .8rem;
+  font-family: var(--mono);
+  font-size: .78rem;
+  color: var(--ink-soft);
+  background: var(--code-bg);
+  cursor: pointer;
+}
+.pipe-wire.active {
+  border-style: solid;
+  border-color: var(--hot);
+  background: var(--hot-soft);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.pipe-workers {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .75rem;
+}
+
+.pipe-detail {
+  margin-top: .85rem;
+  padding: .75rem .9rem;
+  border-radius: 8px;
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  font-size: .85rem;
+}
+.pipe-detail code { font-family: var(--mono); font-size: .8rem; }
+
+@media (max-width: 720px) {
+  .pipe-grid, .pipe-workers { grid-template-columns: 1fr; }
+}
+
+/* ---------------- VRAM Bars & Split Bar ---------------- */
+
+.split-bar {
+  display: flex;
+  height: 2.3rem;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--rule-strong);
+  font-family: var(--mono);
+  font-size: .78rem;
+  font-weight: 650;
+  margin-bottom: .9rem;
+}
+.split-seg {
+  display: flex; align-items: center; justify-content: center;
+  padding: 0 .5rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: width .25s ease;
+}
+.split-seg.cuda { background: var(--good-soft); color: var(--good); border-right: 1px solid var(--rule-strong); }
+.split-seg.mps { background: var(--np-soft); color: var(--np); }
+.split-seg.cpu { background: var(--bad-soft); color: var(--bad); }
+
+.vram-rows { display: flex; flex-direction: column; gap: .75rem; }
+.vram-row { display: flex; flex-direction: column; gap: .3rem; }
+.vram-head {
+  display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap;
+  font-size: .82rem; font-weight: 600;
+}
+.vram-head .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.vram-track {
+  height: 1.15rem; background: var(--panel); border: 1px solid var(--rule);
+  border-radius: 999px; overflow: hidden; display: flex;
+}
+.vram-fill-base { background: var(--rule-strong); height: 100%; transition: width .25s ease; }
+.vram-fill-cuda { background: var(--good); height: 100%; transition: width .25s ease; }
+.vram-fill-mps { background: var(--np); height: 100%; transition: width .25s ease; }
+.vram-fill-oom { background: var(--bad); height: 100%; transition: width .25s ease; }
+
+/* ---------------- NVML Router Checks ---------------- */
+
+.chk-list { list-style: none; margin: .8rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .45rem; }
+.chk-item {
+  display: flex; align-items: baseline; gap: .55rem;
+  padding: .48rem .7rem; border-radius: 8px;
+  border: 1px solid var(--rule); background: var(--panel);
+  font-size: .84rem;
+}
+.chk-badge {
+  font-family: var(--mono); font-size: .72rem; font-weight: 700;
+  padding: .1rem .45rem; border-radius: 5px; flex: none;
+}
+.chk-badge.ok { background: var(--good-soft); color: var(--good); }
+.chk-badge.shim { background: var(--hot-soft); color: var(--hot); }
+.chk-badge.warn { background: var(--np-soft); color: var(--np); }
+
+.smi-box {
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: .75rem .9rem;
+  font-family: var(--mono);
+  font-size: .74rem;
+  line-height: 1.42;
+  overflow-x: auto;
+  white-space: pre;
+  margin-top: .85rem;
+}

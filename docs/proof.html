@@ -1,104 +1,155 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bidirectional Proof — Densor Docs</title>
-  <link rel="stylesheet" href="assets/style.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bidirectional proof · densor</title>
+  <meta name="description" content="Measured VRAM telemetry from allocating 1 GiB on densor:0 from both macOS and Ubuntu, plus autograd verification and design boundaries.">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("theme"); } catch (e) {}
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/widgets.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
+
   <header class="topbar">
-    <a class="brand" href="index.html"><span class="brand-dot"></span>Densor</a>
-    <nav class="top-links">
-      <a href="quickstart.html">Quickstart</a>
+    <a class="wordmark" href="index.html"><span class="wordmark-dot"></span>densor</a>
+    <nav class="topnav" aria-label="Site">
+      <a href="quickstart.html">Get started</a>
       <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">NVML Shim</a>
-      <a href="proof.html">Live Proof</a>
-      <a class="btn-pill" href="slides.html">5-Slide Deck →</a>
+      <a href="nvml-shim.html">NVML shim</a>
+      <a href="proof.html" aria-current="page">Live proof</a>
+      <a href="slides.html">5-slide deck</a>
       <a href="https://github.com/sofeikov/densor">GitHub</a>
     </nav>
+    <button class="theme-toggle" type="button" aria-label="Switch between light and dark">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path class="sun" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1m0-14.2L17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+    </button>
   </header>
 
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="sidebar-label">Documentation</div>
-      <a href="index.html">Overview</a>
-      <a href="quickstart.html">Quickstart &amp; API</a>
-      <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">nvidia-smi NVML Shim</a>
-      <a class="active" href="proof.html">Bidirectional Proof</a>
-      <div class="sidebar-label">Presentation</div>
-      <a href="slides.html">Interactive 5-Slide Deck</a>
-    </aside>
+  <div class="shell">
+    <nav class="chapters" aria-label="Chapters">
+      <details open>
+        <summary>Chapters</summary>
+        <ol>
+          <li><a href="index.html"><span class="num">0</span>Overview</a></li>
+          <li><a href="architecture.html"><span class="num">1</span>Architecture</a></li>
+          <li><a href="nvml-shim.html"><span class="num">2</span>nvidia-smi NVML shim</a></li>
+          <li><a href="proof.html" aria-current="page"><span class="num">3</span>Bidirectional proof</a></li>
+          <li><a href="quickstart.html"><span class="num">4</span>Get started &amp; API</a></li>
+          <li><a href="slides.html"><span class="num">5</span>5-slide deck</a></li>
+        </ol>
+      </details>
+    </nav>
 
-    <main>
-      <div class="eyebrow">Measured Verification</div>
-      <h1>Bidirectional 1 GiB Allocation Proof</h1>
-      <p class="lead">
-        Running <code>scripts/prove_allocation.py</code> from either macOS or Ubuntu executes <code>x = torch.randn(16384, 16384, device="densor:0")</code> (<code>1024.0 MiB</code>) and verifies that both GPUs allocate real VRAM simultaneously, compute distributed autograd accurately, and release all shards on <code>del x</code>.
-      </p>
+    <main id="main" class="article">
+      <header class="article-head">
+        <p class="kicker">Chapter 3 of 3 <span class="minutes">4 min read</span></p>
+        <h1>Measured bidirectional proof</h1>
+        <p class="standfirst">
+          Running <code>scripts/prove_allocation.py</code> from either macOS or Ubuntu executes a single <code>torch.randn(16384, 16384, device="densor:0")</code> (<code>1,024.0 MiB</code>) and checks real VRAM on both GPUs before, during, and after <code>del x</code>.
+        </p>
+      </header>
 
-      <h2>Proof 1: Initiated from macOS (<code>torch 2.8.0</code>)</h2>
-      <table>
-        <thead>
-          <tr><th>Node / Telemetry</th><th>Before</th><th>During 1 GiB Alloc</th><th>After <code>del x</code></th></tr>
-        </thead>
-        <tbody>
-          <tr><td>Ubuntu RTX 5070 Ti (<code>torch_allocated</code>)</td><td>0.0 MiB</td><td class="pos">512.0 MiB (+512.0)</td><td>9.1 MiB*</td></tr>
-          <tr><td>Ubuntu RTX 5070 Ti (<code>nvidia-smi</code>)</td><td>1504 MiB</td><td class="pos">2018 MiB (+514)</td><td>1582 MiB</td></tr>
-          <tr><td>Mac M1 Pro MPS (<code>torch_allocated</code>)</td><td>0.0 MiB</td><td class="pos">512.0 MiB (+512.0)</td><td>0.0 MiB</td></tr>
-          <tr><td>Mac M1 Pro MPS (<code>driver_allocated_memory</code>)</td><td>0.4 MiB</td><td class="pos">512.4 MiB (+512.0)</td><td>0.7 MiB</td></tr>
-          <tr><td>Mac IOAccelerator (<code>ioreg</code> system memory)</td><td>915.7 MiB</td><td class="pos">1453.2 MiB (+537.5)</td><td>1021.5 MiB</td></tr>
-          <tr><td>Active Tensor Shards (CUDA / MPS)</td><td>0 / 0</td><td class="pos">1 / 1</td><td>0 / 0</td></tr>
-        </tbody>
-      </table>
+      <div class="prose">
+        <h2 id="explorer">Interactive telemetry explorer</h2>
+        <p>
+          Switch between the macOS-initiated and Ubuntu-initiated runs and step through <strong>Before</strong>, <strong>During</strong>, and <strong>After</strong> to inspect the real captured GPU bars and <code>densor-smi</code> output.
+        </p>
 
-      <h2>Proof 2: Initiated from Ubuntu (<code>torch 2.9.1+cu128</code>)</h2>
-      <table>
-        <thead>
-          <tr><th>Node / Telemetry</th><th>Before</th><th>During 1 GiB Alloc</th><th>After <code>del x</code></th></tr>
-        </thead>
-        <tbody>
-          <tr><td>Ubuntu RTX 5070 Ti (<code>torch_allocated</code>)</td><td>9.1 MiB*</td><td class="pos">521.1 MiB (+512.0)</td><td>9.1 MiB*</td></tr>
-          <tr><td>Ubuntu RTX 5070 Ti (<code>nvidia-smi</code>)</td><td>1582 MiB</td><td class="pos">2094 MiB (+512)</td><td>1582 MiB</td></tr>
-          <tr><td>Mac M1 Pro MPS (<code>torch_allocated</code>)</td><td>0.0 MiB</td><td class="pos">512.0 MiB (+512.0)</td><td>0.0 MiB</td></tr>
-          <tr><td>Mac M1 Pro MPS (<code>driver_allocated_memory</code>)</td><td>0.7 MiB</td><td class="pos">512.7 MiB (+512.0)</td><td>0.7 MiB</td></tr>
-          <tr><td>Mac IOAccelerator (<code>ioreg</code> system memory)</td><td>918.4 MiB</td><td class="pos">1497.5 MiB (+579.1)</td><td>944.6 MiB</td></tr>
-          <tr><td>Active Tensor Shards (CUDA / MPS)</td><td>0 / 0</td><td class="pos">1 / 1</td><td>0 / 0</td></tr>
-        </tbody>
-      </table>
-      <p style="font-size:13px">*CUDA retains ~9.1 MiB for PyTorch's cuBLAS workspace after the first matrix multiply; active tensor shard bytes return to <code>0 B</code>.</p>
+        <figure class="widget">
+          <div data-widget="proof-explorer"></div>
+          <figcaption>Measured hardware telemetry captured live from <code>nvidia-smi</code>, <code>torch.cuda</code>, <code>torch.mps</code>, and macOS <code>ioreg -c IOAccelerator</code>.</figcaption>
+        </figure>
 
-      <h2>Live <code>densor-smi</code> Capture During Proof 2</h2>
-      <pre><code>+-----------------------------------------------------------------------------------------+
-| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
-+-----------------------------------------+------------------------+----------------------+
-| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
-| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
-|=========================================+========================+======================|
-|   0  NVIDIA GeForce RTX 5070 Ti     Off |   00000000:01:00.0 Off |                  N/A |
-|  0%   32C    P1             40W /  300W |    2094MiB /  16303MiB |      0%      Default |
-+-----------------------------------------+------------------------+----------------------+
-|   1  Densor Unified (CUDA+MPS)      On  |   00000000:DE:00.0 Off |                  N/A |
-| N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
-+-----------------------------------------+------------------------+----------------------+</code></pre>
+        <h2 id="tables">Full measurements</h2>
+        <h3>Proof 1 — Initiated from macOS (<code>torch 2.8.0</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Node / Metric</th><th>Before</th><th>During 1 GiB Alloc</th><th>After <code>del x</code></th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Ubuntu RTX 5070 Ti (<code>torch_allocated</code>)</td><td class="mono">0.0 MiB</td><td class="pos">512.0 MiB (+512.0)</td><td class="mono">9.1 MiB*</td></tr>
+              <tr><td>Ubuntu RTX 5070 Ti (<code>nvidia-smi</code>)</td><td class="mono">1504 MiB</td><td class="pos">2018 MiB (+514)</td><td class="mono">1582 MiB</td></tr>
+              <tr><td>Mac M1 Pro MPS (<code>torch_allocated</code>)</td><td class="mono">0.0 MiB</td><td class="pos">512.0 MiB (+512.0)</td><td class="mono">0.0 MiB</td></tr>
+              <tr><td>Mac M1 Pro MPS (<code>driver_allocated_memory</code>)</td><td class="mono">0.4 MiB</td><td class="pos">512.4 MiB (+512.0)</td><td class="mono">0.7 MiB</td></tr>
+              <tr><td>Mac IOAccelerator (<code>ioreg</code> system memory)</td><td class="mono">915.7 MiB</td><td class="pos">1453.2 MiB (+537.5)</td><td class="mono">1021.5 MiB</td></tr>
+              <tr><td>Active shards (CUDA / MPS)</td><td class="mono">0 / 0</td><td class="pos">1 / 1</td><td class="mono">0 / 0</td></tr>
+            </tbody>
+          </table>
+        </div>
 
-      <h2>Correctness &amp; Autograd Verification</h2>
-      <ul>
-        <li><code>with densor.default(): t = torch.tensor([1.0, 2.0, 3.0, 4.0])</code> allocated directly on <code>densor:0</code> and computed <code>(t * 2.0 + 1.0).sum() == 24.0</code>.</li>
-        <li><code>nn.Linear(64, 32).to("densor:0")</code> forward + <code>.backward()</code> produced <code>1354.1453</code> and passed <code>torch.allclose(..., atol=1e-3, rtol=1e-3)</code> on outputs, input gradients, weight gradients, and bias gradients on both machines.</li>
-      </ul>
+        <h3>Proof 2 — Initiated from Ubuntu (<code>torch 2.9.1+cu128</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Node / Metric</th><th>Before</th><th>During 1 GiB Alloc</th><th>After <code>del x</code></th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Ubuntu RTX 5070 Ti (<code>torch_allocated</code>)</td><td class="mono">9.1 MiB*</td><td class="pos">521.1 MiB (+512.0)</td><td class="mono">9.1 MiB*</td></tr>
+              <tr><td>Ubuntu RTX 5070 Ti (<code>nvidia-smi</code>)</td><td class="mono">1582 MiB</td><td class="pos">2094 MiB (+512)</td><td class="mono">1582 MiB</td></tr>
+              <tr><td>Mac M1 Pro MPS (<code>torch_allocated</code>)</td><td class="mono">0.0 MiB</td><td class="pos">512.0 MiB (+512.0)</td><td class="mono">0.0 MiB</td></tr>
+              <tr><td>Mac M1 Pro MPS (<code>driver_allocated_memory</code>)</td><td class="mono">0.7 MiB</td><td class="pos">512.7 MiB (+512.0)</td><td class="mono">0.7 MiB</td></tr>
+              <tr><td>Mac IOAccelerator (<code>ioreg</code> system memory)</td><td class="mono">918.4 MiB</td><td class="pos">1497.5 MiB (+579.1)</td><td class="mono">944.6 MiB</td></tr>
+              <tr><td>Active shards (CUDA / MPS)</td><td class="mono">0 / 0</td><td class="pos">1 / 1</td><td class="mono">0 / 0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="font-size:.9rem;color:var(--muted)">*CUDA retains ~9.1 MiB for PyTorch's cuBLAS workspace after the first matrix multiply; active tensor shard bytes return to <code>0 B</code>.</p>
 
-      <h2>Why <code>densor:0</code> Instead of Spoofing <code>cuda:0</code>?</h2>
-      <p>
-        Spoofing literal <code>cuda:0</code> across NVIDIA CUDA + Apple MPS hits two hard walls: (1) PyTorch sends compiled NVIDIA SASS/PTX binaries and closed cuBLAS calls into <code>libcuda.so</code>, which Apple Metal cannot execute, and (2) CUDA kernels dereference flat 64-bit VRAM pointers assuming unified local memory. Intercepting one level higher at ATen via <code>PrivateUse1</code> lets NVIDIA execute native CUDA and Apple execute native Metal cleanly on their own shards.
-      </p>
+        <h2 id="autograd">Correctness &amp; autograd checks</h2>
+        <ul>
+          <li><code>with densor.default(): t = torch.tensor([1.0, 2.0, 3.0, 4.0])</code> allocated directly on <code>densor:0</code> and returned <code>(t * 2.0 + 1.0).sum() == 24.0</code>.</li>
+          <li><code>nn.Linear(64, 32).to("densor:0")</code> forward + <code>.backward()</code> matched the CPU reference (<code>out = 1354.1453</code>, <code>torch.allclose</code> at <code>1e-3</code> across output, input grad, weight grad, and bias grad) on both hosts.</li>
+        </ul>
 
-      <footer>
-        <a href="quickstart.html">← Quickstart &amp; API</a>
-        <a href="slides.html">View Interactive 5-Slide Deck →</a>
-      </footer>
+        <h2 id="walls">Why <code>densor:0</code> instead of spoofing <code>cuda:0</code>?</h2>
+        <p>
+          Making PyTorch select literal <code>torch.device("cuda:0")</code> across an NVIDIA GPU and an Apple Silicon GPU hits two hard physical and software walls:
+        </p>
+        <ul>
+          <li><strong>Binary ISA incompatibility:</strong> Native <code>cuda:0</code> sends precompiled NVIDIA PTX/SASS machine code and closed cuBLAS kernels into <code>libcuda.so</code>, which Apple Metal cannot execute.</li>
+          <li><strong>Flat virtual memory assumption:</strong> Compiled CUDA kernels dereference raw 64-bit <code>float*</code> pointers assuming one coherent VRAM address space; pooling Ethernet-separated GPUs behind one pointer space requires kernel-driver page faulting over TCP.</li>
+        </ul>
+        <p>
+          Registering <code>PrivateUse1</code> ("densor") moves the boundary up one level to ATen operators — so NVIDIA runs native CUDA and Apple runs native Metal on their respective shards with zero binary translation.
+        </p>
+      </div>
+
+      <nav class="pager" aria-label="Chapter">
+        <a class="pager-prev" href="nvml-shim.html"><span>Previous</span>nvidia-smi NVML shim</a>
+        <a class="pager-next" href="quickstart.html"><span>Next</span>Get started &amp; API</a>
+      </nav>
     </main>
+
+    <aside class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <ul>
+        <li><a href="#explorer">Interactive telemetry</a></li>
+        <li><a href="#tables">Full measurements</a></li>
+        <li><a href="#autograd">Correctness &amp; autograd</a></li>
+        <li><a href="#walls">Why not cuda:0?</a></li>
+      </ul>
+    </aside>
   </div>
+
+  <footer class="footer">
+    <p><a href="index.html">densor</a> · MIT License · <a href="https://github.com/sofeikov/densor">GitHub</a></p>
+  </footer>
+
+  <script type="module" src="assets/site.js"></script>
 </body>
 </html>

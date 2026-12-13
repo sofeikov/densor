@@ -1,46 +1,71 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Quickstart &amp; API — Densor Docs</title>
-  <link rel="stylesheet" href="assets/style.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Get started · densor</title>
+  <meta name="description" content="Install, build, launch the heterogeneous cluster, and use Densor's Python API.">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("theme"); } catch (e) {}
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/widgets.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
+
   <header class="topbar">
-    <a class="brand" href="index.html"><span class="brand-dot"></span>Densor</a>
-    <nav class="top-links">
-      <a href="quickstart.html">Quickstart</a>
+    <a class="wordmark" href="index.html"><span class="wordmark-dot"></span>densor</a>
+    <nav class="topnav" aria-label="Site">
+      <a href="quickstart.html" aria-current="page">Get started</a>
       <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">NVML Shim</a>
-      <a href="proof.html">Live Proof</a>
-      <a class="btn-pill" href="slides.html">5-Slide Deck →</a>
+      <a href="nvml-shim.html">NVML shim</a>
+      <a href="proof.html">Live proof</a>
+      <a href="slides.html">5-slide deck</a>
       <a href="https://github.com/sofeikov/densor">GitHub</a>
     </nav>
+    <button class="theme-toggle" type="button" aria-label="Switch between light and dark">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path class="sun" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1m0-14.2L17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+    </button>
   </header>
 
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="sidebar-label">Documentation</div>
-      <a href="index.html">Overview</a>
-      <a class="active" href="quickstart.html">Quickstart &amp; API</a>
-      <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">nvidia-smi NVML Shim</a>
-      <a href="proof.html">Bidirectional Proof</a>
-      <div class="sidebar-label">Presentation</div>
-      <a href="slides.html">Interactive 5-Slide Deck</a>
-    </aside>
+  <div class="shell">
+    <nav class="chapters" aria-label="Chapters">
+      <details open>
+        <summary>Chapters</summary>
+        <ol>
+          <li><a href="index.html"><span class="num">0</span>Overview</a></li>
+          <li><a href="architecture.html"><span class="num">1</span>Architecture</a></li>
+          <li><a href="nvml-shim.html"><span class="num">2</span>nvidia-smi NVML shim</a></li>
+          <li><a href="proof.html"><span class="num">3</span>Bidirectional proof</a></li>
+          <li><a href="quickstart.html" aria-current="page"><span class="num">4</span>Get started &amp; API</a></li>
+          <li><a href="slides.html"><span class="num">5</span>5-slide deck</a></li>
+        </ol>
+      </details>
+    </nav>
 
-    <main>
-      <div class="eyebrow">Setup &amp; Reference</div>
-      <h1>Quickstart &amp; Python API</h1>
-      <p class="lead">
-        Set up both machines once, launch the cluster with one script, and allocate tensors transparently on <code>torch.device("densor:0")</code>.
-      </p>
+    <main id="main" class="article">
+      <header class="article-head">
+        <p class="kicker">Setup &amp; Reference <span class="minutes">3 min read</span></p>
+        <h1>Get started</h1>
+        <p class="standfirst">
+          Compile the C++ <code>PrivateUse1</code> extension on macOS and Ubuntu, build the NVML shim on Ubuntu, launch the SSH-tunneled cluster, and run <code>prove_allocation.py</code>.
+        </p>
+      </header>
 
-      <h2>1. Install &amp; Build on Both Machines</h2>
-      <p>Clone the repository into <code>~/work/densor</code> (macOS) and <code>~/densor</code> (Ubuntu):</p>
-      <pre><code>git clone https://github.com/sofeikov/densor.git
+      <div class="prose">
+        <h2 id="install">1. Build on both machines</h2>
+        <pre class="code"><code>git clone https://github.com/sofeikov/densor.git
 cd densor
 uv venv --python 3.12 .venv
 
@@ -50,24 +75,24 @@ uv pip install --python .venv/bin/python torch numpy setuptools
 # On Ubuntu Linux (CUDA):
 uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy setuptools
 
-# Build C++ PrivateUse1 extension and install editable on both machines:
+# Compile densor._C and install editable on both machines:
 .venv/bin/python setup.py build_ext --inplace
 uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .</code></pre>
 
-      <h2>2. Build the NVML Shim (Ubuntu Only)</h2>
-      <pre><code>cd ~/densor/nvml_shim
+        <h2 id="nvml">2. Build the <code>nvidia-smi</code> shim (Ubuntu)</h2>
+        <pre class="code"><code>cd ~/densor/nvml_shim
 chmod +x build.sh densor-smi
 ./build.sh
 ./densor-smi -L</code></pre>
 
-      <h2>3. Start the Heterogeneous Cluster</h2>
-      <p>
-        From your Mac (assuming passwordless SSH to your Ubuntu GPU box), run <code>scripts/start_cluster.sh</code>. It starts the Mac MPS worker (<code>127.0.0.1:7702</code>), opens an SSH reverse tunnel (<code>-R 7702:127.0.0.1:7702</code>) so Ubuntu can reach Mac even behind NAT/firewalls, starts the Ubuntu CUDA worker (<code>:7701</code>) and NVML <code>state_updater.py</code>, and writes <code>~/.densor/cluster.json</code> on both hosts.
-      </p>
-      <pre><code>export DENSOR_REMOTE=user@your-gpu-host
+        <h2 id="cluster">3. Launch cluster &amp; run proof</h2>
+        <p>
+          <code>scripts/start_cluster.sh</code> launches the Mac MPS worker on <code>127.0.0.1:7702</code>, opens an SSH reverse tunnel (<code>-R 7702:127.0.0.1:7702</code>) to your GPU host, starts the Ubuntu CUDA worker (<code>:7701</code>) + NVML <code>state_updater.py</code>, and writes <code>~/.densor/cluster.json</code> on both machines.
+        </p>
+        <pre class="code"><code>export DENSOR_REMOTE=user@your-gpu-host
 ./scripts/start_cluster.sh
 
-# Run the 1 GiB allocation + autograd proof from Mac:
+# Prove 1 GiB allocation from Mac:
 .venv/bin/python scripts/prove_allocation.py
 
 # Or run the exact same proof from Ubuntu:
@@ -76,35 +101,55 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
 # Stop all workers and the SSH tunnel:
 ./scripts/stop_cluster.sh</code></pre>
 
-      <h2>Worker Discovery Priority</h2>
-      <ol>
-        <li><code>DENSOR_WORKERS</code> env var (e.g. <code>cuda=gpu-host:7701,mps=127.0.0.1:7702</code> or JSON list).</li>
-        <li><code>~/.densor/cluster.json</code> (or path in <code>DENSOR_CLUSTER_FILE</code>).</li>
-        <li>Fallback to <code>127.0.0.1:7701</code>.</li>
-      </ol>
+        <h2 id="discovery">Worker discovery order</h2>
+        <ol>
+          <li><code>DENSOR_WORKERS</code> env var (e.g. <code>cuda=gpu-host:7701,mps=127.0.0.1:7702</code> or JSON array).</li>
+          <li><code>~/.densor/cluster.json</code> (or path set in <code>DENSOR_CLUSTER_FILE</code>).</li>
+          <li>Fallback to <code>127.0.0.1:7701</code>.</li>
+        </ol>
 
-      <h2>Python API Reference</h2>
-      <table>
-        <thead>
-          <tr><th>Symbol</th><th>Description</th></tr>
-        </thead>
-        <tbody>
-          <tr><td><code>torch.device("densor:0")</code></td><td>First-class PyTorch device backed by all connected GPU workers.</td></tr>
-          <tr><td><code>densor.default(device="densor:0")</code></td><td>Context manager calling <code>torch.set_default_device(device)</code>.</td></tr>
-          <tr><td><code>densor.connect(endpoints=None)</code></td><td>Connect explicitly to <code>[{"name", "host", "port"}, ...]</code>.</td></tr>
-          <tr><td><code>densor.cluster_info()</code></td><td>Live VRAM, <code>torch_allocated</code>, shard count, and OS telemetry per node.</td></tr>
-          <tr><td><code>densor.print_status()</code></td><td>Pretty-prints the unified pool and per-worker breakdown.</td></tr>
-          <tr><td><code>densor.synchronize()</code></td><td>Flushes pending C++ deleter frees and synchronizes CUDA + MPS.</td></tr>
-          <tr><td><code>densor.empty_cache()</code></td><td>Releases cached driver memory back to CUDA and Metal.</td></tr>
-          <tr><td><code>torch.densor.*</code></td><td>Standard PyTorch device module (<code>is_available</code>, <code>device_count</code>, <code>memory_allocated</code>, <code>synchronize</code>).</td></tr>
-        </tbody>
-      </table>
+        <h2 id="api">Python API reference</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Symbol</th><th>Description</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">torch.device("densor:0")</td><td>First-class PyTorch accelerator backed by all connected workers.</td></tr>
+              <tr><td class="mono">densor.default(device="densor:0")</td><td>Context manager setting PyTorch's default device to <code>densor:0</code>.</td></tr>
+              <tr><td class="mono">densor.connect(endpoints=None)</td><td>Connect explicitly to <code>[{"name", "host", "port"}, ...]</code>.</td></tr>
+              <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, <code>torch_allocated</code>, shard count, and OS telemetry per node.</td></tr>
+              <tr><td class="mono">densor.print_status()</td><td>Prints unified pool totals and per-worker breakdown.</td></tr>
+              <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and synchronizes CUDA + MPS.</td></tr>
+              <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached driver memory back to CUDA and Metal.</td></tr>
+              <tr><td class="mono">torch.densor.*</td><td>Registered PyTorch device module (<code>is_available</code>, <code>device_count</code>, <code>memory_allocated</code>, <code>synchronize</code>).</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
 
-      <footer>
-        <a href="nvml-shim.html">← NVML Shim</a>
-        <a href="proof.html">Next: Bidirectional Proof →</a>
-      </footer>
+      <nav class="pager" aria-label="Chapter">
+        <a class="pager-prev" href="proof.html"><span>Previous</span>Bidirectional proof</a>
+        <a class="pager-next" href="slides.html"><span>Next</span>5-slide deck</a>
+      </nav>
     </main>
+
+    <aside class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <ul>
+        <li><a href="#install">Build on both machines</a></li>
+        <li><a href="#nvml">Build NVML shim</a></li>
+        <li><a href="#cluster">Launch cluster &amp; proof</a></li>
+        <li><a href="#discovery">Worker discovery</a></li>
+        <li><a href="#api">Python API reference</a></li>
+      </ul>
+    </aside>
   </div>
+
+  <footer class="footer">
+    <p><a href="index.html">densor</a> · MIT License · <a href="https://github.com/sofeikov/densor">GitHub</a></p>
+  </footer>
+
+  <script type="module" src="assets/site.js"></script>
 </body>
 </html>

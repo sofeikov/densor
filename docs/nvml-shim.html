@@ -1,101 +1,137 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>nvidia-smi NVML Shim — Densor Docs</title>
-  <link rel="stylesheet" href="assets/style.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nvidia-smi NVML shim · densor</title>
+  <meta name="description" content="How Densor wraps all 413 NVML symbols and nvmlInternalGetExportTable so unmodified /usr/bin/nvidia-smi displays the unified CUDA+MPS GPU.">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("theme"); } catch (e) {}
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/widgets.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
+
   <header class="topbar">
-    <a class="brand" href="index.html"><span class="brand-dot"></span>Densor</a>
-    <nav class="top-links">
-      <a href="quickstart.html">Quickstart</a>
+    <a class="wordmark" href="index.html"><span class="wordmark-dot"></span>densor</a>
+    <nav class="topnav" aria-label="Site">
+      <a href="quickstart.html">Get started</a>
       <a href="architecture.html">Architecture</a>
-      <a href="nvml-shim.html">NVML Shim</a>
-      <a href="proof.html">Live Proof</a>
-      <a class="btn-pill" href="slides.html">5-Slide Deck →</a>
+      <a href="nvml-shim.html" aria-current="page">NVML shim</a>
+      <a href="proof.html">Live proof</a>
+      <a href="slides.html">5-slide deck</a>
       <a href="https://github.com/sofeikov/densor">GitHub</a>
     </nav>
+    <button class="theme-toggle" type="button" aria-label="Switch between light and dark">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path class="sun" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1m0-14.2L17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+    </button>
   </header>
 
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="sidebar-label">Documentation</div>
-      <a href="index.html">Overview</a>
-      <a href="quickstart.html">Quickstart &amp; API</a>
-      <a href="architecture.html">Architecture</a>
-      <a class="active" href="nvml-shim.html">nvidia-smi NVML Shim</a>
-      <a href="proof.html">Bidirectional Proof</a>
-      <div class="sidebar-label">Presentation</div>
-      <a href="slides.html">Interactive 5-Slide Deck</a>
-    </aside>
+  <div class="shell">
+    <nav class="chapters" aria-label="Chapters">
+      <details open>
+        <summary>Chapters</summary>
+        <ol>
+          <li><a href="index.html"><span class="num">0</span>Overview</a></li>
+          <li><a href="architecture.html"><span class="num">1</span>Architecture</a></li>
+          <li><a href="nvml-shim.html" aria-current="page"><span class="num">2</span>nvidia-smi NVML shim</a></li>
+          <li><a href="proof.html"><span class="num">3</span>Bidirectional proof</a></li>
+          <li><a href="quickstart.html"><span class="num">4</span>Get started &amp; API</a></li>
+          <li><a href="slides.html"><span class="num">5</span>5-slide deck</a></li>
+        </ol>
+      </details>
+    </nav>
 
-    <main>
-      <div class="eyebrow">NVML Virtualization</div>
-      <h1>How <code>nvidia-smi</code> Shows Your Unified GPU</h1>
-      <p class="lead">
-        <code>densor-smi</code> does <strong>not</strong> reimplement <code>nvidia-smi</code> or modify system files. It runs the original, unmodified <code>/usr/bin/nvidia-smi</code> binary against a standalone <code>libnvidia-ml.so.1</code> proxy library.
-      </p>
+    <main id="main" class="article">
+      <header class="article-head">
+        <p class="kicker">Chapter 2 of 3 <span class="minutes">5 min read</span></p>
+        <h1>Making real <code>/usr/bin/nvidia-smi</code> see the cluster</h1>
+        <p class="standfirst">
+          <code>densor-smi</code> does not fake a table in Python or patch system binaries. It runs the original <code>/usr/bin/nvidia-smi</code> executable against a standalone proxy <code>libnvidia-ml.so.1</code> loaded via <code>LD_LIBRARY_PATH</code>.
+        </p>
+      </header>
 
-      <h2>How Interception Works</h2>
-      <ol>
-        <li><code>nvml_shim/densor-smi</code> prepends its directory to <code>LD_LIBRARY_PATH</code> and <code>exec</code>s <code>/usr/bin/nvidia-smi "$@"</code>.</li>
-        <li>When <code>nvidia-smi</code> calls <code>dlopen("libnvidia-ml.so.1")</code>, Linux loads <code>nvml_shim/libnvidia-ml.so.1</code>.</li>
-        <li>Its <code>__attribute__((constructor))</code> <code>dlopen</code>s the real driver library (e.g. <code>/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07</code>) with <code>RTLD_LAZY | RTLD_LOCAL</code> and resolves all <strong>413 exported NVML symbols</strong>.</li>
-        <li><code>nvmlDeviceGetCount_v2</code> increments the real GPU count by <code>1</code>; index <code>1</code> returns a synthetic device handle <code>0xDEADBEEF0001</code>.</li>
-      </ol>
+      <div class="prose">
+        <h2 id="router">Interactive NVML call router</h2>
+        <p>
+          Select any NVML call below to inspect whether it passes through to the real NVIDIA driver for GPU 0 or gets intercepted for GPU 1 (<code>0xDEADBEEF0001</code>).
+        </p>
 
-      <h2>The Two Subtle Traps We Solved</h2>
-      <div class="grid-2">
-        <div class="card">
-          <h3><span class="badge cuda">Trap 1</span> <code>nvmlInternalGetExportTable</code></h3>
-          <p>
-            Modern <code>nvidia-smi</code> calls the undocumented <code>nvmlInternalGetExportTable</code> function to fetch an internal table of ~276 function pointers directly inside <code>libnvidia-ml.so</code> — bypassing normal symbol interposition.
-          </p>
-          <p>
-            Calling slot 3 directly with <code>0xDEADBEEF0001</code> caused a <code>SIGSEGV</code> on <code>cmpb $0x1, (%rdi)</code>. Our shim clones the export table, wraps every valid NVML code pointer in static <code>trampolines.S</code> guards, and handles slot 3 (process query) cleanly with count <code>0</code>.
-          </p>
-        </div>
-        <div class="card">
-          <h3><span class="badge mps">Trap 2</span> Exit Code 3 &amp; <code>ValidateInforom</code></h3>
-          <p>
-            Even after rendering the full GPU and Processes tables, <code>nvidia-smi</code> exited with status <code>3</code> (<code>NVML_ERROR_NOT_SUPPORTED</code>) if <code>nvmlDeviceIsMigDeviceHandle</code>, <code>nvmlDeviceGetMaxMigDeviceCount</code>, or <code>nvmlDeviceValidateInforom</code> returned unsupported for GPU 1.
-          </p>
-          <p>
-            Overriding those three functions for <code>DENSOR_FAKE_HANDLE</code> yields clean <code>EXIT=0</code> across default output, <code>-L</code>, <code>-i 1</code>, and <code>--query-gpu=...</code>.
-          </p>
-        </div>
-      </div>
+        <figure class="widget">
+          <div data-widget="nvml-router"></div>
+          <figcaption>How <code>nvml_shim/libnvidia-ml.so.1</code> routes public NVML symbols, internal export-table pointers, and GPU 0 passthroughs.</figcaption>
+        </figure>
 
-      <h2>Live Telemetry Flow</h2>
-      <p>
-        <code>nvml_shim/state_updater.py</code> polls every connected worker (Ubuntu CUDA + Mac MPS) over TCP every 350–500 ms and atomically replaces <code>/tmp/densor_cluster_state.json</code>:
-      </p>
-      <pre><code>{
-  "name": "Densor Unified (CUDA+MPS)",
-  "total_bytes": 43896438784,
-  "used_bytes": 2733637632,
-  "util_gpu": 57
-}</code></pre>
+        <h2 id="trampolines">1. 413 x86_64 assembly trampolines</h2>
+        <p>
+          <code>nvml_shim/generate_shim.py</code> inspects the host driver's <code>libnvidia-ml.so.1</code> via <code>nm -D --defined-only</code> and emits two files compiled alongside <code>shim_overrides.c</code>:
+        </p>
+        <ul>
+          <li><code>sym_init.c</code>: a <code>__attribute__((constructor))</code> that <code>dlopen</code>s the real driver library with <code>RTLD_LAZY | RTLD_LOCAL</code> and resolves all 413 real function pointers.</li>
+          <li><code>trampolines.S</code>: for every non-overridden symbol, jumps straight to <code>*real_&lt;sym&gt;(%rip)</code> — except on <code>nvmlDevice*</code> functions, where a 4-instruction guard checks both <code>%rdi</code> and <code>%rsi</code> against <code>0xDEADBEEF0001</code> and returns <code>NVML_ERROR_NOT_SUPPORTED (3)</code> cleanly.</li>
+        </ul>
 
-      <h2>Reloading in an SSH Shell</h2>
-      <pre><code># Run directly or watch live every second
+        <h2 id="export-table">2. Cracking <code>nvmlInternalGetExportTable</code></h2>
+        <p>
+          Modern <code>nvidia-smi</code> does not rely solely on public ELF exports. At startup it calls <code>nvmlInternalGetExportTable</code> to obtain a 2,208-byte struct of ~276 internal function pointers directly inside <code>libnvidia-ml.so</code>, bypassing symbol interposition.
+        </p>
+        <p>
+          When <code>nvidia-smi</code> called slot 3 of that table with our synthetic handle <code>0xDEADBEEF0001</code>, the real library executed <code>cmpb $0x1, (%rdi)</code> and segfaulted. Our override clones the export table, routes valid code pointers through static assembly trampolines (zero <code>PROT_EXEC</code> JIT needed), and binds slot 3 to <code>fake_exp_q3</code> so GPU 1 returns 0 running processes cleanly.
+        </p>
+
+        <h2 id="exit-zero">3. Getting <code>EXIT=0</code></h2>
+        <p>
+          Even after rendering the full GPU and Processes tables, <code>nvidia-smi</code> checks <code>nvmlDeviceIsMigDeviceHandle</code>, <code>nvmlDeviceGetMaxMigDeviceCount</code>, and <code>nvmlDeviceValidateInforom</code>, exiting with status <code>3</code> if any returns unsupported. Overriding those three calls for <code>0xDEADBEEF0001</code> yields exit code <code>0</code> across <code>densor-smi</code>, <code>-L</code>, <code>-i 1</code>, and <code>--query-gpu=...</code>.
+        </p>
+
+        <h2 id="usage">Reloading in an SSH shell</h2>
+        <pre class="code"><code># Run directly or watch live every second
 ~/densor/nvml_shim/densor-smi
 watch -n 1 ~/densor/nvml_shim/densor-smi
 
-# Or alias nvidia-smi in your current SSH session
+# Or alias nvidia-smi in your current shell
 alias nvidia-smi="$HOME/densor/nvml_shim/densor-smi"</code></pre>
 
-      <div class="callout warn">
-        <strong>Tip:</strong> Prefer <code>alias nvidia-smi=...</code> over exporting <code>LD_LIBRARY_PATH</code> globally so PyTorch/CUDA processes always bind directly to the real driver NVML library.
+        <div class="callout warning">
+          <p class="callout-title">Keep LD_LIBRARY_PATH scoped</p>
+          <p>Use <code>densor-smi</code> (or a shell alias) rather than exporting <code>LD_LIBRARY_PATH=~/densor/nvml_shim</code> globally, so PyTorch CUDA workers always link directly against the real NVIDIA driver NVML library.</p>
+        </div>
       </div>
 
-      <footer>
-        <a href="architecture.html">← Architecture</a>
-        <a href="quickstart.html">Next: Quickstart &amp; API →</a>
-      </footer>
+      <nav class="pager" aria-label="Chapter">
+        <a class="pager-prev" href="architecture.html"><span>Previous</span>Architecture</a>
+        <a class="pager-next" href="proof.html"><span>Next</span>Bidirectional proof</a>
+      </nav>
     </main>
+
+    <aside class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <ul>
+        <li><a href="#router">Interactive call router</a></li>
+        <li><a href="#trampolines">413 assembly trampolines</a></li>
+        <li><a href="#export-table">Export table wrapping</a></li>
+        <li><a href="#exit-zero">Getting EXIT=0</a></li>
+        <li><a href="#usage">Reloading in SSH</a></li>
+      </ul>
+    </aside>
   </div>
+
+  <footer class="footer">
+    <p><a href="index.html">densor</a> · MIT License · <a href="https://github.com/sofeikov/densor">GitHub</a></p>
+  </footer>
+
+  <script type="module" src="assets/site.js"></script>
 </body>
 </html>
