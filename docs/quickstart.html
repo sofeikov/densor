@@ -237,16 +237,16 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
 x = torch.randn(16384, 16384, device="densor:0")
 print(x)  # shows size=(16384, 16384), placement='2 shards: ...@tier0 (1.0 GiB)'
 
-# 2. Enforce zero CPU fallbacks across Transformer / Qwen RoPE, conv1d, FP8 (_scaled_mm), argmax &amp; AdamW
+# 2. Enforce zero CPU fallbacks across Transformer / Qwen4 MoE, GatedDeltaNet, PLE, FP8 &amp; conv1d ops
 with densor.strict("error"), densor.profile() as prof:
-    out = transformer_block(x)   # supports .out overloads (including strided out_views), conv1d/2d/3d, float8_e4m3fn
+    out = transformer_block(x)   # supports _grouped_mm, solve_triangular, topk/sort/histc, .out views, conv1d, float8_e4m3fn
     out.sum().backward()
 # Or log warnings without aborting: with densor.strict("warn"): ...
 
 # 3. Profile native GPU % vs _cpu_fallback ops, Tier-1 DMA spills, and network payload
 with densor.profile() as prof:
     y = torch.relu(x)
-    vals, _ = torch.sort(y, dim=-1)  # flags fallback time &amp; gather/scatter bytes
+    vals = torch.cumprod(y, dim=-1)  # flags fallback time &amp; gather/scatter bytes
 
 # 4. Capture originating Python lines across async or remote worker failures:
 #    DENSOR_DEBUG=1 python train.py

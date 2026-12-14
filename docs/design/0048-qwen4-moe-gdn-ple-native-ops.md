@@ -2,7 +2,7 @@
 
 - **Issue:** [#48 — Qwen4 MoE / GatedDeltaNet / PLE native dispatch gaps (122 remaining fallback ops)](https://github.com/sofeikov/densor/issues/48)
 - **Base Branch:** `feat/issue-44-qwen4-fp8-conv-out` ([#44](0044-qwen4-fp8-conv-out-overloads.md) / PR #47)
-- **Status:** In Progress (Design Approved)
+- **Status:** Implemented
 
 ---
 
@@ -98,7 +98,7 @@ Following `#44` (PR `#47`), `Qwen/Qwen2.5-0.5B` runs at **100.0% native** (`0 / 
 - **Verification:**
   1. `uvx ruff check densor nvml_shim scripts tests` & `uvx ty check --python .venv/bin/python densor nvml_shim scripts tests`.
   2. Unit & strict-mode integration suite (`tests/test_qwen4_native_ops.py` + existing `tests/` via `pytest -n 3`).
-  3. Real HuggingFace diagnostics on `sofeikov@100.68.165.35` (`scripts/diagnose_qwen.py` against temporary 2-worker CUDA cluster):
-     - `Qwen/Qwen4-35B-A3B-FP8` 4-layer tiny-config forward: `forward_ok == true`, `fallback_ops == 0` (**100.0% native**, verified under `densor.strict(StrictMode.ERROR)`).
-     - `Qwen/Qwen2.5-0.5B`: `0 / 965` prefill, `0 / 4,840` decode fallbacks, `token_match_with_native_cuda == true`, `leaked_workers_after_cleanup == []`.
+  3. Real HuggingFace diagnostics on `sofeikov@100.68.165.35` (`scripts/diagnose_qwen.py` against a 2-worker RTX 5070 Ti CUDA cluster, `PyTorch 2.9.1+cu128`, `transformers 5.27.1`):
+     - `Qwen/Qwen4-35B-A3B-FP8` 4-layer tiny-config forward: `forward_ok == true`, **`861 / 861` (`100.0%` native, `0` fallbacks)** in `1,312.8 ms` (`32` per-expert `mm.out` calls fused into `8` native `_grouped_mm` calls), and passes under `densor.strict(StrictMode.ERROR)` with `max_diff = 0.00293` vs CPU `bfloat16` reference and `0` leaked shards.
+     - `Qwen/Qwen2.5-0.5B`: **`965 / 965` prefill and `4,840 / 4,840` decode ops (`100.0%` native, `0` fallbacks)**, `token_match_with_native_cuda == true` (`" I'm trying to use"`), and `leaked_workers_after_cleanup == []`.
   4. Full GitHub Actions CI (`lint`, `linux-unit`, `linux-judge`, `macos-unit`, `macos-judge`) green, plus `README.md` and GitHub Pages (`docs/`) updated with measured results.
