@@ -30,7 +30,7 @@ Following `#44` (PR `#47`), `Qwen/Qwen2.5-0.5B` runs at **100.0% native** (`0 / 
    - `aten::searchsorted.Tensor` (1), `aten::scatter.value_out` (1), `aten::scatter_add.out` (1, with 0-stride expanded index).
 
 ### Goals
-- Eliminate **all 122** Qwen4 tiny-config fallback ops (**893 / 893 = 100.0% native**, `0` fallbacks under `densor.strict("error")`) in pure Python without modifying `csrc/densor_backend.cpp` or `setup.py` (preserving CI's cached `densor._C` binary).
+- Eliminate **all 122** Qwen4 tiny-config fallback ops (**861 / 861 = 100.0% native**, `0` fallbacks under `densor.strict("error")` as native `_grouped_mm` fuses 32 per-expert `mm.out` calls into 8 `_grouped_mm` calls) in pure Python without modifying `csrc/densor_backend.cpp` or `setup.py` (preserving CI's cached `densor._C` binary).
 - Support `aten::_grouped_mm` natively via `torch.library.Library` registration in `densor/llm_ops.py` backed by worker `RpcCommand.GROUPED_MM` (plus general single-shard sub-view and `out_view` support in `_handle_mm` for sliced fallback callers).
 - Preserve `Qwen/Qwen2.5-0.5B` at **100.0% native** (`0 / 965` prefill, `0 / 4,840` decode) with exact `cuda:0` token parity and `0` leaked shards.
 

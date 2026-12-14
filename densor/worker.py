@@ -3912,7 +3912,7 @@ class DensorWorker:
         idx_tier1 = force_tier1 or (
             idx_out_view is None and self.store.tier1_enabled and not self.store.fits_in_tier0(self._nbytes(idxs))
         )
-        self._write_result_to_out_locked(
+        resp_i, _ = self._write_result_to_out_locked(
             idx_out_id,
             idxs,
             req,
@@ -3923,6 +3923,11 @@ class DensorWorker:
             force_tier1=idx_tier1,
             count_direct_tier1=idx_tier1 and idx_out_view is None,
         )
+        for stat_key in ("evicted", "evictions_delta", "promotions_delta", "dma_to_tier1_bytes", "dma_to_tier0_bytes"):
+            val_i = resp_i.get(stat_key)
+            if isinstance(val_i, int) and not isinstance(val_i, bool) and val_i > 0:
+                prev_v = resp_v.get(stat_key, 0)
+                resp_v[stat_key] = (prev_v if isinstance(prev_v, int) and not isinstance(prev_v, bool) else 0) + val_i
         return resp_v, b""
 
     def _exec_grouped_mm_kernel(

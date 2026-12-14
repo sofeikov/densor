@@ -6905,7 +6905,7 @@ class DensorRuntime:
         indices_out: torch.Tensor | None = None,
         *,
         helper_mode: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    ) -> tuple[torch.Tensor, torch.Tensor] | bool | None:
         """Execute ``aten::cummax`` and ``aten::_cummax_helper`` natively across worker shards.
 
         Args:
@@ -6913,10 +6913,11 @@ class DensorRuntime:
             dim: Scan dimension.
             values_out: Optional destination tensor for running maximum values.
             indices_out: Optional destination tensor for running argmax indices.
-            helper_mode: When ``True`` (``aten::_cummax_helper``), mutate outputs and return ``None``.
+            helper_mode: When ``True`` (``aten::_cummax_helper``), mutate outputs and return ``True``.
 
         Returns:
-            ``None`` when ``helper_mode`` is ``True``, else ``(values, indices)`` tuple.
+            ``True`` when ``helper_mode`` is ``True`` and handled, ``(values, indices)`` tuple
+            otherwise, or ``None`` if CPU fallback is required.
         """
         if not _is_densor(self_t) or self_t.ndim == 0:
             return None
@@ -6966,7 +6967,7 @@ class DensorRuntime:
                 ]
                 self._dispatch_rpc(items, fire_and_forget=True)
                 if helper_mode:
-                    return None
+                    return True
                 if values_out is not None and indices_out is not None:
                     return values_out, indices_out
                 return (
@@ -6977,9 +6978,11 @@ class DensorRuntime:
         cpu_t = self._gather_cpu_tensor(self_t)
         vals_c, idxs_c = torch.cummax(cpu_t, dim=norm_dim)
         if values_out is not None and indices_out is not None:
-            self._copy_cpu_to_out(vals_c, values_out)
-            self._copy_cpu_to_out(idxs_c, indices_out)
-            return None if helper_mode else (values_out, indices_out)
+            v_ret = self._copy_cpu_to_out(vals_c, values_out)
+            i_ret = self._copy_cpu_to_out(idxs_c, indices_out)
+            if v_ret is None or i_ret is None:
+                return None
+            return True if helper_mode else (v_ret, i_ret)
         return self._wrap_cpu_tensor(vals_c), self._wrap_cpu_tensor(idxs_c)
 
     def _handle_gather(
@@ -8080,8 +8083,8 @@ class DensorRuntime:
             if res is not None:
                 return True, res
         elif op_name == "aten::_cummax_helper" and overload_name in ("", "default"):
-            self._handle_cummax(args[0], args[3], values_out=args[1], indices_out=args[2], helper_mode=True)
-            return True, None
+            if self._handle_cummax(args[0], args[3], values_out=args[1], indices_out=args[2], helper_mode=True) is True:
+                return True, None
         elif op_name == "aten::cummax" and overload_name in ("", "default", "out"):
             if overload_name == "out":
                 res = self._handle_cummax(args[0], args[1], values_out=args[2], indices_out=args[3])

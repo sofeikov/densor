@@ -394,6 +394,11 @@ class TestQwen4NativeOps(unittest.TestCase):
         cm_vc, cm_ic = torch.cummax(int_a_c, dim=1)
         self.assertTrue(torch.equal(cm_v.cpu(), cm_vc))
         self.assertTrue(torch.equal(cm_i.cpu(), cm_ic))
+        # Verify 0-D cummax still delegates safely via fallback without skipping writes
+        scalar_d = torch.tensor(5.0, device="densor:0")
+        sv_0d, si_0d = torch.cummax(scalar_d, dim=0)
+        self.assertEqual(sv_0d.cpu().item(), 5.0)
+        self.assertEqual(si_0d.cpu().item(), 0)
         self.assertTrue(torch.equal(gat.cpu(), torch.gather(int_a_c, 1, torch.tensor([[3, 1, 0, 2]]))))
         self.assertTrue(
             torch.equal(
