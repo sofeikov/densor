@@ -64,6 +64,18 @@ class RpcCommand(StrEnum):
     NLL_LOSS_FWD = "NLL_LOSS_FWD"
     NLL_LOSS_BWD = "NLL_LOSS_BWD"
     FUSED_ADAMW = "FUSED_ADAMW"
+    GROUPED_MM = "GROUPED_MM"
+    TOPK = "TOPK"
+    SORT = "SORT"
+    HISTC = "HISTC"
+    INDEX = "INDEX"
+    INDEX_PUT = "INDEX_PUT"
+    SOLVE_TRIANGULAR = "SOLVE_TRIANGULAR"
+    CUMMAX = "CUMMAX"
+    GATHER = "GATHER"
+    SCATTER = "SCATTER"
+    SCATTER_ADD = "SCATTER_ADD"
+    SEARCHSORTED = "SEARCHSORTED"
 
 
 SESSION_COMMANDS: frozenset[RpcCommand] = frozenset(
@@ -123,6 +135,14 @@ class UnaryOp(StrEnum):
     LE_SCALAR = "le_scalar"
     GT_SCALAR = "gt_scalar"
     GE_SCALAR = "ge_scalar"
+    SIGN = "sign"
+    SOFTPLUS = "softplus"
+    BITWISE_NOT = "bitwise_not"
+    FLOOR_DIVIDE_SCALAR = "floor_divide_scalar"
+    REMAINDER_SCALAR = "remainder_scalar"
+    BITWISE_AND_SCALAR = "bitwise_and_scalar"
+    BITWISE_OR_SCALAR = "bitwise_or_scalar"
+    BITWISE_XOR_SCALAR = "bitwise_xor_scalar"
 
 
 class BinaryOp(StrEnum):
@@ -144,6 +164,12 @@ class BinaryOp(StrEnum):
     LE = "le"
     GT = "gt"
     GE = "ge"
+    FLOOR_DIVIDE = "floor_divide"
+    REMAINDER = "remainder"
+    BITWISE_AND = "bitwise_and"
+    BITWISE_OR = "bitwise_or"
+    BITWISE_XOR = "bitwise_xor"
+    MASKED_FILL_SCALAR = "masked_fill_scalar"
 
 
 class TernaryOp(StrEnum):

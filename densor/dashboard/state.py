@@ -816,17 +816,17 @@ class DashboardState:
 
         if action == ProbeAction.FALLBACK_OP:
             x = torch.randn(32, 64, device="densor:0")
-            sorted_vals, _ = torch.sort(x, dim=-1)
-            normed = torch.nn.functional.layer_norm(sorted_vals, (64,))
+            cum_vals = torch.cumprod(x, dim=-1)
+            normed = torch.nn.functional.layer_norm(cum_vals, (64,))
             val = float(normed.abs().sum().item())
             self.runtime.synchronize()
-            del x, sorted_vals, normed
+            del x, cum_vals, normed
             self.runtime.sweep_freed()
             return {
                 "ok": True,
                 "action": action,
                 "result": val,
-                "message": f"CPU fallback sort + layer_norm completed (sum={val:.2f})",
+                "message": f"CPU fallback cumprod + layer_norm completed (sum={val:.2f})",
             }
 
         raise ValueError(f"Unknown probe action: {action!r}")

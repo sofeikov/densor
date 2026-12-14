@@ -443,4 +443,29 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
     lib.impl("convolution_overrideable", _convolution_overrideable_impl, "PrivateUse1")
     lib.impl("convolution_backward_overrideable", _convolution_backward_overrideable_impl, "PrivateUse1")
 
+    if hasattr(torch.ops.aten, "_grouped_mm"):
+
+        def _grouped_mm_impl(
+            mat_a: torch.Tensor,
+            mat_b: torch.Tensor,
+            offs: torch.Tensor | None = None,
+            bias: torch.Tensor | None = None,
+            out_dtype: torch.dtype | None = None,
+        ) -> torch.Tensor:
+            """Dispatch ``aten::_grouped_mm`` natively across expert-parallel shards."""
+
+            def _run() -> tuple[bool, Any]:
+                """Execute grouped matrix multiplication on the runtime and report whether handled."""
+                res = runtime._handle_grouped_mm(mat_a, mat_b, offs=offs, bias=bias, out_dtype=out_dtype)
+                return (res is not None, res)
+
+            return runtime.run_registered_native_op(
+                "aten::_grouped_mm",
+                "default",
+                (mat_a, mat_b, offs, bias, out_dtype),
+                _run,
+            )
+
+        lib.impl("_grouped_mm", _grouped_mm_impl, "PrivateUse1")
+
     _ATEN_LIB = lib
