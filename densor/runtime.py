@@ -2286,6 +2286,7 @@ class DensorRuntime:
         owner_pid = os.getpid()
 
         def _extra_bin_fields() -> dict[str, Any]:
+            """Build optional scalar/mode RPC fields for ``RpcCommand.BINARY``."""
             extra: dict[str, Any] = {
                 "alpha": alpha,
                 "threshold": threshold,
