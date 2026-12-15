@@ -1,0 +1,108 @@
+# Direct Parallel `safetensors` Loading & Tier-2 NVMe `mmap` Backing
+
+**Issue:** [#12](https://github.com/sofeikov/densor/issues/12) · **Milestone:** [#8 (v0.3)](https://github.com/sofeikov/densor/issues/8)  
+**Target modules:** `densor/safetensors_loader.py`, `densor/worker.py`, `densor/runtime.py`, `densor/protocol.py`, `densor/enums.py`, telemetry (`densor/smi.py`, `nvml_shim/state_updater.py`, `densor/device_module.py`, `densor/dashboard/schemas.py`, `densor/dashboard/state.py`)
+
+---
+
+## 1. Motivation & Problem Statement
+
+`torch.load(...)` and `AutoModelForCausalLM.from_pretrained(...).to("densor:0")` materialize the entire checkpoint in controller RAM before scattering shards across workers. A 60+ GiB checkpoint therefore exceeds a 16–32 GiB controller's RAM and swaps or crashes even though the aggregate cluster VRAM + pinned RAM is large enough.
+
+In addition, Tier-0 VRAM + Tier-1 pinned host RAM is still bounded by the sum of all node RAM. A 70B+ checkpoint or optimizer state can exceed that combined capacity and currently raises `MemoryError` from `ShardStore._check_ram_budget`.
+
+This change adds two orthogonal capabilities:
+
+1. **Controller-header-only parallel `safetensors` loading** (`densor.load_safetensors` plus a `transformers` `from_pretrained` hook / `densor.from_pretrained`). The controller parses only the tiny JSON header and metadata, plans dim-0 shards, and instructs each worker to read/stream **only its assigned byte range** directly from the file into Tier-0 VRAM or Tier-1 pinned RAM (or Tier-2 when configured).
+2. **Tier-2 NVMe `mmap` spill** (`--nvme-cache-dir`, `--nvme-budget`) as an optional third memory tier backed by `mmap`-ed files under the cache directory, with asynchronous read-ahead from Tier-2 into Tier-1 and lazy promotion into Tier-0.
+
+---
+
+## 2. `safetensors` Wire Format & Direct Loader API
+
+### 2.1 Header-only parsing
+
+The `safetensors` format is `uint64_le(header_len) + JSON header + raw data`. The JSON header maps tensor names to `{"dtype", "shape", "data_offsets": [begin, end]}` where offsets are relative to `8 + header_len`. The controller:
+
+- opens each file read-only, reads only the 8-byte length and header JSON, and closes it immediately;
+- never reads or buffers tensor payload bytes;
+- computes `row_bytes = nbytes // shape[0]` (for rank >= 1) and each shard's absolute file range:
+  `abs_offset = 8 + header_len + data_offsets[0] + start * row_bytes`.
+
+For 0-d tensors and tensors whose dim-0 is smaller than the worker count, the existing `_plan_shards` policy is reused (single shard on worker 0).
+
+### 2.2 Public API (`densor/safetensors_loader.py`)
+
+- `densor.load_safetensors(path_or_files, *, device="densor:0", dtype=None, tier="auto", prefetch=False) -> dict[str, torch.Tensor]`
+  - Accepts a single file, a directory containing `model.safetensors` / `model.safetensors.index.json` / `*.safetensors`, a sequence of files, a `model.safetensors.index.json` path, or a cached HuggingFace repo id (resolved via `huggingface_hub.snapshot_download(..., allow_patterns=["*.safetensors", "model.safetensors.index.json"])`).
+  - Optional `dtype` converts on the worker during the load copy (no controller materialization).
+  - Returns an ordered mapping of tensor names to `densor:0` tensors backed by freshly registered `StorageEntry` + `ShardSpec` records.
+- `densor.from_pretrained(repo_or_path, *, model_cls=None, device="densor:0", dtype=None, ...)` and `densor.install_transformers_from_pretrained_hook()`
+  - The hook wraps `transformers.PreTrainedModel.from_pretrained` (and therefore `AutoModel*.from_pretrained`) when `device_map`, `torch_device`, or `device` targets `densor*`.
+  - It instantiates the model skeleton under `torch.device("meta")` (zero controller RAM), resolves the `safetensors` files, loads tensors directly on workers via the path above, then assigns them via `load_state_dict(..., assign=True)` and ties weights.
+  - Non-`densor` calls pass through to the original `from_pretrained` unchanged.
+- `densor.prefetch(tensors)` dispatches a `PREFETCH` RPC to schedule Tier-2 -> Tier-1 read-ahead.
+
+### 2.3 Worker RPC protocol
+
+New `RpcCommand` members:
+
+- `LOAD_SHARDS`: request body `{"cmd": "LOAD_SHARDS", "shards": [ShardLoadSpec, ...]}` where each spec carries `shard_id`, `path`, `file_offset`, `nbytes`, `shape`, `src_dtype`, `dtype`, optional `tier`, plus standard `storage_id` / `session_id` / `owner_pid` / `start` / `end`. The worker holds `DensorWorker.lock`, mmaps the file read-only, narrows the assigned byte range without copying the file, copies in bounded chunks into the target tier, and records shard metadata. The response returns per-shard `[{"shard_id", "tier", "nbytes"}]` plus aggregated movement stats.
+- `PREFETCH`: request body `{"cmd": "PREFETCH", "shard_ids": [...]}` enqueues Tier-2 shard IDs into the worker's background prefetch queue and returns immediately.
+
+Loader dispatch groups specs per worker in bounded chunks (default 256 specs) and issues them in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
+
+---
+
+## 3. Tier-2 NVMe `mmap` Tier
+
+### 3.1 Data model
+
+`MemoryTier` gains `TIER2 = "tier2"`; telemetry enums (`ShardTierSummary`, `TierFilter`) gain matching `TIER2` members.
+
+`ShardStore` gains:
+
+- `nvme_cache_dir: Path | None`, `nvme_budget: int | None = None` (new worker CLI flags `--nvme-cache-dir` / `DENSOR_NVME_CACHE_DIR`, `--nvme-budget` / `DENSOR_NVME_BUDGET`).
+- `tier2: dict[int, Tier2Entry]` where `Tier2Entry` owns the cache file path, `mmap` handle, and a CPU tensor view (`torch.frombuffer` over the mapping, shaped/dtyped). Files are allocated with `ftruncate` (sparse for `ALLOC_EMPTY`) and written via chunked tensor copies.
+- `tier1` becomes an `OrderedDict[int, torch.Tensor]` so LRU spill to Tier-2 is deterministic.
+
+`ShardStore` remains a `MutableMapping[int, torch.Tensor]`; `__getitem__`/`__contains__`/`__len__`/`__iter__`/`tier_of`/`remove`/`__delitem__` include Tier-2 and delete/unmap cache files when a shard leaves Tier-2.
+
+### 3.2 Spill & promotion policy
+
+- `fits_in_tier1(nbytes)` checks `ram_budget`; `fits_in_tier2(nbytes)` checks `nvme_budget`.
+- `_make_ram_room(add_bytes, protect)` spills LRU Tier-1 shards to Tier-2 when `tier2_enabled`, preserving protection sets. Without Tier-2 the existing `MemoryError` behavior for `ram_budget` overflow is unchanged.
+- `evict_one_lru`: a Tier-0 victim goes to Tier-1 when it fits after spilling older Tier-1 shards to Tier-2; if Tier-1 is disabled or the victim exceeds `ram_budget`, it spills directly to Tier-2. Counter `tier0_to_tier1_bytes` tracks DMA evictions as before; new counters track Tier-1 <-> Tier-2 traffic.
+- Oversized allocations (`vram_budget` and `ram_budget` both exceeded) allocate directly in Tier-2 (`alloc_tier2`) with sparse backing files, and `GET` / `GET_SLICE` read mapped slices without promoting to VRAM or loading the whole shard into RAM. This satisfies allocating/inspecting weights larger than combined cluster VRAM + RAM.
+- `ensure_in_vram`:
+  - Tier-2 shards that fit in Tier-0 are copied (via pinned host staging on CUDA) to Tier-0, after which the Tier-2 mapping is removed.
+  - Oversized Tier-2 shards remain in Tier-2 (mapped CPU tensor) for CPU-side execution fallback, matching Tier-1 oversized semantics.
+- Async read-ahead: `DensorWorker` runs a daemon prefetch thread when Tier-2 is enabled. `PREFETCH` RPCs / `densor.prefetch()` enqueue shard IDs; `store.promote_tier2_to_tier1(sid)` copies an LRU/requested Tier-2 shard into pinned Tier-1 host memory ahead of compute (spilling other Tier-1 shards as needed) and records read-ahead counters.
+
+### 3.3 Concurrency & error invariants
+
+- All `ShardStore` mutations execute while the worker holds `DensorWorker.lock`; the prefetch thread acquires the same lock per shard.
+- `load_safetensors` validates file sizes, header bounds, tensor dtype/shape consistency, and assigned byte ranges before dispatching. Failures raise `WorkerError`/`ValueError` and clean up partially created shards.
+- Tier-2 writes respect `nvme_budget` with `MemoryError`; mmap/file handles are closed and cache files unlinked on shard removal, session reap, FREE, or worker close.
+- No payload bytes ever traverse the controller sockets during direct loading; responses contain only JSON metadata.
+
+---
+
+## 4. Backward Compatibility
+
+- Default behavior without `--nvme-cache-dir` is identical to v0.2 two-tier behavior; all existing Tier-0/Tier-1 budgets, error messages, and tests remain valid.
+- Existing RPCs, `ShardStore` constructor defaults, and telemetry keys are preserved; new Tier-2 keys are additive.
+- The `transformers` hook is explicit (`install_transformers_from_pretrained_hook()` or `densor.from_pretrained`) and never alters imports or non-densor calls.
+
+---
+
+## 5. Verification Plan
+
+1. **Unit tests (`tests/test_safetensors_tier2.py`):**
+   - Header-only `load_safetensors` across multi-worker CPU cluster: values match `safetensors.torch.load_file`, headers only read, no payload RPC traffic to controller, shard byte ranges match dim-0 split, dtype conversion, index.json/multi-file directory.
+   - Large sparse synthetic checkpoint (e.g. 60+ GiB header with tiny/dummy allocation or multi-hundred-MiB file) confirms controller RSS delta stays `< 512 MiB` while workers stream assigned slices.
+   - `ShardStore` Tier-2 spills under tight `ram_budget`: LRU spill to mapped files, budget enforcement, promotion/readahead, `GET`/`GET_SLICE` from Tier-2 without promotion, oversized allocation beyond VRAM+RAM, cleanup/unlink, `MemoryError` when Tier-2 budget exceeded.
+   - Worker RPC `LOAD_SHARDS`, `PREFETCH`, async read-ahead, and telemetry keys.
+2. **Existing suites & static checks:** full pytest unit suite, `ruff`, `ty`.
+3. **Real Qwen rerun (`scripts/diagnose_qwen.py` on `sofeikov@100.68.165.35`):** sync branch to `~/densor`, rebuild `densor._C` if `csrc/` changed (not changed here), run against a temporary 2-worker CUDA cluster via `DENSOR_WORKERS="cuda-w0=127.0.0.1:7711,cuda-w1=127.0.0.1:7712"` without touching `~/.densor/cluster.json`, clean up workers on exit, measure controller RSS during `load_safetensors`/`from_pretrained` for `Qwen/Qwen2.5-0.5B` and audit `Qwen/Qwen4-35B-A3B-FP8`, verify `0` fallbacks, `token_match_with_native_cuda == true`, `leaked_workers_after_cleanup == []`. Record measured numbers in `README.md` and GitHub Pages docs, or file follow-up issues for gaps (e.g. missing cached Qwen4 weights).
+4. **Docs audit:** update `README.md`, `docs/index.html`, `docs/architecture.html`, `docs/proof.html`, `docs/quickstart.html`, `docs/slides.html`, root `slides.html`, and `docs/assets/widgets.js`.
