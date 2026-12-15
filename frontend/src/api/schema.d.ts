@@ -134,7 +134,7 @@ export interface components {
          * @description Storage tier identifiers for worker shard placement.
          * @enum {string}
          */
-        MemoryTier: "tier0" | "tier1";
+        MemoryTier: "tier0" | "tier1" | "tier2";
         /**
          * OpPath
          * @description Execution dispatch paths recorded in the runtime operation ring buffer.
@@ -421,7 +421,7 @@ export interface components {
          * @description Aggregate memory tier residency labels across a sharded logical tensor.
          * @enum {string}
          */
-        ShardTierSummary: "tier0" | "tier1" | "mixed";
+        ShardTierSummary: "tier0" | "tier1" | "tier2" | "mixed";
         /**
          * ShardsResponse
          * @description Response payload for ``GET /api/shards``.
@@ -482,7 +482,7 @@ export interface components {
         TelemetrySource: "nvidia-smi" | "ioreg+mps" | "cpu" | "offline" | "unknown";
         /**
          * TierSummary
-         * @description Aggregate byte and shard counts split by Tier-0 VRAM vs Tier-1 RAM.
+         * @description Aggregate byte and shard counts split by Tier-0 VRAM, Tier-1 RAM, and Tier-2 NVMe.
          */
         TierSummary: {
             /**
@@ -505,6 +505,16 @@ export interface components {
              * @default 0
              */
             tier1_shards: number;
+            /**
+             * Tier2 Bytes
+             * @default 0
+             */
+            tier2_bytes: number;
+            /**
+             * Tier2 Shards
+             * @default 0
+             */
+            tier2_shards: number;
         };
         /**
          * TopologyEdge
@@ -691,6 +701,16 @@ export interface components {
              */
             tier1_used_bytes: number;
             /**
+             * Tier2 Total Bytes
+             * @default 0
+             */
+            tier2_total_bytes: number;
+            /**
+             * Tier2 Used Bytes
+             * @default 0
+             */
+            tier2_used_bytes: number;
+            /**
              * Torch Allocated Bytes
              * @default 0
              */
@@ -842,6 +862,26 @@ export interface components {
              * @default 0
              */
             tier1_used_bytes: number;
+            /**
+             * Tier2 Enabled
+             * @default false
+             */
+            tier2_enabled: boolean;
+            /**
+             * Tier2 Shards
+             * @default 0
+             */
+            tier2_shards: number;
+            /**
+             * Tier2 Total Bytes
+             * @default 0
+             */
+            tier2_total_bytes: number;
+            /**
+             * Tier2 Used Bytes
+             * @default 0
+             */
+            tier2_used_bytes: number;
             /**
              * Torch Allocated Bytes
              * @default 0
