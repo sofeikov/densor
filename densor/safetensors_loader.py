@@ -171,6 +171,50 @@ def _files_from_index(index_path: Path) -> list[Path]:
     return resolved
 
 
+def _resolve_directory_safetensors(
+    root: Path,
+    *,
+    subfolder: str,
+    variant: str | None,
+) -> list[Path]:
+    """Resolve safetensors files beneath a checkpoint directory.
+
+    Args:
+        root: Base checkpoint directory.
+        subfolder: Optional relative subfolder inside ``root``.
+        variant: Optional HuggingFace weight variant suffix.
+
+    Returns:
+        Ordered list of safetensors shard paths.
+
+    Raises:
+        FileNotFoundError: If the directory/subfolder contains no safetensors files.
+    """
+    base = root / subfolder if subfolder else root
+    if not base.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory does not exist: {base}")
+    index_candidates: list[Path] = []
+    direct_candidates: list[Path] = []
+    if variant:
+        index_candidates.append(base / f"model.{variant}.safetensors.index.json")
+        direct_candidates.append(base / f"model.{variant}.safetensors")
+    index_candidates.append(base / "model.safetensors.index.json")
+    direct_candidates.append(base / "model.safetensors")
+    for candidate in index_candidates:
+        if candidate.is_file():
+            return _files_from_index(candidate)
+    for candidate in direct_candidates:
+        if candidate.is_file():
+            return [candidate]
+    files = sorted(base.glob("*.safetensors"))
+    if variant:
+        variant_files = [path for path in files if f".{variant}." in path.name or path.name.endswith(f".{variant}.safetensors")]
+        files = variant_files or files
+    if not files:
+        raise FileNotFoundError(f"No .safetensors files found in directory {base}")
+    return files
+
+
 def resolve_safetensors_paths(
     source: str | Path | os.PathLike[str] | Sequence[str | Path | os.PathLike[str]],
     *,
@@ -178,6 +222,8 @@ def resolve_safetensors_paths(
     cache_dir: str | Path | None = None,
     local_files_only: bool = False,
     token: str | bool | None = None,
+    subfolder: str = "",
+    variant: str | None = None,
 ) -> list[Path]:
     """Resolve local files, directories, indexes, or a HuggingFace repo id to safetensors shards.
 
@@ -187,31 +233,27 @@ def resolve_safetensors_paths(
         cache_dir: Optional HuggingFace cache directory.
         local_files_only: Restrict HuggingFace resolution to already-cached files.
         token: Optional HuggingFace auth token.
+        subfolder: Optional checkpoint subfolder inside a local directory or HF repo.
+        variant: Optional HuggingFace checkpoint variant name.
 
     Returns:
         Ordered list of local ``.safetensors`` file paths.
 
     Raises:
         FileNotFoundError: If no safetensors files can be resolved.
+        ValueError: If a local file is not a safetensors file or an index is invalid.
     """
-    if isinstance(source, (str, Path)):
+    if isinstance(source, (str, Path, os.PathLike)):
         raw = str(source)
         p = Path(raw).expanduser()
         if p.exists():
             if p.is_dir():
-                index_path = p / "model.safetensors.index.json"
-                if index_path.is_file():
-                    return _files_from_index(index_path)
-                direct = p / "model.safetensors"
-                if direct.is_file():
-                    return [direct]
-                files = sorted(p.glob("*.safetensors"))
-                if not files:
-                    raise FileNotFoundError(f"No .safetensors files found in directory {p}")
-                return files
+                return _resolve_directory_safetensors(p, subfolder=subfolder, variant=variant)
             if p.suffix.lower() == ".json":
                 return _files_from_index(p)
             if p.is_file():
+                if p.suffix.lower() != ".safetensors":
+                    raise ValueError(f"Not a safetensors file: {p}")
                 return [p.resolve()]
         # Treat non-path strings as HuggingFace repository ids.
         try:
@@ -220,26 +262,20 @@ def resolve_safetensors_paths(
             raise RuntimeError(
                 f"Path {raw!r} does not exist locally and huggingface_hub is required to resolve repo ids"
             ) from exc
+        patterns = ["*.safetensors", "*.safetensors.index.json", "**/*.safetensors", "**/*.safetensors.index.json"]
+        if subfolder:
+            patterns.extend([f"{subfolder}/*.safetensors", f"{subfolder}/*.safetensors.index.json"])
         snapshot = Path(
             huggingface_hub.snapshot_download(
                 repo_id=raw,
                 revision=revision,
                 cache_dir=str(cache_dir) if cache_dir is not None else None,
-                allow_patterns=["*.safetensors", "model.safetensors.index.json"],
+                allow_patterns=patterns,
                 local_files_only=local_files_only,
                 token=token,
             )
         )
-        index_path = snapshot / "model.safetensors.index.json"
-        if index_path.is_file():
-            return _files_from_index(index_path)
-        direct = snapshot / "model.safetensors"
-        if direct.is_file():
-            return [direct]
-        files = sorted(snapshot.glob("*.safetensors"))
-        if not files:
-            raise FileNotFoundError(f"No safetensors weights found for repo {raw!r}")
-        return files
+        return _resolve_directory_safetensors(snapshot, subfolder=subfolder, variant=variant)
 
     if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
         resolved: list[Path] = []
@@ -251,6 +287,8 @@ def resolve_safetensors_paths(
                     cache_dir=cache_dir,
                     local_files_only=local_files_only,
                     token=token,
+                    subfolder=subfolder,
+                    variant=variant,
                 )
             )
         return resolved
@@ -296,6 +334,8 @@ def load_safetensors(
     cache_dir: str | Path | None = None,
     local_files_only: bool = False,
     token: str | bool | None = None,
+    subfolder: str = "",
+    variant: str | None = None,
     chunk_size: int = 512,
 ) -> dict[str, torch.Tensor]:
     """Load ``safetensors`` weights directly from worker-local files into densor shards.
@@ -306,13 +346,15 @@ def load_safetensors(
     Args:
         source: Local safetensors file, directory, index JSON, sequence of files, or HF repo id.
         device: Target device string (must be a ``densor`` device).
-        dtype: Optional target dtype conversion performed on workers.
+        dtype: Optional target dtype conversion performed on workers (floating tensors only).
         tier: Optional target memory tier (``"tier0"``, ``"tier1"``, ``"tier2"``, or ``"auto"``).
         prefetch: Schedule Tier-2 shards for asynchronous read-ahead into Tier-1 when ``True``.
         revision: Optional HuggingFace revision.
         cache_dir: Optional HuggingFace cache directory.
         local_files_only: Restrict HuggingFace resolution to cached files.
         token: Optional HuggingFace auth token.
+        subfolder: Optional checkpoint subfolder inside a directory or HF repo.
+        variant: Optional HuggingFace checkpoint variant name.
         chunk_size: Maximum shard descriptors per ``LOAD_SHARDS`` RPC.
 
     Returns:
@@ -333,6 +375,8 @@ def load_safetensors(
         cache_dir=cache_dir,
         local_files_only=local_files_only,
         token=token,
+        subfolder=subfolder,
+        variant=variant,
     )
     cluster = RUNTIME._get_cluster()
     if cluster is None:
@@ -392,7 +436,10 @@ def load_safetensors(
                     raise ValueError(f"Duplicate tensor name {info.name!r} across safetensors shards")
                 seen_names.add(info.name)
                 src_dtype = name_to_dtype(info.dtype_name)
-                final_dtype = target_dtype if target_dtype is not None else src_dtype
+                if target_dtype is not None and (src_dtype.is_floating_point or not target_dtype.is_floating_point):
+                    final_dtype = target_dtype
+                else:
+                    final_dtype = src_dtype
                 final_wire = dtype_to_name(final_dtype)
                 shape = info.shape
                 shards = RUNTIME._plan_shards(shape)
@@ -523,13 +570,157 @@ def _parse_dtype_arg(value: Any) -> torch.dtype | None:
     return normalize_dtype(value)
 
 
+def _materialize_meta_tensors(model: torch.nn.Module, *, device: str) -> None:
+    """Replace remaining meta parameters/buffers with empty tensors on ``device``.
+
+    Args:
+        model: Model whose meta tensors should be materialized.
+        device: Target device string for new tensors.
+    """
+    for module in model.modules():
+        for param_name, param in list(module._parameters.items()):
+            if param is not None and param.device.type == "meta":
+                module._parameters[param_name] = torch.nn.Parameter(
+                    torch.empty(tuple(param.shape), dtype=param.dtype, device=device),
+                    requires_grad=param.requires_grad,
+                )
+        for buf_name, buf in list(module._buffers.items()):
+            if buf is not None and buf.device.type == "meta":
+                module._buffers[buf_name] = torch.empty(tuple(buf.shape), dtype=buf.dtype, device=device)
+
+
+def _migrate_non_densor_tensors_to_densor(model: torch.nn.Module, *, device: str = "densor:0") -> None:
+    """Move any remaining CPU parameters/buffers to densor while preserving aliasing.
+
+    Args:
+        model: Model whose remaining tensors should live on densor.
+        device: Target densor device string.
+
+    Raises:
+        RuntimeError: If meta parameters/buffers remain after initialization.
+    """
+    param_memo: dict[int, torch.nn.Parameter] = {}
+    buffer_memo: dict[int, torch.Tensor] = {}
+    for module in model.modules():
+        for param_name, param in list(module._parameters.items()):
+            if param is None:
+                continue
+            if param.device.type == "meta":
+                raise RuntimeError(f"Parameter {param_name!r} remained on meta device after loading")
+            if param.device.type != "densor":
+                key = id(param)
+                if key not in param_memo:
+                    new_param = torch.nn.Parameter(
+                        param.detach().to(device),
+                        requires_grad=param.requires_grad,
+                    )
+                    new_param.__dict__.update(getattr(param, "__dict__", {}))
+                    param_memo[key] = new_param
+                module._parameters[param_name] = param_memo[key]
+        for buf_name, buf in list(module._buffers.items()):
+            if buf is None:
+                continue
+            if buf.device.type == "meta":
+                raise RuntimeError(f"Buffer {buf_name!r} remained on meta device after loading")
+            if buf.device.type != "densor":
+                key = id(buf)
+                if key not in buffer_memo:
+                    buffer_memo[key] = buf.detach().to(device)
+                module._buffers[buf_name] = buffer_memo[key]
+
+
+def _finalize_loaded_model(model: torch.nn.Module) -> None:
+    """Initialize missing buffers and ensure every model tensor lives on densor.
+
+    Args:
+        model: Model whose checkpoint weights have already been assigned.
+    """
+    for param in model.parameters():
+        if param.device.type != "meta":
+            try:
+                setattr(param, "_is_hf_initialized", True)  # noqa: B010
+            except Exception:
+                pass
+    for buffer in model.buffers():
+        if buffer is not None and buffer.device.type != "meta":
+            try:
+                setattr(buffer, "_is_hf_initialized", True)  # noqa: B010
+            except Exception:
+                pass
+    tie_weights = getattr(model, "tie_weights", None)
+    if callable(tie_weights):
+        try:
+            tie_weights()
+        except Exception:
+            pass
+    # Missing non-persistent buffers (for example RoPE inv_freq) are materialized
+    # briefly on CPU for HF initialization, then migrated to densor:0 below so the
+    # returned model contains no CPU tensors.
+    _materialize_meta_tensors(model, device="cpu")
+    initialize_weights = getattr(model, "initialize_weights", None)
+    if callable(initialize_weights):
+        try:
+            with torch.no_grad():
+                initialize_weights()
+        except Exception as exc:
+            logger.debug("HuggingFace initialize_weights failed during direct load: %s", exc)
+    _migrate_non_densor_tensors_to_densor(model)
+    tie_weights_after = getattr(model, "tie_weights", None)
+    if callable(tie_weights_after):
+        try:
+            tie_weights_after()
+        except Exception:
+            pass
+
+
+def _assign_state_to_model(
+    model: torch.nn.Module,
+    state: dict[str, torch.Tensor],
+    *,
+    ignore_mismatched_sizes: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
+    """Assign directly loaded state dict tensors onto a model skeleton.
+
+    Args:
+        model: Target model (typically meta-initialized).
+        state: Directly loaded densor tensor mapping.
+        ignore_mismatched_sizes: Skip shape-mismatched keys when ``True``.
+
+    Returns:
+        Tuple of ``(missing_keys, unexpected_keys, mismatched_keys)``.
+
+    Raises:
+        ValueError: If a shape mismatches and ``ignore_mismatched_sizes`` is ``False``.
+    """
+    model_state = model.state_dict()
+    filtered: dict[str, torch.Tensor] = {}
+    unexpected: list[str] = []
+    mismatched: list[str] = []
+    for name, tensor in state.items():
+        if name not in model_state:
+            unexpected.append(name)
+            continue
+        expected_shape = tuple(model_state[name].shape)
+        if tuple(tensor.shape) != expected_shape:
+            mismatched.append(name)
+            if ignore_mismatched_sizes:
+                continue
+            raise ValueError(
+                f"Shape mismatch for {name!r}: checkpoint has {tuple(tensor.shape)}, "
+                f"model expects {expected_shape}"
+            )
+        filtered[name] = tensor
+    missing, missing_unexpected = model.load_state_dict(filtered, strict=False, assign=True)
+    unexpected.extend(missing_unexpected)
+    return list(missing), unexpected, mismatched
+
+
 def _from_pretrained_direct(
     cls: Any,
     pretrained_model_name_or_path: str | os.PathLike[str],
     *model_args: Any,
     **kwargs: Any,
 ) -> Any:
-    # Optional dependency imported lazily to keep densor import lightweight.
     """Load a HuggingFace model with meta-device skeleton and direct worker safetensors.
 
     Args:
@@ -539,40 +730,71 @@ def _from_pretrained_direct(
         **kwargs: ``from_pretrained`` keyword arguments.
 
     Returns:
-        Instantiated model whose parameters are densor tensors on ``densor:0``.
+        Instantiated model whose parameters are densor tensors on ``densor:0``, or
+        ``(model, loading_info)`` when ``output_loading_info=True``.
+
+    Raises:
+        ValueError: If unsupported direct-loading options are supplied or shapes mismatch.
     """
     transformers: Any = importlib.import_module("transformers")
+    if kwargs.get("state_dict") is not None:
+        raise ValueError(
+            "densor direct device_map loading does not support state_dict=...; "
+            "pass a safetensors checkpoint path or remove state_dict"
+        )
+    subfolder = str(kwargs.get("subfolder") or "")
+    variant = kwargs.get("variant")
     trust_remote_code = bool(kwargs.get("trust_remote_code", False))
     revision = kwargs.get("revision")
     cache_dir = kwargs.get("cache_dir")
     local_files_only = bool(kwargs.get("local_files_only", False))
     token = kwargs.get("token")
-    dtype_arg = _parse_dtype_arg(kwargs.get("dtype", kwargs.get("torch_dtype")))
-    target_dtype_name = dtype_to_name(dtype_arg) if dtype_arg is not None else None
+    code_revision = kwargs.get("code_revision")
+    raw_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
+    dtype_arg = _parse_dtype_arg(raw_dtype)
+    ignore_mismatched_sizes = bool(kwargs.get("ignore_mismatched_sizes", False))
+    output_loading_info = bool(kwargs.get("output_loading_info", False))
     config_arg = kwargs.get("config")
+
+    def _load_config(source: Any) -> Any:
+        """Load a config from a local path or repo id.
+
+        Args:
+            source: Config path or model repository id.
+
+        Returns:
+            Loaded config object.
+        """
+        config_kwargs: dict[str, Any] = {
+            "revision": revision,
+            "cache_dir": cache_dir,
+            "trust_remote_code": trust_remote_code,
+            "local_files_only": local_files_only,
+            "token": token,
+        }
+        if subfolder:
+            config_kwargs["subfolder"] = subfolder
+        if code_revision is not None:
+            config_kwargs["code_revision"] = code_revision
+        try:
+            return transformers.AutoConfig.from_pretrained(source, **config_kwargs)
+        except TypeError:
+            for optional_key in ("subfolder", "code_revision"):
+                config_kwargs.pop(optional_key, None)
+            return transformers.AutoConfig.from_pretrained(source, **config_kwargs)
+
     if config_arg is None:
-        config = transformers.AutoConfig.from_pretrained(
-            pretrained_model_name_or_path,
-            revision=revision,
-            cache_dir=cache_dir,
-            trust_remote_code=trust_remote_code,
-            local_files_only=local_files_only,
-            token=token,
-        )
+        config = _load_config(pretrained_model_name_or_path)
     elif isinstance(config_arg, str):
-        config = transformers.AutoConfig.from_pretrained(
-            config_arg,
-            revision=revision,
-            cache_dir=cache_dir,
-            trust_remote_code=trust_remote_code,
-            local_files_only=local_files_only,
-            token=token,
-        )
+        config = _load_config(config_arg)
     else:
         config = config_arg
+    if raw_dtype == "auto" and dtype_arg is None:
+        config_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
+        dtype_arg = _parse_dtype_arg(config_dtype)
 
     init_kwargs: dict[str, Any] = {}
-    for key in ("attn_implementation", "use_cache", "sliding_window"):
+    for key in ("attn_implementation", "experts_implementation", "use_cache", "sliding_window"):
         if key in kwargs and kwargs[key] is not None:
             init_kwargs[key] = kwargs[key]
     if dtype_arg is not None:
@@ -592,57 +814,25 @@ def _from_pretrained_direct(
         cache_dir=cache_dir,
         local_files_only=local_files_only,
         token=token,
+        subfolder=subfolder,
+        variant=str(variant) if variant is not None else None,
     )
     state = load_safetensors(files, dtype=dtype_arg)
-    # Filter to model keys when checkpoints carry extra tied/unused entries.
-    model_keys = set(model.state_dict().keys())
-    filtered = {k: v for k, v in state.items() if k in model_keys}
-    missing, unexpected = model.load_state_dict(filtered, strict=False, assign=True)
-    _ = missing, unexpected
-    # Mark directly loaded params/buffers so missing-key initialization leaves them untouched.
-    for param in model.parameters():
-        if param.device.type != "meta":
-            try:
-                setattr(param, "_is_hf_initialized", True)  # noqa: B010
-            except Exception:
-                pass
-    for buffer in model.buffers():
-        if buffer is not None and buffer.device.type != "meta":
-            try:
-                setattr(buffer, "_is_hf_initialized", True)  # noqa: B010
-            except Exception:
-                pass
-    if hasattr(model, "tie_weights"):
-        try:
-            model.tie_weights()
-        except Exception:
-            pass
-    # Materialize any remaining meta parameters/buffers on CPU, then let HF initialize them
-    # (for example rotary embedding inv_freq non-persistent buffers).
-    for module in model.modules():
-        for param_name, param in list(module._parameters.items()):
-            if param is not None and param.device.type == "meta":
-                module._parameters[param_name] = torch.nn.Parameter(
-                    torch.empty_like(param, device="cpu"),
-                    requires_grad=param.requires_grad,
-                )
-        for buf_name, buf in list(module._buffers.items()):
-            if buf is not None and buf.device.type == "meta":
-                module._buffers[buf_name] = torch.empty_like(buf, device="cpu")
-    initialize_weights = getattr(model, "initialize_weights", None)
-    if callable(initialize_weights):
-        try:
-            initialize_weights()
-        except Exception:
-            pass
-    if hasattr(model, "tie_weights"):
-        try:
-            model.tie_weights()
-        except Exception:
-            pass
+    missing, unexpected, mismatched = _assign_state_to_model(
+        model,
+        state,
+        ignore_mismatched_sizes=ignore_mismatched_sizes,
+    )
+    _finalize_loaded_model(model)
     model.eval()
     model.config = config
-    _ = target_dtype_name
+    if output_loading_info:
+        return model, {
+            "missing_keys": missing,
+            "unexpected_keys": unexpected,
+            "mismatched_keys": mismatched,
+            "error_msgs": [],
+        }
     return model
 
 
@@ -653,50 +843,9 @@ def install_transformers_from_pretrained_hook() -> bool:
         ``True`` when the hook is installed (or was already installed), ``False`` if
         ``transformers`` cannot be imported.
     """
-    try:
-        transformers_mod: Any = importlib.import_module("transformers")
-    except ImportError:
-        return False
-    PreTrainedModel: Any = transformers_mod.PreTrainedModel
-    current = PreTrainedModel.__dict__.get("from_pretrained")
-    if current is not None and getattr(current, "_densor_safetensors_hook", False):
-        return True
-    if isinstance(current, classmethod):
-        orig_func = current.__func__
-    else:
-        orig_func = PreTrainedModel.from_pretrained
+    from .hf_compat import install_transformers_hook
 
-    def _wrapped_from_pretrained(
-        cls: Any,
-        pretrained_model_name_or_path: str | os.PathLike[str],
-        *model_args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        """Route densor-targeted ``from_pretrained`` calls through direct loading.
-
-        Args:
-            cls: Target ``PreTrainedModel`` subclass.
-            pretrained_model_name_or_path: Local checkpoint directory or HF repo id.
-            *model_args: Extra positional arguments.
-            **kwargs: Keyword arguments forwarded to the original loader or direct loader.
-
-        Returns:
-            Loaded model instance.
-        """
-        target = kwargs.get("device_map")
-        if target is None:
-            target = kwargs.get("torch_device")
-        if target is None:
-            target = kwargs.get("device")
-        if not _is_densor_device_spec(target):
-            return orig_func(cls, pretrained_model_name_or_path, *model_args, **kwargs)
-        return _from_pretrained_direct(cls, pretrained_model_name_or_path, *model_args, **kwargs)
-
-    wrapped = classmethod(_wrapped_from_pretrained)
-    vars(_wrapped_from_pretrained)["_densor_safetensors_hook"] = True
-    PreTrainedModel.from_pretrained = wrapped
-    logger.debug("Installed transformers from_pretrained hook for densor safetensors loading")
-    return True
+    return install_transformers_hook()
 
 
 def from_pretrained(
@@ -740,6 +889,10 @@ def load_and_assign_into_model(
     cache_dir: str | Path | None = None,
     local_files_only: bool = False,
     token: str | bool | None = None,
+    subfolder: str = "",
+    variant: str | None = None,
+    strict: bool = False,
+    finalize: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Load safetensors directly into worker shards and assign them onto an existing model.
 
@@ -752,9 +905,16 @@ def load_and_assign_into_model(
         cache_dir: Optional HuggingFace cache directory.
         local_files_only: Restrict HF resolution to cached files.
         token: Optional HuggingFace auth token.
+        subfolder: Optional checkpoint subfolder.
+        variant: Optional HuggingFace checkpoint variant.
+        strict: Raise on missing/unexpected checkpoint keys when ``True``.
+        finalize: Materialize missing buffers and ensure all tensors live on densor when ``True``.
 
     Returns:
         Tuple of ``(missing_keys, unexpected_keys)`` returned by ``load_state_dict``.
+
+    Raises:
+        ValueError: If ``strict=True`` and keys are missing/unexpected or shapes mismatch.
     """
     state = load_safetensors(
         source,
@@ -764,10 +924,17 @@ def load_and_assign_into_model(
         cache_dir=cache_dir,
         local_files_only=local_files_only,
         token=token,
+        subfolder=subfolder,
+        variant=variant,
     )
-    model_keys = set(model.state_dict().keys())
-    filtered = {k: v for k, v in state.items() if k in model_keys}
-    missing, unexpected = model.load_state_dict(filtered, strict=False, assign=True)
+    missing, unexpected, _mismatched = _assign_state_to_model(model, state)
+    if finalize:
+        _finalize_loaded_model(model)
+    if strict and (missing or unexpected):
+        raise ValueError(
+            "Strict checkpoint loading failed for densor:0: "
+            f"missing={missing[:5]} unexpected={unexpected[:5]}"
+        )
     return list(missing), list(unexpected)
 
 

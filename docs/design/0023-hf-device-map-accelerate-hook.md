@@ -68,7 +68,7 @@ The direct path must avoid every controller-side full-checkpoint allocation whil
 - Load tensors directly into worker shards via `load_safetensors(..., dtype=target_dtype)`. Dtype conversion is performed on workers; integer/bool tensors and buffers that must retain their dtype are not cast to a floating target.
 - Assign tensors with `load_state_dict(filtered, strict=False, assign=True)`.
 - Handle tied weights via `model.tie_weights()` and respect HF's tied-weight mapping where available.
-- Materialize missing meta parameters/buffers directly on `densor:0` (not CPU) before calling `initialize_weights()`, so non-persistent buffers such as RoPE `inv_freq` live on worker-backed storage and do not introduce CPU fallbacks. Loaded parameters/buffers are marked `_is_hf_initialized` so HF initialization leaves them untouched.
+- Materialize missing meta parameters/buffers briefly on CPU only for `initialize_weights()` (never checkpoint weights), then migrate **every** remaining CPU tensor to `densor:0` while preserving parameter attributes and tied aliasing before returning. Non-persistent buffers such as RoPE `inv_freq` therefore live on worker-backed storage and do not introduce CPU fallbacks. Loaded parameters/buffers are marked `_is_hf_initialized` so HF initialization leaves them untouched.
 - Support `output_loading_info=True` by returning `(model, {"missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"})` in the standard shape.
 - Reject unsupported runtime-only options (for example live quantization post-processing, explicit CPU `state_dict=` on the direct path, `offload_*`/`disk` maps) with a clear message; never silently stream full weights through controller RAM.
 
@@ -137,4 +137,14 @@ Wrapper ordering preserves original behavior for non-densor arguments and never 
 
 ## 8. Implementation Notes & Measured Verification
 
-*(To be completed with measured numbers from the remote Qwen rerun before merge.)*
+- `densor/hf_compat.py` installs idempotent patches on `transformers.PreTrainedModel.from_pretrained` (non-densor calls with unchanged args) and on `accelerate.utils.modeling` / `accelerate.big_modeling` plus their `accelerate` / `accelerate.utils` re-exports for `normalize_device`, `set_module_tensor_to_device`, `get_max_memory`, `dispatch_model`, `load_checkpoint_in_model`, and `load_checkpoint_and_dispatch`.
+- `resolve_safetensors_paths` preserves HuggingFace cache snapshot symlink paths (only resolving the underlying file at open time), supports `subfolder` and `variant`, and rejects non-`.safetensors` local files.
+- `_from_pretrained_direct` resolves config/checkpoint kwargs (`config`, `subfolder`, `variant`, `revision`, `cache_dir`, `local_files_only`, `token`, `trust_remote_code`, `dtype`/`torch_dtype`, `ignore_mismatched_sizes`, `output_loading_info`), loads weights directly on workers with floating-only dtype cast, reports missing/unexpected/mismatched keys, ties weights, initializes missing non-persistent buffers briefly on CPU, and migrates every remaining parameter/buffer to `densor:0` before returning.
+- **Measured on `sofeikov@100.68.165.35`** (temporary 2-worker RTX 5070 Ti CUDA cluster via `DENSOR_WORKERS="cuda-w0=127.0.0.1:7711,cuda-w1=127.0.0.1:7712"`, `PyTorch 2.9.1+cu128`, `transformers 5.27.1`, `accelerate 1.16.0`; `~/.densor/cluster.json` untouched; workers cleaned up on exit):
+  - Standard unmodified HF path `import densor; densor.enable_hf(); AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="densor:0", dtype=torch.bfloat16, trust_remote_code=True, local_files_only=True)`:
+    - `device_map_probe.supported == true` (`loader: "hf_auto_device_map_direct"`, `enable_hf: true`, `hf_hook_enabled: true`, `accelerate_patched: true`)
+    - Load time `1.097 s`; controller RSS `795.8 → 796.9 MiB` (`+1.1 MiB`, peak `796.9 MiB`)
+    - Prefill `965/965` native + decode `4,840/4,840` native (`0` fallbacks), `token_match_with_native_cuda == true` (`[358, 2776, 4460, 311, 990]`, `" I'm trying to use"`), `leaked_workers_after_cleanup == []`
+  - `Qwen/Qwen4-35B-A3B-FP8` tiny-config probe: `tiny_config_probe.forward_ok == true`, `861/861` native ops (`0` fallbacks), `fp8_probe.densor_alloc_ok == true`, cached metadata `60.16 GB` / `64,361` tensors / `33` shards.
+  - Synthetic tiny `Qwen2ForCausalLM` tests: standard `AutoModelForCausalLM.from_pretrained(..., device_map="densor:0")` and `accelerate.load_checkpoint_and_dispatch(model, dir, device_map="densor:0")` both produce all-`densor` parameters/buffers with matching tensor values; `enable_hf()` idempotency and non-densor pass-through verified.
+  - Existing `tests/test_safetensors_tier2.py` direct loader/Tier-2 suite and new `tests/test_hf_compat.py` pass (`ruff check` clean).

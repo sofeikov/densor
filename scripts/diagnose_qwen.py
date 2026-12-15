@@ -386,7 +386,7 @@ def diagnose_real_checkpoint(
     logger.info("Diagnosing real pretrained Qwen checkpoint %s...", repo_id)
 
     densor.connect()
-    densor.install_transformers_from_pretrained_hook()
+    hf_enabled = densor.enable_hf()
 
     native_baseline = _run_native_cuda_qwen_subprocess(repo_id, prompt, max_new_tokens)
     logger.info("Native CUDA baseline: %s", native_baseline)
@@ -423,7 +423,7 @@ def diagnose_real_checkpoint(
     else:
         t0 = time.perf_counter()
         try:
-            model = densor.from_pretrained(
+            model = transformers.AutoModelForCausalLM.from_pretrained(
                 repo_id,
                 device_map="densor:0",
                 dtype=torch.bfloat16,
@@ -436,7 +436,10 @@ def diagnose_real_checkpoint(
             direct_ok = True
             device_map_probe = {
                 "supported": True,
-                "loader": "direct_safetensors",
+                "loader": "hf_auto_device_map_direct",
+                "enable_hf": bool(hf_enabled),
+                "hf_hook_enabled": densor.is_hf_enabled(),
+                "accelerate_patched": densor.is_accelerate_enabled(),
                 "controller_rss_before_mib": round(rss_before / (1024 * 1024), 1),
                 "controller_rss_after_load_mib": round(_current_rss_bytes() / (1024 * 1024), 1),
                 "controller_rss_peak_mib": round(max(peak_before, _peak_rss_bytes()) / (1024 * 1024), 1),
@@ -444,7 +447,12 @@ def diagnose_real_checkpoint(
             }
         except Exception as exc:
             direct_error = f"{type(exc).__name__}: {exc}"
-            device_map_probe = {"supported": False, "error": direct_error}
+            device_map_probe = {
+                "supported": False,
+                "enable_hf": bool(hf_enabled),
+                "error": direct_error,
+                "fallback": "legacy_cpu_load",
+            }
             logger.warning("Direct safetensors load failed, falling back to CPU load: %s", direct_error)
             t_fb = time.perf_counter()
             model = transformers.AutoModelForCausalLM.from_pretrained(
@@ -486,6 +494,8 @@ def diagnose_real_checkpoint(
             densor.synchronize()
             decode_ms = (time.perf_counter() - t_d0) * 1000.0
 
+        prefill_profile = prof_prefill.result.to_dict()
+        decode_profile = prof_decode.result.to_dict()
         densor_result = {
             "ok": True,
             "direct_safetensors": direct_ok,
@@ -500,8 +510,11 @@ def diagnose_real_checkpoint(
             "token_match_with_native_cuda": (
                 gen_ids == native_baseline.get("generated_ids") if not native_baseline.get("skipped") else None
             ),
-            "prefill_profile": prof_prefill.result.to_dict(),
-            "decode_profile": prof_decode.result.to_dict(),
+            "prefill_fallbacks": int(prefill_profile.get("fallback_ops", 0)),
+            "decode_fallbacks": int(decode_profile.get("fallback_ops", 0)),
+            "total_fallbacks": int(prefill_profile.get("fallback_ops", 0)) + int(decode_profile.get("fallback_ops", 0)),
+            "prefill_profile": prefill_profile,
+            "decode_profile": decode_profile,
         }
         del cur_ids, ids_d, logits, nxt
     except Exception as exc:
