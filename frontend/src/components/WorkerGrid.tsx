@@ -29,9 +29,15 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
         const t0Tot = Number(wk.tier0_total_bytes ?? 0);
         const t1Used = Number(wk.tier1_used_bytes ?? 0);
         const t1Tot = Number(wk.tier1_total_bytes ?? 0);
-        const denom = Math.max(1, t0Tot + t1Tot);
-        const pctT0 = Math.min(100, (t0Used * 100) / denom).toFixed(2);
-        const pctT1 = Math.min(100 - Number(pctT0), (t1Used * 100) / denom).toFixed(2);
+        const t2Used = Number(wk.tier2_used_bytes ?? 0);
+        const t2Tot = Number(wk.tier2_total_bytes ?? 0);
+        const tier2Enabled = Boolean(wk.tier2_enabled) || t2Tot > 0 || t2Used > 0;
+        const usedTotal = Math.max(1, t0Used + t1Used + t2Used);
+        const pctT0 = Math.min(100, (t0Used * 100) / usedTotal).toFixed(2);
+        const pctT1 = Math.min(100 - Number(pctT0), (t1Used * 100) / usedTotal).toFixed(2);
+        const pctT2 = Math.min(100 - Number(pctT0) - Number(pctT1), (t2Used * 100) / usedTotal).toFixed(2);
+        const capOrOff = (val: number | null | undefined, offLabel: string) =>
+          val !== null && val !== undefined ? fmtBytes(val) : offLabel;
 
         const rttText =
           wk.rtt_ms !== undefined && wk.rtt_ms !== null ? `${wk.rtt_ms} ms` : "--";
@@ -67,6 +73,7 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
                   <Badge variant={backendBadgeVariant(backend, isOffline)}>
                     {backend.toUpperCase()}
                   </Badge>
+                  {tier2Enabled && <Badge variant="warn">Tier-2 NVMe</Badge>}
                   {Number(wk.evictions ?? 0) > 0 && (
                     <Badge variant="warn">ev:{wk.evictions}</Badge>
                   )}
@@ -103,7 +110,7 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
 
                   <div
                     className="h-3.5 rounded-[7px] bg-panel border border-rule-strong overflow-hidden flex"
-                    title="Tier-0 VRAM + Tier-1 Pinned RAM"
+                    title="Per-tier resident usage binning: Tier-0 VRAM + Tier-1 Pinned RAM + Tier-2 NVMe mmap"
                   >
                     <div
                       className={`h-full transition-[width] duration-[250ms] ease-out ${t0ColorClass}`}
@@ -113,6 +120,12 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
                       className="h-full bg-[#8b5cf6] transition-[width] duration-[250ms] ease-out"
                       style={{ width: `${pctT1}%` }}
                     />
+                    {tier2Enabled && (
+                      <div
+                        className="h-full bg-[#f59e0b] transition-[width] duration-[250ms] ease-out"
+                        style={{ width: `${pctT2}%` }}
+                      />
+                    )}
                   </div>
 
                   <div className="flex flex-wrap gap-2.5 font-mono text-[11px] text-muted">
@@ -127,6 +140,29 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
                       Tier-1 Pinned RAM ({fmtBytes(t1Used)}
                       {t1Tot > 0 ? ` / ${fmtBytes(t1Tot)}` : ""})
                     </span>
+                    <span>
+                      <span className="inline-block w-[9px] h-[9px] rounded-[2px] mr-1 align-middle bg-[#f59e0b]" />
+                      Tier-2 NVMe (
+                      {tier2Enabled
+                        ? `${fmtBytes(t2Used)}${t2Tot > 0 ? ` / ${fmtBytes(t2Tot)}` : ""} · ${wk.tier2_shards ?? 0} sh`
+                        : "disabled"}
+                      )
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] text-muted">
+                    <span>VRAM cap: {capOrOff(wk.vram_budget_bytes, "auto/off")}</span>
+                    <span>RAM cap: {capOrOff(wk.ram_budget_bytes, "auto/off")}</span>
+                    <span>
+                      NVMe cap: {tier2Enabled ? capOrOff(wk.nvme_budget_bytes, "unbounded") : "off"}
+                    </span>
+                    <span>NVMe cache: {wk.nvme_cache_dir || "disabled"}</span>
+                    {tier2Enabled && (
+                      <span>
+                        spills {wk.tier2_spills ?? 0} · promos {wk.tier2_promotions ?? 0} · prefetch{" "}
+                        {wk.tier2_prefetches ?? 0}
+                      </span>
+                    )}
                   </div>
                 </div>
 

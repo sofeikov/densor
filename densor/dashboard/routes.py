@@ -114,7 +114,7 @@ def get_shards(
     Args:
         state: Injected dashboard coordinator state.
         worker: Optional worker name/endpoint substring filter.
-        tier: Optional residency tier filter (``"tier0"``, ``"tier1"``, ``"mixed"``).
+        tier: Optional residency tier filter (``"tier0"``, ``"tier1"``, ``"tier2"``, ``"mixed"``).
         dtype: Optional dtype substring filter.
         session: Optional session ID substring filter.
 

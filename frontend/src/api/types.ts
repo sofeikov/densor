@@ -38,5 +38,5 @@ export interface ToastState {
   kind: "" | "ok" | "err";
 }
 
-export type TierFilter = "all" | "tier0" | "tier1" | "mixed";
+export type TierFilter = "all" | "tier0" | "tier1" | "tier2" | "mixed";
 export type OpPathFilter = "all" | "native" | "cpu_fallback";

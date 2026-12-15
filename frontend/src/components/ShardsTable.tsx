@@ -15,8 +15,15 @@ const TIER_OPTIONS: readonly { value: TierFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "tier0", label: "Tier-0" },
   { value: "tier1", label: "Tier-1" },
+  { value: "tier2", label: "Tier-2" },
   { value: "mixed", label: "Mixed" },
 ];
+
+const TIER_TAG: Record<string, string> = {
+  tier0: "T0",
+  tier1: "T1",
+  tier2: "T2",
+};
 
 export function ShardsTable({
   data,
@@ -36,7 +43,9 @@ export function ShardsTable({
         tierSum?.tier0_bytes ?? 0,
       )} (${tierSum?.tier0_shards ?? 0} sh) · T1 ${fmtBytes(
         tierSum?.tier1_bytes ?? 0,
-      )} (${tierSum?.tier1_shards ?? 0} sh)`
+      )} (${tierSum?.tier1_shards ?? 0} sh) · T2 ${fmtBytes(
+        tierSum?.tier2_bytes ?? 0,
+      )} (${tierSum?.tier2_shards ?? 0} sh)`
     : "0 tensors";
 
   const toggleExpanded = (sid: string) => {
@@ -144,7 +153,7 @@ export function ShardsTable({
                               sh.end !== undefined
                                 ? `[${sh.start}:${sh.end}]`
                                 : `#${sh.shard_id}`;
-                            const tTag = sh.tier === "tier1" ? "T1" : "T0";
+                            const tTag = TIER_TAG[String(sh.tier || "tier0")] ?? "T0";
                             return (
                               <span
                                 key={`${sid}-${sh.shard_id}-${sh.worker_name}`}
@@ -163,8 +172,12 @@ export function ShardsTable({
                       <td className="px-2.5 py-2 border-b border-rule align-top">
                         {tier === "tier1" ? (
                           <Badge variant="warn">Tier-1 RAM</Badge>
+                        ) : tier === "tier2" ? (
+                          <Badge variant="warn">Tier-2 NVMe</Badge>
                         ) : tier === "mixed" ? (
-                          <Badge variant="hot">Mixed T0+T1</Badge>
+                          <Badge variant="hot">
+                            {(r.tiers ?? []).includes("tier2") ? "Mixed T0/T1/T2" : "Mixed T0+T1"}
+                          </Badge>
                         ) : (
                           <Badge variant="cuda">Tier-0 VRAM</Badge>
                         )}

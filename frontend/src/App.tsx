@@ -141,14 +141,14 @@ export function App() {
         >
           <div className="flex flex-wrap items-center gap-2.5 px-4 py-3 border-b border-rule bg-panel/55">
             <h2 id="heading-cluster" className="m-0 text-[15px] font-bold tracking-[-0.01em]">
-              Cluster Topology &amp; Node Memory Tiers
+              Cluster Topology, Worker Config &amp; Memory Tiers
             </h2>
             <span id="cluster-mode-meta" className="font-mono text-xs text-muted">
               {clusterMeta}
             </span>
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
               <span id="topo-hint" className="font-mono text-[11px] text-muted">
-                Parallel Controller ↔ Worker RPC · Click worker to filter shards
+                Parallel RPC · T0 VRAM / T1 RAM / T2 NVMe bins · Click worker to filter shards
               </span>
             </div>
           </div>

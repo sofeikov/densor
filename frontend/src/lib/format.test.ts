@@ -105,11 +105,41 @@ describe("filterShards", () => {
         },
       ],
     },
+    {
+      storage_id: 3,
+      shape: [64, 64],
+      dtype: "torch.bfloat16",
+      nbytes: 8192,
+      placement: "Single",
+      tier: "tier2",
+      tiers: ["tier2"],
+      session_id: "sess-c",
+      owner_pid: 300,
+      created_at: 3,
+      source: "worker",
+      shards: [
+        {
+          worker_idx: 2,
+          worker_name: "nvme-2",
+          endpoint: "127.0.0.1:7703",
+          backend: "cpu",
+          shard_id: 30,
+          start: 0,
+          end: 64,
+          rows: 64,
+          shape: [64, 64],
+          nbytes: 8192,
+          tier: "tier2",
+        },
+      ],
+    },
   ];
 
-  test("filters by tier and search query", () => {
-    expect(filterShards(sample, "all", "")).toHaveLength(2);
+  test("filters by tier and search query across T0/T1/T2 bins", () => {
+    expect(filterShards(sample, "all", "")).toHaveLength(3);
     expect(filterShards(sample, "tier1", "")).toHaveLength(1);
+    expect(filterShards(sample, "tier2", "")).toHaveLength(1);
+    expect(filterShards(sample, "tier2", "nvme-2")).toHaveLength(1);
     expect(filterShards(sample, "all", "cuda-0")).toHaveLength(1);
     expect(filterShards(sample, "tier0", "mps-1")).toHaveLength(0);
   });

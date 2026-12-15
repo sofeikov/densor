@@ -96,17 +96,19 @@ export function TopologyGraph({
           const barW = w - 28;
           const barH = 8;
           const t0U = Number(m.tier0_used_bytes ?? 0);
-          const t0T = Number(m.tier0_total_bytes ?? 0);
           const t1U = Number(m.tier1_used_bytes ?? 0);
-          const t1T = Number(m.tier1_total_bytes ?? 0);
-          const denom = Math.max(1, t0T + t1T);
+          const t2U = Number(m.tier2_used_bytes ?? 0);
+          const t2T = Number(m.tier2_total_bytes ?? 0);
+          const denom = Math.max(1, t0U + t1U + t2U);
           const wT0 = Math.min(barW, Math.max(0, (t0U / denom) * barW));
           const wT1 = Math.min(barW - wT0, Math.max(0, (t1U / denom) * barW));
+          const wT2 = Math.min(barW - wT0 - wT1, Math.max(0, (t2U / denom) * barW));
 
           const evictions = Number(m.evictions ?? 0);
+          const tier2Txt = t2U > 0 || t2T > 0 ? ` · T2 ${fmtBytes(t2U)}` : "";
           const shardsTxt = `${Number(m.num_shards ?? 0)} shards · util ${Number(m.util_gpu ?? 0)}%${
             evictions > 0 ? ` · ev:${evictions}` : ""
-          }`;
+          }${tier2Txt}`;
           const ctrlMeta = `${Number(m.num_storages ?? 0)} tensors · ${fmtBytes(
             Number(m.allocated_bytes ?? 0),
           )} · ${Number(m.op_count ?? 0)} ops`;
@@ -211,6 +213,16 @@ export function TopologyGraph({
                       height={barH}
                       rx={3}
                       className="topo-mem-t1"
+                    />
+                  )}
+                  {wT2 > 0 && (
+                    <rect
+                      x={Number((barX + wT0 + wT1).toFixed(1))}
+                      y={barY}
+                      width={Number(wT2.toFixed(1))}
+                      height={barH}
+                      rx={3}
+                      className="topo-mem-t2"
                     />
                   )}
                 </>

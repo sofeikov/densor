@@ -671,6 +671,11 @@ export interface components {
              */
             pool_used_bytes: number;
             /**
+             * Promotions
+             * @default 0
+             */
+            promotions: number;
+            /**
              * Rx Bytes Total
              * @default 0
              */
@@ -680,6 +685,11 @@ export interface components {
              * @default 0
              */
             shard_bytes: number;
+            /**
+             * Tier0 Shards
+             * @default 0
+             */
+            tier0_shards: number;
             /**
              * Tier0 Total Bytes
              * @default 0
@@ -691,6 +701,11 @@ export interface components {
              */
             tier0_used_bytes: number;
             /**
+             * Tier1 Shards
+             * @default 0
+             */
+            tier1_shards: number;
+            /**
              * Tier1 Total Bytes
              * @default 0
              */
@@ -700,6 +715,11 @@ export interface components {
              * @default 0
              */
             tier1_used_bytes: number;
+            /**
+             * Tier2 Shards
+             * @default 0
+             */
+            tier2_shards: number;
             /**
              * Tier2 Total Bytes
              * @default 0
@@ -818,12 +838,32 @@ export interface components {
              */
             num_shards: number;
             /**
+             * Nvme Budget Bytes
+             * @default null
+             */
+            nvme_budget_bytes: number | null;
+            /**
+             * Nvme Cache Dir
+             * @default null
+             */
+            nvme_cache_dir: string | null;
+            /**
              * Pid
              * @default null
              */
             pid: number | null;
             /** Port */
             port: number;
+            /**
+             * Promotions
+             * @default 0
+             */
+            promotions: number;
+            /**
+             * Ram Budget Bytes
+             * @default null
+             */
+            ram_budget_bytes: number | null;
             /**
              * Rtt Ms
              * @default null
@@ -843,6 +883,11 @@ export interface components {
             /** @default unknown */
             telemetry_source: components["schemas"]["TelemetrySource"];
             /**
+             * Tier0 Shards
+             * @default 0
+             */
+            tier0_shards: number;
+            /**
              * Tier0 Total Bytes
              * @default 0
              */
@@ -852,6 +897,21 @@ export interface components {
              * @default 0
              */
             tier0_used_bytes: number;
+            /**
+             * Tier1 Enabled
+             * @default false
+             */
+            tier1_enabled: boolean;
+            /**
+             * Tier1 Pinned Bytes
+             * @default 0
+             */
+            tier1_pinned_bytes: number;
+            /**
+             * Tier1 Shards
+             * @default 0
+             */
+            tier1_shards: number;
             /**
              * Tier1 Total Bytes
              * @default 0
@@ -868,10 +928,25 @@ export interface components {
              */
             tier2_enabled: boolean;
             /**
+             * Tier2 Prefetches
+             * @default 0
+             */
+            tier2_prefetches: number;
+            /**
+             * Tier2 Promotions
+             * @default 0
+             */
+            tier2_promotions: number;
+            /**
              * Tier2 Shards
              * @default 0
              */
             tier2_shards: number;
+            /**
+             * Tier2 Spills
+             * @default 0
+             */
+            tier2_spills: number;
             /**
              * Tier2 Total Bytes
              * @default 0
@@ -912,6 +987,11 @@ export interface components {
              * @default 0
              */
             util_gpu: number;
+            /**
+             * Vram Budget Bytes
+             * @default null
+             */
+            vram_budget_bytes: number | null;
         } & {
             [key: string]: unknown;
         };

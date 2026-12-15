@@ -14,14 +14,19 @@ export function KpiGrid({ cluster, ops }: KpiGridProps) {
   const t0Total = Number(unified?.tier0_total_bytes ?? 0);
   const t1Used = Number(unified?.tier1_used_bytes ?? 0);
   const t1Total = Number(unified?.tier1_total_bytes ?? 0);
-  const poolUsed = Number(unified?.pool_used_bytes ?? t0Used + t1Used);
-  const poolTotal = Number(unified?.pool_total_bytes ?? t0Total + t1Total);
+  const t2Used = Number(unified?.tier2_used_bytes ?? 0);
+  const t2Total = Number(unified?.tier2_total_bytes ?? 0);
+  const hasTier2 =
+    t2Total > 0 || t2Used > 0 || workers.some((w) => Boolean(w.tier2_enabled));
+  const poolUsed = Number(unified?.pool_used_bytes ?? t0Used + t1Used + t2Used);
+  const poolTotal = Number(unified?.pool_total_bytes ?? t0Total + t1Total + t2Total);
   const pct = poolTotal > 0 ? ((poolUsed * 100) / poolTotal).toFixed(1) : "0.0";
 
   const poolVal = cluster ? `${fmtBytes(poolUsed)} / ${fmtBytes(poolTotal)}` : "--";
-  const poolSub = cluster
-    ? `${pct}% pool · T0 ${fmtBytes(t0Used)} · T1 ${fmtBytes(t1Used)}`
-    : "Tier-0 + Tier-1";
+  const tierSub = `T0 ${fmtBytes(t0Used)} · T1 ${fmtBytes(t1Used)}${
+    hasTier2 ? ` · T2 ${fmtBytes(t2Used)}` : ""
+  }`;
+  const poolSub = cluster ? `${pct}% pool · ${tierSub}` : `Tier-0 + Tier-1${hasTier2 ? " + Tier-2" : ""}`;
 
   const active = Number(unified?.active_nodes ?? 0);
   const configured = Number(unified?.configured_nodes ?? workers.length);

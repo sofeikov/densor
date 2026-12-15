@@ -546,6 +546,59 @@ class DirectSafetensorsLoaderTests(unittest.TestCase):
             self.assertIn("Tier-2=", status)
             self.assertIn("tier2=", status)
 
+            from densor.dashboard.schemas import TierSummary, UnifiedPoolInfo, WorkerInfo
+            from densor.dashboard.state import DashboardState
+            from densor.enums import WorkerStatus
+
+            worker_model = WorkerInfo(
+                name="tier2-node",
+                endpoint="127.0.0.1:7701",
+                host="127.0.0.1",
+                port=7701,
+                status=WorkerStatus.ONLINE,
+                backend=Backend.CPU,
+                device_name="CPU",
+                tier2_enabled=True,
+                tier2_used_bytes=256,
+                tier2_total_bytes=1024,
+                tier2_shards=1,
+                tier2_spills=2,
+                tier2_promotions=1,
+                tier2_prefetches=1,
+                nvme_cache_dir="/tmp/nvme",
+                nvme_budget_bytes=1024,
+            )
+            self.assertTrue(worker_model.tier2_enabled)
+            self.assertEqual(worker_model.tier2_spills, 2)
+            summary = TierSummary(tier0_bytes=1, tier0_shards=1, tier1_bytes=2, tier1_shards=1, tier2_bytes=3, tier2_shards=1)
+            self.assertEqual(summary.tier2_shards, 1)
+            unified_model = UnifiedPoolInfo(tier2_used_bytes=256, tier2_total_bytes=1024, tier2_shards=1)
+            self.assertEqual(unified_model.tier2_shards, 1)
+
+            enriched_cost = {
+                **fake_worker_info,
+                "num_shards": 1,
+                "tier2_enabled": True,
+                "tier2_shards": 1,
+                "tier2_spills": 2,
+                "tier2_promotions": 1,
+                "tier2_prefetches": 1,
+                "vram_budget_bytes": 64,
+                "ram_budget_bytes": 64,
+                "nvme_cache_dir": "/tmp/nvme",
+                "nvme_budget_bytes": 1024,
+            }
+            dash_state = DashboardState(enable_probe=False)
+            try:
+                topo = dash_state.build_topology([enriched_cost])
+            finally:
+                dash_state.close()
+            worker_metrics = topo["nodes"][1]["metrics"]
+            self.assertTrue(worker_metrics["tier2_enabled"])
+            self.assertEqual(worker_metrics["tier2_shards"], 1)
+            self.assertEqual(worker_metrics["tier2_spills"], 2)
+            self.assertEqual(worker_metrics["nvme_cache_dir"], "/tmp/nvme")
+
 
 if __name__ == "__main__":
     unittest.main()
