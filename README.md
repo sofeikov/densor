@@ -104,7 +104,8 @@ Densor flips the constraint: **what if you stop caring about network bandwidth a
 - **100% Op Coverage + Native LLM, MoE, FP8 & Conv Core Ops:** Elementwise math, comparisons (`eq`/`ne`/`lt`/`le`/`gt`/`ge`), bitwise & modulo ops (`bitwise_not`/`and`/`or`/`xor`, `remainder`, `floor_divide`), `clamp_min`/`clamp_max`, `softplus`, `sign`, `masked_fill_`, reductions (`sum`, `mean`, `amax`, `amin`, `all`, `any`, `argmax`, `argmin`), `topk`, `sort`, `histc`, `arange`, `cumsum`, `cummax`, `gather`, `scatter`, `scatter_add`, `searchsorted`, `mm`/`addmm` (including transposed-`A` partial weight grads and sliced `out_view`), expert-parallel `_grouped_mm`, `Float8_e4m3fn`/`Float8_e5m2` + `_scaled_mm`, `bmm`, `linalg_solve_triangular`, `PrivateUse1` `convolution_overrideable`/`convolution_backward_overrideable` (1D/2D/3D & transposed), shard-preserving views + strided `out_view` `.out` overloads (`view`, `unfold`, `slice`, `select`, `permute`, `transpose`, `cat`, `index_select`, `index`, `_index_put_impl_`), `embedding` (+ backward), `native_layer_norm`, `rms_norm`, `_softmax`/`_log_softmax`, `scaled_dot_product_attention` (batch- & head-sharded with zero cross-node comm), `nll_loss`/`cross_entropy`, and `AdamW`/`_fused_adamw_` run natively in parallel across CUDA & MPS VRAM (with FP8 transparently stored/cast on CPU and dequantized to Metal `mm` on MPS). All other ~1,900 ATen ops transparently route through a schema-aware CPU fallback, and `densor.strict("error" | "warn" | "off")` catches any unexpected fallback immediately.
 - **Zero-Leak C++ Deleter & Crash-Safe Session Leases:** `DensorAllocator` returns opaque `DensorStorageMeta*` handles; when Python or autograd drops a tensor, the C++ deleter queues its ID for batched `FREE` + `empty_cache()` RPCs across every GPU. If a controller is `SIGKILL`ed or disconnects, a 3s `HEARTBEAT` session-lease GC (`REGISTER_SESSION` with 15s default TTL, or immediate `ephemeral=True` TCP disconnect reaping) automatically frees orphaned shards and empties VRAM caches.
 - **Tier-0 VRAM ↔ Tier-1 Pinned Host RAM Unified Memory:** `ShardStore` in `densor/worker.py` automatically spills untouched shards from discrete CUDA VRAM (85% high-water default) to page-locked DDR5 host RAM (75% host RAM default, e.g., 48 GiB on a 64 GiB Ubuntu host — skipped on Apple Silicon MPS since macOS already uses unified memory) via bulk `non_blocking=True` DMA, recovers from `torch.OutOfMemoryError`, and routes oversized (> VRAM) shards directly to Tier-1 CPU — expanding the pooled `densor:0` capacity to ~90 GiB and giving `AdamW` automatic ZeRO-Offload with zero user config. See [docs/design/unified-tiered-memory.md](docs/design/unified-tiered-memory.md).
-- **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU (VRAM + Tier-1 pinned RAM) live with `EXIT=0`.
+- **Direct Parallel `safetensors` Loading & Tier-2 NVMe `mmap`:** `densor.load_safetensors(...)` / `densor.from_pretrained(...)` parses only the tiny JSON header on the controller, computes dim-0 byte ranges, and streams each worker's assigned slices directly from worker-local files into Tier-0/Tier-1/Tier-2 via `LOAD_SHARDS` (no checkpoint bytes traverse controller RAM). Optional `--nvme-cache-dir` / `DENSOR_NVME_CACHE_DIR` adds a third `mmap`-backed NVMe tier (`--nvme-budget` / `DENSOR_NVME_BUDGET`) with LRU spill, sparse oversized allocations, `PREFETCH` async read-ahead into Tier-1, and `GET`/`GET_SLICE` inspection without full materialization. See [docs/design/issue-12-direct-safetensors-tier2-nvme.md](docs/design/issue-12-direct-safetensors-tier2-nvme.md).
+- **Real Unmodified `nvidia-smi` Integration:** `nvml_shim` intercepts `dlopen("libnvidia-ml.so.1")` with 413 x86_64 assembly trampolines and `nvmlInternalGetExportTable` wrapping — so `/usr/bin/nvidia-smi` renders your pooled virtual GPU (VRAM + Tier-1 pinned RAM + Tier-2 NVMe) live with `EXIT=0`.
 
 ---
 
@@ -125,7 +126,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 
 - **31.02 GiB "Never OOM" PLE + Transformer + LoRA (`scripts/prove_never_oom_llm.py`):** A 16.65B-param `bfloat16` PLE + 8L Decoder + rank-8 LoRA model crashes single-GPU `cuda:0` with `torch.OutOfMemoryError` at `14.125 GiB`, yet materializes on `densor:0` in `4.09 s` and runs Forward + LoRA Backward + `AdamW.step()` in `82.62 s` under `densor.strict("error")` (`991` native ops, `0` fallbacks, `max_lora_delta=1.17e-2`, `12.29 GiB` RTX 5070 Ti Tier-0 + `3.22 GiB` Tier-1 DDR5 + `16.06 GiB` Mac MPS, `67` evictions / `56` promotions, `0` leaked shards).
 - **Async `BATCH` & Tier-0↔Tier-1 DMA (`scripts/benchmark_overhead.py`):** Pipelined `BATCH` execution speeds up a 500-op chain by **29.6×** from Ubuntu (`14,220.67 ms → 479.60 ms`) and **33.5×** from macOS (`15,875.74 ms → 473.56 ms`), completely hiding the `2.80–3.45 ms` WAN RTT. RTX 5070 Ti Tier-0 ↔ Tier-1 pinned DDR5 DMA measures **3.56 GiB/s** (`280.71 ms` for `1.07 GB`).
-- **Real Qwen Bring-Up (`scripts/diagnose_qwen.py`):** In Milestone v0.2, `Qwen/Qwen2.5-0.5B` matched native `cuda:0` greedy tokens **100%** (`" I'm trying to use"`, `0` leaked shards) while hitting `755 / 4,840` `.out` RoPE/mask/`argmax` fallbacks (`84.4%` native) and `1.98 GB/pass` `_handle_mm` RHS weight gathers, and `Qwen/Qwen4-35B-A3B-FP8` (`60.16 GB`) blocked on `Float8_e4m3fn` and `convolution_overrideable`. With [`#44`](docs/design/0044-qwen4-fp8-conv-out-overloads.md) and [`#48`](docs/design/0048-qwen4-moe-gdn-ple-native-ops.md) shipped, rerunning `scripts/diagnose_qwen.py` on a 2-worker RTX 5070 Ti CUDA cluster (`PyTorch 2.9.1+cu128`, `transformers 5.27.1`) achieves **100.0% native execution (`0 / 965` prefill, `0 / 4,840` decode fallbacks, `0` leaked shards)** on `Qwen/Qwen2.5-0.5B` with exact `cuda:0` token parity, and **100.0% native execution (`861 / 861` ops, `0` fallbacks; verified under `densor.strict("error")` with `max_diff=0.00293` vs CPU `bfloat16`)** on the 4-layer `Qwen/Qwen4-35B-A3B-FP8` synthetic `Qwen4MoeForCausalLM` forward (`fp8_probe: true`; 50/50 capacity ceiling `#4`, streaming PLE init `#12`, and HF `device_map="densor:0"` `#23` remain v0.3 targets).
+- **Real Qwen Bring-Up (`scripts/diagnose_qwen.py`):** In Milestone v0.2, `Qwen/Qwen2.5-0.5B` matched native `cuda:0` greedy tokens **100%** (`" I'm trying to use"`, `0` leaked shards) while hitting `755 / 4,840` `.out` RoPE/mask/`argmax` fallbacks (`84.4%` native) and `1.98 GB/pass` `_handle_mm` RHS weight gathers, and `Qwen/Qwen4-35B-A3B-FP8` (`60.16 GB`) blocked on `Float8_e4m3fn` and `convolution_overrideable`. With [`#44`](docs/design/0044-qwen4-fp8-conv-out-overloads.md), [`#48`](docs/design/0048-qwen4-moe-gdn-ple-native-ops.md), and [`#12`](docs/design/issue-12-direct-safetensors-tier2-nvme.md) shipped, rerunning `scripts/diagnose_qwen.py` on a 2-worker RTX 5070 Ti CUDA cluster (`PyTorch 2.9.1+cu128`, `transformers 5.27.1`) loads 290 tensors directly from safetensors in **1.197 s** (controller RSS `790.6 → 792.8 MiB`, **+2.2 MiB**, zero payload bytes through the controller; standalone `load_safetensors` RSS `506.3 → 516.9 MiB`, **+1.6 MiB after connect**) and achieves **100.0% native execution (`0 / 966` prefill, `0 / 4,845` decode fallbacks, `0` leaked shards)** with exact `cuda:0` token parity, while the 4-layer synthetic `Qwen4MoeForCausalLM` forward runs **861 / 861 native ops (0 fallbacks)** under `densor.strict("error")` with `max_diff=0.00293` vs CPU `bfloat16`. On the same 2-worker RTX 5070 Ti host, Tier-2 NVMe `mmap` backing allocated and inspected a **512 MiB** `bfloat16` tensor above `2 × (64 MiB VRAM + 64 MiB host RAM)` = `256 MiB` combined Tier-0/Tier-1 capacity (`268,435,456` Tier-2 bytes per worker; `0` shards and `0` Tier-2 bytes after cleanup). The 60.16 GB `Qwen4` weights were not present in the remote HuggingFace cache (only 7.1 MB of config/index metadata), so full 60.16 GB weight loading remains a follow-up validation item (#51).
 
 ---
 
@@ -154,7 +155,9 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
   Worker 0: Ubuntu CUDA (7701)      Worker 1: macOS MPS (7702)
   RTX 5070 Ti (16 GiB VRAM)         Apple M1 Pro (25.5 GiB Unified)
   └─► Tier-1 Pinned DDR5 (48 GiB)
-  └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi (~89.5 GiB)
+  └─► Tier-2 NVMe mmap cache (optional --nvme-cache-dir)
+  └─► Direct safetensors LOAD_SHARDS + PREFETCH read-ahead
+  └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi (~89.5 GiB+)
 ```
 
 ---
@@ -201,6 +204,19 @@ export DENSOR_REMOTE=user@your-gpu-host
 
 # Audit Qwen4-35B-A3B-FP8 metadata and profile a real HuggingFace Qwen checkpoint
 .venv/bin/python scripts/diagnose_qwen.py
+# Force the legacy CPU-materialize-then-.to() path for A/B comparison:
+.venv/bin/python scripts/diagnose_qwen.py --legacy-cpu-load
+
+# Direct parallel safetensors loading (controller reads only JSON headers; workers stream slices)
+#   from Python:
+#   tensors = densor.load_safetensors("Qwen/Qwen2.5-0.5B")
+#   model = densor.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="densor:0")
+#   densor.install_transformers_from_pretrained_hook()  # routes AutoModel.from_pretrained(..., device_map="densor:0")
+#   densor.prefetch(tensors)  # async Tier-2 -> Tier-1 read-ahead
+# Enable Tier-2 NVMe mmap backing (LRU spill + oversized allocations/inspection beyond VRAM+RAM):
+#   .venv/bin/python -m densor.worker --vram-budget 64MiB --ram-budget 64MiB \
+#       --nvme-cache-dir /mnt/nvme/densor --nvme-budget 512GiB
+# (env: DENSOR_NVME_CACHE_DIR, DENSOR_NVME_BUDGET)
 
 # Monitor unified VRAM + Tier-1 RAM live on macOS or Ubuntu (zero SIP changes)
 .venv/bin/densor-smi                 # macOS table or Linux nvidia-smi via nvml_shim
@@ -268,7 +284,7 @@ with densor.strict("error"), densor.profile() as prof:
 
 - **UX-first prototype, not speed-first:** Shipping tensors over TCP and falling back to controller CPU for unimplemented ops trades latency for 100% PyTorch transparency. Over Tailscale / SSH `-R` (`2.80–3.45 ms` RTT, `35–55 MB/s`), dense 50/50 `_handle_mm` weight gathers dominate latency (`27.07 s` vs `12.23 ms` native CUDA on `4L-d1024`).
 - **Why `densor:0` instead of `cuda:0`?** Literal `cuda:0` dispatches precompiled NVIDIA PTX/SASS and flat 64-bit VRAM pointers — Apple Metal cannot execute SASS, and Ethernet isn't NVLink. Intercepting one level higher at ATen (`PrivateUse1`) unlocks true cross-vendor execution.
-- **Next up (v0.3):** Capacity-weighted & zero-gather placement algebra (`#4` — eliminating `_handle_mm` RHS transfers and unlocking >`53.6 GB` asymmetric pools), lazy DAG fusion & prefetching (`#9`), P2P data plane (`#10`), parallel `safetensors` streaming (`#12`), and HuggingFace `device_map="densor:0"` (`#23`). See [docs/reports/v0.2-validation-report.md](docs/reports/v0.2-validation-report.md).
+- **Shipped in v0.3 so far:** Native `.out` overloads, `convolution_overrideable`, `Float8_e4m3fn`/`_scaled_mm`, Qwen4 MoE/GatedDeltaNet/PLE kernels (`#44`, `#48`), co-tenant autograd (`#45`), direct parallel `safetensors` loading + HuggingFace `device_map="densor:0"` hook, and Tier-2 NVMe `mmap` spill with async read-ahead (`#12`). **Next up:** Capacity-weighted & zero-gather placement algebra (`#4` — eliminating `_handle_mm` RHS transfers and unlocking >`53.6 GB` asymmetric pools), lazy DAG fusion & prefetching (`#9`), and P2P data plane (`#10`). See [docs/reports/v0.2-validation-report.md](docs/reports/v0.2-validation-report.md).
 
 ## License
 

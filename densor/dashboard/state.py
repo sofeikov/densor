@@ -287,6 +287,8 @@ class DashboardState:
                         "tier0_total_bytes": int(w.get("tier0_total_bytes") or 0),
                         "tier1_used_bytes": int(w.get("tier1_used_bytes") or 0),
                         "tier1_total_bytes": int(w.get("tier1_total_bytes") or 0),
+                        "tier2_used_bytes": int(w.get("tier2_used_bytes") or 0),
+                        "tier2_total_bytes": int(w.get("tier2_total_bytes") or 0),
                         "util_gpu": int(w.get("util_gpu") or 0),
                         "evictions": int(w.get("evictions") or 0),
                     },
@@ -538,11 +540,16 @@ class DashboardState:
         tier0_shards = 0
         tier1_bytes = 0
         tier1_shards = 0
+        tier2_bytes = 0
+        tier2_shards = 0
         for e in all_entries:
             for sh in e.get("shards", []):
                 if sh.get("tier") == MemoryTier.TIER1:
                     tier1_bytes += int(sh.get("nbytes") or 0)
                     tier1_shards += 1
+                elif sh.get("tier") == MemoryTier.TIER2:
+                    tier2_bytes += int(sh.get("nbytes") or 0)
+                    tier2_shards += 1
                 else:
                     tier0_bytes += int(sh.get("nbytes") or 0)
                     tier0_shards += 1
@@ -561,6 +568,8 @@ class DashboardState:
                 "tier0_shards": tier0_shards,
                 "tier1_bytes": tier1_bytes,
                 "tier1_shards": tier1_shards,
+                "tier2_bytes": tier2_bytes,
+                "tier2_shards": tier2_shards,
             },
             "evictions_total": evictions_total,
             "shards": all_entries,

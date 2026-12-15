@@ -61,6 +61,8 @@ class LocalCluster:
         device: Backend | str = Backend.AUTO,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
+        nvme_cache_dir: str | None = None,
+        nvme_budget: int | None = None,
         name_prefix: str = "judge",
     ) -> None:
         """Configure an ephemeral loopback cluster context manager.
@@ -70,6 +72,8 @@ class LocalCluster:
             device: Target device selector string.
             vram_budget: Optional Tier-0 VRAM cap in bytes per worker.
             ram_budget: Optional Tier-1 RAM cap in bytes per worker.
+            nvme_cache_dir: Optional Tier-2 NVMe cache directory (per-worker subdirs created).
+            nvme_budget: Optional Tier-2 NVMe capacity cap in bytes per worker.
             name_prefix: Prefix used to construct worker display names.
 
         Raises:
@@ -81,6 +85,8 @@ class LocalCluster:
         self.device: Backend | str = device
         self.vram_budget: int | None = vram_budget
         self.ram_budget: int | None = ram_budget
+        self.nvme_cache_dir: str | None = nvme_cache_dir
+        self.nvme_budget: int | None = nvme_budget
         self.name_prefix: str = name_prefix
         self.workers: list[DensorWorker] = []
         self.endpoints: list[dict[str, Any]] = []
@@ -100,11 +106,16 @@ class LocalCluster:
         devices = _pick_worker_devices(self.num_workers, self.device)
         for idx, dev in enumerate(devices):
             w_name = f"{self.name_prefix}-{dev.type}-{idx}"
+            nvme_dir = (
+                f"{self.nvme_cache_dir}/worker-{idx}" if self.nvme_cache_dir is not None else None
+            )
             worker = DensorWorker(
                 name=w_name,
                 device=dev,
                 vram_budget=self.vram_budget,
                 ram_budget=self.ram_budget,
+                nvme_cache_dir=nvme_dir,
+                nvme_budget=self.nvme_budget,
             )
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

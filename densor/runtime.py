@@ -650,6 +650,11 @@ class DensorRuntime:
                 "evictions": int(info.get("evictions", 0)),
                 "promotions": int(info.get("promotions", 0)),
                 "tier1_used": int(info.get("tier1_used", 0)),
+                "tier2_used": int(info.get("tier2_used", 0)),
+                "tier1_to_tier2_bytes": int(info.get("tier1_to_tier2_bytes", 0)),
+                "tier2_to_tier1_bytes": int(info.get("tier2_to_tier1_bytes", 0)),
+                "tier2_spills": int(info.get("tier2_spills", 0)),
+                "tier2_promotions": int(info.get("tier2_promotions", 0)),
             }
         return out
 

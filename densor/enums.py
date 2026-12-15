@@ -76,6 +76,8 @@ class RpcCommand(StrEnum):
     SCATTER = "SCATTER"
     SCATTER_ADD = "SCATTER_ADD"
     SEARCHSORTED = "SEARCHSORTED"
+    LOAD_SHARDS = "LOAD_SHARDS"
+    PREFETCH = "PREFETCH"
 
 
 SESSION_COMMANDS: frozenset[RpcCommand] = frozenset(
@@ -212,6 +214,7 @@ class MemoryTier(StrEnum):
 
     TIER0 = "tier0"
     TIER1 = "tier1"
+    TIER2 = "tier2"
 
 
 class StrictMode(StrEnum):
@@ -282,6 +285,7 @@ class ShardTierSummary(StrEnum):
 
     TIER0 = "tier0"
     TIER1 = "tier1"
+    TIER2 = "tier2"
     MIXED = "mixed"
 
 
@@ -291,6 +295,7 @@ class TierFilter(StrEnum):
     ALL = "all"
     TIER0 = "tier0"
     TIER1 = "tier1"
+    TIER2 = "tier2"
     MIXED = "mixed"
 
 

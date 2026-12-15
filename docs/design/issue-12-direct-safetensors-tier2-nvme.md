@@ -106,3 +106,15 @@ Loader dispatch groups specs per worker in bounded chunks (default 256 specs) an
 2. **Existing suites & static checks:** full pytest unit suite, `ruff`, `ty`.
 3. **Real Qwen rerun (`scripts/diagnose_qwen.py` on `sofeikov@100.68.165.35`):** sync branch to `~/densor`, rebuild `densor._C` if `csrc/` changed (not changed here), run against a temporary 2-worker CUDA cluster via `DENSOR_WORKERS="cuda-w0=127.0.0.1:7711,cuda-w1=127.0.0.1:7712"` without touching `~/.densor/cluster.json`, clean up workers on exit, measure controller RSS during `load_safetensors`/`from_pretrained` for `Qwen/Qwen2.5-0.5B` and audit `Qwen/Qwen4-35B-A3B-FP8`, verify `0` fallbacks, `token_match_with_native_cuda == true`, `leaked_workers_after_cleanup == []`. Record measured numbers in `README.md` and GitHub Pages docs, or file follow-up issues for gaps (e.g. missing cached Qwen4 weights).
 4. **Docs audit:** update `README.md`, `docs/index.html`, `docs/architecture.html`, `docs/proof.html`, `docs/quickstart.html`, `docs/slides.html`, root `slides.html`, and `docs/assets/widgets.js`.
+
+---
+
+## 6. Implementation Notes & Measured Verification
+
+- `LOAD_SHARDS` uses per-shard `torch.frombuffer(..., offset=...)` views over `mmap` copy-on-write mappings so arbitrary safetensors byte alignments are supported without copying the full file, and copies into Tier-0/Tier-1/Tier-2 in bounded 64 MiB row chunks.
+- The `from_pretrained` hook initializes the HuggingFace model skeleton under `torch.device("meta")`, assigns directly loaded densor tensors with `load_state_dict(..., assign=True)`, and lets `model.initialize_weights()` materialize non-persistent buffers (such as RoPE `inv_freq`) while marking loaded parameters initialized.
+- **Measured on `sofeikov@100.68.165.35` (2-worker RTX 5070 Ti CUDA cluster, `PyTorch 2.9.1+cu128`, `transformers 5.27.1`, `DENSOR_WORKERS="cuda-w0=127.0.0.1:7711,cuda-w1=127.0.0.1:7712"`):**
+  - `Qwen/Qwen2.5-0.5B`: 290 tensors loaded directly in `1.197 s`, controller RSS `790.6 → 792.8 MiB` (`+2.2 MiB`) in `diagnose_qwen.py` (standalone `load_safetensors`: `506.3 → 516.9 MiB`, `+1.6 MiB` after connect), `966/966` prefill + `4,845/4,845` decode native ops (`0` fallbacks), `token_match_with_native_cuda == true`, `leaked_workers_after_cleanup == []`.
+  - `Qwen/Qwen4-35B-A3B-FP8`: cached metadata/index audit confirms `60.16 GB`, `64,361` tensors, `33` shards; remote HF cache contains only `7.1 MB` metadata (weights not downloaded), so full 60.16 GB weight validation is a follow-up. The 4-layer synthetic Qwen4 forward remains `861/861` native ops (`0` fallbacks).
+  - Tier-2 NVMe proof: two CUDA workers with `--vram-budget 64MiB --ram-budget 64MiB --nvme-cache-dir /tmp/densor_nvme_proof --nvme-budget 512MiB` (256 MiB combined Tier-0+Tier-1) allocated/inspected a `512 MiB` `bfloat16` tensor (`268,435,456` Tier-2 bytes/worker, `tier2_shards=1`), rendered `repr()` via `GET_SLICE`, and returned to `0` shards / `0` Tier-2 bytes after cleanup.
+  - Synthetic 64 GiB sparse safetensors header test asserts controller RSS delta `< 512 MiB` with header-only dispatch.

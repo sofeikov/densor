@@ -93,6 +93,8 @@ class UnifiedPoolInfo(_ExtensibleModel):
     tier0_used_bytes: int = 0
     tier1_total_bytes: int = 0
     tier1_used_bytes: int = 0
+    tier2_total_bytes: int = 0
+    tier2_used_bytes: int = 0
     pool_total_bytes: int = 0
     pool_used_bytes: int = 0
     util_gpu: int = 0
@@ -125,6 +127,10 @@ class WorkerInfo(_ExtensibleModel):
     tier0_used_bytes: int = 0
     tier1_total_bytes: int = 0
     tier1_used_bytes: int = 0
+    tier2_total_bytes: int = 0
+    tier2_used_bytes: int = 0
+    tier2_shards: int = 0
+    tier2_enabled: bool = False
     evictions: int = 0
     host_ram_total_bytes: int = 0
     host_ram_used_bytes: int = 0
@@ -226,12 +232,14 @@ class StorageShardEntry(_ExtensibleModel):
 
 
 class TierSummary(BaseModel):
-    """Aggregate byte and shard counts split by Tier-0 VRAM vs Tier-1 RAM."""
+    """Aggregate byte and shard counts split by Tier-0 VRAM, Tier-1 RAM, and Tier-2 NVMe."""
 
     tier0_bytes: int = 0
     tier0_shards: int = 0
     tier1_bytes: int = 0
     tier1_shards: int = 0
+    tier2_bytes: int = 0
+    tier2_shards: int = 0
 
 
 class ShardsResponse(BaseModel):

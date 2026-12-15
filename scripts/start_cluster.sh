@@ -49,6 +49,14 @@ fi
 if [[ -n "${DENSOR_CUDA_RAM_BUDGET:-}" ]]; then
     CUDA_BUDGET_FLAGS+=" --ram-budget ${DENSOR_CUDA_RAM_BUDGET}"
 fi
+CUDA_NVME_DIR="${DENSOR_CUDA_NVME_CACHE_DIR:-${DENSOR_NVME_CACHE_DIR:-}}"
+CUDA_NVME_BUDGET="${DENSOR_CUDA_NVME_BUDGET:-${DENSOR_NVME_BUDGET:-}}"
+if [[ -n "${CUDA_NVME_DIR}" ]]; then
+    CUDA_BUDGET_FLAGS+=" --nvme-cache-dir ${CUDA_NVME_DIR}"
+fi
+if [[ -n "${CUDA_NVME_BUDGET}" ]]; then
+    CUDA_BUDGET_FLAGS+=" --nvme-budget ${CUDA_NVME_BUDGET}"
+fi
 ssh "$REMOTE_HOST" "bash -lc '
     cd ~/densor
     mkdir -p ~/.densor
