@@ -131,7 +131,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 
 ---
 
-## Impressive End-to-End Proof — 61 GiB Qwen2.5-32B Exceeds Every Single Machine's Memory
+## 61 GiB Qwen2.5-32B: Larger Than Any Single Machine's Memory, Running End-to-End on `densor:0`
 
 On a single Ubuntu host with one **16 GB RTX 5070 Ti** and **30 GiB RAM (~19 GiB available)**, two `densor.worker` processes were deliberately constrained to `--vram-budget 4GiB --ram-budget 4GiB --nvme-budget 32GiB` each. Their combined Tier-0 + Tier-1 memory budget was only **16 GiB**, yet `Qwen/Qwen2.5-32B` — **65.53 GB / 61.03 GiB**, 771 tensors across 17 safetensors shards — loaded and generated through **unmodified HuggingFace code** with `densor.enable_hf()` + `AutoModelForCausalLM.from_pretrained(..., device_map="densor:0")`:
 
