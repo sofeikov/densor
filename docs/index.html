@@ -204,7 +204,7 @@ densor.prefetch(tensors)  # optional async Tier-2 -> Tier-1 read-ahead
         </a>
         <a class="card" href="proof.html">
           <h3>3. Live Proof &amp; Benchmarks</h3>
-          <p>Bidirectional 1 GiB proof, <code>29.6&times;&ndash;33.5&times;</code> async <code>BATCH</code> &amp; <code>3.56 GiB/s</code> DMA timings, <strong>31.02 GiB</strong> Never-OOM LoRA step, unmodified HuggingFace <code>AutoModelForCausalLM.from_pretrained(..., device_map="densor:0")</code> Qwen2.5-0.5B loading (<code>+1.1 MiB</code> controller RSS, 1.097 s, 0 fallbacks, exact token match), and Tier-2 NVMe beyond-VRAM+RAM proof.</p>
+          <p>Bidirectional 1 GiB proof, <code>29.6&times;&ndash;33.5&times;</code> async <code>BATCH</code> &amp; <code>3.56 GiB/s</code> DMA timings, <strong>31.02 GiB</strong> Never-OOM LoRA step, unmodified HuggingFace <code>device_map="densor:0"</code> Qwen2.5-0.5B (<code>+1.1 MiB</code> controller RSS, 1.097 s, 0 fallbacks, exact tokens), <strong>61 GiB Qwen2.5-32B</strong> beyond any single machine's memory with 46.66 GiB Tier-2 NVMe spill (0 fallbacks, 0 leaks), and Tier-2 NVMe beyond-VRAM+RAM proof.</p>
           <span class="more">Chapter 3 →</span>
         </a>
         <a class="card" href="quickstart.html">

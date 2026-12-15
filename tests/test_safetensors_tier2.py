@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import importlib.util
 import json
+import os
 import resource
 import struct
 import sys
@@ -191,6 +192,41 @@ class ShardStoreTier2UnitTests(unittest.TestCase):
                 self.assertNotIn(other, store)
             store.close()
             self.assertEqual(list(Path(td).glob("*.bin")), [])
+
+    def test_tier2_mmap_closes_backing_fd_on_posix(self) -> None:
+        """Creating many Tier-2 mmap shards must not exhaust RLIMIT_NOFILE on POSIX."""
+        fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else ("/dev/fd" if os.path.isdir("/dev/fd") else None)
+        fd_before = len(os.listdir(fd_dir)) if fd_dir is not None else None
+        with tempfile.TemporaryDirectory() as td:
+            store = ShardStore(
+                device=torch.device(Backend.CPU),
+                total_vram=8 * _GIB,
+                host_ram_total=64 * _GIB,
+                vram_budget=256,
+                ram_budget=256,
+                nvme_cache_dir=td,
+                nvme_budget=64 * _MIB,
+            )
+            try:
+                for sid in range(256):
+                    tensor = store.alloc_tier2(sid, (2, 2), torch.float32)
+                    tensor.fill_(float(sid))
+                if os.name == "posix":
+                    for entry in store.tier2.values():
+                        self.assertIsNone(entry._file)
+                if fd_dir is not None and fd_before is not None:
+                    fd_after = len(os.listdir(fd_dir))
+                    # One descriptor per active mmap object remains on older CPython,
+                    # but the backing file handle itself must not stay open (2x fds).
+                    self.assertLessEqual(fd_after - fd_before, 256 + 8)
+                victim = next(iter(store.tier2))
+                entry = store.tier2[victim]
+                self.assertIsNotNone(entry.tensor)
+                assert entry.tensor is not None
+                entry.tensor.fill_(1.0)
+                self.assertEqual(float(entry.tensor.sum().item()), 4.0)
+            finally:
+                store.close()
 
     def test_tier2_budget_exceeded_and_memory_tier_labels(self) -> None:
         """Verify Tier-2 budget enforcement raises ``MemoryError`` when exceeded."""

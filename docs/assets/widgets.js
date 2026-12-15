@@ -699,7 +699,7 @@ function mountProofExplorer(root) {
       readout.appendChild(s);
     });
 
-    smiPre.textContent = `Controller: ${d.title}\n$ ~/densor/nvml_shim/densor-smi\n${p.smi}\n\nTier-2 NVMe proof: 2x(64MiB VRAM+64MiB RAM) allocated 512MiB tensor in Tier-2 mmap (268,435,456 B/worker); Qwen2.5-0.5B via unmodified AutoModel device_map="densor:0" +1.1 MiB RSS, 1.097 s, 0 fallbacks.`;
+    smiPre.textContent = `Controller: ${d.title}\n$ ~/densor/nvml_shim/densor-smi\n${p.smi}\n\nTier-2 NVMe proof: 2x(64MiB VRAM+64MiB RAM) allocated 512MiB tensor in Tier-2 mmap (268,435,456 B/worker); Qwen2.5-0.5B via unmodified AutoModel device_map="densor:0" +1.1 MiB RSS, 1.097 s, 0 fallbacks; Qwen2.5-32B (61 GiB > any single machine's memory) 46.66 GiB Tier-2 NVMe spill, 86.1 s load, +6.4 MiB RSS, 0 fallbacks, 0 leaks.`;
     verdict.className = `w-verdict ${p.verdictCls}`;
     verdict.textContent = p.verdict;
   }

@@ -681,7 +681,18 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         finally:
             os.close(fd)
         fh = open(path, "r+b")
-        mm = mmap.mmap(fh.fileno(), nbytes)
+        try:
+            mm = mmap.mmap(fh.fileno(), nbytes)
+        except Exception:
+            fh.close()
+            raise
+        # On POSIX an mmap stays valid after closing the file descriptor; keeping
+        # one fd per Tier-2 shard exhausts RLIMIT_NOFILE for large models with
+        # hundreds of tensors. Retain the handle only on Windows.
+        stored_fh: Any = fh
+        if os.name == "posix":
+            fh.close()
+            stored_fh = None
         raw = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes)
         tensor = raw.view(dtype).reshape(tuple(int(d) for d in shape))
         return Tier2Entry(
@@ -692,7 +703,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             nbytes=nbytes,
             tensor=tensor,
             _mm=mm,
-            _file=fh,
+            _file=stored_fh,
         )
 
     def _discard_tier2_entry(self, sid: int, *, unlink: bool = True) -> None:

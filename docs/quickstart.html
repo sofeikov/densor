@@ -111,6 +111,8 @@ chmod +x build.sh densor-smi
 .venv/bin/python scripts/diagnose_qwen.py
 # A/B legacy CPU materialization path:
 .venv/bin/python scripts/diagnose_qwen.py --legacy-cpu-load
+# Large checkpoints exceeding one GPU's VRAM (skips the native cuda:0 baseline subprocess):
+.venv/bin/python scripts/diagnose_qwen.py --checkpoint Qwen/Qwen2.5-32B --skip-moe-audit --skip-native-baseline --max-new-tokens 1
 # Direct parallel safetensors loader (header-only controller + worker slice streaming):
 .venv/bin/python -c 'import densor; ts = densor.load_safetensors("Qwen/Qwen2.5-0.5B"); print(len(ts))'
 # Unmodified HuggingFace AutoModel with device_map="densor:0" (installs transformers + accelerate hooks):

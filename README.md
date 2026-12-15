@@ -131,6 +131,30 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 
 ---
 
+## Impressive End-to-End Proof — 61 GiB Qwen2.5-32B Exceeds Every Single Machine's Memory
+
+On a single Ubuntu host with one **16 GB RTX 5070 Ti** and **30 GiB RAM (~19 GiB available)**, two `densor.worker` processes were deliberately constrained to `--vram-budget 4GiB --ram-budget 4GiB --nvme-budget 32GiB` each. Their combined Tier-0 + Tier-1 memory budget was only **16 GiB**, yet `Qwen/Qwen2.5-32B` — **65.53 GB / 61.03 GiB**, 771 tensors across 17 safetensors shards — loaded and generated through **unmodified HuggingFace code** with `densor.enable_hf()` + `AutoModelForCausalLM.from_pretrained(..., device_map="densor:0")`:
+
+```python
+import densor
+from transformers import AutoModelForCausalLM
+
+densor.enable_hf()  # idempotent transformers + accelerate device_map="densor:0" hook
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen2.5-32B",
+    device_map="densor:0",
+    dtype=torch.bfloat16,
+)
+```
+
+- **Beyond any single machine's memory:** the 61.03 GiB checkpoint is larger than the 16 GB GPU, larger than the host's 30 GiB total RAM, and larger than the documented Mac's 32 GiB unified memory. Workers held **46.66 GiB in Tier-2 NVMe `mmap` files** (`50,097,486,848` bytes), **7.84 GiB in Tier-1 pinned host RAM** (`8,417,735,944` bytes), and the remainder in Tier-0 VRAM within the 2 × 4 GiB worker budgets.
+- **Controller stayed tiny:** unmodified `AutoModelForCausalLM.from_pretrained` direct-loaded 771 tensors in **86.09 s** via metadata-only `LOAD_SHARDS` byte ranges; controller RSS was **762.6 → 769.0 MiB peak (+6.4 MiB)** while the 65.53 GB checkpoint never passed through controller RAM (`device_map_probe.supported == true`).
+- **Ran end-to-end natively on `densor:0`:** prompt `"Hi"` + 1 generated token (`358`, `" I"`); **2,461 / 2,461 prefill ops** and **2,464 / 2,464 decode ops executed natively (0 fallbacks)**, with **`leaked_workers_after_cleanup == []`**. This was a capacity proof, not a speed proof: prefill took **207.31 s** and decode **203.92 s/token** because pre-`#4` placement still gathers RHS weights over loopback/TCP plus Tier-2 paging (the GPU sits mostly idle between CPU/RPC gather bursts).
+- **14B comparison:** `Qwen/Qwen2.5-14B` (**29.54 GB / 27.51 GiB**, 579 tensors, 8 shards) under the same 4 GiB VRAM + 4 GiB RAM per-worker budgets loaded in **16.66 s** (controller peak RSS **770.8 MiB**, +6.6 MiB), ran **1,853 / 1,853** prefill + **3,760 / 3,760** decode ops natively (**0 fallbacks**), generated **`" I am"`** in **93.19 s** prefill / **89.98 s/token**, and leaked **0 workers**.
+- **Real gap fixed along the way:** the 32B run exposed that Tier-2 NVMe kept a second open fd per shard and hit `RLIMIT_NOFILE=1024`; we now close the backing file descriptor after `mmap()` on POSIX (regression test in `tests/test_safetensors_tier2.py`), and track the remaining one-fd-per-mmap scaling for 10k+ tensor checkpoints in [#53](https://github.com/sofeikov/densor/issues/53).
+
+---
+
 ## Architecture at a Glance
 
 ```text
@@ -207,6 +231,8 @@ export DENSOR_REMOTE=user@your-gpu-host
 .venv/bin/python scripts/diagnose_qwen.py
 # Force the legacy CPU-materialize-then-.to() path for A/B comparison:
 .venv/bin/python scripts/diagnose_qwen.py --legacy-cpu-load
+# Large checkpoints exceeding one GPU's VRAM (skip the native cuda:0 baseline subprocess):
+.venv/bin/python scripts/diagnose_qwen.py --checkpoint Qwen/Qwen2.5-32B --skip-moe-audit --skip-native-baseline --max-new-tokens 1
 
 # Direct parallel safetensors loading (controller reads only JSON headers; workers stream slices)
 #   from Python:
