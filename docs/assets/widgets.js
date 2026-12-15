@@ -38,7 +38,7 @@ function mountDispatchTracer(root) {
       cudaWork: "torch.add(shard_a, shard_b) in RTX 5070 Ti VRAM",
       mpsWork: "torch.add(shard_a, shard_b) in Apple M1 Pro VRAM",
       stages: [
-        "PyTorch dispatches aten::add.Tensor on PrivateUse1 (note: .out overloads like add.out/mul.out still hit _cpu_fallback in v0.2).",
+        "PyTorch dispatches aten::add.Tensor (or aten::add.out with strided/contiguous out_view) on PrivateUse1.",
         "densor_boxed_fallback converts Tensor args via torch::jit::toPyObject and invokes Python runtime.",
         "runtime.py checks _resolve_shard_views(x, y): matching [0:M/2] and [M/2:M] shards; queues BINARY('add') without waiting for TCP RTT.",
         "_writer_loop coalesces consecutive elementwise RPCs (up to 64/frame) into one TCP BATCH frame.",
@@ -84,7 +84,7 @@ function mountDispatchTracer(root) {
       mpsWork: "torch.mm(x[64:128], w) via Metal MPS on Apple M1 Pro",
       stages: [
         "PyTorch calls aten::mm (or aten::mm.out with pre-allocated empty output).",
-        "densor_boxed_fallback hands args to runtime._handle_mm; _resolve_out_shards aligns output shards.",
+        "densor_boxed_fallback hands args to runtime._handle_mm; _resolve_out_views aligns output shards/views.",
         "runtime.py dispatches MM asynchronously (or zero-payload co-located addmm inside BATCH when bias/weight shards match).",
         "RHS w (8 KiB) broadcasts per worker; output rows [0:64] and [64:128] never leave GPU VRAM.",
         "RTX 5070 Ti computes top half; Apple M1 Pro computes bottom half in parallel."

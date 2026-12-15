@@ -202,16 +202,16 @@ class TestLLMOpsAndStrict(unittest.TestCase):
 
         x = torch.randn(4, 6, device="densor:0")
 
-        # Default "off" allows fallback ops such as torch.sort
-        vals, _ = torch.sort(x, dim=-1)
+        # Default "off" allows fallback ops such as torch.cumprod
+        vals = torch.cumprod(x, dim=-1)
         self.assertEqual(vals.device.type, "densor")
 
         # "warn" emits structured warning with exact op_name.overload
         with densor.strict(StrictMode.WARN):
             self.assertEqual(densor.get_strict_mode(), StrictMode.WARN)
             with self.assertLogs("densor", level=logging.WARNING) as cm:
-                _ = torch.sort(x, dim=-1)
-            self.assertTrue(any("aten::sort" in msg for msg in cm.output), cm.output)
+                _ = torch.cumprod(x, dim=-1)
+            self.assertTrue(any("aten::cumprod" in msg for msg in cm.output), cm.output)
 
             # Nested "error" raises StrictFallbackError before any worker GET gather
             for w in self._workers:
@@ -219,9 +219,9 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             with densor.strict():
                 self.assertEqual(densor.get_strict_mode(), StrictMode.ERROR)
                 with self.assertRaises(densor.StrictFallbackError) as err_ctx:
-                    _ = torch.sort(x, dim=-1)
-                self.assertEqual(err_ctx.exception.op_name, "aten::sort")
-                self.assertIn("aten::sort.", err_ctx.exception.full_op)
+                    _ = torch.cumprod(x, dim=-1)
+                self.assertEqual(err_ctx.exception.op_name, "aten::cumprod")
+                self.assertIn("aten::cumprod.", err_ctx.exception.full_op)
                 for w in self._workers:
                     self.assertNotIn(RpcCommand.GET, w.recorded_cmds)
             self.assertEqual(densor.get_strict_mode(), StrictMode.WARN)

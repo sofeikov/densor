@@ -195,7 +195,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 y = torch.relu(x)
                 w = torch.randn(8, 4, device="densor:0")
                 mm_out = y @ w
-                sorted_vals, sorted_idx = torch.sort(mm_out, dim=-1)
+                cum_vals = torch.cumprod(mm_out, dim=-1)
                 densor.synchronize()
 
                 # 3. GET /api/cluster reflects live nodes, RTT, shards, and hub-and-spoke topology
@@ -258,7 +258,7 @@ class DashboardIntegrationTests(unittest.TestCase):
 
                 code, ops_fb = _http_json(f"{srv.url}/api/ops/recent?path=cpu_fallback")
                 self.assertEqual(code, 200)
-                self.assertTrue(any("sort" in op["full_op"] for op in ops_fb["ops"]))
+                self.assertTrue(any("cumprod" in op["full_op"] for op in ops_fb["ops"]))
                 self.assertTrue(all(op["path"] == OpPath.CPU_FALLBACK for op in ops_fb["ops"]))
 
                 code, ops_nat = _http_json(f"{srv.url}/api/ops/recent?path=native")
@@ -274,7 +274,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertGreater(local_sess["allocated_bytes"], 0)
 
                 # 7. Drop tensors & POST /api/gc (including empty body) clears storages and worker shards
-                del x, y, w, mm_out, sorted_vals, sorted_idx
+                del x, y, w, mm_out, cum_vals
                 code, gc_res = _http_json(f"{srv.url}/api/gc", method="POST", body=None)
                 self.assertEqual(code, 200)
                 self.assertTrue(gc_res["ok"])
