@@ -70,10 +70,10 @@ cd densor
 uv venv --python 3.12 .venv
 
 # On macOS (MPS):
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer shaperules setuptools ninja
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer shaperules safetensors setuptools ninja
 
 # On Ubuntu Linux (CUDA):
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn typer shaperules setuptools ninja
+uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn typer shaperules safetensors setuptools ninja
 
 # Compile densor._C once (single-arch on macOS) and install editable on both machines:
 .venv/bin/python setup.py build_ext --inplace
@@ -111,7 +111,7 @@ chmod +x build.sh densor-smi
 .venv/bin/python scripts/diagnose_qwen.py
 # A/B legacy CPU materialization path:
 .venv/bin/python scripts/diagnose_qwen.py --legacy-cpu-load
-# Direct parallel safetensors loader (header-only controller + worker slice streaming):
+# Direct parallel safetensors loader (controller metadata via safe_open + worker slice streaming):
 .venv/bin/python -c 'import densor; ts = densor.load_safetensors("Qwen/Qwen2.5-0.5B"); print(len(ts))'
 # HuggingFace from_pretrained hook for device_map="densor:0":
 .venv/bin/python -c 'import densor; m = densor.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="densor:0")'
@@ -207,7 +207,7 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
 
         <h2 id="safetensors">Direct parallel <code>safetensors</code> loading &amp; Tier-2 NVMe</h2>
         <p>
-          <code>densor.load_safetensors(...)</code> reads only safetensors JSON headers on the controller, plans dim-0 shards, and dispatches metadata-only <code>LOAD_SHARDS</code> RPCs so each worker streams its assigned file byte range directly into Tier-0 VRAM, Tier-1 pinned RAM, or Tier-2 NVMe <code>mmap</code> storage. <code>densor.from_pretrained(...)</code> / <code>densor.install_transformers_from_pretrained_hook()</code> routes HuggingFace <code>from_pretrained(..., device_map="densor:0")</code> through a <code>meta</code>-device skeleton + the direct loader. Tier-2 is enabled per worker with <code>--nvme-cache-dir</code> (<code>DENSOR_NVME_CACHE_DIR</code>) and optionally capped with <code>--nvme-budget</code> (<code>DENSOR_NVME_BUDGET</code>); LRU Tier-1 shards spill to sparse <code>mmap</code> files, oversized allocations route to Tier-2, <code>GET</code>/<code>GET_SLICE</code> inspect mapped shards without full materialization, and <code>PREFETCH</code> / <code>densor.prefetch(tensors)</code> asynchronously read-ahead Tier-2 &rarr; Tier-1.
+          <code>densor.load_safetensors(...)</code> uses <code>safetensors.safe_open</code> on the controller to inspect metadata only, plans dim-0 row slices, and dispatches metadata-only <code>LOAD_SHARDS</code> RPCs so each worker slices only its assigned rows with <code>safe_open</code> and streams them directly into Tier-0 VRAM, Tier-1 pinned RAM, or Tier-2 NVMe <code>mmap</code> storage. <code>densor.from_pretrained(...)</code> / <code>densor.install_transformers_from_pretrained_hook()</code> routes HuggingFace <code>from_pretrained(..., device_map="densor:0")</code> through a <code>meta</code>-device skeleton + the direct loader. Tier-2 is enabled per worker with <code>--nvme-cache-dir</code> (<code>DENSOR_NVME_CACHE_DIR</code>) and optionally capped with <code>--nvme-budget</code> (<code>DENSOR_NVME_BUDGET</code>); LRU Tier-1 shards spill to sparse <code>mmap</code> files, oversized allocations route to Tier-2, <code>GET</code>/<code>GET_SLICE</code> inspect mapped shards without full materialization, and <code>PREFETCH</code> / <code>densor.prefetch(tensors)</code> asynchronously read-ahead Tier-2 &rarr; Tier-1.
         </p>
         <pre class="code"><code># Direct tensors (dict name -> densor:0 tensor) from a local file/directory/index or HF repo id
 import densor, torch
@@ -298,7 +298,7 @@ with densor.profile() as prof:
               <tr><td class="mono">python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB --nvme-cache-dir /mnt/nvme/densor --nvme-budget 512GiB --default-lease-ttl 15 --reap-interval 0.5</td><td>Configure worker Tier-0 VRAM high-water cap (<code>DENSOR_VRAM_BUDGET</code>; defaults to <code>85%</code> on CUDA, off on MPS/CPU, <code>0</code> disables), Tier-1 pinned RAM budget (<code>DENSOR_RAM_BUDGET</code>; defaults to <code>75%</code> host RAM on CUDA), Tier-2 NVMe <code>mmap</code> cache directory (<code>DENSOR_NVME_CACHE_DIR</code>) and capacity cap (<code>DENSOR_NVME_BUDGET</code>; unbounded when omitted, <code>0</code> disables Tier-2), default lease TTL, and reaper polling cadence.</td></tr>
               <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, Tier-0/Tier-1/Tier-2 residency (<code>tier0_used</code>, <code>tier0_total</code>, <code>tier0_shards</code>, <code>tier1_used</code>, <code>tier1_total</code>, <code>tier1_shards</code>, <code>tier2_used</code>, <code>tier2_total</code>, <code>tier2_shards</code>, <code>tier2_enabled</code>, <code>nvme_cache_dir</code>, <code>nvme_budget</code>, <code>tier2_spills</code>, <code>tier2_promotions</code>, <code>tier2_prefetches</code>, <code>evictions</code>, <code>promotions</code>), <code>torch_allocated</code>, and OS telemetry per node.</td></tr>
               <tr><td class="mono">densor.print_status()</td><td>Logs unified pool totals and per-worker breakdown (including Tier-2 when enabled) via <code>densor.device_module</code>.</td></tr>
-              <tr><td class="mono">densor.load_safetensors(source, device="densor:0", dtype=None, tier=None, prefetch=False, revision=None, cache_dir=None, local_files_only=False, chunk_size=512)</td><td>Header-only parallel safetensors loader returning <code>{name: densor_tensor}</code>; accepts a file, directory, index JSON, sequence of files, or HF repo id, and dispatches bounded <code>LOAD_SHARDS</code> byte-range RPCs so worker-local files stream directly into Tier-0/Tier-1/Tier-2 without controller payload RAM.</td></tr>
+              <tr><td class="mono">densor.load_safetensors(source, device="densor:0", dtype=None, tier=None, prefetch=False, revision=None, cache_dir=None, local_files_only=False, chunk_size=512)</td><td>Parallel safetensors loader returning <code>{name: densor_tensor}</code>; accepts a file, directory, index JSON, sequence of files, or HF repo id, and dispatches bounded <code>LOAD_SHARDS</code> tensor-slice descriptors so worker-local files stream via <code>safe_open</code> directly into Tier-0/Tier-1/Tier-2 without controller payload RAM.</td></tr>
               <tr><td class="mono">densor.from_pretrained(repo_or_path, *, model_cls=None, device="densor:0", dtype=None, **kwargs) / densor.install_transformers_from_pretrained_hook()</td><td>HuggingFace integration that instantiates <code>PreTrainedModel</code> on <code>meta</code>, loads safetensors directly on workers, assigns parameters with <code>assign=True</code>, initializes remaining buffers, and only intercepts calls targeting <code>device_map</code>/<code>device=/&gt;"densor*"</code>.</td></tr>
               <tr><td class="mono">densor.prefetch(tensors)</td><td>Dispatches <code>PREFETCH</code> RPCs for Tier-2-backed shards so worker daemon threads asynchronously copy them into Tier-1 RAM ahead of compute.</td></tr>
               <tr><td class="mono">densor.configure_logging(level="INFO") / DENSOR_LOG_LEVEL</td><td>Configure structured <code>stderr</code> logging for Densor CLIs and applications (<code>DEBUG</code>, <code>INFO</code>, <code>WARNING</code>, <code>ERROR</code>).</td></tr>

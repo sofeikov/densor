@@ -49,14 +49,14 @@ function mountDispatchTracer(root) {
       label: "densor.load_safetensors('Qwen/Qwen2.5-0.5B')",
       kind: "Direct Parallel Safetensors (Header-Only)",
       verdictCls: "good",
-      wireBytes: "~metadata only: LOAD_SHARDS byte ranges (0 B controller payload)",
+      wireBytes: "~metadata only: LOAD_SHARDS tensor dim-0 slices (0 B controller payload)",
       cudaWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
       mpsWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
       stages: [
-        "Controller opens each .safetensors file and reads only the 8-byte length + tiny JSON header.",
-        "Loader computes dim-0 shard byte ranges and wraps unmaterialized densor tensors without fetching weights.",
+        "Controller inspects each .safetensors file via safetensors.safe_open without reading tensor payloads.",
+        "Loader reads tensor names/shapes/dtypes from safe_open metadata and wraps unmaterialized densor tensors without fetching weights.",
         "Bounded LOAD_SHARDS RPCs (metadata only, no tensor payloads) are dispatched in parallel per worker.",
-        "Each worker mmaps only its assigned byte range and copies in 64 MiB chunks directly into Tier-0/Tier-1/Tier-2.",
+        "Each worker slices only its assigned dim-0 rows via safe_open and copies in 64 MiB chunks directly into Tier-0/Tier-1/Tier-2.",
         "Optional densor.prefetch() / PREFETCH RPC asynchronously reads Tier-2 shards ahead into Tier-1 pinned RAM; Qwen2.5-0.5B loads in 1.197 s with +2.2 MiB controller RSS and 0 fallbacks."
       ]
     },

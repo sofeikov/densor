@@ -470,7 +470,7 @@ class DirectSafetensorsLoaderTests(unittest.TestCase):
                 self.assertLess(rss_after_bytes, 1024 * _MIB)
                 descs = [d for w in workers for d in w.loaded_descriptors]
                 self.assertEqual(len(descs), 8)
-                self.assertTrue(any(d["file_offset"] > 8 * _GIB for d in descs))
+                self.assertTrue(any(d["start"] > 0 for d in descs))
             finally:
                 if densor.RUNTIME._cluster is not None:
                     densor.RUNTIME._cluster.close()
