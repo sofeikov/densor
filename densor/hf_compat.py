@@ -9,7 +9,9 @@ from typing import Any
 
 import torch
 
+from .enums import Backend
 from .logging_utils import get_logger
+from .runtime import RUNTIME
 from .safetensors_loader import (
     _from_pretrained_direct,
     load_and_assign_into_model,
@@ -18,10 +20,21 @@ from .safetensors_loader import (
 
 logger = get_logger(__name__)
 
-_DENSOR_DEVICE_STR = "densor:0"
+_DENSOR_DEVICE_STR = f"{Backend.DENSOR}:0"
 _PATCH_LOCK = threading.Lock()
 _TRANSFORMERS_INSTALLED = False
 _ACCELERATE_INSTALLED = False
+
+_ORIG_FROM_PRETRAINED: Any = None
+_ORIG_NORMALIZE_DEVICE: Any = None
+_ORIG_SET_MODULE_TENSOR_TO_DEVICE: Any = None
+_ORIG_GET_MAX_MEMORY: Any = None
+_ORIG_DISPATCH_MODEL: Any = None
+_ORIG_LOAD_CHECKPOINT_IN_MODEL: Any = None
+_ORIG_LOAD_CHECKPOINT_SIGNATURE: inspect.Signature | None = None
+_ORIG_LOAD_CHECKPOINT_AND_DISPATCH: Any = None
+_ACCELERATE_UTILS_MODULE: Any = None
+_ACCELERATE_MODELING_MODULE: Any = None
 
 
 def is_densor_device_spec(spec: Any) -> bool:
@@ -34,10 +47,10 @@ def is_densor_device_spec(spec: Any) -> bool:
         ``True`` when any part of ``spec`` targets a densor device.
     """
     if isinstance(spec, torch.device):
-        return spec.type == "densor"
+        return spec.type == Backend.DENSOR
     if isinstance(spec, str):
         stripped = spec.strip().lower()
-        return stripped == "densor" or stripped.startswith("densor:")
+        return stripped == Backend.DENSOR or stripped.startswith(f"{Backend.DENSOR}:")
     if isinstance(spec, dict):
         return any(is_densor_device_spec(value) for value in spec.values())
     if isinstance(spec, (list, tuple)):
@@ -58,18 +71,16 @@ def canonical_densor_device(spec: Any) -> torch.device:
         ValueError: If the specification requests an unsupported densor index.
     """
     if isinstance(spec, torch.device):
-        if spec.type != "densor":
+        if spec.type != Backend.DENSOR:
             raise ValueError(f"Expected a densor device, got {spec!r}")
         if spec.index not in (None, 0):
             raise ValueError(f"densor exposes a single unified virtual device (densor:0), got {spec}")
         return torch.device(_DENSOR_DEVICE_STR)
     if isinstance(spec, str):
         stripped = spec.strip().lower()
-        if stripped == "densor":
+        if stripped == Backend.DENSOR or stripped == _DENSOR_DEVICE_STR:
             return torch.device(_DENSOR_DEVICE_STR)
-        if stripped == _DENSOR_DEVICE_STR:
-            return torch.device(_DENSOR_DEVICE_STR)
-        if stripped.startswith("densor:"):
+        if stripped.startswith(f"{Backend.DENSOR}:"):
             raise ValueError(f"densor exposes a single unified virtual device (densor:0), got {spec!r}")
         raise ValueError(f"Expected a densor device, got {spec!r}")
     raise ValueError(f"Expected a densor device string or torch.device, got {spec!r}")
@@ -120,8 +131,6 @@ def _densor_total_capacity_bytes() -> int:
     Raises:
         RuntimeError: If the cluster cannot be queried.
     """
-    from .runtime import RUNTIME
-
     cluster = RUNTIME._get_cluster()
     if cluster is None:
         try:
@@ -156,6 +165,282 @@ def _patch_attr(module: Any, name: str, replacement: Any) -> bool:
     return True
 
 
+def _wrapped_from_pretrained(
+    cls: Any,
+    pretrained_model_name_or_path: Any,
+    *model_args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Route densor-targeted ``from_pretrained`` calls through direct safetensors loading.
+
+    Args:
+        cls: Target ``PreTrainedModel`` subclass.
+        pretrained_model_name_or_path: Local checkpoint directory or HF repo id.
+        *model_args: Extra positional arguments.
+        **kwargs: Keyword arguments forwarded to the original or direct loader.
+
+    Returns:
+        Loaded model instance, or ``(model, loading_info)`` when requested.
+    """
+    target = kwargs.get("device_map")
+    if target is None:
+        target = kwargs.get("torch_device")
+    if target is None:
+        target = kwargs.get("device")
+    if not is_densor_device_spec(target):
+        return _ORIG_FROM_PRETRAINED(cls, pretrained_model_name_or_path, *model_args, **kwargs)
+    normalize_densor_device_map(target)
+    return _from_pretrained_direct(cls, pretrained_model_name_or_path, *model_args, **kwargs)
+
+
+def _wrapped_normalize_device(device: Any) -> Any:
+    """Normalize densor device specs while delegating other devices to accelerate.
+
+    Args:
+        device: Device specification to normalize.
+
+    Returns:
+        Canonical densor device or accelerate's normalized device.
+    """
+    if is_densor_device_spec(device):
+        return canonical_densor_device(device)
+    return _ORIG_NORMALIZE_DEVICE(device)
+
+
+def _wrapped_set_module_tensor_to_device(
+    module: torch.nn.Module,
+    tensor_name: str,
+    device: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Set a module parameter/buffer on densor using accelerate's semantics.
+
+    Args:
+        module: Target module.
+        tensor_name: Parameter or buffer name.
+        device: Target device specification.
+        *args: Positional arguments forwarded to accelerate.
+        **kwargs: Keyword arguments forwarded to accelerate.
+
+    Returns:
+        Result of accelerate's original ``set_module_tensor_to_device``.
+    """
+    if is_densor_device_spec(device):
+        device = canonical_densor_device(device)
+    return _ORIG_SET_MODULE_TENSOR_TO_DEVICE(module, tensor_name, device, *args, **kwargs)
+
+
+def _convert_size(value: Any) -> Any:
+    """Convert an accelerate memory size value to bytes when possible.
+
+    Args:
+        value: Integer, float, or human-readable size string.
+
+    Returns:
+        Converted integer byte count or original value.
+    """
+    if isinstance(value, str):
+        converter = getattr(_ACCELERATE_UTILS_MODULE, "convert_file_size_to_int", None)
+        if converter is None:
+            converter = getattr(_ACCELERATE_MODELING_MODULE, "convert_file_size_to_int", None)
+        if converter is not None:
+            return int(converter(value))
+        stripped = value.strip().lower()
+        units = {"kib": 1024, "mib": 1024**2, "gib": 1024**3, "kb": 1000, "mb": 1000**2, "gb": 1000**3}
+        for suffix, scale in units.items():
+            if stripped.endswith(suffix):
+                return int(float(stripped[: -len(suffix)].strip()) * scale)
+        return int(stripped)
+    return value
+
+
+def _wrapped_get_max_memory(max_memory: dict[Any, Any] | None = None) -> dict[Any, Any]:
+    """Return max-memory entries while recognizing densor devices.
+
+    Args:
+        max_memory: Optional user-provided memory map.
+
+    Returns:
+        Memory map with canonical densor capacity entries.
+    """
+    if max_memory is None or not any(is_densor_device_spec(key) for key in max_memory):
+        return _ORIG_GET_MAX_MEMORY(max_memory)
+    densor_entries: dict[Any, Any] = {}
+    other_entries: dict[Any, Any] = {}
+    for key, value in max_memory.items():
+        if is_densor_device_spec(key):
+            canonical_densor_device(key)
+            target = _DENSOR_DEVICE_STR
+            if value is None:
+                densor_entries[target] = _densor_total_capacity_bytes()
+            else:
+                densor_entries[target] = _convert_size(value)
+        else:
+            other_entries[key] = _convert_size(value)
+    resolved = _ORIG_GET_MAX_MEMORY(other_entries) if other_entries else {}
+    for key, value in densor_entries.items():
+        resolved[key] = value
+    return resolved
+
+
+def _wrapped_dispatch_model(
+    model: torch.nn.Module,
+    device_map: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Dispatch a model to densor without installing CPU/disk hooks.
+
+    Args:
+        model: Model to dispatch.
+        device_map: Target device map.
+        *args: Positional arguments forwarded for non-densor maps.
+        **kwargs: Keyword arguments forwarded for non-densor maps.
+
+    Returns:
+        The model, moved to densor if needed.
+
+    Raises:
+        ValueError: If the model still contains meta tensors.
+    """
+    if not is_densor_device_spec(device_map):
+        return _ORIG_DISPATCH_MODEL(model, device_map, *args, **kwargs)
+    normalize_densor_device_map(device_map)
+    needs_move = False
+    for tensor in list(model.parameters()) + [buffer for buffer in model.buffers() if buffer is not None]:
+        if tensor.device.type == Backend.META:
+            raise ValueError(
+                "Cannot dispatch a meta-device model to densor:0 without loading weights first; "
+                "load safetensors directly or pass a materialized model."
+            )
+        if tensor.device.type != Backend.DENSOR:
+            needs_move = True
+            break
+    if needs_move:
+        model.to(_DENSOR_DEVICE_STR)
+    return model
+
+
+def _bound_argument(
+    bound: inspect.BoundArguments | None,
+    call_kwargs: dict[str, Any],
+    name: str,
+    default: Any = None,
+) -> Any:
+    """Extract a named argument from a partial signature binding or keyword dict.
+
+    Args:
+        bound: Optional partial signature binding for the wrapped callable.
+        call_kwargs: Keyword arguments supplied to the wrapped callable.
+        name: Argument name to resolve.
+        default: Fallback value when the argument is absent.
+
+    Returns:
+        Resolved argument value or ``default``.
+    """
+    if bound is not None:
+        if name in bound.arguments:
+            return bound.arguments[name]
+        nested = bound.arguments.get("kwargs")
+        if isinstance(nested, dict) and name in nested:
+            return nested[name]
+    return call_kwargs.get(name, default)
+
+
+def _wrapped_load_checkpoint_in_model(
+    model: torch.nn.Module,
+    checkpoint: Any,
+    device_map: Any = None,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Load a checkpoint into a model, streaming safetensors directly for densor.
+
+    Args:
+        model: Target model (normally a meta-initialized skeleton).
+        checkpoint: Checkpoint file, index, directory, or repo id.
+        device_map: Target device map.
+        *args: Positional arguments forwarded to accelerate.
+        **kwargs: Keyword arguments forwarded to accelerate.
+
+    Returns:
+        ``None`` (matching accelerate's loader) or original loader result.
+
+    Raises:
+        ValueError: If ``strict=True`` and checkpoint keys are missing/unexpected.
+    """
+    if device_map is None or not is_densor_device_spec(device_map):
+        return _ORIG_LOAD_CHECKPOINT_IN_MODEL(model, checkpoint, device_map, *args, **kwargs)
+    normalized = normalize_densor_device_map(device_map)
+    if _is_repo_or_local_checkpoint(checkpoint):
+        bound: inspect.BoundArguments | None = None
+        if _ORIG_LOAD_CHECKPOINT_SIGNATURE is not None:
+            try:
+                bound = _ORIG_LOAD_CHECKPOINT_SIGNATURE.bind_partial(model, checkpoint, device_map, *args, **kwargs)
+            except TypeError:
+                bound = None
+        dtype_arg = _bound_argument(bound, kwargs, "dtype")
+        strict = bool(_bound_argument(bound, kwargs, "strict", False))
+        missing, unexpected = load_and_assign_into_model(
+            model,
+            checkpoint,
+            dtype=dtype_arg,
+            finalize=True,
+            strict=strict,
+        )
+        if strict and (missing or unexpected):
+            raise ValueError(
+                "Strict checkpoint loading failed for densor:0: "
+                f"missing={missing[:5]} unexpected={unexpected[:5]}"
+            )
+        return None
+    logger.warning(
+        "Checkpoint %r is not in safetensors format; falling back to accelerate's loader "
+        "(controller RAM may materialize checkpoint tensors).",
+        checkpoint,
+    )
+    try:
+        return _ORIG_LOAD_CHECKPOINT_IN_MODEL(model, checkpoint, normalized, *args, **kwargs)
+    except Exception:
+        logger.warning("Retrying non-densor accelerate checkpoint fallback with CPU materialization.")
+        return _ORIG_LOAD_CHECKPOINT_IN_MODEL(model, checkpoint, None, *args, **kwargs)
+
+
+def _wrapped_load_checkpoint_and_dispatch(
+    model: torch.nn.Module,
+    checkpoint: Any,
+    device_map: Any = None,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Normalize densor device maps before accelerate loads and dispatches a checkpoint.
+
+    Args:
+        model: Target model.
+        checkpoint: Checkpoint file, index, directory, or repo id.
+        device_map: Target device map.
+        *args: Positional arguments forwarded to accelerate.
+        **kwargs: Keyword arguments forwarded to accelerate.
+
+    Returns:
+        Dispatched model.
+    """
+    if device_map is None or not is_densor_device_spec(device_map):
+        return _ORIG_LOAD_CHECKPOINT_AND_DISPATCH(model, checkpoint, device_map, *args, **kwargs)
+    normalized = normalize_densor_device_map(device_map)
+    return _ORIG_LOAD_CHECKPOINT_AND_DISPATCH(model, checkpoint, normalized, *args, **kwargs)
+
+
+vars(_wrapped_from_pretrained)["_densor_hf_hook"] = True
+vars(_wrapped_normalize_device)["_densor_hf_hook"] = True
+vars(_wrapped_set_module_tensor_to_device)["_densor_hf_hook"] = True
+vars(_wrapped_get_max_memory)["_densor_hf_hook"] = True
+vars(_wrapped_dispatch_model)["_densor_hf_hook"] = True
+vars(_wrapped_load_checkpoint_in_model)["_densor_hf_hook"] = True
+vars(_wrapped_load_checkpoint_and_dispatch)["_densor_hf_hook"] = True
+
+
 def install_transformers_hook() -> bool:
     """Install an idempotent ``transformers`` ``from_pretrained`` compatibility hook.
 
@@ -167,53 +452,25 @@ def install_transformers_hook() -> bool:
         ``True`` if the hook is installed or already installed, ``False`` if
         ``transformers`` cannot be imported.
     """
-    global _TRANSFORMERS_INSTALLED
+    global _ORIG_FROM_PRETRAINED, _TRANSFORMERS_INSTALLED
     try:
         transformers_mod: Any = importlib.import_module("transformers")
     except ImportError:
         logger.debug("transformers is not installed; skipping from_pretrained hook")
         return False
-    PreTrainedModel: Any = getattr(transformers_mod, "PreTrainedModel", None)
-    if PreTrainedModel is None:
+    pretrained_model: Any = getattr(transformers_mod, "PreTrainedModel", None)
+    if pretrained_model is None:
         logger.warning("transformers.PreTrainedModel is unavailable; skipping from_pretrained hook")
         return False
-    current = PreTrainedModel.__dict__.get("from_pretrained")
+    current = pretrained_model.__dict__.get("from_pretrained")
     current_func = current.__func__ if isinstance(current, classmethod) else current
     if current_func is not None and getattr(current_func, "_densor_safetensors_hook", False):
         _TRANSFORMERS_INSTALLED = True
         return True
-    orig_func = current_func if current_func is not None else PreTrainedModel.from_pretrained
-
-    def _wrapped_from_pretrained(
-        cls: Any,
-        pretrained_model_name_or_path: Any,
-        *model_args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        """Route densor-targeted ``from_pretrained`` calls through direct safetensors loading.
-
-        Args:
-            cls: Target ``PreTrainedModel`` subclass.
-            pretrained_model_name_or_path: Local checkpoint directory or HF repo id.
-            *model_args: Extra positional arguments.
-            **kwargs: Keyword arguments forwarded to the original or direct loader.
-
-        Returns:
-            Loaded model instance, or ``(model, loading_info)`` when requested.
-        """
-        target = kwargs.get("device_map")
-        if target is None:
-            target = kwargs.get("torch_device")
-        if target is None:
-            target = kwargs.get("device")
-        if not is_densor_device_spec(target):
-            return orig_func(cls, pretrained_model_name_or_path, *model_args, **kwargs)
-        normalize_densor_device_map(target)
-        return _from_pretrained_direct(cls, pretrained_model_name_or_path, *model_args, **kwargs)
-
-    wrapped = classmethod(_wrapped_from_pretrained)
+    orig_func = current_func if current_func is not None else pretrained_model.from_pretrained
+    _ORIG_FROM_PRETRAINED = orig_func
     vars(_wrapped_from_pretrained)["_densor_safetensors_hook"] = True
-    PreTrainedModel.from_pretrained = wrapped
+    pretrained_model.from_pretrained = classmethod(_wrapped_from_pretrained)
     _TRANSFORMERS_INSTALLED = True
     logger.debug("Installed transformers from_pretrained hook for densor safetensors loading")
     return True
@@ -243,6 +500,10 @@ def install_accelerate_hook() -> bool:
         ``False`` if ``accelerate`` cannot be imported.
     """
     global _ACCELERATE_INSTALLED
+    global _ACCELERATE_MODELING_MODULE, _ACCELERATE_UTILS_MODULE
+    global _ORIG_DISPATCH_MODEL, _ORIG_GET_MAX_MEMORY, _ORIG_LOAD_CHECKPOINT_AND_DISPATCH
+    global _ORIG_LOAD_CHECKPOINT_IN_MODEL, _ORIG_LOAD_CHECKPOINT_SIGNATURE
+    global _ORIG_NORMALIZE_DEVICE, _ORIG_SET_MODULE_TENSOR_TO_DEVICE
     try:
         accelerate_mod: Any = importlib.import_module("accelerate")
         accelerate_utils: Any = importlib.import_module("accelerate.utils")
@@ -251,280 +512,56 @@ def install_accelerate_hook() -> bool:
     except ImportError:
         logger.debug("accelerate is not installed; skipping accelerate compatibility patches")
         return False
+    _ACCELERATE_UTILS_MODULE = accelerate_utils
+    _ACCELERATE_MODELING_MODULE = accelerate_modeling
 
     existing_dispatch = getattr(accelerate_big_modeling, "dispatch_model", None)
     if existing_dispatch is not None and getattr(existing_dispatch, "_densor_hf_hook", False):
         _ACCELERATE_INSTALLED = True
         return True
 
-    # Patch normalize_device so densor strings are canonicalized consistently.
     orig_normalize = getattr(accelerate_modeling, "normalize_device", None)
     if orig_normalize is not None and not getattr(orig_normalize, "_densor_hf_hook", False):
-        def _normalize_device(device: Any) -> Any:
-            """Normalize densor device specs while delegating other devices to accelerate.
+        _ORIG_NORMALIZE_DEVICE = orig_normalize
+        _patch_attr(accelerate_modeling, "normalize_device", _wrapped_normalize_device)
+        _patch_attr(accelerate_utils, "normalize_device", _wrapped_normalize_device)
 
-            Args:
-                device: Device specification to normalize.
-
-            Returns:
-                Canonical densor string or accelerate's normalized device.
-            """
-            if is_densor_device_spec(device):
-                return canonical_densor_device(device)
-            return orig_normalize(device)
-
-        vars(_normalize_device)["_densor_hf_hook"] = True
-        _patch_attr(accelerate_modeling, "normalize_device", _normalize_device)
-        _patch_attr(accelerate_utils, "normalize_device", _normalize_device)
-
-    # Patch set_module_tensor_to_device for densor targets.
     orig_set = getattr(accelerate_modeling, "set_module_tensor_to_device", None)
     if orig_set is not None and not getattr(orig_set, "_densor_hf_hook", False):
-        def _set_module_tensor_to_device(
-            module: torch.nn.Module,
-            tensor_name: str,
-            device: Any,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            """Set a module parameter/buffer on densor using accelerate's semantics.
+        _ORIG_SET_MODULE_TENSOR_TO_DEVICE = orig_set
+        _patch_attr(accelerate_modeling, "set_module_tensor_to_device", _wrapped_set_module_tensor_to_device)
+        _patch_attr(accelerate_utils, "set_module_tensor_to_device", _wrapped_set_module_tensor_to_device)
+        _patch_attr(accelerate_mod, "set_module_tensor_to_device", _wrapped_set_module_tensor_to_device)
 
-            Args:
-                module: Target module.
-                tensor_name: Parameter or buffer name.
-                device: Target device specification.
-                *args: Positional arguments forwarded to accelerate.
-                **kwargs: Keyword arguments forwarded to accelerate.
-
-            Returns:
-                Result of accelerate's original ``set_module_tensor_to_device``.
-            """
-            if is_densor_device_spec(device):
-                device = canonical_densor_device(device)
-            return orig_set(module, tensor_name, device, *args, **kwargs)
-
-        vars(_set_module_tensor_to_device)["_densor_hf_hook"] = True
-        _patch_attr(accelerate_modeling, "set_module_tensor_to_device", _set_module_tensor_to_device)
-        _patch_attr(accelerate_utils, "set_module_tensor_to_device", _set_module_tensor_to_device)
-        _patch_attr(accelerate_mod, "set_module_tensor_to_device", _set_module_tensor_to_device)
-
-    # Patch get_max_memory to accept densor keys and use cluster capacity.
     orig_get_max = getattr(accelerate_modeling, "get_max_memory", None)
     if orig_get_max is not None and not getattr(orig_get_max, "_densor_hf_hook", False):
-        def _convert_size(value: Any) -> Any:
-            """Convert an accelerate memory size value to bytes when possible.
+        _ORIG_GET_MAX_MEMORY = orig_get_max
+        _patch_attr(accelerate_modeling, "get_max_memory", _wrapped_get_max_memory)
+        _patch_attr(accelerate_utils, "get_max_memory", _wrapped_get_max_memory)
+        _patch_attr(accelerate_mod, "get_max_memory", _wrapped_get_max_memory)
 
-            Args:
-                value: Integer, float, or human-readable size string.
-
-            Returns:
-                Converted integer byte count or original value.
-            """
-            if isinstance(value, str):
-                converter = getattr(accelerate_utils, "convert_file_size_to_int", None)
-                if converter is None:
-                    converter = getattr(accelerate_modeling, "convert_file_size_to_int", None)
-                if converter is not None:
-                    return int(converter(value))
-                stripped = value.strip().lower()
-                units = {"kib": 1024, "mib": 1024**2, "gib": 1024**3, "kb": 1000, "mb": 1000**2, "gb": 1000**3}
-                for suffix, scale in units.items():
-                    if stripped.endswith(suffix):
-                        return int(float(stripped[: -len(suffix)].strip()) * scale)
-                return int(stripped)
-            return value
-
-        def _get_max_memory(max_memory: dict[Any, Any] | None = None) -> dict[Any, Any]:
-            """Return max-memory entries while recognizing densor devices.
-
-            Args:
-                max_memory: Optional user-provided memory map.
-
-            Returns:
-                Memory map with canonical densor capacity entries.
-            """
-            if max_memory is None or not any(is_densor_device_spec(k) for k in max_memory):
-                return orig_get_max(max_memory)
-            densor_entries: dict[Any, Any] = {}
-            other_entries: dict[Any, Any] = {}
-            for key, value in max_memory.items():
-                if is_densor_device_spec(key):
-                    canonical_densor_device(key)
-                    target = _DENSOR_DEVICE_STR
-                    if value is None:
-                        densor_entries[target] = _densor_total_capacity_bytes()
-                    else:
-                        densor_entries[target] = _convert_size(value)
-                else:
-                    other_entries[key] = _convert_size(value)
-            resolved = orig_get_max(other_entries) if other_entries else {}
-            for key, value in densor_entries.items():
-                resolved[key] = value
-            return resolved
-
-        vars(_get_max_memory)["_densor_hf_hook"] = True
-        _patch_attr(accelerate_modeling, "get_max_memory", _get_max_memory)
-        _patch_attr(accelerate_utils, "get_max_memory", _get_max_memory)
-        _patch_attr(accelerate_mod, "get_max_memory", _get_max_memory)
-
-    # Patch dispatch_model to treat an all-densor map as a single already-resident device.
     orig_dispatch = getattr(accelerate_big_modeling, "dispatch_model", None)
     if orig_dispatch is not None and not getattr(orig_dispatch, "_densor_hf_hook", False):
-        def _dispatch_model(
-            model: torch.nn.Module,
-            device_map: Any,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            """Dispatch a model to densor without installing CPU/disk hooks.
+        _ORIG_DISPATCH_MODEL = orig_dispatch
+        _patch_attr(accelerate_big_modeling, "dispatch_model", _wrapped_dispatch_model)
+        _patch_attr(accelerate_utils, "dispatch_model", _wrapped_dispatch_model)
+        _patch_attr(accelerate_mod, "dispatch_model", _wrapped_dispatch_model)
 
-            Args:
-                model: Model to dispatch.
-                device_map: Target device map.
-                *args: Positional arguments forwarded for non-densor maps.
-                **kwargs: Keyword arguments forwarded for non-densor maps.
-
-            Returns:
-                The model, moved to densor if needed.
-            """
-            if not is_densor_device_spec(device_map):
-                return orig_dispatch(model, device_map, *args, **kwargs)
-            normalized = normalize_densor_device_map(device_map)
-            _ = normalized
-            needs_move = False
-            for tensor in list(model.parameters()) + [b for b in model.buffers() if b is not None]:
-                if tensor.device.type == "meta":
-                    raise ValueError(
-                        "Cannot dispatch a meta-device model to densor:0 without loading weights first; "
-                        "load safetensors directly or pass a materialized model."
-                    )
-                if tensor.device.type != "densor":
-                    needs_move = True
-                    break
-            if needs_move:
-                model.to(_DENSOR_DEVICE_STR)
-            return model
-
-        vars(_dispatch_model)["_densor_hf_hook"] = True
-        _patch_attr(accelerate_big_modeling, "dispatch_model", _dispatch_model)
-        _patch_attr(accelerate_utils, "dispatch_model", _dispatch_model)
-        _patch_attr(accelerate_mod, "dispatch_model", _dispatch_model)
-
-    # Patch load_checkpoint_in_model to stream safetensors directly to workers.
     orig_load_ckpt = getattr(accelerate_modeling, "load_checkpoint_in_model", None)
     if orig_load_ckpt is not None and not getattr(orig_load_ckpt, "_densor_hf_hook", False):
-        orig_sig = inspect.signature(orig_load_ckpt)
+        _ORIG_LOAD_CHECKPOINT_IN_MODEL = orig_load_ckpt
+        _ORIG_LOAD_CHECKPOINT_SIGNATURE = inspect.signature(orig_load_ckpt)
+        _patch_attr(accelerate_modeling, "load_checkpoint_in_model", _wrapped_load_checkpoint_in_model)
+        _patch_attr(accelerate_utils, "load_checkpoint_in_model", _wrapped_load_checkpoint_in_model)
+        _patch_attr(accelerate_big_modeling, "load_checkpoint_in_model", _wrapped_load_checkpoint_in_model)
+        _patch_attr(accelerate_mod, "load_checkpoint_in_model", _wrapped_load_checkpoint_in_model)
 
-        def _load_checkpoint_in_model(
-            model: torch.nn.Module,
-            checkpoint: Any,
-            device_map: Any = None,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            """Load a checkpoint into a model, streaming safetensors directly for densor.
-
-            Args:
-                model: Target model (normally a meta-initialized skeleton).
-                checkpoint: Checkpoint file, index, directory, or repo id.
-                device_map: Target device map.
-                *args: Positional arguments forwarded to accelerate.
-                **kwargs: Keyword arguments forwarded to accelerate.
-
-            Returns:
-                ``None`` (matching accelerate's loader) or original loader result.
-            """
-            if device_map is None or not is_densor_device_spec(device_map):
-                return orig_load_ckpt(model, checkpoint, device_map, *args, **kwargs)
-            normalized = normalize_densor_device_map(device_map)
-            _ = normalized
-            if _is_repo_or_local_checkpoint(checkpoint):
-                try:
-                    bound = orig_sig.bind_partial(model, checkpoint, device_map, *args, **kwargs)
-                except TypeError:
-                    bound = None
-
-                def _bound_arg(name: str, default: Any = None) -> Any:
-                    """Extract a named argument from a partial signature binding or kwargs.
-
-                    Args:
-                        name: Argument name to resolve.
-                        default: Fallback value when the argument is absent.
-
-                    Returns:
-                        Resolved argument value or ``default``.
-                    """
-                    if bound is not None:
-                        if name in bound.arguments:
-                            return bound.arguments[name]
-                        nested = bound.arguments.get("kwargs")
-                        if isinstance(nested, dict) and name in nested:
-                            return nested[name]
-                    return kwargs.get(name, default)
-
-                dtype_arg = _bound_arg("dtype")
-                strict = bool(_bound_arg("strict", False))
-                missing, unexpected = load_and_assign_into_model(
-                    model,
-                    checkpoint,
-                    dtype=dtype_arg,
-                    finalize=True,
-                    strict=strict,
-                )
-                if strict and (missing or unexpected):
-                    raise ValueError(
-                        "Strict checkpoint loading failed for densor:0: "
-                        f"missing={missing[:5]} unexpected={unexpected[:5]}"
-                    )
-                return None
-            logger.warning(
-                "Checkpoint %r is not in safetensors format; falling back to accelerate's loader "
-                "(controller RAM may materialize checkpoint tensors).",
-                checkpoint,
-            )
-            try:
-                return orig_load_ckpt(model, checkpoint, normalized, *args, **kwargs)
-            except Exception:
-                logger.warning("Retrying non-densor accelerate checkpoint fallback with CPU materialization.")
-                return orig_load_ckpt(model, checkpoint, None, *args, **kwargs)
-
-        vars(_load_checkpoint_in_model)["_densor_hf_hook"] = True
-        _patch_attr(accelerate_modeling, "load_checkpoint_in_model", _load_checkpoint_in_model)
-        _patch_attr(accelerate_utils, "load_checkpoint_in_model", _load_checkpoint_in_model)
-        _patch_attr(accelerate_big_modeling, "load_checkpoint_in_model", _load_checkpoint_in_model)
-        _patch_attr(accelerate_mod, "load_checkpoint_in_model", _load_checkpoint_in_model)
-
-    # Patch load_checkpoint_and_dispatch to normalize string densor devices first.
     orig_load_dispatch = getattr(accelerate_big_modeling, "load_checkpoint_and_dispatch", None)
     if orig_load_dispatch is not None and not getattr(orig_load_dispatch, "_densor_hf_hook", False):
-        def _load_checkpoint_and_dispatch(
-            model: torch.nn.Module,
-            checkpoint: Any,
-            device_map: Any = None,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            """Normalize densor device maps before accelerate loads and dispatches a checkpoint.
-
-            Args:
-                model: Target model.
-                checkpoint: Checkpoint file, index, directory, or repo id.
-                device_map: Target device map.
-                *args: Positional arguments forwarded to accelerate.
-                **kwargs: Keyword arguments forwarded to accelerate.
-
-            Returns:
-                Dispatched model.
-            """
-            if device_map is None or not is_densor_device_spec(device_map):
-                return orig_load_dispatch(model, checkpoint, device_map, *args, **kwargs)
-            normalized = normalize_densor_device_map(device_map)
-            return orig_load_dispatch(model, checkpoint, normalized, *args, **kwargs)
-
-        vars(_load_checkpoint_and_dispatch)["_densor_hf_hook"] = True
-        _patch_attr(accelerate_big_modeling, "load_checkpoint_and_dispatch", _load_checkpoint_and_dispatch)
-        _patch_attr(accelerate_utils, "load_checkpoint_and_dispatch", _load_checkpoint_and_dispatch)
-        _patch_attr(accelerate_mod, "load_checkpoint_and_dispatch", _load_checkpoint_and_dispatch)
+        _ORIG_LOAD_CHECKPOINT_AND_DISPATCH = orig_load_dispatch
+        _patch_attr(accelerate_big_modeling, "load_checkpoint_and_dispatch", _wrapped_load_checkpoint_and_dispatch)
+        _patch_attr(accelerate_utils, "load_checkpoint_and_dispatch", _wrapped_load_checkpoint_and_dispatch)
+        _patch_attr(accelerate_mod, "load_checkpoint_and_dispatch", _wrapped_load_checkpoint_and_dispatch)
 
     _ACCELERATE_INSTALLED = True
     logger.debug("Installed accelerate compatibility hooks for densor device_map")

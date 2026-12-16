@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from .enums import MemoryTier, RpcCommand
+from .enums import Backend, MemoryTier, RpcCommand
 from .logging_utils import get_logger
 from .protocol import dtype_to_name, name_to_dtype, normalize_dtype
 from .runtime import RUNTIME
@@ -326,7 +326,7 @@ def _shard_file_ranges(info: SafetensorsTensorInfo, shards: Sequence[Any]) -> li
 def load_safetensors(
     source: str | Path | Sequence[str | Path],
     *,
-    device: str = "densor:0",
+    device: str = f"{Backend.DENSOR}:0",
     dtype: torch.dtype | str | None = None,
     tier: str | MemoryTier | None = None,
     prefetch: bool = False,
@@ -363,7 +363,7 @@ def load_safetensors(
     Raises:
         ValueError: If ``device`` is not a densor device, ``tier`` is invalid, or headers are malformed.
     """
-    if not str(device).startswith("densor"):
+    if not str(device).startswith(Backend.DENSOR):
         raise ValueError(f"load_safetensors targets densor devices only, got {device!r}")
     tier_req: str | None = None
     if tier is not None and str(tier).lower() != "auto":
@@ -519,7 +519,7 @@ def prefetch_tensors(tensors: torch.Tensor | Sequence[torch.Tensor]) -> int:
         cluster = RUNTIME.connect()
     by_worker: dict[int, list[int]] = {}
     for t in items_in:
-        if t.device.type != "densor":
+        if t.device.type != Backend.DENSOR:
             continue
         try:
             entry = RUNTIME._get_entry(t)
@@ -548,9 +548,9 @@ def _is_densor_device_spec(spec: Any) -> bool:
         ``True`` when the specification targets a ``densor`` device.
     """
     if isinstance(spec, torch.device):
-        return spec.type == "densor"
+        return spec.type == Backend.DENSOR
     if isinstance(spec, str):
-        return spec.strip().lower().startswith("densor")
+        return spec.strip().lower().startswith(Backend.DENSOR)
     if isinstance(spec, dict):
         return any(_is_densor_device_spec(v) for v in spec.values())
     return False
@@ -570,79 +570,25 @@ def _parse_dtype_arg(value: Any) -> torch.dtype | None:
     return normalize_dtype(value)
 
 
-def _materialize_meta_tensors(model: torch.nn.Module, *, device: str) -> None:
-    """Replace remaining meta parameters/buffers with empty tensors on ``device``.
-
-    Args:
-        model: Model whose meta tensors should be materialized.
-        device: Target device string for new tensors.
-    """
-    for module in model.modules():
-        for param_name, param in list(module._parameters.items()):
-            if param is not None and param.device.type == "meta":
-                module._parameters[param_name] = torch.nn.Parameter(
-                    torch.empty(tuple(param.shape), dtype=param.dtype, device=device),
-                    requires_grad=param.requires_grad,
-                )
-        for buf_name, buf in list(module._buffers.items()):
-            if buf is not None and buf.device.type == "meta":
-                module._buffers[buf_name] = torch.empty(tuple(buf.shape), dtype=buf.dtype, device=device)
-
-
-def _migrate_non_densor_tensors_to_densor(model: torch.nn.Module, *, device: str = "densor:0") -> None:
-    """Move any remaining CPU parameters/buffers to densor while preserving aliasing.
-
-    Args:
-        model: Model whose remaining tensors should live on densor.
-        device: Target densor device string.
-
-    Raises:
-        RuntimeError: If meta parameters/buffers remain after initialization.
-    """
-    param_memo: dict[int, torch.nn.Parameter] = {}
-    buffer_memo: dict[int, torch.Tensor] = {}
-    for module in model.modules():
-        for param_name, param in list(module._parameters.items()):
-            if param is None:
-                continue
-            if param.device.type == "meta":
-                raise RuntimeError(f"Parameter {param_name!r} remained on meta device after loading")
-            if param.device.type != "densor":
-                key = id(param)
-                if key not in param_memo:
-                    new_param = torch.nn.Parameter(
-                        param.detach().to(device),
-                        requires_grad=param.requires_grad,
-                    )
-                    new_param.__dict__.update(getattr(param, "__dict__", {}))
-                    param_memo[key] = new_param
-                module._parameters[param_name] = param_memo[key]
-        for buf_name, buf in list(module._buffers.items()):
-            if buf is None:
-                continue
-            if buf.device.type == "meta":
-                raise RuntimeError(f"Buffer {buf_name!r} remained on meta device after loading")
-            if buf.device.type != "densor":
-                key = id(buf)
-                if key not in buffer_memo:
-                    buffer_memo[key] = buf.detach().to(device)
-                module._buffers[buf_name] = buffer_memo[key]
-
-
 def _finalize_loaded_model(model: torch.nn.Module) -> None:
     """Initialize missing buffers and ensure every model tensor lives on densor.
 
     Args:
         model: Model whose checkpoint weights have already been assigned.
+
+    Raises:
+        RuntimeError: If meta parameters or buffers remain after initialization.
     """
+    densor_device = torch.device(f"{Backend.DENSOR}:0")
+    cpu_device = torch.device(Backend.CPU)
     for param in model.parameters():
-        if param.device.type != "meta":
+        if param.device.type != Backend.META:
             try:
                 setattr(param, "_is_hf_initialized", True)  # noqa: B010
             except Exception:
                 pass
     for buffer in model.buffers():
-        if buffer is not None and buffer.device.type != "meta":
+        if buffer is not None and buffer.device.type != Backend.META:
             try:
                 setattr(buffer, "_is_hf_initialized", True)  # noqa: B010
             except Exception:
@@ -656,7 +602,16 @@ def _finalize_loaded_model(model: torch.nn.Module) -> None:
     # Missing non-persistent buffers (for example RoPE inv_freq) are materialized
     # briefly on CPU for HF initialization, then migrated to densor:0 below so the
     # returned model contains no CPU tensors.
-    _materialize_meta_tensors(model, device="cpu")
+    for module in model.modules():
+        for param_name, param in list(module._parameters.items()):
+            if param is not None and param.device.type == Backend.META:
+                module._parameters[param_name] = torch.nn.Parameter(
+                    torch.empty(tuple(param.shape), dtype=param.dtype, device=cpu_device),
+                    requires_grad=param.requires_grad,
+                )
+        for buf_name, buf in list(module._buffers.items()):
+            if buf is not None and buf.device.type == Backend.META:
+                module._buffers[buf_name] = torch.empty(tuple(buf.shape), dtype=buf.dtype, device=cpu_device)
     initialize_weights = getattr(model, "initialize_weights", None)
     if callable(initialize_weights):
         try:
@@ -664,7 +619,34 @@ def _finalize_loaded_model(model: torch.nn.Module) -> None:
                 initialize_weights()
         except Exception as exc:
             logger.debug("HuggingFace initialize_weights failed during direct load: %s", exc)
-    _migrate_non_densor_tensors_to_densor(model)
+    param_memo: dict[int, torch.nn.Parameter] = {}
+    buffer_memo: dict[int, torch.Tensor] = {}
+    for module in model.modules():
+        for param_name, param in list(module._parameters.items()):
+            if param is None:
+                continue
+            if param.device.type == Backend.META:
+                raise RuntimeError(f"Parameter {param_name!r} remained on meta device after loading")
+            if param.device.type != Backend.DENSOR:
+                key = id(param)
+                if key not in param_memo:
+                    new_param = torch.nn.Parameter(
+                        param.detach().to(densor_device),
+                        requires_grad=param.requires_grad,
+                    )
+                    new_param.__dict__.update(getattr(param, "__dict__", {}))
+                    param_memo[key] = new_param
+                module._parameters[param_name] = param_memo[key]
+        for buf_name, buf in list(module._buffers.items()):
+            if buf is None:
+                continue
+            if buf.device.type == Backend.META:
+                raise RuntimeError(f"Buffer {buf_name!r} remained on meta device after loading")
+            if buf.device.type != Backend.DENSOR:
+                key = id(buf)
+                if key not in buffer_memo:
+                    buffer_memo[key] = buf.detach().to(densor_device)
+                module._buffers[buf_name] = buffer_memo[key]
     tie_weights_after = getattr(model, "tie_weights", None)
     if callable(tie_weights_after):
         try:
@@ -715,6 +697,53 @@ def _assign_state_to_model(
     return list(missing), unexpected, mismatched
 
 
+def _load_auto_config(
+    transformers: Any,
+    source: Any,
+    *,
+    revision: str | None,
+    cache_dir: str | Path | None,
+    trust_remote_code: bool,
+    local_files_only: bool,
+    token: str | bool | None,
+    subfolder: str,
+    code_revision: Any,
+) -> Any:
+    """Load a HuggingFace config from a local path or repository id.
+
+    Args:
+        transformers: Imported ``transformers`` module.
+        source: Config path or model repository id.
+        revision: Optional HuggingFace revision.
+        cache_dir: Optional HuggingFace cache directory.
+        trust_remote_code: Whether remote model code may execute.
+        local_files_only: Restrict resolution to cached files.
+        token: Optional HuggingFace auth token.
+        subfolder: Optional checkpoint subfolder.
+        code_revision: Optional remote-code revision.
+
+    Returns:
+        Loaded HuggingFace config object.
+    """
+    config_kwargs: dict[str, Any] = {
+        "revision": revision,
+        "cache_dir": cache_dir,
+        "trust_remote_code": trust_remote_code,
+        "local_files_only": local_files_only,
+        "token": token,
+    }
+    if subfolder:
+        config_kwargs["subfolder"] = subfolder
+    if code_revision is not None:
+        config_kwargs["code_revision"] = code_revision
+    try:
+        return transformers.AutoConfig.from_pretrained(source, **config_kwargs)
+    except TypeError:
+        for optional_key in ("subfolder", "code_revision"):
+            config_kwargs.pop(optional_key, None)
+        return transformers.AutoConfig.from_pretrained(source, **config_kwargs)
+
+
 def _from_pretrained_direct(
     cls: Any,
     pretrained_model_name_or_path: str | os.PathLike[str],
@@ -755,38 +784,19 @@ def _from_pretrained_direct(
     ignore_mismatched_sizes = bool(kwargs.get("ignore_mismatched_sizes", False))
     output_loading_info = bool(kwargs.get("output_loading_info", False))
     config_arg = kwargs.get("config")
-
-    def _load_config(source: Any) -> Any:
-        """Load a config from a local path or repo id.
-
-        Args:
-            source: Config path or model repository id.
-
-        Returns:
-            Loaded config object.
-        """
-        config_kwargs: dict[str, Any] = {
-            "revision": revision,
-            "cache_dir": cache_dir,
-            "trust_remote_code": trust_remote_code,
-            "local_files_only": local_files_only,
-            "token": token,
-        }
-        if subfolder:
-            config_kwargs["subfolder"] = subfolder
-        if code_revision is not None:
-            config_kwargs["code_revision"] = code_revision
-        try:
-            return transformers.AutoConfig.from_pretrained(source, **config_kwargs)
-        except TypeError:
-            for optional_key in ("subfolder", "code_revision"):
-                config_kwargs.pop(optional_key, None)
-            return transformers.AutoConfig.from_pretrained(source, **config_kwargs)
-
+    config_args = {
+        "revision": revision,
+        "cache_dir": cache_dir,
+        "trust_remote_code": trust_remote_code,
+        "local_files_only": local_files_only,
+        "token": token,
+        "subfolder": subfolder,
+        "code_revision": code_revision,
+    }
     if config_arg is None:
-        config = _load_config(pretrained_model_name_or_path)
+        config = _load_auto_config(transformers, pretrained_model_name_or_path, **config_args)
     elif isinstance(config_arg, str):
-        config = _load_config(config_arg)
+        config = _load_auto_config(transformers, config_arg, **config_args)
     else:
         config = config_arg
     if raw_dtype == "auto" and dtype_arg is None:
@@ -799,7 +809,7 @@ def _from_pretrained_direct(
             init_kwargs[key] = kwargs[key]
     if dtype_arg is not None:
         init_kwargs["dtype"] = dtype_arg
-    with torch.device("meta"):
+    with torch.device(Backend.META):
         try:
             model = cls._from_config(config, **init_kwargs)
         except TypeError:
@@ -843,6 +853,7 @@ def install_transformers_from_pretrained_hook() -> bool:
         ``True`` when the hook is installed (or was already installed), ``False`` if
         ``transformers`` cannot be imported.
     """
+    # Local import breaks the safetensors_loader <-> hf_compat import cycle.
     from .hf_compat import install_transformers_hook
 
     return install_transformers_hook()
@@ -852,7 +863,7 @@ def from_pretrained(
     pretrained_model_name_or_path: str | os.PathLike[str],
     *model_args: Any,
     model_cls: Any | None = None,
-    device: str = "densor:0",
+    device: str = f"{Backend.DENSOR}:0",
     dtype: torch.dtype | str | None = None,
     **kwargs: Any,
 ) -> Any:
