@@ -136,21 +136,30 @@ class NativeTransportTests(unittest.TestCase):
         del data
         gc.collect()
         self.assertEqual(bytes(sliced), b"cdef")
+        # Release earlier lease holders before tightening the pool budget so
+        # accounting is independent of test execution order.
+        del snap_t, sliced
+        gc.collect()
 
-        # Small pool budget exercises reuse and fallback telemetry.
-        net.configure_staging_budget(8192)
+        # Small pool budget exercises reuse and fallback telemetry. Include any
+        # still-live leases left by earlier tests in the base budget so the
+        # assertions are deterministic regardless of test execution order.
+        in_use_before = int(net.staging_stats()["in_use_bytes"])
+        budget = in_use_before + 8192
+        net.configure_staging_budget(budget)
         before = net.staging_stats()
         p1 = net.payload_from_bytes(b"x" * 4096)
         p2 = net.payload_from_bytes(b"y" * 4096)
         del p1, p2
         gc.collect()
         p3 = net.payload_from_bytes(b"z" * 4096)
-        large = net.payload_from_bytes(b"q" * (256 * 1024))
+        large_size = budget + 4096
+        large = net.payload_from_bytes(b"q" * large_size)
         after = net.staging_stats()
         self.assertGreaterEqual(after["reuse_hits"], before["reuse_hits"] + 1)
         self.assertGreaterEqual(after["fallbacks"], before["fallbacks"] + 1)
         self.assertEqual(len(p3), 4096)
-        self.assertEqual(len(large), 256 * 1024)
+        self.assertEqual(len(large), large_size)
         del p3, large
         gc.collect()
 

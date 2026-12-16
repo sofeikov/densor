@@ -114,6 +114,24 @@ class StagingPool {
   void set_budget(size_t budget) {
     std::lock_guard<std::mutex> lock(mu_);
     budget_bytes_ = budget;
+    // Evict idle cached blocks that no longer fit a lowered/disabled budget so
+    // subsequent large requests deterministically exercise the fallback path.
+    for (auto it = free_lists_.begin();
+         it != free_lists_.end() && (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_);) {
+      auto& vec = it->second;
+      while (!vec.empty() && (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_)) {
+        Block* victim = vec.back();
+        vec.pop_back();
+        allocated_bytes_ -= victim->capacity;
+        freed_++;
+        delete victim;
+      }
+      if (vec.empty()) {
+        it = free_lists_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   size_t budget() const {
