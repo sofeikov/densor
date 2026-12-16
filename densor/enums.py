@@ -80,6 +80,15 @@ class RpcCommand(StrEnum):
     SEARCHSORTED = "SEARCHSORTED"
     LOAD_SHARDS = "LOAD_SHARDS"
     PREFETCH = "PREFETCH"
+    P2P_CONFIGURE = "P2P_CONFIGURE"
+    P2P_STATUS = "P2P_STATUS"
+    P2P_WAIT = "P2P_WAIT"
+    P2P_ABORT = "P2P_ABORT"
+    SEND_SHARD = "SEND_SHARD"
+    RECV_SHARD = "RECV_SHARD"
+    ALL_GATHER = "ALL_GATHER"
+    ALL_REDUCE = "ALL_REDUCE"
+    REDUCE_SCATTER = "REDUCE_SCATTER"
 
 
 SESSION_COMMANDS: frozenset[RpcCommand] = frozenset(
@@ -95,7 +104,38 @@ SESSION_LIFECYCLE_COMMANDS: frozenset[RpcCommand] = frozenset(
         RpcCommand.UNREGISTER_SESSION,
     }
 )
-CONTROL_NO_DELAY_COMMANDS: frozenset[RpcCommand] = SESSION_COMMANDS | frozenset({RpcCommand.INFO})
+CONTROL_NO_DELAY_COMMANDS: frozenset[RpcCommand] = SESSION_COMMANDS | frozenset(
+    {
+        RpcCommand.INFO,
+        RpcCommand.P2P_CONFIGURE,
+        RpcCommand.P2P_STATUS,
+        RpcCommand.P2P_WAIT,
+        RpcCommand.P2P_ABORT,
+        RpcCommand.SEND_SHARD,
+        RpcCommand.RECV_SHARD,
+        RpcCommand.ALL_GATHER,
+        RpcCommand.ALL_REDUCE,
+        RpcCommand.REDUCE_SCATTER,
+    }
+)
+P2P_JOB_COMMANDS: frozenset[RpcCommand] = frozenset(
+    {
+        RpcCommand.SEND_SHARD,
+        RpcCommand.RECV_SHARD,
+        RpcCommand.ALL_GATHER,
+        RpcCommand.ALL_REDUCE,
+        RpcCommand.REDUCE_SCATTER,
+    }
+)
+NON_BATCHABLE_COMMANDS: frozenset[RpcCommand] = frozenset(
+    {
+        RpcCommand.P2P_CONFIGURE,
+        RpcCommand.P2P_STATUS,
+        RpcCommand.P2P_WAIT,
+        RpcCommand.P2P_ABORT,
+        *P2P_JOB_COMMANDS,
+    }
+)
 
 
 class SafetensorsDtype(StrEnum):
@@ -348,6 +388,29 @@ class ProbeAction(StrEnum):
     CLEAR_PROBE = "clear_probe"
 
 
+class P2PAlgorithm(StrEnum):
+    """Collective communication algorithms for worker peer rings/trees."""
+
+    RING = "ring"
+    TREE = "tree"
+
+
+class PeerFrameKind(StrEnum):
+    """Frame command identifiers exchanged over direct worker-to-worker links."""
+
+    HELLO = "PEER_HELLO"
+    HELLO_ACK = "PEER_HELLO_ACK"
+    CHUNK = "P2P_CHUNK"
+    ABORT = "P2P_ABORT"
+
+
+class P2PCollectiveOp(StrEnum):
+    """Reduce operations supported by P2P collective workers."""
+
+    SUM = "sum"
+    MEAN = "mean"
+
+
 class WireCompression(StrEnum):
     """Optional wire payload compression codecs."""
 
@@ -376,6 +439,11 @@ __all__ = [
     "OpPath",
     "ProbeAction",
     "ReduceOp",
+    "NON_BATCHABLE_COMMANDS",
+    "P2PAlgorithm",
+    "P2PCollectiveOp",
+    "P2P_JOB_COMMANDS",
+    "PeerFrameKind",
     "RpcCommand",
     "SESSION_COMMANDS",
     "SESSION_LIFECYCLE_COMMANDS",

@@ -172,6 +172,7 @@ model = AutoModelForCausalLM.from_pretrained(
   ├─ Dim-0 shard splitter + 50 ms C++ deleter GC sweeper
   ├─ Full-duplex async pipelining, TCP BATCH coalescing & shaperules sync barriers
   ├─ Native C++ data plane (densor._net): GIL-free !QQ framing, pinned staging pool, optional LZ4 / BF16 / FP8 wire codecs
+  ├─ P2P peer mesh (densor/p2p.py): authenticated worker-to-worker links, ring ALL_GATHER / ALL_REDUCE / REDUCE_SCATTER, SEND_SHARD / RECV_SHARD, chunked Tier-2 streaming
   ├─ 3s session-lease HEARTBEAT + crash-safe worker reaper
   └─ Native distributed kernels + schema-aware CPU fallback
          │
@@ -183,6 +184,7 @@ model = AutoModelForCausalLM.from_pretrained(
   └─► Tier-1 Pinned DDR5 (48 GiB)
   └─► Tier-2 NVMe mmap cache (optional --nvme-cache-dir)
   └─► Direct safetensors LOAD_SHARDS + PREFETCH read-ahead
+  └─► Direct peer data plane (P2P mesh) -> other workers (0 controller tensor payload)
   └─► nvml_shim/libnvidia-ml.so.1 -> real /usr/bin/nvidia-smi (~89.5 GiB+)
 ```
 
@@ -283,6 +285,12 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 #   .venv/bin/python -m densor.worker --compress lz4 --wire-dtype bf16 --staging-pool-bytes 64MiB
 #   DENSOR_WIRE_COMPRESS=lz4 DENSOR_WIRE_DTYPE=bf16 python train.py
 #   (or set DENSOR_CUDA_VRAM_BUDGET / DENSOR_CUDA_RAM_BUDGET before ./scripts/start_cluster.sh)
+# Direct worker-to-worker P2P mesh (issue #10; wired automatically when the controller connects;
+# disable with DENSOR_P2P_DISABLE=1 and endpoints may include p2p_host/p2p_port):
+#   .venv/bin/python -m densor.worker --advertise-host 100.x.y.z --advertise-port 7701 \
+#       --p2p-chunk-bytes 4MiB --p2p-timeout-s 60 --p2p-algo ring
+#   env: DENSOR_P2P_CHUNK_BYTES, DENSOR_P2P_TIMEOUT_S, DENSOR_P2P_ALGO=ring|tree
+#   Python controller helpers: densor.collectives.{all_gather,all_reduce,reduce_scatter,send_shard,recv_shard,reshard_shard}
 
 # Stop workers and SSH tunnel when finished
 ./scripts/stop_cluster.sh
@@ -322,8 +330,9 @@ with densor.strict("error"), densor.profile() as prof:
 
 - **UX-first prototype, not speed-first:** Shipping tensors over TCP and falling back to controller CPU for unimplemented ops trades latency for 100% PyTorch transparency. Over Tailscale / SSH `-R` (`2.80–3.45 ms` RTT, `35–55 MB/s`), dense 50/50 `_handle_mm` weight gathers dominate latency (`27.07 s` vs `12.23 ms` native CUDA on `4L-d1024`).
 - **Why `densor:0` instead of `cuda:0`?** Literal `cuda:0` dispatches precompiled NVIDIA PTX/SASS and flat 64-bit VRAM pointers — Apple Metal cannot execute SASS, and Ethernet isn't NVLink. Intercepting one level higher at ATen (`PrivateUse1`) unlocks true cross-vendor execution.
-- **Shipped in v0.3 so far:** Native `.out` overloads, `convolution_overrideable`, `Float8_e4m3fn`/`_scaled_mm`, Qwen4 MoE/GatedDeltaNet/PLE kernels (`#44`, `#48`), co-tenant autograd (`#45`), direct parallel `safetensors` loading + HuggingFace `device_map="densor:0"` hook (`#12`), unmodified `transformers`/`accelerate` `densor.enable_hf()` compatibility (`#23`), Tier-2 NVMe `mmap` spill with async read-ahead (`#12`), and the native `densor._net` transport/compression layer (`#11`). **Next up:** Capacity-weighted & zero-gather placement algebra (`#4` — eliminating `_handle_mm` RHS transfers and unlocking >`53.6 GB` asymmetric pools), lazy DAG fusion & prefetching (`#9`), and P2P data plane (`#10`). See [docs/reports/v0.2-validation-report.md](docs/reports/v0.2-validation-report.md).
+- **Shipped in v0.3 so far:** Native `.out` overloads, `convolution_overrideable`, `Float8_e4m3fn`/`_scaled_mm`, Qwen4 MoE/GatedDeltaNet/PLE kernels (`#44`, `#48`), co-tenant autograd (`#45`), direct parallel `safetensors` loading + HuggingFace `device_map="densor:0"` hook (`#12`), unmodified `transformers`/`accelerate` `densor.enable_hf()` compatibility (`#23`), Tier-2 NVMe `mmap` spill with async read-ahead (`#12`), the native `densor._net` transport/compression layer (`#11`), and the direct worker-to-worker P2P mesh & ring collectives (`#10`). **Next up:** Capacity-weighted & zero-gather placement algebra (`#4` — unlocking >`53.6 GB` asymmetric pools), lazy DAG fusion & prefetching (`#9`). See [docs/reports/v0.2-validation-report.md](docs/reports/v0.2-validation-report.md).
 - **Shipped data-plane upgrades (`#11`):** Native `densor._net` framing/socket I/O with GIL released, pooled pinned staging buffers (`DENSOR_STAGING_POOL_BYTES`), zero-copy `WirePayload` views, and opt-in LZ4 / BF16 / FP8 wire casting negotiated through `PING` with automatic raw fallback. See [docs/design/0011-native-transport-pinned-staging-wire-compression.md](docs/design/0011-native-transport-pinned-staging-wire-compression.md).
+- **Shipped P2P mesh & ring collectives (`#10`):** Controller distributes an authenticated peer topology (`P2P_CONFIGURE`, topology epochs + shared token) and sends only tiny zero-payload schedule instructions; workers open persistent direct TCP links on their existing listener and execute `ALL_GATHER`, `ALL_REDUCE`, `REDUCE_SCATTER`, and `SEND_SHARD`/`RECV_SHARD` with bounded `DENSOR_P2P_CHUNK_BYTES` streaming over the `#11` native framing/staging/LZ4 data plane. `aten::mm` RHS broadcasts, transpose-A `MM_PARTIAL` sums, multi-shard reductions, and cross-worker `copy_`/resharding move **0 tensor payload bytes through the controller** (verified in `tests/test_p2p_collectives.py`), including tensors larger than Tier-0/Tier-1 and the staging pool that stream through Tier-2 NVMe. Dashboard topology now renders real `p2p` mesh edges and per-worker P2P counters. See [docs/design/0010-p2p-mesh-ring-collectives.md](docs/design/0010-p2p-mesh-ring-collectives.md).
 
 ## License
 

@@ -18,6 +18,7 @@ import torch
 
 from . import transport
 from .enums import (
+    NON_BATCHABLE_COMMANDS,
     SESSION_LIFECYCLE_COMMANDS,
     RpcCommand,
     WireCompression,
@@ -335,6 +336,8 @@ class WorkerClient:
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
         staging_pool_bytes: int | None = None,
+        p2p_host: str | None = None,
+        p2p_port: int | None = None,
     ) -> None:
         """Initialize a TCP client targeting a single :class:`DensorWorker`.
 
@@ -356,9 +359,13 @@ class WorkerClient:
             wire_compress: Optional outgoing/response compression mode (defaults to env/off).
             wire_dtype: Optional outgoing/response wire dtype mode (defaults to env/off).
             staging_pool_bytes: Optional native staging buffer pool budget override.
+            p2p_host: Optional peer-reachable host override for direct P2P links.
+            p2p_port: Optional peer-reachable port override for direct P2P links.
         """
         self.host: str = host
         self.port: int = int(port)
+        self.p2p_host: str | None = p2p_host
+        self.p2p_port: int | None = int(p2p_port) if p2p_port is not None else None
         self.name: str = name or f"{host}:{port}"
         self.timeout: float = timeout
         self.rpc_observer: RpcObserver | None = rpc_observer
@@ -1343,13 +1350,17 @@ class WorkerClient:
             if self._closed:
                 raise ConnectionError(f"WorkerClient {self.name} is closed")
             self._cmd_seq_counter += 1
+            try:
+                cmd_enum = RpcCommand(req.get("cmd", ""))
+            except ValueError:
+                cmd_enum = None
             cmd = _QueuedCommand(
                 cmd_seq=self._cmd_seq_counter,
                 req=req,
                 payload=payload,
                 op_name=op_name,
                 call_site=resolved_site,
-                batchable=(payload_len == 0),
+                batchable=(payload_len == 0 and cmd_enum not in NON_BATCHABLE_COMMANDS),
             )
             self._send_queue.append(cmd)
             self._pending_cmd_count += 1
@@ -1465,6 +1476,7 @@ class ClusterClient:
         if not endpoints:
             raise ValueError("ClusterClient requires at least one worker endpoint")
         self._rpc_observer: RpcObserver | None = rpc_observer
+        self._p2p_controller: Any = None
         self.session_id: str | None = session_id
         self.lease_ttl_s: float = max(0.05, float(lease_ttl_s))
         self.ephemeral: bool = bool(ephemeral)
@@ -1484,6 +1496,8 @@ class ClusterClient:
                 wire_compress=wire_compress,
                 wire_dtype=wire_dtype,
                 staging_pool_bytes=staging_pool_bytes,
+                p2p_host=str(ep["p2p_host"]) if ep.get("p2p_host") is not None else None,
+                p2p_port=int(ep["p2p_port"]) if ep.get("p2p_port") is not None else None,
             )
             for ep in endpoints
         ]

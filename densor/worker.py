@@ -29,15 +29,18 @@ import torch
 import typer
 from safetensors import safe_open
 
-from . import transport
+from . import p2p, transport
 from .cli_utils import run_typer_cli
 from .enums import (
+    P2P_JOB_COMMANDS,
     Backend,
     BinaryOp,
     IndexSelectMode,
     InplaceInitOp,
     MatmulOp,
     MemoryTier,
+    P2PAlgorithm,
+    PeerFrameKind,
     ReduceOp,
     RpcCommand,
     SessionStatus,
@@ -1550,6 +1553,11 @@ class DensorWorker:
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
         staging_pool_bytes: int | None = None,
+        advertise_host: str | None = None,
+        advertise_port: int | None = None,
+        p2p_chunk_bytes: int | None = None,
+        p2p_timeout_s: float | None = None,
+        p2p_algo: P2PAlgorithm | str | None = None,
     ) -> None:
         """Initialize a worker tiered shard store and launch its lease-reaper thread.
 
@@ -1567,16 +1575,33 @@ class DensorWorker:
             wire_compress: Optional response compression mode (defaults to env/off).
             wire_dtype: Optional response wire dtype casting mode (defaults to env/off).
             staging_pool_bytes: Optional native staging buffer pool budget override.
+            advertise_host: Optional peer-reachable advertised host for P2P mesh links.
+            advertise_port: Optional peer-reachable advertised port for P2P mesh links.
+            p2p_chunk_bytes: Optional streaming chunk size for P2P transfers.
+            p2p_timeout_s: Optional per-chunk peer timeout in seconds.
+            p2p_algo: Optional collective algorithm override (``"ring"`` or ``"tree"``).
         """
         self.name: str = name
         self.device: torch.device = device
         self.backend: Backend = Backend(device.type)
+        self.advertise_host: str | None = advertise_host
+        self.advertise_port: int | None = advertise_port
         self.wire_compress: WireCompression = transport.resolve_wire_compression(wire_compress)
         self.wire_dtype: WireDtype = transport.resolve_wire_dtype(wire_dtype)
         self.wire_compress_min_bytes: int = transport.resolve_wire_compress_min_bytes()
         if self.wire_compress != WireCompression.OFF or self.wire_dtype != WireDtype.OFF:
             transport.require_native_feature("wire compression/wire dtype")
         transport.configure_staging_pool(staging_pool_bytes)
+        self.peer_table: p2p.PeerTable = p2p.PeerTable(
+            self,
+            chunk_bytes=p2p_chunk_bytes,
+            timeout_s=p2p_timeout_s,
+            algo=p2p_algo,
+            compression=self.wire_compress,
+        )
+        self._p2p_futures: dict[str, p2p.P2PJobFuture] = {}
+        self._p2p_futures_lock: threading.RLock = threading.RLock()
+        self._p2p_scratch_counter: int = 0
         self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
 
@@ -1805,6 +1830,7 @@ class DensorWorker:
             and threading.current_thread() is not self._prefetch_thread
         ):
             self._prefetch_thread.join(timeout=1.0)
+        self.peer_table.close_all()
         with self.lock:
             self.store.close()
 
@@ -2625,6 +2651,11 @@ class DensorWorker:
             "util_gpu": util_gpu,
             "ioreg_in_use": ioreg_in_use,
             "ioreg_alloc": ioreg_alloc,
+            "p2p": self.peer_table.status(),
+            "p2p_endpoint": {
+                "host": self.advertise_host,
+                "port": self.advertise_port,
+            },
             "pid": os.getpid(),
         }
 
@@ -6017,6 +6048,38 @@ class DensorWorker:
         if cmd == RpcCommand.INFO:
             return self._info(), b""
 
+        if cmd == RpcCommand.P2P_CONFIGURE:
+            return self.peer_table.configure(req), b""
+        if cmd == RpcCommand.P2P_STATUS:
+            return {"ok": True, **self.peer_table.status()}, b""
+        if cmd in P2P_JOB_COMMANDS:
+            future = p2p.launch_p2p_job(self, cmd, req)
+            if bool(req.get("async", False)):
+                return {"ok": True, "accepted": True, "job_id": future.job_id}, b""
+            wait_timeout = req.get("wait_timeout_s")
+            result = future.wait(timeout_s=float(wait_timeout) if wait_timeout is not None else None)
+            return result, b""
+        if cmd == RpcCommand.P2P_WAIT:
+            raw_ids = req.get("job_ids", [])
+            if not isinstance(raw_ids, list):
+                raise ValueError("P2P_WAIT requires a list of job_ids")
+            wait_timeout = req.get("timeout_s")
+            result = p2p.wait_p2p_jobs(
+                self,
+                [str(job_id) for job_id in raw_ids],
+                timeout_s=float(wait_timeout) if wait_timeout is not None else None,
+            )
+            return result, b""
+        if cmd == RpcCommand.P2P_ABORT:
+            raw_ids = req.get("job_ids", [])
+            if not isinstance(raw_ids, list):
+                raise ValueError("P2P_ABORT requires a list of job_ids")
+            return p2p.abort_p2p_jobs(
+                self,
+                [str(job_id) for job_id in raw_ids],
+                str(req.get("error", "aborted")),
+            ), b""
+
         with self.lock:
             if cmd == RpcCommand.BATCH:
                 commands = req.get("commands")
@@ -7035,10 +7098,21 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
     """
     conn_id = next(_CONN_COUNTER)
     worker._conn_tls.conn_id = conn_id
+    peer_connection = False
     try:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         while True:
-            req, payload = recv_frame(conn)
+            try:
+                req, payload = recv_frame(conn)
+            except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
+                break
+            if isinstance(req, dict) and req.get("cmd") == PeerFrameKind.HELLO.value:
+                peer_connection = True
+                try:
+                    worker.peer_table.serve_inbound(conn, req)
+                except (EOFError, OSError, ValueError):
+                    pass
+                break
             seq = req.get("seq")
             try:
                 resp, resp_payload = worker.handle(req, payload)
@@ -7056,10 +7130,11 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
     except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
         pass
     finally:
-        try:
-            worker.on_connection_closed(conn_id)
-        except Exception:
-            pass
+        if not peer_connection:
+            try:
+                worker.on_connection_closed(conn_id)
+            except Exception:
+                pass
         worker._conn_tls.conn_id = None
         try:
             conn.close()
@@ -7157,6 +7232,46 @@ def run_worker(
             help="Native pinned staging buffer pool budget in bytes (for example 64MiB).",
         ),
     ] = None,
+    advertise_host: Annotated[
+        str | None,
+        typer.Option(
+            "--advertise-host",
+            envvar="DENSOR_ADVERTISE_HOST",
+            help="Peer-reachable host advertised for direct worker-to-worker P2P links (defaults to --host).",
+        ),
+    ] = None,
+    advertise_port: Annotated[
+        int | None,
+        typer.Option(
+            "--advertise-port",
+            envvar="DENSOR_ADVERTISE_PORT",
+            help="Peer-reachable TCP port advertised for direct worker-to-worker P2P links.",
+        ),
+    ] = None,
+    p2p_chunk_bytes: Annotated[
+        str | None,
+        typer.Option(
+            "--p2p-chunk-bytes",
+            envvar="DENSOR_P2P_CHUNK_BYTES",
+            help="Streaming chunk size in bytes for P2P transfers (for example 4MiB).",
+        ),
+    ] = None,
+    p2p_timeout_s: Annotated[
+        float | None,
+        typer.Option(
+            "--p2p-timeout-s",
+            envvar="DENSOR_P2P_TIMEOUT_S",
+            help="Per-chunk peer send/receive timeout in seconds.",
+        ),
+    ] = None,
+    p2p_algo: Annotated[
+        str,
+        typer.Option(
+            "--p2p-algo",
+            envvar="DENSOR_P2P_ALGO",
+            help="P2P collective algorithm (ring or tree).",
+        ),
+    ] = "ring",
     log_level: Annotated[
         str,
         typer.Option(
@@ -7182,6 +7297,11 @@ def run_worker(
         compress: Optional response wire compression codec (``off`` or ``lz4``).
         wire_dtype: Optional lossy response wire dtype (``off``, ``bf16``, ``fp8_e4m3fn``, ``fp8_e5m2``).
         staging_pool_bytes: Optional native staging pool budget string (for example ``"64MiB"``).
+        advertise_host: Optional peer-reachable hostname advertised for P2P links.
+        advertise_port: Optional peer-reachable port advertised for P2P links.
+        p2p_chunk_bytes: Optional P2P streaming chunk size string (for example ``"4MiB"``).
+        p2p_timeout_s: Optional per-chunk P2P timeout in seconds.
+        p2p_algo: Optional P2P collective algorithm (``"ring"`` or ``"tree"``).
         log_level: Logging severity level name.
     """
     configure_logging(level=log_level)
@@ -7195,6 +7315,9 @@ def run_worker(
         nvme_cache_dir if parsed_nvme_budget != 0 else None
     )
     parsed_staging_budget = parse_byte_size(staging_pool_bytes) if staging_pool_bytes is not None else None
+    parsed_p2p_chunk = parse_byte_size(p2p_chunk_bytes) if p2p_chunk_bytes is not None else None
+    effective_advertise_host = advertise_host if advertise_host is not None else host
+    effective_advertise_port = advertise_port if advertise_port is not None else port
     worker = DensorWorker(
         name=resolved_name,
         device=selected_device,
@@ -7207,6 +7330,11 @@ def run_worker(
         wire_compress=compress,
         wire_dtype=wire_dtype,
         staging_pool_bytes=parsed_staging_budget,
+        advertise_host=effective_advertise_host,
+        advertise_port=effective_advertise_port,
+        p2p_chunk_bytes=parsed_p2p_chunk,
+        p2p_timeout_s=p2p_timeout_s,
+        p2p_algo=p2p_algo,
     )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

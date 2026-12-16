@@ -256,6 +256,9 @@ class DashboardState:
         }
         nodes: list[dict[str, Any]] = [ctrl_node]
         edges: list[dict[str, Any]] = []
+        worker_ids_by_index: dict[int, str] = {}
+        worker_online_by_index: dict[int, bool] = {}
+        worker_hosts_by_index: dict[int, str] = {}
 
         for idx, w in enumerate(workers):
             w_name = str(w.get("name") or f"worker-{idx}")
@@ -271,6 +274,13 @@ class DashboardState:
             host = str(w.get("host") or "")
             endpoint = str(w.get("endpoint") or "")
             transport = TransportKind.LOOPBACK if (_is_loopback(host) or endpoint == "local") else TransportKind.TCP
+            worker_ids_by_index[idx] = w_id
+            worker_online_by_index[idx] = w_status != WorkerStatus.OFFLINE
+            worker_hosts_by_index[idx] = host
+            raw_p2p = w.get("p2p")
+            p2p_info: dict[str, Any] = raw_p2p if isinstance(raw_p2p, dict) else {}
+            raw_p2p_stats = p2p_info.get("stats")
+            p2p_stats: dict[str, Any] = raw_p2p_stats if isinstance(raw_p2p_stats, dict) else {}
 
             nodes.append(
                 {
@@ -300,6 +310,12 @@ class DashboardState:
                         "nvme_budget_bytes": w.get("nvme_budget_bytes"),
                         "util_gpu": int(w.get("util_gpu") or 0),
                         "evictions": int(w.get("evictions") or 0),
+                        "p2p_epoch": int(p2p_info.get("epoch") or 0),
+                        "p2p_bytes_sent": int(p2p_stats.get("bytes_sent") or 0),
+                        "p2p_bytes_received": int(p2p_stats.get("bytes_received") or 0),
+                        "p2p_jobs_completed": int(p2p_stats.get("jobs_completed") or 0),
+                        "p2p_jobs_failed": int(p2p_stats.get("jobs_failed") or 0),
+                        "p2p_peers": len(p2p_info.get("peers") or []) if isinstance(p2p_info.get("peers"), list) else 0,
                     },
                 }
             )
@@ -317,8 +333,51 @@ class DashboardState:
                 }
             )
 
+        p2p_edges_added = 0
+        for idx, w in enumerate(workers):
+            raw_p2p = w.get("p2p")
+            if not isinstance(raw_p2p, dict):
+                continue
+            p2p_info: dict[str, Any] = raw_p2p
+            raw_peers = p2p_info.get("peers")
+            if not isinstance(raw_peers, list):
+                continue
+            src_id = worker_ids_by_index.get(idx)
+            if src_id is None:
+                continue
+            for peer in raw_peers:
+                if not isinstance(peer, dict):
+                    continue
+                try:
+                    peer_idx = int(peer.get("id", -1))
+                except (TypeError, ValueError):
+                    continue
+                if peer_idx <= idx or peer_idx not in worker_ids_by_index:
+                    continue
+                dst_id = worker_ids_by_index[peer_idx]
+                both_online = bool(worker_online_by_index.get(idx)) and bool(worker_online_by_index.get(peer_idx))
+                host = worker_hosts_by_index.get(idx, "")
+                peer_host = worker_hosts_by_index.get(peer_idx, "")
+                edge_transport = (
+                    TransportKind.LOOPBACK
+                    if (_is_loopback(host) and _is_loopback(peer_host))
+                    else TransportKind.TCP
+                )
+                edges.append(
+                    {
+                        "id": f"p2p:{src_id}->{dst_id}",
+                        "source": src_id,
+                        "target": dst_id,
+                        "kind": TopologyEdgeKind.P2P,
+                        "bidirectional": True,
+                        "status": WorkerStatus.ONLINE if both_online else WorkerStatus.OFFLINE,
+                        "transport": edge_transport,
+                    }
+                )
+                p2p_edges_added += 1
+
         return {
-            "layout": TopologyLayout.HUB_AND_SPOKE,
+            "layout": TopologyLayout.MESH if p2p_edges_added > 0 else TopologyLayout.HUB_AND_SPOKE,
             "nodes": nodes,
             "edges": edges,
         }

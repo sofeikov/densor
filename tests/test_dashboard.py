@@ -198,7 +198,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 cum_vals = torch.cumprod(mm_out, dim=-1)
                 densor.synchronize()
 
-                # 3. GET /api/cluster reflects live nodes, RTT, shards, and hub-and-spoke topology
+                # 3. GET /api/cluster reflects live nodes, RTT, shards, and mesh P2P topology
                 code, cluster = _http_json(f"{srv.url}/api/cluster")
                 self.assertEqual(code, 200)
                 self.assertEqual(cluster["unified"]["active_nodes"], 2)
@@ -209,15 +209,19 @@ class DashboardIntegrationTests(unittest.TestCase):
                     self.assertGreaterEqual(wk["num_shards"], 1)
 
                 topo = cluster["topology"]
-                self.assertEqual(topo["layout"], TopologyLayout.HUB_AND_SPOKE)
+                self.assertEqual(topo["layout"], TopologyLayout.MESH)
+                self.assertTrue(any(e["kind"] == TopologyEdgeKind.P2P for e in topo["edges"]))
                 ctrl_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.CONTROLLER]
                 wk_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.WORKER]
                 self.assertEqual(len(ctrl_nodes), 1)
                 self.assertEqual(len(wk_nodes), 2)
-                self.assertEqual(len(topo["edges"]), 2)
+                control_edges = [e for e in topo["edges"] if e["kind"] == TopologyEdgeKind.CONTROL]
+                p2p_edges = [e for e in topo["edges"] if e["kind"] == TopologyEdgeKind.P2P]
+                self.assertEqual(len(control_edges), 2)
+                self.assertEqual(len(p2p_edges), 1)
                 ctrl_id = ctrl_nodes[0]["id"]
-                self.assertTrue(all(e["source"] == ctrl_id and e["kind"] == TopologyEdgeKind.CONTROL for e in topo["edges"]))
-                self.assertEqual({e["target"] for e in topo["edges"]}, {n["id"] for n in wk_nodes})
+                self.assertTrue(all(e["source"] == ctrl_id for e in control_edges))
+                self.assertEqual({e["target"] for e in control_edges}, {n["id"] for n in wk_nodes})
 
                 # 4. GET /api/shards reflects live StorageEntry placements & Tier-0/Tier-1 residency
                 code, shards_payload = _http_json(f"{srv.url}/api/shards")

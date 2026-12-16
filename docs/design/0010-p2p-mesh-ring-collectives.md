@@ -74,12 +74,12 @@ Each worker keeps a `PeerTable` / `PeerLink` layer:
 
 Collectives are executed on a dedicated per-worker collective executor, never while holding `worker.lock` during peer I/O.
 
-Two-phase controller dispatch:
+Controller dispatch is two-phase and metadata-only:
 
-1. **Prepare:** `PREPARE`-style instruction (or `prepare` flag on the primitive) fans out in parallel to all participants through existing per-worker RPC FIFOs. Each worker validates shard IDs/views/dtypes/shapes, allocates destination/temp shards or job buffers, registers `(job_id, epoch)` state, and returns ready. Prior operations on each worker finish before prepare; subsequent commands queue behind it.
-2. **Run/wait:** A tiny start/wait instruction triggers execution and waits for completion/error metadata only.
+1. **Launch:** Each primitive instruction (`ALL_GATHER`, `ALL_REDUCE`, `REDUCE_SCATTER`, `SEND_SHARD`, `RECV_SHARD`) is fanned out in parallel through the existing per-worker RPC FIFOs with `async: true`. Each worker validates shard IDs/views/dtypes/shapes, allocates destination/scratch shards or job buffers, registers `(job_id, epoch)`, starts a dedicated daemon job thread, and immediately returns `{ok, accepted, job_id}`. Prior operations on each worker finish before launch; subsequent commands queue behind it.
+2. **Wait/abort:** A tiny `P2P_WAIT` instruction waits for the launched job IDs and returns completion metadata/errors only; `P2P_ABORT` cancels launched jobs and notifies peer links. Controllers/servers may also call a primitive synchronously (without `async: true`) for direct tests. `P2P_STATUS` exposes per-worker peer/traffic/job telemetry used by dashboard and tests.
 
-All P2P command RPCs are marked non-batchable (`BATCH` must not coalesce blocking peer coordination). Controller dispatch to participants is always parallel so a ring never deadlocks waiting for a participant that has not received its schedule.
+All P2P command RPCs are marked non-batchable (`BATCH` must not coalesce blocking peer coordination). Controller dispatch to participants is always parallel so a ring never deadlocks waiting for a participant that has not received its schedule. Early peer frames for not-yet-registered jobs are briefly buffered per job; unknown/stale epochs are rejected.
 
 Peer frame kinds: `CHUNK` (header + payload), `ACK_DONE`, `ABORT`, `PING`. Every job carries a monotonic `deadline_ms`; receives enforce timeouts. On any failure the worker sends `ABORT` to linked peers, fails all local job waiters, frees temp buffers, and returns a structured `WorkerError`. Destination shards are committed only after the full collective succeeds (staged/temporary output or atomic shard replacement).
 
@@ -97,10 +97,11 @@ All bulk transfers use `DENSOR_P2P_CHUNK_BYTES` (default 4 MiB) aligned to eleme
 
 - `SEND_SHARD` / `RECV_SHARD`: point-to-point transfer of a shard slice (`shard_id`, optional view/range, dtype) to a destination shard offset on a named peer. Supports dtype conversion on the receiver. Used for resharding and direct tests.
 - `ALL_GATHER`: ring all-gather over N ranks with per-rank chunk metadata. Each rank contributes its local shard and ends with the full gathered tensor replicated on every participant (or an explicit output shard per rank). Group size 1 is a no-op/copy.
-- `ALL_REDUCE`: ring reduce-scatter followed by all-gather. Initially supports `ReduceOp.SUM` and `MEAN`; each rank ends with the full reduced tensor. An optional tree reduce+broadcast strategy is available via `DENSOR_P2P_ALGO=ring|tree` for latency-oriented small messages.
-- `REDUCE_SCATTER`: ring reduce-scatter producing one reduced row slice per rank, used when partial outputs should become row-sharded storage.
-- Ring steps overlap send and receive on opposite directional links (separate threads/native GIL-free I/O), with a sequential fallback if full-duplex setup is unavailable.
-- Lossless LZ4 is reused from #11 when negotiated; lossy wire dtype is off by default and never silently enabled for reductions.
+- `ALL_REDUCE`: ring reduce-scatter followed by all-gather. Initially supports `ReduceOp.SUM` and `MEAN` (plus an explicit post-sum `scale` for runtime mean denominators); each rank ends with the full reduced tensor. `DENSOR_P2P_ALGO=ring|tree` is accepted as the algorithm selector; the current implementation executes the ring transport/streaming schedule for both values, with a dedicated tree schedule reserved as a follow-up.
+- `REDUCE_SCATTER`: ring reduce-scatter producing one reduced row slice per rank, used when partial outputs should become row-sharded storage; zero-row ranks are supported for single-shard output placements.
+- Ring steps overlap send and receive on opposite directional links (separate threads/native GIL-free I/O), with zero-length rank chunks skipped cleanly. Full-duplex send/recv avoids large-chunk TCP deadlock.
+- Lossless LZ4 is reused from #11 when negotiated via `PEER_HELLO_ACK` capabilities; lossy wire dtype is off by default and never silently enabled for reductions.
+- Controller-side public helpers live in `densor.collectives` (`all_gather`, `all_reduce`, `reduce_scatter`, `send_shard`, `recv_shard`, `reshard_shard`).
 
 ### 3.5 Controller integration
 
