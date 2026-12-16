@@ -13,20 +13,20 @@ In addition, Tier-0 VRAM + Tier-1 pinned host RAM is still bounded by the sum of
 
 This change adds two orthogonal capabilities:
 
-1. **Metadata-only parallel `safetensors` loading** (`densor.load_safetensors` plus a `transformers` `from_pretrained` hook / `densor.from_pretrained`). The controller inspects tensor metadata via `safetensors.safe_open` (no payload reads), plans dim-0 shards, and instructs each worker to slice/stream **only its assigned dim-0 rows** with `safe_open` directly from the file into Tier-0 VRAM or Tier-1 pinned RAM (or Tier-2 when configured).
+1. **Metadata-only parallel `safetensors` loading** (`densor.load_safetensors` plus a `transformers` `from_pretrained` hook / `densor.from_pretrained`). The controller parses only the tiny JSON header and metadata, plans dim-0 shards, and instructs each worker to slice/stream **only its assigned dim-0 rows** with `safetensors.safe_open` directly from the file into Tier-0 VRAM or Tier-1 pinned RAM (or Tier-2 when configured).
 2. **Tier-2 NVMe `mmap` spill** (`--nvme-cache-dir`, `--nvme-budget`) as an optional third memory tier backed by `mmap`-ed files under the cache directory, with asynchronous read-ahead from Tier-2 into Tier-1 and lazy promotion into Tier-0.
 
 ---
 
 ## 2. `safetensors` Wire Format & Direct Loader API
 
-### 2.1 Metadata-only inspection via `safetensors.safe_open`
+### 2.1 Controller header parse + worker `safetensors.safe_open` slices
 
-The loader uses the official `safetensors` Rust-backed package (`safetensors.safe_open(..., framework="pt", device="cpu")`) rather than hand-rolling header/offset parsing. The controller:
+The loader uses the official `safetensors` Rust-backed package on workers and a minimal controller-side header reader for metadata planning. We intentionally do **not** call `safe_open` on the controller because it mmaps the entire file (a 60+ GiB checkpoint fails with `ENOMEM` on Linux hosts with strict overcommit / address-space limits). The controller:
 
-- opens each file with `safe_open` and iterates `offset_keys()` to read tensor names, `get_slice(name).get_shape()`, and `get_dtype()` without touching payload bytes;
-- uses the mmap-backed file handle only for metadata and releases it before dispatching;
-- plans dim-0 shards and sends each worker `(path, tensor_name, start, end, local_shape, dtype)`, letting the worker call `safe_open(...).get_slice(name)[start:end]` (zero-copy mmap slice) before copying into the selected tier.
+- reads only the 8-byte length + JSON header, validates tensor offsets/lengths, and closes the file immediately (no payload bytes, no full-file mmap);
+- sorts tensors by `data_offsets` and plans dim-0 shards;
+- sends each worker `(path, tensor_name, start, end, local_shape, dtype)`, letting the worker call `safetensors.safe_open(...).get_slice(name)[start:end]` (mmap-backed slice) before copying into the selected tier.
 
 For 0-d tensors (read via `get_tensor(name)`) and tensors whose dim-0 is smaller than the worker count, the existing `_plan_shards` policy is reused (single shard on worker 0).
 
@@ -111,7 +111,7 @@ Loader dispatch groups specs per worker in bounded chunks (default 256 specs) an
 
 ## 6. Implementation Notes & Measured Verification
 
-- `LOAD_SHARDS` uses `safetensors.safe_open(...).get_slice(name)[start:end]`, which returns an mmap-backed slice without copying the full file, and copies into Tier-0/Tier-1/Tier-2 in bounded 64 MiB row chunks. `safetensors>=0.4` is a package dependency (`pyproject.toml` + CI setup action).
+- `LOAD_SHARDS` uses `safetensors.safe_open(...).get_slice(name)[start:end]`, which returns an mmap-backed slice without copying the full file, and copies into Tier-0/Tier-1/Tier-2 in bounded 64 MiB row chunks. `safetensors>=0.4` is a package dependency (`pyproject.toml` + CI setup action). The controller keeps a tiny header-only parser because `safe_open` itself mmaps the full file and fails on 60+ GiB sparse files under strict overcommit.
 - The `from_pretrained` hook initializes the HuggingFace model skeleton under `torch.device("meta")`, assigns directly loaded densor tensors with `load_state_dict(..., assign=True)`, and lets `model.initialize_weights()` materialize non-persistent buffers (such as RoPE `inv_freq`) while marking loaded parameters initialized.
 - **Measured on `sofeikov@100.68.165.35` (2-worker RTX 5070 Ti CUDA cluster, `PyTorch 2.9.1+cu128`, `transformers 5.27.1`, `DENSOR_WORKERS="cuda-w0=127.0.0.1:7711,cuda-w1=127.0.0.1:7712"`):**
   - `Qwen/Qwen2.5-0.5B`: 290 tensors loaded directly in `1.153 s`, controller RSS `793.4 → 794.8 MiB` (`+1.4 MiB`) in `diagnose_qwen.py` (standalone `load_safetensors`: `506.3 → 516.9 MiB`, `+1.6 MiB` after connect), `966/966` prefill + `4,845/4,845` decode native ops (`0` fallbacks), `token_match_with_native_cuda == true`, `leaked_workers_after_cleanup == []`.

@@ -5,30 +5,34 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
-from safetensors import safe_open
 
-from .enums import Backend, MemoryTier, RpcCommand, SafetensorsDtype
+from .enums import MemoryTier, RpcCommand, SafetensorsDtype
 from .logging_utils import get_logger
 from .protocol import dtype_to_name, name_to_dtype, normalize_dtype
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
 
+_SAFETENSORS_HEADER_PREFIX = struct.Struct("<Q")
+_SAFETENSORS_HEADER_PREFIX_BYTES = _SAFETENSORS_HEADER_PREFIX.size
+
 
 @dataclass(frozen=True)
 class SafetensorsTensorInfo:
-    """Metadata for one tensor reported by ``safetensors.safe_open``."""
+    """Metadata for one tensor parsed from a ``safetensors`` header."""
 
     name: str
     path: Path
     dtype_name: str
     shape: tuple[int, ...]
+    data_offset: int
 
 
 def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str:
@@ -57,39 +61,81 @@ def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str
 
 
 def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTensorInfo]]:
-    """Inspect a ``safetensors`` file via ``safe_open`` without reading tensor payloads.
+    """Read only a ``safetensors`` JSON header and return tensor metadata.
+
+    The controller intentionally avoids ``safetensors.safe_open`` here because
+    ``safe_open`` mmaps the entire file; on hosts with strict overcommit or
+    address-space limits that fails with ``ENOMEM`` for 60+ GiB checkpoints.
+    Workers still use ``safe_open`` to slice their assigned rows.
 
     Args:
         path: Local ``.safetensors`` file path.
 
     Returns:
-        Tuple of ``(resolved_path, tensor_infos)`` sorted in file data-offset order.
+        Tuple of ``(resolved_path, tensor_infos)`` sorted by file data offset.
 
     Raises:
-        ValueError: If the safetensors file is malformed or contains unsupported dtypes.
+        ValueError: If the file header is malformed, truncated, or contains invalid ranges.
         OSError: If the file cannot be opened.
     """
     p = Path(path).expanduser().resolve()
-    infos: list[SafetensorsTensorInfo] = []
+    file_size = p.stat().st_size
+    if file_size < _SAFETENSORS_HEADER_PREFIX_BYTES:
+        raise ValueError(f"Invalid safetensors file (too small): {p}")
+    with p.open("rb") as fh:
+        header_len_raw = fh.read(_SAFETENSORS_HEADER_PREFIX_BYTES)
+        if len(header_len_raw) != _SAFETENSORS_HEADER_PREFIX_BYTES:
+            raise ValueError(f"Truncated safetensors header length: {p}")
+        header_len = int(_SAFETENSORS_HEADER_PREFIX.unpack(header_len_raw)[0])
+        if header_len == 0 or _SAFETENSORS_HEADER_PREFIX_BYTES + header_len > file_size:
+            raise ValueError(f"Invalid safetensors header length {header_len} for {p} (file size {file_size})")
+        header_bytes = fh.read(header_len)
     try:
-        with safe_open(str(p), framework="pt", device=str(Backend.CPU)) as fh:
-            for tensor_name in fh.offset_keys():
-                sl = fh.get_slice(tensor_name)
-                raw_dtype = str(sl.get_dtype())
-                dtype_name = _wire_dtype_from_safetensors(raw_dtype, p, str(tensor_name))
-                shape = tuple(int(d) for d in sl.get_shape())
-                infos.append(
-                    SafetensorsTensorInfo(
-                        name=str(tensor_name),
-                        path=p,
-                        dtype_name=dtype_name,
-                        shape=shape,
-                    )
-                )
-    except (FileNotFoundError, PermissionError):
-        raise
-    except Exception as exc:
-        raise ValueError(f"Malformed safetensors file {p}: {exc}") from exc
+        header = json.loads(header_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header in {p}: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"Malformed safetensors header in {p}: expected JSON object")
+    data_base = _SAFETENSORS_HEADER_PREFIX_BYTES + header_len
+    infos: list[SafetensorsTensorInfo] = []
+    for tensor_name, meta in header.items():
+        if tensor_name == "__metadata__":
+            continue
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid safetensors tensor entry {tensor_name!r} in {p}")
+        raw_dtype = meta.get("dtype")
+        raw_shape = meta.get("shape")
+        raw_offsets = meta.get("data_offsets")
+        if not isinstance(raw_dtype, str) or not isinstance(raw_shape, list) or not isinstance(raw_offsets, list):
+            raise ValueError(f"Invalid safetensors tensor metadata for {tensor_name!r} in {p}")
+        if len(raw_offsets) != 2:
+            raise ValueError(f"Invalid data_offsets for {tensor_name!r} in {p}")
+        dtype_name = _wire_dtype_from_safetensors(raw_dtype, p, str(tensor_name))
+        dtype = name_to_dtype(dtype_name)
+        shape = tuple(int(d) for d in raw_shape)
+        numel = 1
+        for d in shape:
+            numel *= d
+        start = int(raw_offsets[0])
+        end = int(raw_offsets[1])
+        expected = numel * torch.empty((), dtype=dtype).element_size()
+        if start < 0 or end < start or end > file_size - data_base:
+            raise ValueError(f"Out-of-range safetensors data offsets [{start}, {end}) for {tensor_name!r} in {p}")
+        if end - start != expected:
+            raise ValueError(
+                f"Safetensors byte length mismatch for {tensor_name!r} in {p}: "
+                f"offsets span {end - start} bytes, expected {expected}"
+            )
+        infos.append(
+            SafetensorsTensorInfo(
+                name=str(tensor_name),
+                path=p,
+                dtype_name=dtype_name,
+                shape=shape,
+                data_offset=data_base + start,
+            )
+        )
+    infos.sort(key=lambda info: info.data_offset)
     return p, infos
 
 

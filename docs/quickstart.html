@@ -111,7 +111,7 @@ chmod +x build.sh densor-smi
 .venv/bin/python scripts/diagnose_qwen.py
 # A/B legacy CPU materialization path:
 .venv/bin/python scripts/diagnose_qwen.py --legacy-cpu-load
-# Direct parallel safetensors loader (controller metadata via safe_open + worker slice streaming):
+# Direct parallel safetensors loader (controller JSON header only + worker safe_open slice streaming):
 .venv/bin/python -c 'import densor; ts = densor.load_safetensors("Qwen/Qwen2.5-0.5B"); print(len(ts))'
 # HuggingFace from_pretrained hook for device_map="densor:0":
 .venv/bin/python -c 'import densor; m = densor.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="densor:0")'
@@ -207,7 +207,7 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
 
         <h2 id="safetensors">Direct parallel <code>safetensors</code> loading &amp; Tier-2 NVMe</h2>
         <p>
-          <code>densor.load_safetensors(...)</code> uses <code>safetensors.safe_open</code> on the controller to inspect metadata only, plans dim-0 row slices, and dispatches metadata-only <code>LOAD_SHARDS</code> RPCs so each worker slices only its assigned rows with <code>safe_open</code> and streams them directly into Tier-0 VRAM, Tier-1 pinned RAM, or Tier-2 NVMe <code>mmap</code> storage. <code>densor.from_pretrained(...)</code> / <code>densor.install_transformers_from_pretrained_hook()</code> routes HuggingFace <code>from_pretrained(..., device_map="densor:0")</code> through a <code>meta</code>-device skeleton + the direct loader. Tier-2 is enabled per worker with <code>--nvme-cache-dir</code> (<code>DENSOR_NVME_CACHE_DIR</code>) and optionally capped with <code>--nvme-budget</code> (<code>DENSOR_NVME_BUDGET</code>); LRU Tier-1 shards spill to sparse <code>mmap</code> files, oversized allocations route to Tier-2, <code>GET</code>/<code>GET_SLICE</code> inspect mapped shards without full materialization, and <code>PREFETCH</code> / <code>densor.prefetch(tensors)</code> asynchronously read-ahead Tier-2 &rarr; Tier-1.
+          <code>densor.load_safetensors(...)</code> reads only each safetensors JSON header on the controller (no full-file mmap), plans dim-0 row slices, and dispatches metadata-only <code>LOAD_SHARDS</code> RPCs so each worker slices only its assigned rows with <code>safetensors.safe_open</code> and streams them directly into Tier-0 VRAM, Tier-1 pinned RAM, or Tier-2 NVMe <code>mmap</code> storage. <code>densor.from_pretrained(...)</code> / <code>densor.install_transformers_from_pretrained_hook()</code> routes HuggingFace <code>from_pretrained(..., device_map="densor:0")</code> through a <code>meta</code>-device skeleton + the direct loader. Tier-2 is enabled per worker with <code>--nvme-cache-dir</code> (<code>DENSOR_NVME_CACHE_DIR</code>) and optionally capped with <code>--nvme-budget</code> (<code>DENSOR_NVME_BUDGET</code>); LRU Tier-1 shards spill to sparse <code>mmap</code> files, oversized allocations route to Tier-2, <code>GET</code>/<code>GET_SLICE</code> inspect mapped shards without full materialization, and <code>PREFETCH</code> / <code>densor.prefetch(tensors)</code> asynchronously read-ahead Tier-2 &rarr; Tier-1.
         </p>
         <pre class="code"><code># Direct tensors (dict name -> densor:0 tensor) from a local file/directory/index or HF repo id
 import densor, torch
