@@ -394,9 +394,12 @@ class DirectLoaderFinalizationTests(unittest.TestCase):
             variant = sub / "model.fp16.safetensors"
             plain.write_bytes(b"")
             variant.write_bytes(b"")
-            self.assertEqual(resolve_safetensors_paths(root, subfolder="weights"), [plain.resolve()])
             self.assertEqual(
-                resolve_safetensors_paths(root, subfolder="weights", variant="fp16"),
+                [path.resolve() for path in resolve_safetensors_paths(root, subfolder="weights")],
+                [plain.resolve()],
+            )
+            self.assertEqual(
+                [path.resolve() for path in resolve_safetensors_paths(root, subfolder="weights", variant="fp16")],
                 [variant.resolve()],
             )
 
