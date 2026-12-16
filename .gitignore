@@ -7,6 +7,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 densor/_C*.so
+densor/_net*.so
 nvml_shim/libnvidia-ml.so*
 nvml_shim/sym_init.c
 nvml_shim/trampolines.S

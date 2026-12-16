@@ -51,6 +51,7 @@ Exposed API:
 | `send_frame_fd(fd, header_bytes, payload, timeout)` | Sends `!QQ` + JSON header + payload using `sendmsg`/`send` loops with `MSG_DONTWAIT` + `poll` timeout handling, GIL released. |
 | `recv_frame_fd(fd, timeout)` | Reads header and payload with GIL released; receives directly into a pooled staging lease when possible; enforces header/payload bounds. |
 | `payload_from_tensor(tensor)` | Zero-copy `WirePayload` view for contiguous CPU tensors; otherwise copies into a pooled CPU/pinned buffer and returns a view. |
+| `payload_copy_from_tensor(tensor)` | Snapshot copy into a pooled CPU/pinned staging buffer (used for asynchronous PUT and mutable worker shards so later source mutation cannot race with the wire). |
 | `tensor_from_payload(payload)` | Zero-copy `uint8` Torch tensor backed by the payload buffer with a custom deleter retaining the buffer/lease until the tensor is collected. |
 | `cast_to_wire(payload, orig_dtype, wire_dtype)` / `cast_from_wire(payload, wire_dtype, orig_dtype, scale)` | Native floating-point conversion including BF16 and FP8 E4M3FN/E5M2 with per-segment scale. |
 | `lz4_compress(payload)` / `lz4_decompress(payload, raw_nbytes)` | Vendored LZ4 block codec operating natively on buffers. |
@@ -65,7 +66,7 @@ Python facade `densor/transport.py` wraps optional import, configuration resolut
 - Attempts pinned host allocation via `at::empty(..., pinned_memory(true))` (uses PyTorch's caching host allocator / `cudaHostAlloc` underneath on CUDA builds). If pinned allocation is unavailable, falls back to regular CPU storage.
 - Returned `std::shared_ptr` blocks carry a release hook that returns the block to the pool when the last `WirePayload` or tensor view is destroyed. Blocks exceeding the budget are served as non-pooled allocations so correctness never depends on pool capacity.
 - Large receive buffers are allocated directly from the pool; payloads are filled in-place by the native recv loop, avoiding intermediate byte strings.
-- Large `GET`/`GET_SLICE` responses and `PUT` uploads use `WirePayload` views/copies backed by pooled buffers. `unpack_tensor()` wraps native payloads via `tensor_from_payload()` and zero-copy dtype/shape views instead of copying into `bytearray`.
+- Large `GET`/`GET_SLICE` responses and `PUT` uploads use `WirePayload` snapshot copies backed by pooled buffers; contiguous CPU views are available through `payload_from_tensor()` where caller ownership guarantees immutability. `unpack_tensor()` wraps native payloads via `tensor_from_payload()` and zero-copy dtype/shape views instead of copying into `bytearray`.
 - Telemetry reports pooled bytes, in-use bytes, allocation count, reuse hits, and budget fallback count.
 
 ### 3.3 Wire Codec Metadata & Negotiation
@@ -104,7 +105,7 @@ The frame layout remains `!QQ` (`header_len`, `payload_len`) + UTF-8 JSON header
 
 1. **GIL-free I/O:** Native send/recv hold the GIL only to acquire/release Python buffer views; all polling and socket syscalls run with the GIL released, so concurrent worker streams do not serialize in Python.
 2. **Socket ownership unchanged:** Existing `WorkerClient` writer/reader threads remain the sole owners of each socket direction; there is exactly one in-flight `send_frame_fd` call per socket at a time per direction, matching the existing pipeline invariants.
-3. **Buffer lifetime:** A `WirePayload` or tensor owning a staging lease keeps the pool block alive until collected. Native send completes before returning, so a payload sent synchronously cannot be recycled mid-wire. `tensor_from_payload` transfers ownership into PyTorch via a custom deleter.
+3. **Buffer lifetime:** A `WirePayload` or tensor owning a staging lease keeps the pool block alive until collected. Native send completes before returning, so a payload sent synchronously cannot be recycled mid-wire. `tensor_from_payload` transfers ownership into PyTorch via a custom deleter. Asynchronous `PUT` and worker `GET` paths snapshot source data into a staging lease while holding the required worker/client semantics, preventing mutation races with later ops.
 4. **Timeout/error mapping:** Native `poll` deadlines map to Python `OSError` timeouts; EOF maps to `EOFError`; connection resets/EPIPE map to `OSError`/`BrokenPipeError`-compatible errors caught by existing reconnect logic. Partial reads/writes and `EINTR` are retried; malformed/negative/oversized frame lengths raise before allocation.
 5. **Async/batch compatibility:** Wire encoding never changes `cmd_seq`/`wire_seq` ordering, response FIFO matching, `BATCH` stop-on-error behavior, legacy `BATCH` fallback, session registration, or deferred async error propagation.
 6. **Backward compatibility:** Legacy peers exchange raw frames. New workers decode wire-tagged frames transparently; unknown/invalid `wire` metadata raises an RPC error rather than corrupting payloads. Compression/dtype flags default off.

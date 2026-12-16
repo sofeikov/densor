@@ -16,7 +16,13 @@ from typing import Any, TypeVar
 
 import torch
 
-from .enums import SESSION_LIFECYCLE_COMMANDS, RpcCommand
+from . import transport
+from .enums import (
+    SESSION_LIFECYCLE_COMMANDS,
+    RpcCommand,
+    WireCompression,
+    WireDtype,
+)
 from .protocol import recv_frame_counted, send_frame_counted
 
 T = TypeVar("T")
@@ -326,6 +332,9 @@ class WorkerClient:
         batch_linger_s: float | None = None,
         max_inflight: int | None = None,
         max_inflight_bytes: int | None = None,
+        wire_compress: WireCompression | str | None = None,
+        wire_dtype: WireDtype | str | None = None,
+        staging_pool_bytes: int | None = None,
     ) -> None:
         """Initialize a TCP client targeting a single :class:`DensorWorker`.
 
@@ -344,6 +353,9 @@ class WorkerClient:
             batch_linger_s: Optional writer micro-linger duration in seconds.
             max_inflight: Optional queued+inflight command watermark for backpressure.
             max_inflight_bytes: Optional queued+inflight binary payload byte watermark.
+            wire_compress: Optional outgoing/response compression mode (defaults to env/off).
+            wire_dtype: Optional outgoing/response wire dtype mode (defaults to env/off).
+            staging_pool_bytes: Optional native staging buffer pool budget override.
         """
         self.host: str = host
         self.port: int = int(port)
@@ -359,6 +371,14 @@ class WorkerClient:
         self.batch_linger_s: float = resolve_batch_linger_s(batch_linger_s)
         self.max_inflight: int = resolve_max_inflight(max_inflight)
         self.max_inflight_bytes: int = resolve_max_inflight_bytes(max_inflight_bytes)
+        self.wire_compress: WireCompression = transport.resolve_wire_compression(wire_compress)
+        self.wire_dtype: WireDtype = transport.resolve_wire_dtype(wire_dtype)
+        self.wire_compress_min_bytes: int = transport.resolve_wire_compress_min_bytes()
+        if self.wire_compress != WireCompression.OFF or self.wire_dtype != WireDtype.OFF:
+            transport.require_native_feature("wire compression/wire dtype")
+        transport.configure_staging_pool(staging_pool_bytes)
+        self._neg_wire_compress: WireCompression = WireCompression.OFF
+        self._neg_wire_dtype: WireDtype = WireDtype.OFF
         self._session_supported: bool = True
         self._session_registered: bool = False
         self._batch_supported: bool = True
@@ -516,6 +536,50 @@ class WorkerClient:
             op_name="densor::register_session",
         )
 
+    def _probe_wire_on_sock(self, sock: socket.socket) -> None:
+        """Probe a newly opened socket for compatible wire codec capabilities.
+
+        Args:
+            sock: Newly connected worker socket.
+        """
+        self._neg_wire_compress = WireCompression.OFF
+        self._neg_wire_dtype = WireDtype.OFF
+        if self.wire_compress == WireCompression.OFF and self.wire_dtype == WireDtype.OFF:
+            return
+        req: dict[str, Any] = {"cmd": RpcCommand.PING}
+        t0 = time.perf_counter()
+        tx_bytes = send_frame_counted(sock, req, b"")
+        resp, resp_payload, rx_bytes = recv_frame_counted(sock)
+        elapsed_s = max(time.perf_counter() - t0, 1e-9)
+        with self._state_lock:
+            self.tx_bytes_total += tx_bytes
+            self.rx_bytes_total += rx_bytes
+            self.rpc_count += 1
+            self.commands_sent += 1
+            self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
+            _ = len(resp_payload)
+        caps = resp.get("wire_capabilities")
+        if not isinstance(caps, dict):
+            return
+        compressions = caps.get("compression", [])
+        dtypes = caps.get("wire_dtypes", [])
+        if (
+            self.wire_compress != WireCompression.OFF
+            and isinstance(compressions, list)
+            and self.wire_compress.value in compressions
+        ):
+            self._neg_wire_compress = self.wire_compress
+        if self.wire_dtype != WireDtype.OFF and isinstance(dtypes, list) and self.wire_dtype.value in dtypes:
+            self._neg_wire_dtype = self.wire_dtype
+
+    def _wire_accept_header(self) -> dict[str, Any] | None:
+        """Return the negotiated ``accept_wire`` response hint for this socket.
+
+        Returns:
+            Header dictionary or ``None`` when no wire extension is negotiated.
+        """
+        return transport.make_wire_accept(self._neg_wire_compress, self._neg_wire_dtype)
+
     def _send_and_recv_direct_locked(
         self,
         req: dict[str, Any],
@@ -554,6 +618,7 @@ class WorkerClient:
                             and req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
                         ):
                             self._register_session_on_sock(new_sock)
+                        self._probe_wire_on_sock(new_sock)
                     except Exception:
                         try:
                             new_sock.close()
@@ -564,7 +629,20 @@ class WorkerClient:
                         self._sock = new_sock
                         sock = new_sock
                 t0 = time.perf_counter()
-                tx_bytes = send_frame_counted(sock, req, payload)
+                wire_req: dict[str, Any] = dict(req)
+                accept = self._wire_accept_header()
+                if accept is not None:
+                    wire_req["accept_wire"] = accept
+                wire_payload: Any = payload
+                if wire_payload:
+                    wire_req, wire_payload = transport.encode_frame_payload(
+                        wire_req,
+                        wire_payload,
+                        compression=self._neg_wire_compress,
+                        wire_dtype=self._neg_wire_dtype,
+                        min_bytes=self.wire_compress_min_bytes,
+                    )
+                tx_bytes = send_frame_counted(sock, wire_req, wire_payload)
                 resp, resp_payload, rx_bytes = recv_frame_counted(sock)
                 elapsed_s = max(time.perf_counter() - t0, 1e-9)
                 with self._state_lock:
@@ -740,6 +818,7 @@ class WorkerClient:
                         and first_cmd.req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
                     ):
                         self._register_session_on_sock(new_sock)
+                    self._probe_wire_on_sock(new_sock)
                 except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
                     if new_sock is not None:
                         try:
@@ -793,13 +872,16 @@ class WorkerClient:
                 wire_seq = self._wire_seq_counter
                 batch_ok = self._batch_supported
             is_batch = len(cmds) > 1 and batch_ok
+            accept = self._wire_accept_header()
             if is_batch:
                 wire_req: dict[str, Any] = {
                     "cmd": RpcCommand.BATCH,
                     "seq": wire_seq,
                     "commands": [c.req for c in cmds],
                 }
-                wire_payload = b""
+                if accept is not None:
+                    wire_req["accept_wire"] = accept
+                wire_payload: Any = b""
             else:
                 if len(cmds) > 1:
                     with self._state_lock:
@@ -808,7 +890,17 @@ class WorkerClient:
                         cmds = [cmds[0]]
                 wire_req = dict(cmds[0].req)
                 wire_req["seq"] = wire_seq
+                if accept is not None:
+                    wire_req["accept_wire"] = accept
                 wire_payload = cmds[0].payload
+                if wire_payload:
+                    wire_req, wire_payload = transport.encode_frame_payload(
+                        wire_req,
+                        wire_payload,
+                        compression=self._neg_wire_compress,
+                        wire_dtype=self._neg_wire_dtype,
+                        min_bytes=self.wire_compress_min_bytes,
+                    )
 
             t0 = time.perf_counter()
             try:
@@ -1212,6 +1304,9 @@ class WorkerClient:
                 "batches_sent": self.batches_sent,
                 "batched_commands": self.batched_commands,
                 "evictions_observed": self.evictions_observed,
+                "wire_compress_negotiated": self._neg_wire_compress.value,
+                "wire_dtype_negotiated": self._neg_wire_dtype.value,
+                "wire": transport.global_wire_stats(),
             }
 
     def enqueue(
@@ -1345,6 +1440,9 @@ class ClusterClient:
         owner_pid: int | None = None,
         hostname: str | None = None,
         auto_register: bool = True,
+        wire_compress: WireCompression | str | None = None,
+        wire_dtype: WireDtype | str | None = None,
+        staging_pool_bytes: int | None = None,
     ) -> None:
         """Initialize a cluster fan-out client across all worker endpoints.
 
@@ -1357,6 +1455,9 @@ class ClusterClient:
             owner_pid: Optional controller process ID.
             hostname: Optional controller host name.
             auto_register: Immediately register the session on construction when ``True``.
+            wire_compress: Optional wire compression mode forwarded to worker clients.
+            wire_dtype: Optional wire dtype mode forwarded to worker clients.
+            staging_pool_bytes: Optional native staging pool budget override.
 
         Raises:
             ValueError: If ``endpoints`` is empty.
@@ -1380,6 +1481,9 @@ class ClusterClient:
                 ephemeral=self.ephemeral,
                 owner_pid=owner_pid,
                 hostname=hostname,
+                wire_compress=wire_compress,
+                wire_dtype=wire_dtype,
+                staging_pool_bytes=staging_pool_bytes,
             )
             for ep in endpoints
         ]

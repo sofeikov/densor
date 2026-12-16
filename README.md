@@ -127,6 +127,7 @@ Both runs also verified `with densor.default(): torch.tensor([1., 2., 3., 4.])` 
 
 - **31.02 GiB "Never OOM" PLE + Transformer + LoRA (`scripts/prove_never_oom_llm.py`):** A 16.65B-param `bfloat16` PLE + 8L Decoder + rank-8 LoRA model crashes single-GPU `cuda:0` with `torch.OutOfMemoryError` at `14.125 GiB`, yet materializes on `densor:0` in `4.09 s` and runs Forward + LoRA Backward + `AdamW.step()` in `82.62 s` under `densor.strict("error")` (`991` native ops, `0` fallbacks, `max_lora_delta=1.17e-2`, `12.29 GiB` RTX 5070 Ti Tier-0 + `3.22 GiB` Tier-1 DDR5 + `16.06 GiB` Mac MPS, `67` evictions / `56` promotions, `0` leaked shards).
 - **Async `BATCH` & Tier-0↔Tier-1 DMA (`scripts/benchmark_overhead.py`):** Pipelined `BATCH` execution speeds up a 500-op chain by **29.6×** from Ubuntu (`14,220.67 ms → 479.60 ms`) and **33.5×** from macOS (`15,875.74 ms → 473.56 ms`), completely hiding the `2.80–3.45 ms` WAN RTT. RTX 5070 Ti Tier-0 ↔ Tier-1 pinned DDR5 DMA measures **3.56 GiB/s** (`280.71 ms` for `1.07 GB`).
+- **Native data-plane transport, pinned staging & wire codecs (`densor._net`, `#11`):** C++ `!QQ` framing and socket I/O run with the GIL released, pooled pinned host staging buffers back zero-copy `WirePayload` transfers, and opt-in LZ4 / BF16 / FP8 wire casting is negotiated per worker via `PING`. Verified in `tests/test_native_transport.py`: BF16 cuts floating-point payload bytes **2×** and FP8 **4×** on the wire, with automatic raw fallback for incompressible payloads and legacy workers.
 - **Real Qwen Bring-Up (`scripts/diagnose_qwen.py`):** In Milestone v0.2, `Qwen/Qwen2.5-0.5B` matched native `cuda:0` greedy tokens **100%** (`" I'm trying to use"`, `0` leaked shards) while hitting `755 / 4,840` `.out` RoPE/mask/`argmax` fallbacks (`84.4%` native) and `1.98 GB/pass` `_handle_mm` RHS weight gathers, and `Qwen/Qwen4-35B-A3B-FP8` (`60.16 GB`) blocked on `Float8_e4m3fn` and `convolution_overrideable`. With [`#44`](docs/design/0044-qwen4-fp8-conv-out-overloads.md), [`#48`](docs/design/0048-qwen4-moe-gdn-ple-native-ops.md), and [`#12`](docs/design/issue-12-direct-safetensors-tier2-nvme.md) shipped, rerunning `scripts/diagnose_qwen.py` on a 2-worker RTX 5070 Ti CUDA cluster (`PyTorch 2.9.1+cu128`, `transformers 5.27.1`) loads 290 tensors directly from safetensors in **1.153 s** (controller RSS `793.4 → 794.8 MiB`, **+1.4 MiB**, zero payload bytes through the controller; standalone `load_safetensors` RSS `506.3 → 516.9 MiB`, **+1.6 MiB after connect**) and achieves **100.0% native execution (`0 / 966` prefill, `0 / 4,845` decode fallbacks, `0` leaked shards)** with exact `cuda:0` token parity, while the 4-layer synthetic `Qwen4MoeForCausalLM` forward runs **861 / 861 native ops (0 fallbacks)** under `densor.strict("error")` with `max_diff=0.00293` vs CPU `bfloat16`. On the same 2-worker RTX 5070 Ti host, Tier-2 NVMe `mmap` backing allocated and inspected a **512 MiB** `bfloat16` tensor above `2 × (64 MiB VRAM + 64 MiB host RAM)` = `256 MiB` combined Tier-0/Tier-1 capacity (`268,435,456` Tier-2 bytes per worker; `0` shards and `0` Tier-2 bytes after cleanup). The 60.16 GB `Qwen4` weights were not present in the remote HuggingFace cache (only 7.1 MB of config/index metadata), so full 60.16 GB weight loading remains a follow-up validation item (#51). With [`#23`](docs/design/0023-hf-device-map-accelerate-hook.md), the same model loaded through unmodified `densor.enable_hf()` + `AutoModelForCausalLM.from_pretrained(..., device_map="densor:0")` in **1.097 s** with controller RSS `795.8 → 796.9 MiB` (**+1.1 MiB**), `965/965` prefill + `4,840/4,840` decode native ops (`0` fallbacks), exact token parity, `0` leaked workers, and the Qwen4 4-layer tiny-config probe `forward_ok == true` (`861/861` native ops).
 
 ---
@@ -170,10 +171,11 @@ model = AutoModelForCausalLM.from_pretrained(
   Python Runtime & Shard Table (densor/runtime.py)
   ├─ Dim-0 shard splitter + 50 ms C++ deleter GC sweeper
   ├─ Full-duplex async pipelining, TCP BATCH coalescing & shaperules sync barriers
+  ├─ Native C++ data plane (densor._net): GIL-free !QQ framing, pinned staging pool, optional LZ4 / BF16 / FP8 wire codecs
   ├─ 3s session-lease HEARTBEAT + crash-safe worker reaper
   └─ Native distributed kernels + schema-aware CPU fallback
          │
-         ▼  Raw TCP (!QQ + JSON + uint8 bytes, zero pickle)
+         ▼  Native TCP (!QQ + JSON + uint8 bytes/WirePayload, zero pickle)
    ┌─────┴───────────────────────────┐
    ▼                                 ▼
   Worker 0: Ubuntu CUDA (7701)      Worker 1: macOS MPS (7702)
@@ -277,6 +279,9 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 .venv/bin/python -m densor.judge --suite eviction --eviction-budget 128MiB
 # Start a worker with explicit Tier-0 VRAM / Tier-1 RAM budgets (CUDA defaults: 85% VRAM / 75% RAM; pass 0 to disable):
 #   .venv/bin/python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB
+# Optional wire codecs (both worker and controller opt in via env/connect kwargs):
+#   .venv/bin/python -m densor.worker --compress lz4 --wire-dtype bf16 --staging-pool-bytes 64MiB
+#   DENSOR_WIRE_COMPRESS=lz4 DENSOR_WIRE_DTYPE=bf16 python train.py
 #   (or set DENSOR_CUDA_VRAM_BUDGET / DENSOR_CUDA_RAM_BUDGET before ./scripts/start_cluster.sh)
 
 # Stop workers and SSH tunnel when finished
@@ -301,6 +306,8 @@ with densor.strict("error"), densor.profile() as prof:
 
 # Async pipelining + TCP BATCH coalescing are enabled by default (set DENSOR_ASYNC=0 to force sync).
 # Tuning knobs: DENSOR_BATCH_MAX_SIZE (64), DENSOR_BATCH_LINGER_US (200), DENSOR_ASYNC_MAX_INFLIGHT (4096).
+# Wire codecs / staging: DENSOR_WIRE_COMPRESS=lz4, DENSOR_WIRE_DTYPE=bf16|fp8_e4m3fn|fp8_e5m2,
+#   DENSOR_WIRE_COMPRESS_MIN_BYTES=4096, DENSOR_STAGING_POOL_BYTES=64MiB (native densor._net).
 # Sync barriers flush automatically on .cpu(), .item(), torch.equal(), print(), cluster_info(),
 # densor.synchronize(), and data-dependent-shape ops flagged via shaperules.library("torch").
 #
@@ -315,7 +322,8 @@ with densor.strict("error"), densor.profile() as prof:
 
 - **UX-first prototype, not speed-first:** Shipping tensors over TCP and falling back to controller CPU for unimplemented ops trades latency for 100% PyTorch transparency. Over Tailscale / SSH `-R` (`2.80–3.45 ms` RTT, `35–55 MB/s`), dense 50/50 `_handle_mm` weight gathers dominate latency (`27.07 s` vs `12.23 ms` native CUDA on `4L-d1024`).
 - **Why `densor:0` instead of `cuda:0`?** Literal `cuda:0` dispatches precompiled NVIDIA PTX/SASS and flat 64-bit VRAM pointers — Apple Metal cannot execute SASS, and Ethernet isn't NVLink. Intercepting one level higher at ATen (`PrivateUse1`) unlocks true cross-vendor execution.
-- **Shipped in v0.3 so far:** Native `.out` overloads, `convolution_overrideable`, `Float8_e4m3fn`/`_scaled_mm`, Qwen4 MoE/GatedDeltaNet/PLE kernels (`#44`, `#48`), co-tenant autograd (`#45`), direct parallel `safetensors` loading + HuggingFace `device_map="densor:0"` hook (`#12`), unmodified `transformers`/`accelerate` `densor.enable_hf()` compatibility (`#23`), and Tier-2 NVMe `mmap` spill with async read-ahead (`#12`). **Next up:** Capacity-weighted & zero-gather placement algebra (`#4` — eliminating `_handle_mm` RHS transfers and unlocking >`53.6 GB` asymmetric pools), lazy DAG fusion & prefetching (`#9`), and P2P data plane (`#10`). See [docs/reports/v0.2-validation-report.md](docs/reports/v0.2-validation-report.md).
+- **Shipped in v0.3 so far:** Native `.out` overloads, `convolution_overrideable`, `Float8_e4m3fn`/`_scaled_mm`, Qwen4 MoE/GatedDeltaNet/PLE kernels (`#44`, `#48`), co-tenant autograd (`#45`), direct parallel `safetensors` loading + HuggingFace `device_map="densor:0"` hook (`#12`), unmodified `transformers`/`accelerate` `densor.enable_hf()` compatibility (`#23`), Tier-2 NVMe `mmap` spill with async read-ahead (`#12`), and the native `densor._net` transport/compression layer (`#11`). **Next up:** Capacity-weighted & zero-gather placement algebra (`#4` — eliminating `_handle_mm` RHS transfers and unlocking >`53.6 GB` asymmetric pools), lazy DAG fusion & prefetching (`#9`), and P2P data plane (`#10`). See [docs/reports/v0.2-validation-report.md](docs/reports/v0.2-validation-report.md).
+- **Shipped data-plane upgrades (`#11`):** Native `densor._net` framing/socket I/O with GIL released, pooled pinned staging buffers (`DENSOR_STAGING_POOL_BYTES`), zero-copy `WirePayload` views, and opt-in LZ4 / BF16 / FP8 wire casting negotiated through `PING` with automatic raw fallback. See [docs/design/0011-native-transport-pinned-staging-wire-compression.md](docs/design/0011-native-transport-pinned-staging-wire-compression.md).
 
 ## License
 

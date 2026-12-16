@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Densor: One PyTorch device across CUDA and Apple Silicon</title>
-  <meta name="description" content="A PyTorch PrivateUse1 backend and userspace NVML shim that fuses an NVIDIA RTX 5070 Ti and an Apple M1 Pro into torch.device('densor:0') with async TCP BATCH pipelining, native LLM ops, Tier-0/Tier-1/Tier-2 NVMe memory, direct parallel safetensors loading, unmodified HuggingFace/accelerate device_map='densor:0' compatibility, and cross-platform densor-smi.">
+  <meta name="description" content="A PyTorch PrivateUse1 backend and userspace NVML shim that fuses an NVIDIA RTX 5070 Ti and an Apple M1 Pro into torch.device('densor:0') with async TCP BATCH pipelining, a native C++ data plane with pinned staging and wire codecs, native LLM ops, Tier-0/Tier-1/Tier-2 NVMe memory, direct parallel safetensors loading, unmodified HuggingFace/accelerate device_map='densor:0' compatibility, and cross-platform densor-smi.">
   <script>
     (function () {
       var t = null;
@@ -44,7 +44,7 @@
       <p class="kicker">PyTorch PrivateUse1 Backend + Async TCP Batching + NVML Virtualization</p>
       <h1>One PyTorch device. Two machines' GPUs.</h1>
       <p class="standfirst">
-        Densor fuses an Ubuntu <strong>NVIDIA GeForce RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch device — <code>torch.device("densor:0")</code> — with default-on async pipelining and TCP <code>BATCH</code> coalescing, native distributed LLM kernels, Tier-0 VRAM ↔ Tier-1 RAM ↔ Tier-2 NVMe <code>mmap</code> LRU offloading, header-only parallel <code>safetensors</code> loading with workers using <code>safe_open</code>, unmodified HuggingFace <code>device_map="densor:0"</code> / <code>accelerate</code> compatibility, cross-platform <code>densor-smi</code> + FastAPI/React debug dashboard, and an unmodified <code>/usr/bin/nvidia-smi</code> NVML shim.
+        Densor fuses an Ubuntu <strong>NVIDIA GeForce RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch device — <code>torch.device("densor:0")</code> — with default-on async pipelining and TCP <code>BATCH</code> coalescing, a native C++ data plane (<code>densor._net</code>) with pinned staging buffers and opt-in LZ4/BF16/FP8 wire codecs, native distributed LLM kernels, Tier-0 VRAM ↔ Tier-1 RAM ↔ Tier-2 NVMe <code>mmap</code> LRU offloading, header-only parallel <code>safetensors</code> loading with workers using <code>safe_open</code>, unmodified HuggingFace <code>device_map="densor:0"</code> / <code>accelerate</code> compatibility, cross-platform <code>densor-smi</code> + FastAPI/React debug dashboard, and an unmodified <code>/usr/bin/nvidia-smi</code> NVML shim.
       </p>
       <div class="hero-actions">
         <a class="btn primary" href="quickstart.html">Get started</a>
@@ -161,10 +161,10 @@ densor.prefetch(tensors)  # optional async Tier-2 -> Tier-1 read-ahead
           <p>Zero-VRAM virtual storage handles (<code>DensorStorageMeta*</code>), GIL-free C++ deleter GC, co-tenant <code>CUDA</code>/<code>MPS</code> autograd executor, and automatic dim-0 sharding.</p>
           <span class="more">C++ backend &amp; sharding →</span>
         </a>
-        <a class="card" href="architecture.html#async-batching">
-          <h3>Async Pipelining, TCP <code>BATCH</code> &amp; <code>shaperules</code></h3>
-          <p>Default-on full-duplex per-worker writer/reader threads, flush-aware 64-op micro-batching, backpressure caps, and <code>shaperules.library("torch")</code> sync barriers.</p>
-          <span class="more">Async wire architecture →</span>
+        <a class="card" href="architecture.html#wire">
+          <h3>Native Data Plane, <code>BATCH</code> &amp; <code>shaperules</code></h3>
+          <p>C++ <code>densor._net</code> GIL-free <code>!QQ</code> framing with pooled pinned staging buffers, zero-copy <code>WirePayload</code> views, and opt-in LZ4/BF16/FP8 wire casting alongside flush-aware 64-op <code>BATCH</code> pipelining and <code>shaperules</code> barriers.</p>
+          <span class="more">Native transport &amp; async wire →</span>
         </a>
         <a class="card" href="architecture.html#fallback">
           <h3>Native LLM, MoE, FP8 &amp; Conv Ops</h3>
@@ -194,7 +194,7 @@ densor.prefetch(tensors)  # optional async Tier-2 -> Tier-1 read-ahead
       <div class="cards">
         <a class="card" href="architecture.html">
           <h3>1. Architecture</h3>
-          <p><code>PrivateUse1</code> C++ allocator, dim-0 sharding, Tier-0 VRAM ↔ Tier-1 pinned RAM ↔ Tier-2 NVMe <code>mmap</code> paging, direct parallel <code>safetensors</code> <code>LOAD_SHARDS</code>/<code>PREFETCH</code> loading, unmodified HuggingFace <code>device_map="densor:0"</code> / <code>accelerate</code> compatibility, async <code>BATCH</code> pipelining + <code>shaperules</code> barriers, native LLM ops, <code>densor.strict()</code>, dashboard, and session-lease GC.</p>
+          <p><code>PrivateUse1</code> C++ allocator, dim-0 sharding, Tier-0 VRAM ↔ Tier-1 pinned RAM ↔ Tier-2 NVMe <code>mmap</code> paging, native <code>densor._net</code> framing + pinned staging + LZ4/BF16/FP8 wire codecs, direct parallel <code>safetensors</code> <code>LOAD_SHARDS</code>/<code>PREFETCH</code> loading, unmodified HuggingFace <code>device_map="densor:0"</code> / <code>accelerate</code> compatibility, async <code>BATCH</code> pipelining + <code>shaperules</code> barriers, native LLM ops, <code>densor.strict()</code>, dashboard, and session-lease GC.</p>
           <span class="more">Chapter 1 →</span>
         </a>
         <a class="card" href="nvml-shim.html">

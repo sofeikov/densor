@@ -40,7 +40,13 @@ else:
             sources=["csrc/densor_backend.cpp"],
             extra_compile_args=extra_compile_args,
             extra_link_args=extra_link_args,
-        )
+        ),
+        CppExtension(
+            name="densor._net",
+            sources=["csrc/densor_net.cpp"],
+            extra_compile_args=extra_compile_args,
+            extra_link_args=extra_link_args,
+        ),
     ]
     cmdclass = {"build_ext": BuildExtension}
 

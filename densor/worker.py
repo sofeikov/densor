@@ -29,6 +29,7 @@ import torch
 import typer
 from safetensors import safe_open
 
+from . import transport
 from .cli_utils import run_typer_cli
 from .enums import (
     Backend,
@@ -42,9 +43,20 @@ from .enums import (
     SessionStatus,
     TernaryOp,
     UnaryOp,
+    WireCompression,
+    WireDtype,
 )
 from .logging_utils import configure_logging, get_logger
-from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, pack_tensor, recv_frame, send_frame, unpack_tensor
+from .protocol import (
+    FP8_DTYPES,
+    dtype_to_name,
+    name_to_dtype,
+    pack_tensor,
+    pack_tensor_payload,
+    recv_frame,
+    send_frame,
+    unpack_tensor,
+)
 
 logger = get_logger(__name__)
 
@@ -1535,6 +1547,9 @@ class DensorWorker:
         reap_interval_s: float = 0.5,
         nvme_cache_dir: str | Path | None = None,
         nvme_budget: int | None = None,
+        wire_compress: WireCompression | str | None = None,
+        wire_dtype: WireDtype | str | None = None,
+        staging_pool_bytes: int | None = None,
     ) -> None:
         """Initialize a worker tiered shard store and launch its lease-reaper thread.
 
@@ -1549,10 +1564,19 @@ class DensorWorker:
             reap_interval_s: Background reaper polling interval in seconds.
             nvme_cache_dir: Optional NVMe cache directory enabling Tier-2 mmap spill.
             nvme_budget: Optional Tier-2 NVMe capacity cap in bytes.
+            wire_compress: Optional response compression mode (defaults to env/off).
+            wire_dtype: Optional response wire dtype casting mode (defaults to env/off).
+            staging_pool_bytes: Optional native staging buffer pool budget override.
         """
         self.name: str = name
         self.device: torch.device = device
         self.backend: Backend = Backend(device.type)
+        self.wire_compress: WireCompression = transport.resolve_wire_compression(wire_compress)
+        self.wire_dtype: WireDtype = transport.resolve_wire_dtype(wire_dtype)
+        self.wire_compress_min_bytes: int = transport.resolve_wire_compress_min_bytes()
+        if self.wire_compress != WireCompression.OFF or self.wire_dtype != WireDtype.OFF:
+            transport.require_native_feature("wire compression/wire dtype")
+        transport.configure_staging_pool(staging_pool_bytes)
         self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
 
@@ -1608,6 +1632,17 @@ class DensorWorker:
                 daemon=True,
             )
             self._prefetch_thread.start()
+
+    def wire_capabilities(self) -> dict[str, list[str]]:
+        """Return negotiated wire extensions enabled on this worker.
+
+        Returns:
+            Dictionary with ``compression`` and ``wire_dtypes`` capability lists.
+        """
+        return {
+            "compression": [self.wire_compress.value] if self.wire_compress != WireCompression.OFF else [],
+            "wire_dtypes": [self.wire_dtype.value] if self.wire_dtype != WireDtype.OFF else [],
+        }
 
     @property
     def vram_budget(self) -> int | None:
@@ -2571,6 +2606,9 @@ class DensorWorker:
             "tier1_to_tier2_bytes": t1_to_t2,
             "tier2_to_tier1_bytes": t2_to_t1,
             "tier2_to_tier0_bytes": t2_to_t0,
+            "wire_compress": self.wire_compress.value,
+            "wire_dtype": self.wire_dtype.value,
+            "wire_capabilities": self.wire_capabilities(),
             "host_ram_total": host_ram_total,
             "host_ram_used": host_ram_used,
             "driver_vram": driver_vram,
@@ -5969,7 +6007,12 @@ class DensorWorker:
             raise ValueError(f"Unknown RPC command: {req.get('cmd')}") from exc
 
         if cmd == RpcCommand.PING:
-            return {"ok": True, "name": self.name, "backend": self.backend}, b""
+            return {
+                "ok": True,
+                "name": self.name,
+                "backend": self.backend,
+                "wire_capabilities": self.wire_capabilities(),
+            }, b""
 
         if cmd == RpcCommand.INFO:
             return self._info(), b""
@@ -6216,7 +6259,7 @@ class DensorWorker:
                 if sid in self.store.tier0:
                     self.store.tier0.move_to_end(sid)
                     self._sync_device()
-                raw = pack_tensor(t)
+                raw = pack_tensor_payload(t, copy=True)
                 return {
                     "ok": True,
                     "shape": list(t.shape),
@@ -6275,7 +6318,7 @@ class DensorWorker:
                     "shape": list(sub.shape),
                     "dtype": dtype_to_name(sub.dtype),
                     "tier": self._shard_tier(sid),
-                }, pack_tensor(sub)
+                }, pack_tensor_payload(sub, copy=True)
 
             if cmd == RpcCommand.FREE:
                 freed = 0
@@ -6942,6 +6985,47 @@ class DensorWorker:
             raise ValueError(f"Unknown RPC command: {cmd}")
 
 
+def _encode_response_for_peer(
+    worker: DensorWorker,
+    req: dict[str, Any],
+    resp: dict[str, Any],
+    resp_payload: Any,
+) -> tuple[dict[str, Any], Any]:
+    """Encode a response payload when the peer advertised compatible wire extensions.
+
+    Args:
+        worker: Sending worker carrying configured wire modes.
+        req: Incoming request header containing optional ``accept_wire`` hints.
+        resp: Response header dictionary.
+        resp_payload: Response payload bytes or native payload.
+
+    Returns:
+        Tuple of ``(response_header, response_payload)``.
+    """
+    accept = req.get("accept_wire")
+    if not isinstance(accept, dict) or not resp_payload:
+        return resp, resp_payload
+    compression = (
+        worker.wire_compress
+        if accept.get("compress") == worker.wire_compress.value and worker.wire_compress != WireCompression.OFF
+        else WireCompression.OFF
+    )
+    wire_dtype = (
+        worker.wire_dtype
+        if accept.get("dtype") == worker.wire_dtype.value and worker.wire_dtype != WireDtype.OFF
+        else WireDtype.OFF
+    )
+    if compression == WireCompression.OFF and wire_dtype == WireDtype.OFF:
+        return resp, resp_payload
+    return transport.encode_frame_payload(
+        resp,
+        resp_payload,
+        compression=compression,
+        wire_dtype=wire_dtype,
+        min_bytes=worker.wire_compress_min_bytes,
+    )
+
+
 def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
     """Serve framed RPC requests for a single accepted TCP client connection.
 
@@ -6958,6 +7042,7 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
             seq = req.get("seq")
             try:
                 resp, resp_payload = worker.handle(req, payload)
+                resp, resp_payload = _encode_response_for_peer(worker, req, resp, resp_payload)
             except Exception as exc:
                 resp = {
                     "ok": False,
@@ -7048,6 +7133,30 @@ def run_worker(
             help="Worker background reaper check interval in seconds.",
         ),
     ] = 0.5,
+    compress: Annotated[
+        str,
+        typer.Option(
+            "--compress",
+            envvar="DENSOR_WIRE_COMPRESS",
+            help="Optional response payload compression codec (off or lz4).",
+        ),
+    ] = WireCompression.OFF.value,
+    wire_dtype: Annotated[
+        str,
+        typer.Option(
+            "--wire-dtype",
+            envvar="DENSOR_WIRE_DTYPE",
+            help="Optional lossy response wire dtype casting (off, bf16, fp8_e4m3fn, fp8_e5m2).",
+        ),
+    ] = WireDtype.OFF.value,
+    staging_pool_bytes: Annotated[
+        str | None,
+        typer.Option(
+            "--staging-pool-bytes",
+            envvar="DENSOR_STAGING_POOL_BYTES",
+            help="Native pinned staging buffer pool budget in bytes (for example 64MiB).",
+        ),
+    ] = None,
     log_level: Annotated[
         str,
         typer.Option(
@@ -7070,6 +7179,9 @@ def run_worker(
         nvme_budget: Optional Tier-2 NVMe capacity cap string (for example ``"256GiB"``).
         default_lease_ttl: Default controller session lease TTL in seconds.
         reap_interval: Background session-reaper polling interval in seconds.
+        compress: Optional response wire compression codec (``off`` or ``lz4``).
+        wire_dtype: Optional lossy response wire dtype (``off``, ``bf16``, ``fp8_e4m3fn``, ``fp8_e5m2``).
+        staging_pool_bytes: Optional native staging pool budget string (for example ``"64MiB"``).
         log_level: Logging severity level name.
     """
     configure_logging(level=log_level)
@@ -7082,6 +7194,7 @@ def run_worker(
     effective_nvme_dir = (
         nvme_cache_dir if parsed_nvme_budget != 0 else None
     )
+    parsed_staging_budget = parse_byte_size(staging_pool_bytes) if staging_pool_bytes is not None else None
     worker = DensorWorker(
         name=resolved_name,
         device=selected_device,
@@ -7091,6 +7204,9 @@ def run_worker(
         nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
         default_lease_ttl_s=default_lease_ttl,
         reap_interval_s=reap_interval,
+        wire_compress=compress,
+        wire_dtype=wire_dtype,
+        staging_pool_bytes=parsed_staging_budget,
     )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -7099,7 +7215,7 @@ def run_worker(
     srv.listen(64)
 
     logger.info(
-        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s)",
+        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, compress=%s, wire_dtype=%s)",
         worker.name,
         worker.device,
         worker.device_name,
@@ -7113,6 +7229,8 @@ def run_worker(
         f"{worker.store.nvme_budget // (1024 * 1024)}MiB"
         if worker.store.nvme_budget is not None
         else "unbounded",
+        worker.wire_compress.value,
+        worker.wire_dtype.value,
     )
 
     try:
