@@ -36,6 +36,28 @@ namespace py = pybind11;
 
 namespace densor_net {
 
+// Custom GIL release guard. CPython abruptly terminates daemon threads during
+// interpreter finalization by calling pthread_exit() from take_gil(); that
+// forced unwinding passes through this destructor. Marking it noexcept(false)
+// avoids std::terminate in forced unwind (pybind11's gil_scoped_release
+// destructor is noexcept and aborts the process in that shutdown race).
+class GilRelease {
+ public:
+  PyThreadState* state_;
+
+  GilRelease() : state_(PyEval_SaveThread()) {}
+
+  ~GilRelease() noexcept(false) {
+    if (state_ != nullptr) {
+      PyEval_RestoreThread(state_);
+      state_ = nullptr;
+    }
+  }
+
+  GilRelease(const GilRelease&) = delete;
+  GilRelease& operator=(const GilRelease&) = delete;
+};
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -343,7 +365,7 @@ static WirePayload payload_from_tensor(const at::Tensor& input) {
   auto options = at::TensorOptions().dtype(t.dtype()).device(at::kCPU);
   at::Tensor dst = at::from_blob(block->data, t.sizes(), [](void*) {}, options);
   {
-    py::gil_scoped_release release;
+    GilRelease release;
     dst.copy_(t, /*non_blocking=*/false);
   }
   return payload_from_block(block, nbytes);
@@ -360,14 +382,14 @@ static WirePayload payload_copy_from_tensor(const at::Tensor& input) {
   const size_t nbytes = static_cast<size_t>(t.numel()) * static_cast<size_t>(t.element_size());
   auto block = g_pool->acquire(nbytes);
   if (t.device().is_cpu() && t.is_contiguous()) {
-    py::gil_scoped_release release;
+    GilRelease release;
     std::memcpy(block->data, t.data_ptr(), nbytes);
     return payload_from_block(block, nbytes);
   }
   auto options = at::TensorOptions().dtype(t.dtype()).device(at::kCPU);
   at::Tensor dst = at::from_blob(block->data, t.sizes(), [](void*) {}, options);
   {
-    py::gil_scoped_release release;
+    GilRelease release;
     dst.copy_(t, /*non_blocking=*/false);
   }
   return payload_from_block(block, nbytes);
@@ -1293,7 +1315,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           bool failed = false;
           uint64_t sent_total = 0;
           try {
-            py::gil_scoped_release release;
+            GilRelease release;
             double deadline = make_deadline(timeout);
             sent_total = static_cast<uint64_t>(send_frame_nogil(
                 fd, header_frame.data(), header_frame.size(), pptr, plen, deadline));
@@ -1320,7 +1342,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           NetError err{NetErrKind::OS_ERROR, 0, ""};
           bool failed = false;
           try {
-            py::gil_scoped_release release;
+            GilRelease release;
             double deadline = make_deadline(timeout);
             result = recv_frame_nogil(fd, deadline);
           } catch (const NetError& e) {
@@ -1340,7 +1362,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   m.def("lz4_compress",
         [](const WirePayload& p) {
-          py::gil_scoped_release release;
+          GilRelease release;
           auto out = lz4_compress_payload(p);
           g_codec_compress_calls++;
           g_codec_compress_bytes_in += p.size();
@@ -1350,7 +1372,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("payload"));
   m.def("lz4_decompress",
         [](const WirePayload& p, size_t raw_nbytes) {
-          py::gil_scoped_release release;
+          GilRelease release;
           auto out = lz4_decompress_payload(p, raw_nbytes);
           g_codec_decompress_calls++;
           g_codec_decompress_bytes_in += p.size();
@@ -1360,7 +1382,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("payload"), py::arg("raw_nbytes"));
   m.def("cast_to_wire",
         [](const WirePayload& p, const std::string& orig_dtype, const std::string& wire_dtype) {
-          py::gil_scoped_release release;
+          GilRelease release;
           auto res = cast_to_wire(p, orig_dtype, wire_dtype);
           g_codec_cast_calls++;
           g_codec_cast_bytes_in += p.size();
@@ -1371,7 +1393,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("cast_from_wire",
         [](const WirePayload& p, const std::string& wire_dtype, const std::string& orig_dtype,
            double scale) {
-          py::gil_scoped_release release;
+          GilRelease release;
           auto out = cast_from_wire(p, wire_dtype, orig_dtype, scale);
           g_codec_cast_calls++;
           g_codec_cast_bytes_in += p.size();
