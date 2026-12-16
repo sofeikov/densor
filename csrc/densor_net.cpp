@@ -137,6 +137,25 @@ class StagingPool {
     bool allocate_pooled = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
+      if (budget_bytes_ > 0 && allocated_bytes_ + cls > budget_bytes_) {
+        // Reclaim idle cached blocks from other size classes so a large
+        // transfer can use the budget instead of leaking it to small blocks.
+        for (auto it = free_lists_.begin(); it != free_lists_.end() && allocated_bytes_ + cls > budget_bytes_;) {
+          auto& vec = it->second;
+          while (!vec.empty() && allocated_bytes_ + cls > budget_bytes_) {
+            Block* victim = vec.back();
+            vec.pop_back();
+            allocated_bytes_ -= victim->capacity;
+            freed_++;
+            delete victim;
+          }
+          if (vec.empty()) {
+            it = free_lists_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      }
       allocate_pooled = budget_bytes_ > 0 && (allocated_bytes_ + cls <= budget_bytes_);
       if (allocate_pooled) {
         allocated_bytes_ += cls;
@@ -200,6 +219,7 @@ class StagingPool {
     d["reuse_hits"] = reuse_hits_;
     d["releases"] = releases_;
     d["fallbacks"] = fallbacks_;
+    d["freed"] = freed_;
     return d;
   }
 
@@ -212,6 +232,7 @@ class StagingPool {
   size_t reuse_hits_ = 0;
   size_t releases_ = 0;
   size_t fallbacks_ = 0;
+  size_t freed_ = 0;
   std::map<size_t, std::vector<Block*>> free_lists_;
 };
 
@@ -321,7 +342,10 @@ static WirePayload payload_from_tensor(const at::Tensor& input) {
   auto block = g_pool->acquire(nbytes);
   auto options = at::TensorOptions().dtype(t.dtype()).device(at::kCPU);
   at::Tensor dst = at::from_blob(block->data, t.sizes(), [](void*) {}, options);
-  dst.copy_(t, /*non_blocking=*/false);
+  {
+    py::gil_scoped_release release;
+    dst.copy_(t, /*non_blocking=*/false);
+  }
   return payload_from_block(block, nbytes);
 }
 
@@ -335,9 +359,17 @@ static WirePayload payload_copy_from_tensor(const at::Tensor& input) {
   }
   const size_t nbytes = static_cast<size_t>(t.numel()) * static_cast<size_t>(t.element_size());
   auto block = g_pool->acquire(nbytes);
+  if (t.device().is_cpu() && t.is_contiguous()) {
+    py::gil_scoped_release release;
+    std::memcpy(block->data, t.data_ptr(), nbytes);
+    return payload_from_block(block, nbytes);
+  }
   auto options = at::TensorOptions().dtype(t.dtype()).device(at::kCPU);
   at::Tensor dst = at::from_blob(block->data, t.sizes(), [](void*) {}, options);
-  dst.copy_(t, /*non_blocking=*/false);
+  {
+    py::gil_scoped_release release;
+    dst.copy_(t, /*non_blocking=*/false);
+  }
   return payload_from_block(block, nbytes);
 }
 
@@ -634,8 +666,17 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
       continue;
     }
     size_t match_len = 4;
-    while (ip + match_len < match_limit &&
-           src[static_cast<size_t>(ref) + match_len] == src[ip + match_len]) {
+    const size_t ref_u = static_cast<size_t>(ref);
+    while (ip + match_len + 8 <= match_limit) {
+      uint64_t a = 0, b = 0;
+      std::memcpy(&a, src + ref_u + match_len, 8);
+      std::memcpy(&b, src + ip + match_len, 8);
+      if (a != b) {
+        break;
+      }
+      match_len += 8;
+    }
+    while (ip + match_len < match_limit && src[ref_u + match_len] == src[ip + match_len]) {
       match_len++;
     }
     const size_t lit_len = ip - anchor;
@@ -749,8 +790,16 @@ static WirePayload lz4_decompress_payload(const WirePayload& in, size_t expected
       throw std::invalid_argument("corrupt lz4 match run");
     }
     size_t match_pos = op - offset;
-    for (size_t i = 0; i < match_len; ++i) {
-      dst[op + i] = dst[match_pos + i];
+    if (offset >= match_len) {
+      std::memcpy(dst + op, dst + match_pos, match_len);
+    } else {
+      std::memcpy(dst + op, dst + match_pos, offset);
+      size_t filled = offset;
+      while (filled < match_len) {
+        size_t chunk = std::min(filled, match_len - filled);
+        std::memcpy(dst + op + filled, dst + op, chunk);
+        filled += chunk;
+      }
     }
     op += match_len;
   }

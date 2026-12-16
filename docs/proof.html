@@ -237,6 +237,31 @@ Sun Dec 13 19:31:48 2026
           <li><strong>Negotiation &amp; end-to-end parity:</strong> A wire-enabled worker/client negotiates LZ4 + BF16 via <code>PING</code>, runs <code>PUT</code>/<code>GET</code> with compression and casting verified through <code>global_wire_stats()</code> (compressed/decompressed/cast frame counters and staging reuse), restores tensors within tolerance, and exposes wire fields in worker <code>INFO</code>. A worker with codecs off or legacy <code>PING</code> capabilities forces raw negotiation and exact tensor parity.</li>
         </ul>
 
+        <h3>Two-machine transport &amp; wire codec measurements</h3>
+        <p>
+          Measured with the Mac M1 Pro controller (PyTorch 2.15.0) against the local MPS worker and the Tailscale-attached Ubuntu RTX 5070 Ti worker (PyTorch 2.9.1+cu128); 3 median repeats per transfer, old path measured with <code>densor._net</code> disabled on controller and workers. Raw WAN transfers are bandwidth-bound and stay within normal Tailscale variance; the wins appear on host-side loopback copies, RTT, and codec-enabled payloads:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Path / Config</th><th>64 MiB PUT</th><th>64 MiB GET</th><th>Wire bytes vs raw</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Mac MPS loopback, old Python path</td><td class="mono">86.3 ms (741 MB/s)</td><td class="mono">26.0 ms (2,458 MB/s)</td><td class="mono">1.0&times;</td><td>Baseline</td></tr>
+              <tr><td>Mac MPS loopback, native <code>densor._net</code></td><td class="pos">74.0 ms (865 MB/s)</td><td class="pos">19.1 ms (3,358 MB/s)</td><td class="mono">1.0&times;</td><td>1.17&times; PUT / 1.37&times; GET</td></tr>
+              <tr><td>Tailscale WAN, old Python path</td><td class="mono">2,045 ms (31.3 MB/s)</td><td class="mono">1,151 ms (55.6 MB/s)</td><td class="mono">1.0&times;</td><td>RTT median 3.42 ms</td></tr>
+              <tr><td>Tailscale WAN, native raw</td><td class="mono">2,042 ms (31.3 MB/s)</td><td class="mono">1,208 ms (53.0 MB/s)</td><td class="mono">1.0&times;</td><td>RTT median 3.17 ms; network-bound</td></tr>
+              <tr><td>Tailscale WAN, LZ4 + BF16 (zero-heavy tensor)</td><td class="pos">143 ms</td><td class="pos">133 ms</td><td class="mono">&lt; 0.01&times;</td><td>Compressible synthetic payload</td></tr>
+              <tr><td>Tailscale WAN, LZ4 + BF16 (random tensor)</td><td class="pos">873 ms</td><td class="mono">996 ms</td><td class="mono">0.5&times; per frame</td><td>LZ4 falls back to raw; BF16 halves payload</td></tr>
+              <tr><td>Tailscale WAN, LZ4 + FP8 E4M3FN (random tensor)</td><td class="pos">744 ms</td><td class="pos">702 ms</td><td class="mono">0.25&times; per frame</td><td>4&times; fewer bytes; bounded lossy error</td></tr>
+              <tr><td>Mac loopback, LZ4 + BF16 (zero-heavy tensor)</td><td class="mono">195 ms</td><td class="mono">128 ms</td><td class="mono">&lt; 0.01&times;</td><td>CPU overhead makes codecs slower on fast loopback</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          Cross-machine <code>PUT</code>/<code>GET</code> parity was also verified numerically: BF16 max error <code>0.0154</code> and FP8 E4M3FN max error <code>0.185</code> on <code>N(0,1)</code> tensors. Measurements surfaced and fixed a staging-pool budget starvation bug (large size classes now evict idle cached blocks; 64 MiB transfers report <code>fallbacks=0</code>); the native snapshot copy now uses <code>memcpy</code> for contiguous CPU tensors, and the LZ4 decoder uses overlapping bulk copies.
+        </p>
+
         <h2 id="async-batching">Async pipelining &amp; TCP <code>BATCH</code> coalescing verification</h2>
         <p>
           <code>tests/test_async_dispatch_and_batching.py</code> validates every async pipelining, batching, error-propagation, and sync-barrier guarantee in continuous CI across Linux and macOS:
