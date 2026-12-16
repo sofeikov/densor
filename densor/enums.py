@@ -98,6 +98,23 @@ SESSION_LIFECYCLE_COMMANDS: frozenset[RpcCommand] = frozenset(
 CONTROL_NO_DELAY_COMMANDS: frozenset[RpcCommand] = SESSION_COMMANDS | frozenset({RpcCommand.INFO})
 
 
+class SafetensorsDtype(StrEnum):
+    """Mapping from safetensors JSON dtype tokens (member names) to densor wire dtype names."""
+
+    BOOL = "bool"
+    U8 = "uint8"
+    I8 = "int8"
+    I16 = "int16"
+    F16 = "float16"
+    BF16 = "bfloat16"
+    I32 = "int32"
+    F32 = "float32"
+    F64 = "float64"
+    I64 = "int64"
+    F8_E4M3 = "float8_e4m3fn"
+    F8_E5M2 = "float8_e5m2"
+
+
 class InplaceInitOp(StrEnum):
     """Supported worker ``INPLACE_INIT`` operation names."""
 
@@ -346,6 +363,7 @@ __all__ = [
     "RpcCommand",
     "SESSION_COMMANDS",
     "SESSION_LIFECYCLE_COMMANDS",
+    "SafetensorsDtype",
     "SessionStatus",
     "ShardSource",
     "ShardTierSummary",

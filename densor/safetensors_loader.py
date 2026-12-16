@@ -13,27 +13,15 @@ from typing import Any
 
 import torch
 
-from .enums import Backend, MemoryTier, RpcCommand
+from .enums import Backend, MemoryTier, RpcCommand, SafetensorsDtype
 from .logging_utils import get_logger
 from .protocol import dtype_to_name, name_to_dtype, normalize_dtype
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
 
-_SAFETENSORS_TO_WIRE_DTYPE: dict[str, str] = {
-    "BOOL": "bool",
-    "U8": "uint8",
-    "I8": "int8",
-    "I16": "int16",
-    "F16": "float16",
-    "BF16": "bfloat16",
-    "I32": "int32",
-    "F32": "float32",
-    "F64": "float64",
-    "I64": "int64",
-    "F8_E4M3": "float8_e4m3fn",
-    "F8_E5M2": "float8_e5m2",
-}
+_SAFETENSORS_HEADER_PREFIX = struct.Struct("<Q")
+_SAFETENSORS_HEADER_PREFIX_BYTES = _SAFETENSORS_HEADER_PREFIX.size
 
 
 @dataclass(frozen=True)
@@ -45,7 +33,6 @@ class SafetensorsTensorInfo:
     dtype_name: str
     shape: tuple[int, ...]
     data_offset: int
-    nbytes: int
 
 
 def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str:
@@ -62,9 +49,10 @@ def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str
     Raises:
         ValueError: If the safetensors dtype token is unsupported.
     """
-    wire = _SAFETENSORS_TO_WIRE_DTYPE.get(name.upper())
-    if wire is None:
-        raise ValueError(f"Unsupported safetensors dtype {name!r} for {tensor_name!r} in {path}")
+    try:
+        wire = SafetensorsDtype[name.upper()].value
+    except KeyError as exc:
+        raise ValueError(f"Unsupported safetensors dtype {name!r} for {tensor_name!r} in {path}") from exc
     try:
         name_to_dtype(wire)
     except ValueError as exc:
@@ -73,7 +61,12 @@ def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str
 
 
 def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTensorInfo]]:
-    """Read only a ``safetensors`` JSON header and return tensor byte-range metadata.
+    """Read only a ``safetensors`` JSON header and return tensor metadata.
+
+    The controller intentionally avoids ``safetensors.safe_open`` here because
+    ``safe_open`` mmaps the entire file; on hosts with strict overcommit or
+    address-space limits that fails with ``ENOMEM`` for 60+ GiB checkpoints.
+    Workers still use ``safe_open`` to slice their assigned rows.
 
     Args:
         path: Local ``.safetensors`` file path.
@@ -87,14 +80,14 @@ def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTe
     """
     p = Path(path).expanduser().resolve()
     file_size = p.stat().st_size
-    if file_size < 8:
+    if file_size < _SAFETENSORS_HEADER_PREFIX_BYTES:
         raise ValueError(f"Invalid safetensors file (too small): {p}")
     with p.open("rb") as fh:
-        header_len_raw = fh.read(8)
-        if len(header_len_raw) != 8:
+        header_len_raw = fh.read(_SAFETENSORS_HEADER_PREFIX_BYTES)
+        if len(header_len_raw) != _SAFETENSORS_HEADER_PREFIX_BYTES:
             raise ValueError(f"Truncated safetensors header length: {p}")
-        header_len = int(struct.unpack("<Q", header_len_raw)[0])
-        if header_len == 0 or 8 + header_len > file_size:
+        header_len = int(_SAFETENSORS_HEADER_PREFIX.unpack(header_len_raw)[0])
+        if header_len == 0 or _SAFETENSORS_HEADER_PREFIX_BYTES + header_len > file_size:
             raise ValueError(f"Invalid safetensors header length {header_len} for {p} (file size {file_size})")
         header_bytes = fh.read(header_len)
     try:
@@ -103,7 +96,7 @@ def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTe
         raise ValueError(f"Malformed safetensors JSON header in {p}: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError(f"Malformed safetensors header in {p}: expected JSON object")
-    data_base = 8 + header_len
+    data_base = _SAFETENSORS_HEADER_PREFIX_BYTES + header_len
     infos: list[SafetensorsTensorInfo] = []
     for tensor_name, meta in header.items():
         if tensor_name == "__metadata__":
@@ -140,7 +133,6 @@ def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTe
                 dtype_name=dtype_name,
                 shape=shape,
                 data_offset=data_base + start,
-                nbytes=end - start,
             )
         )
     infos.sort(key=lambda info: info.data_offset)
@@ -295,34 +287,6 @@ def resolve_safetensors_paths(
     raise TypeError(f"Unsupported safetensors source type: {type(source).__name__}")
 
 
-def _shard_file_ranges(info: SafetensorsTensorInfo, shards: Sequence[Any]) -> list[tuple[int, int, tuple[int, ...]]]:
-    """Compute each shard's absolute file byte offset, byte length, and local shape.
-
-    Args:
-        info: Parsed tensor metadata.
-        shards: Planned :class:`densor.runtime.ShardSpec` entries.
-
-    Returns:
-        List of ``(file_offset, nbytes, local_shape)`` matching ``shards``.
-    """
-    src_dtype = name_to_dtype(info.dtype_name)
-    src_elem = torch.empty((), dtype=src_dtype).element_size()
-    shape = info.shape
-    if len(shape) >= 1 and shape[0] > 0:
-        row_elems = 1
-        for d in shape[1:]:
-            row_elems *= d
-        row_bytes_total = row_elems * src_elem
-        ranges: list[tuple[int, int, tuple[int, ...]]] = []
-        for sh in shards:
-            rows = sh.end - sh.start
-            local_shape = (rows,) + shape[1:]
-            ranges.append((info.data_offset + sh.start * row_bytes_total, rows * row_bytes_total, local_shape))
-        return ranges
-    local_shape = tuple(shape)
-    return [(info.data_offset, info.nbytes, local_shape)] * len(shards)
-
-
 def load_safetensors(
     source: str | Path | Sequence[str | Path],
     *,
@@ -445,22 +409,24 @@ def load_safetensors(
                 shards = RUNTIME._plan_shards(shape)
                 tensor = RUNTIME._wrap_shards(shape, final_dtype, shards)
                 entry = RUNTIME._get_entry(tensor)
-                ranges = _shard_file_ranges(info, shards)
-                for sh, (file_offset, range_bytes, local_shape) in zip(shards, ranges, strict=True):
+                for sh in shards:
                     created_shards.append((sh.worker_idx, sh.shard_id))
+                    local_shape = (
+                        (sh.end - sh.start,) + shape[1:]
+                        if len(shape) >= 1 and shape[0] > 0
+                        else tuple(shape)
+                    )
                     desc: dict[str, Any] = {
                         "shard_id": sh.shard_id,
                         "path": str(info.path),
-                        "file_offset": int(file_offset),
-                        "nbytes": int(range_bytes),
+                        "name": info.name,
+                        "start": int(sh.start),
+                        "end": int(sh.end),
                         "shape": [int(d) for d in local_shape],
-                        "src_dtype": info.dtype_name,
                         "dtype": final_wire,
                         "storage_id": entry.storage_id,
                         "session_id": RUNTIME.session_id,
                         "owner_pid": owner_pid,
-                        "start": sh.start,
-                        "end": sh.end,
                     }
                     if tier_req is not None:
                         desc["tier"] = tier_req

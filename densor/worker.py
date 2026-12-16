@@ -27,6 +27,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import torch
 import typer
+from safetensors import safe_open
 
 from .cli_utils import run_typer_cli
 from .enums import (
@@ -5835,7 +5836,7 @@ class DensorWorker:
             sid: Destination shard identifier.
             shape: Final shard shape.
             final_dtype: Final shard dtype (may differ from the file dtype).
-            src_view: Mapped source tensor view covering only this shard's byte range.
+            src_view: Source tensor slice for this shard (from ``safetensors.safe_open``).
             target_tier: Desired target memory tier.
             rec_req: Shard metadata dictionary used for OOM fallback placement.
 
@@ -5879,7 +5880,7 @@ class DensorWorker:
         return self.store.tier_of(sid), stats
 
     def _load_shards_locked(self, req: dict[str, Any]) -> dict[str, Any]:
-        """Load assigned safetensors byte ranges from local files directly into worker tiers.
+        """Load assigned safetensors row slices from local files directly into worker tiers.
 
         Args:
             req: Parsed ``LOAD_SHARDS`` request containing a ``shards`` descriptor list.
@@ -5900,21 +5901,15 @@ class DensorWorker:
                 raise ValueError("LOAD_SHARDS entries must be descriptor dictionaries")
             sid = int(desc["shard_id"])
             path = str(desc["path"])
-            offset = int(desc["file_offset"])
-            nbytes = int(desc["nbytes"])
+            tensor_name = str(desc["name"])
+            start = int(desc.get("start", 0))
+            end = int(desc.get("end", 0))
             shape = tuple(int(d) for d in desc["shape"])
-            src_dtype = name_to_dtype(desc["src_dtype"])
-            final_dtype = name_to_dtype(desc.get("dtype", desc["src_dtype"]))
+            final_dtype = name_to_dtype(desc["dtype"])
             numel = 1
             for d in shape:
                 numel *= int(d)
-            expected_src_nbytes = numel * torch.empty((), dtype=src_dtype).element_size()
-            if nbytes != expected_src_nbytes:
-                raise ValueError(
-                    f"LOAD_SHARDS shard {sid} byte count mismatch: got {nbytes}, expected {expected_src_nbytes}"
-                )
-            numel_out = numel
-            nbytes_out = numel_out * torch.empty((), dtype=final_dtype).element_size()
+            nbytes_out = numel * torch.empty((), dtype=final_dtype).element_size()
             self._remove_shard_locked(sid)
             target_tier = self._choose_target_tier_locked(nbytes_out, desc.get("tier"))
             rec_req = {
@@ -5925,44 +5920,30 @@ class DensorWorker:
                 "end": desc.get("end"),
                 "tier": str(target_tier),
             }
-            mm: mmap.mmap | None = None
-            src_view: torch.Tensor | None = None
-            try:
-                with open(path, "rb") as fh:
-                    file_size = os.fstat(fh.fileno()).st_size
-                    if offset < 0 or offset + nbytes > file_size:
-                        raise ValueError(
-                            f"LOAD_SHARDS shard {sid} range [{offset}, {offset + nbytes}) exceeds file size {file_size}"
-                        )
-                    if nbytes > 0:
-                        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_COPY)
-                        src_view = torch.frombuffer(
-                            mm,
-                            dtype=src_dtype,
-                            count=numel,
-                            offset=offset,
-                        ).reshape(shape)
-                    else:
-                        src_view = torch.empty(shape, dtype=src_dtype, device=Backend.CPU)
-                    actual_tier, stats = self._store_loaded_view_locked(
-                        sid, shape, final_dtype, src_view, target_tier, rec_req
+            with safe_open(path, framework="pt", device=str(Backend.CPU)) as fh:
+                src_view: torch.Tensor
+                if len(shape) == 0:
+                    src_view = fh.get_tensor(tensor_name)
+                else:
+                    src_view = fh.get_slice(tensor_name)[start:end]
+                if tuple(int(d) for d in src_view.shape) != shape:
+                    raise ValueError(
+                        f"LOAD_SHARDS shard {sid} shape mismatch from {tensor_name!r} in {path}: "
+                        f"got {tuple(src_view.shape)}, expected {shape}"
                     )
-                    total_stats = total_stats + stats
-                    self._record_shard_meta(sid, self.store[sid], rec_req, tier=actual_tier)
-                    results.append(
-                        {
-                            "shard_id": sid,
-                            "tier": str(actual_tier),
-                            "nbytes": nbytes_out,
-                        }
-                    )
-            finally:
-                src_view = None
-                if mm is not None:
-                    try:
-                        mm.close()
-                    except BufferError:
-                        pass
+                actual_tier, stats = self._store_loaded_view_locked(
+                    sid, shape, final_dtype, src_view, target_tier, rec_req
+                )
+                del src_view
+            total_stats = total_stats + stats
+            self._record_shard_meta(sid, self.store[sid], rec_req, tier=actual_tier)
+            results.append(
+                {
+                    "shard_id": sid,
+                    "tier": str(actual_tier),
+                    "nbytes": nbytes_out,
+                }
+            )
         return {
             "ok": True,
             "results": results,
