@@ -13,27 +13,15 @@ from typing import Any
 
 import torch
 
-from .enums import MemoryTier, RpcCommand
+from .enums import MemoryTier, RpcCommand, SafetensorsDtype
 from .logging_utils import get_logger
 from .protocol import dtype_to_name, name_to_dtype, normalize_dtype
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
 
-_SAFETENSORS_TO_WIRE_DTYPE: dict[str, str] = {
-    "BOOL": "bool",
-    "U8": "uint8",
-    "I8": "int8",
-    "I16": "int16",
-    "F16": "float16",
-    "BF16": "bfloat16",
-    "I32": "int32",
-    "F32": "float32",
-    "F64": "float64",
-    "I64": "int64",
-    "F8_E4M3": "float8_e4m3fn",
-    "F8_E5M2": "float8_e5m2",
-}
+_SAFETENSORS_HEADER_PREFIX = struct.Struct("<Q")
+_SAFETENSORS_HEADER_PREFIX_BYTES = _SAFETENSORS_HEADER_PREFIX.size
 
 
 @dataclass(frozen=True)
@@ -62,9 +50,10 @@ def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str
     Raises:
         ValueError: If the safetensors dtype token is unsupported.
     """
-    wire = _SAFETENSORS_TO_WIRE_DTYPE.get(name.upper())
-    if wire is None:
-        raise ValueError(f"Unsupported safetensors dtype {name!r} for {tensor_name!r} in {path}")
+    try:
+        wire = SafetensorsDtype[name.upper()].value
+    except KeyError as exc:
+        raise ValueError(f"Unsupported safetensors dtype {name!r} for {tensor_name!r} in {path}") from exc
     try:
         name_to_dtype(wire)
     except ValueError as exc:
@@ -87,14 +76,14 @@ def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTe
     """
     p = Path(path).expanduser().resolve()
     file_size = p.stat().st_size
-    if file_size < 8:
+    if file_size < _SAFETENSORS_HEADER_PREFIX_BYTES:
         raise ValueError(f"Invalid safetensors file (too small): {p}")
     with p.open("rb") as fh:
-        header_len_raw = fh.read(8)
-        if len(header_len_raw) != 8:
+        header_len_raw = fh.read(_SAFETENSORS_HEADER_PREFIX_BYTES)
+        if len(header_len_raw) != _SAFETENSORS_HEADER_PREFIX_BYTES:
             raise ValueError(f"Truncated safetensors header length: {p}")
-        header_len = int(struct.unpack("<Q", header_len_raw)[0])
-        if header_len == 0 or 8 + header_len > file_size:
+        header_len = int(_SAFETENSORS_HEADER_PREFIX.unpack(header_len_raw)[0])
+        if header_len == 0 or _SAFETENSORS_HEADER_PREFIX_BYTES + header_len > file_size:
             raise ValueError(f"Invalid safetensors header length {header_len} for {p} (file size {file_size})")
         header_bytes = fh.read(header_len)
     try:
@@ -103,7 +92,7 @@ def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTe
         raise ValueError(f"Malformed safetensors JSON header in {p}: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError(f"Malformed safetensors header in {p}: expected JSON object")
-    data_base = 8 + header_len
+    data_base = _SAFETENSORS_HEADER_PREFIX_BYTES + header_len
     infos: list[SafetensorsTensorInfo] = []
     for tensor_name, meta in header.items():
         if tensor_name == "__metadata__":
