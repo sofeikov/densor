@@ -32,11 +32,11 @@ from densor.enums import (
     TernaryOp,
     UnaryOp,
 )
+from densor.hf_compat import is_densor_device_spec
 from densor.judge.cluster import LocalCluster
 from densor.protocol import unpack_tensor
 from densor.safetensors_loader import (
     _MAX_SAFETENSORS_HEADER_BYTES,
-    _is_densor_device_spec,
     load_safetensors,
     parse_safetensors_header,
 )
@@ -533,9 +533,9 @@ class DirectSafetensorsLoaderTests(unittest.TestCase):
 
     def test_device_spec_helper_and_header_error(self) -> None:
         """Verify device spec helper recognizes densor forms and malformed headers raise."""
-        self.assertTrue(_is_densor_device_spec("densor:0"))
-        self.assertTrue(_is_densor_device_spec(torch.device("densor:0")))
-        self.assertFalse(_is_densor_device_spec("cuda:0"))
+        self.assertTrue(is_densor_device_spec("densor:0"))
+        self.assertTrue(is_densor_device_spec(torch.device("densor:0")))
+        self.assertFalse(is_densor_device_spec("cuda:0"))
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "bad.safetensors"
             bad.write_bytes(b"1234")

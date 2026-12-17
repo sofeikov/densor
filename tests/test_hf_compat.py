@@ -18,26 +18,30 @@ import torch
 
 import densor
 from densor import hf_compat
-from densor.enums import Backend
+from densor.enums import Backend, SafetensorsDtype
 from densor.hf_compat import (
     canonical_densor_device,
     is_densor_device_spec,
     normalize_densor_device_map,
 )
 from densor.judge.cluster import LocalCluster
-from densor.safetensors_loader import load_and_assign_into_model, resolve_safetensors_paths
+from densor.safetensors_loader import (
+    _from_pretrained_direct,
+    load_and_assign_into_model,
+    resolve_safetensors_paths,
+)
 
-_SAFETENSORS_DTYPES: dict[torch.dtype, str] = {
-    torch.float32: "F32",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.float64: "F64",
-    torch.int64: "I64",
-    torch.int32: "I32",
-    torch.int16: "I16",
-    torch.int8: "I8",
-    torch.uint8: "U8",
-    torch.bool: "BOOL",
+_SAFETENSORS_DTYPES: dict[torch.dtype, SafetensorsDtype] = {
+    torch.float32: SafetensorsDtype.F32,
+    torch.float16: SafetensorsDtype.F16,
+    torch.bfloat16: SafetensorsDtype.BF16,
+    torch.float64: SafetensorsDtype.F64,
+    torch.int64: SafetensorsDtype.I64,
+    torch.int32: SafetensorsDtype.I32,
+    torch.int16: SafetensorsDtype.I16,
+    torch.int8: SafetensorsDtype.I8,
+    torch.uint8: SafetensorsDtype.U8,
+    torch.bool: SafetensorsDtype.BOOL,
 }
 
 
@@ -54,7 +58,7 @@ def _write_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> None:
         raw_tensor = tensor.detach().cpu().contiguous()
         raw = b"" if raw_tensor.numel() == 0 else raw_tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
         header[name] = {
-            "dtype": _SAFETENSORS_DTYPES[tensor.dtype],
+            "dtype": _SAFETENSORS_DTYPES[tensor.dtype].name,
             "shape": list(tensor.shape),
             "data_offsets": [len(data), len(data) + len(raw)],
         }
@@ -83,10 +87,26 @@ def _make_fake_hf_modules() -> tuple[dict[str, Any], dict[str, Any]]:
     """
     calls: dict[str, Any] = {"from_pretrained": [], "accelerate": []}
     transformers_mod: Any = ModuleType("transformers")
+    transformers_mod.__path__ = []
+    transformers_integrations: Any = ModuleType("transformers.integrations")
+    transformers_integrations.__path__ = []
+    transformers_accel: Any = ModuleType("transformers.integrations.accelerate")
 
     class PreTrainedModel:
+        """Fake PreTrainedModel base for hook testing."""
+
         @classmethod
         def from_pretrained(cls, path: str, *args: Any, **kwargs: Any) -> Any:
+            """Fake original from_pretrained implementation.
+
+            Args:
+                path: Model path or repo id.
+                *args: Positional arguments.
+                **kwargs: Keyword arguments.
+
+            Returns:
+                Sentinel string ``"orig"``.
+            """
             calls["from_pretrained"].append((cls, path, args, dict(kwargs)))
             return "orig"
 
@@ -98,18 +118,49 @@ def _make_fake_hf_modules() -> tuple[dict[str, Any], dict[str, Any]]:
     accelerate_utils.__path__ = []
     accelerate_modeling: Any = ModuleType("accelerate.utils.modeling")
     accelerate_modeling.__path__ = []
+    accelerate_ops: Any = ModuleType("accelerate.utils.operations")
+    accelerate_bnb: Any = ModuleType("accelerate.utils.bnb")
+    accelerate_hooks: Any = ModuleType("accelerate.hooks")
     accelerate_big: Any = ModuleType("accelerate.big_modeling")
     accelerate_big.__path__ = []
 
     def normalize_device(device: Any) -> Any:
+        """Fake accelerate normalize_device.
+
+        Args:
+            device: Input device spec.
+
+        Returns:
+            Input device spec unchanged.
+        """
         calls["accelerate"].append(("normalize_device", device))
         return device
 
     def set_module_tensor_to_device(module: Any, tensor_name: str, device: Any, *args: Any, **kwargs: Any) -> Any:
+        """Fake accelerate set_module_tensor_to_device.
+
+        Args:
+            module: Target module.
+            tensor_name: Tensor attribute name.
+            device: Target device.
+            *args: Extra positional args.
+            **kwargs: Extra keyword args.
+
+        Returns:
+            Sentinel string ``"set"``.
+        """
         calls["accelerate"].append(("set_module_tensor_to_device", device))
         return "set"
 
     def get_max_memory(max_memory: dict[Any, Any] | None = None) -> dict[Any, Any]:
+        """Fake accelerate get_max_memory.
+
+        Args:
+            max_memory: Optional memory map.
+
+        Returns:
+            Copy of ``max_memory`` or empty dict.
+        """
         calls["accelerate"].append(("get_max_memory", max_memory))
         return dict(max_memory or {})
 
@@ -120,10 +171,35 @@ def _make_fake_hf_modules() -> tuple[dict[str, Any], dict[str, Any]]:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        """Fake accelerate load_checkpoint_in_model.
+
+        Args:
+            model: Target model.
+            checkpoint: Checkpoint path.
+            device_map: Target device map.
+            *args: Extra positional args.
+            **kwargs: Extra keyword args.
+
+        Returns:
+            Sentinel string ``"orig_load"``.
+        """
         calls["accelerate"].append(("load_checkpoint_in_model", device_map))
+        if kwargs.get("raise_validation"):
+            raise ValueError("strict key mismatch")
         return "orig_load"
 
     def dispatch_model(model: Any, device_map: Any, *args: Any, **kwargs: Any) -> Any:
+        """Fake accelerate dispatch_model.
+
+        Args:
+            model: Target model.
+            device_map: Target device map.
+            *args: Extra positional args.
+            **kwargs: Extra keyword args.
+
+        Returns:
+            Sentinel string ``"orig_dispatch"``.
+        """
         calls["accelerate"].append(("dispatch_model", device_map))
         return "orig_dispatch"
 
@@ -134,6 +210,18 @@ def _make_fake_hf_modules() -> tuple[dict[str, Any], dict[str, Any]]:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        """Fake accelerate load_checkpoint_and_dispatch.
+
+        Args:
+            model: Target model.
+            checkpoint: Checkpoint path.
+            device_map: Target device map.
+            *args: Extra positional args.
+            **kwargs: Extra keyword args.
+
+        Returns:
+            Sentinel string ``"orig_load_dispatch"``.
+        """
         calls["accelerate"].append(("load_checkpoint_and_dispatch", device_map))
         return "orig_load_dispatch"
 
@@ -145,22 +233,47 @@ def _make_fake_hf_modules() -> tuple[dict[str, Any], dict[str, Any]]:
     ):
         setattr(accelerate_modeling, name, fn)
         setattr(accelerate_utils, name, fn)
+    accelerate_big.normalize_device = normalize_device
+    accelerate_hooks.normalize_device = normalize_device
+    accelerate_hooks.set_module_tensor_to_device = set_module_tensor_to_device
+    accelerate_ops.normalize_device = normalize_device
+    accelerate_bnb.set_module_tensor_to_device = set_module_tensor_to_device
+    accelerate_bnb.dispatch_model = dispatch_model
+    accelerate_bnb.load_checkpoint_in_model = load_checkpoint_in_model
+    transformers_accel.get_max_memory = get_max_memory
+    transformers_accel.dispatch_model = dispatch_model
+    transformers_integrations.accelerate = transformers_accel
+    transformers_mod.integrations = transformers_integrations
+
     accelerate_big.dispatch_model = dispatch_model
     accelerate_big.load_checkpoint_in_model = load_checkpoint_in_model
     accelerate_big.load_checkpoint_and_dispatch = load_checkpoint_and_dispatch
     accelerate_utils.dispatch_model = dispatch_model
     accelerate_utils.load_checkpoint_in_model = load_checkpoint_in_model
     accelerate_utils.load_checkpoint_and_dispatch = load_checkpoint_and_dispatch
+    accelerate_mod.set_module_tensor_to_device = set_module_tensor_to_device
+    accelerate_mod.get_max_memory = get_max_memory
+    accelerate_mod.dispatch_model = dispatch_model
+    accelerate_mod.load_checkpoint_in_model = load_checkpoint_in_model
+    accelerate_mod.load_checkpoint_and_dispatch = load_checkpoint_and_dispatch
     accelerate_mod.utils = accelerate_utils
     accelerate_utils.modeling = accelerate_modeling
+    accelerate_utils.operations = accelerate_ops
+    accelerate_utils.bnb = accelerate_bnb
+    accelerate_mod.hooks = accelerate_hooks
     accelerate_mod.big_modeling = accelerate_big
 
     return (
         {
             "transformers": transformers_mod,
+            "transformers.integrations": transformers_integrations,
+            "transformers.integrations.accelerate": transformers_accel,
             "accelerate": accelerate_mod,
             "accelerate.utils": accelerate_utils,
             "accelerate.utils.modeling": accelerate_modeling,
+            "accelerate.utils.operations": accelerate_ops,
+            "accelerate.utils.bnb": accelerate_bnb,
+            "accelerate.hooks": accelerate_hooks,
             "accelerate.big_modeling": accelerate_big,
         },
         calls,
@@ -196,14 +309,12 @@ class HFCompatPatchTests(unittest.TestCase):
     """Tests for idempotent transformers/accelerate hook installation with fake modules."""
 
     def setUp(self) -> None:
-        """Reset hf_compat global installation flags before each test."""
-        hf_compat._TRANSFORMERS_INSTALLED = False
-        hf_compat._ACCELERATE_INSTALLED = False
+        """Reset hf_compat global installation state before each test."""
+        densor.disable_hf()
 
     def tearDown(self) -> None:
-        """Reset hf_compat global installation flags after each test."""
-        hf_compat._TRANSFORMERS_INSTALLED = False
-        hf_compat._ACCELERATE_INSTALLED = False
+        """Restore patched HF/accelerate modules after each test."""
+        densor.disable_hf()
 
     def test_enable_hf_idempotent_pass_through_and_direct_routing(self) -> None:
         """Wrap once, preserve non-densor calls, and route densor calls to direct loader."""
@@ -217,7 +328,7 @@ class HFCompatPatchTests(unittest.TestCase):
             model_cls = transformers_mod.PreTrainedModel
             wrapped_cm = model_cls.__dict__["from_pretrained"]
             wrapped_fn = getattr(wrapped_cm, "__func__", wrapped_cm)
-            self.assertTrue(getattr(wrapped_fn, "_densor_safetensors_hook", False))
+            self.assertTrue(getattr(wrapped_fn, "_densor_hf_hook", False))
             result = model_cls.from_pretrained("some/repo", device_map="cpu", dtype=torch.float16)
             self.assertEqual(result, "orig")
             self.assertEqual(len(calls["from_pretrained"]), 1)
@@ -229,10 +340,52 @@ class HFCompatPatchTests(unittest.TestCase):
                 routed = model_cls.from_pretrained("some/repo", device_map={"": "densor:0"})
                 self.assertEqual(routed, "direct")
                 direct.assert_called_once()
+                auto_routed = model_cls.from_pretrained(
+                    "some/repo",
+                    device_map="auto",
+                    max_memory={"densor:0": "1GiB"},
+                )
+                self.assertEqual(auto_routed, "direct")
+                self.assertEqual(direct.call_args.kwargs["device_map"], "densor:0")
                 mixed_result = model_cls.from_pretrained("some/repo", device_map="cpu")
                 self.assertEqual(mixed_result, "orig")
             with self.assertRaises(ValueError):
                 model_cls.from_pretrained("some/repo", device_map={"": "densor:0", "x": "cpu"})
+            with self.assertRaises(ValueError):
+                model_cls.from_pretrained(
+                    "some/repo",
+                    device_map="auto",
+                    max_memory={"densor:0": "1GiB", "cpu": "1GiB"},
+                )
+
+    def test_disable_hf_restores_all_patched_targets(self) -> None:
+        """Verify disable_hf() restores PreTrainedModel and every accelerate/transformers target."""
+        modules, _ = _make_fake_hf_modules()
+        orig_from_pretrained = modules["transformers"].PreTrainedModel.__dict__["from_pretrained"]
+        orig_norm = modules["accelerate.big_modeling"].normalize_device
+        orig_hooks_set = modules["accelerate.hooks"].set_module_tensor_to_device
+        orig_bnb_dispatch = modules["accelerate.utils.bnb"].dispatch_model
+        orig_tf_max = modules["transformers.integrations.accelerate"].get_max_memory
+        orig_tf_dispatch = modules["transformers.integrations.accelerate"].dispatch_model
+        with mock.patch.dict(sys.modules, modules):
+            self.assertTrue(densor.enable_hf())
+            self.assertIsNot(modules["transformers"].PreTrainedModel.__dict__["from_pretrained"], orig_from_pretrained)
+            self.assertIsNot(modules["accelerate.big_modeling"].normalize_device, orig_norm)
+            self.assertIsNot(modules["accelerate.hooks"].set_module_tensor_to_device, orig_hooks_set)
+            self.assertIsNot(modules["accelerate.utils.bnb"].dispatch_model, orig_bnb_dispatch)
+            self.assertIsNot(modules["transformers.integrations.accelerate"].get_max_memory, orig_tf_max)
+            self.assertIsNot(modules["transformers.integrations.accelerate"].dispatch_model, orig_tf_dispatch)
+
+            self.assertTrue(densor.disable_hf())
+            self.assertFalse(densor.is_hf_enabled())
+            self.assertFalse(densor.is_accelerate_enabled())
+            self.assertFalse(densor.disable_hf())
+            self.assertIs(modules["transformers"].PreTrainedModel.__dict__["from_pretrained"], orig_from_pretrained)
+            self.assertIs(modules["accelerate.big_modeling"].normalize_device, orig_norm)
+            self.assertIs(modules["accelerate.hooks"].set_module_tensor_to_device, orig_hooks_set)
+            self.assertIs(modules["accelerate.utils.bnb"].dispatch_model, orig_bnb_dispatch)
+            self.assertIs(modules["transformers.integrations.accelerate"].get_max_memory, orig_tf_max)
+            self.assertIs(modules["transformers.integrations.accelerate"].dispatch_model, orig_tf_dispatch)
 
     def test_accelerate_wrappers_normalize_and_preserve_non_densor(self) -> None:
         """Exercise accelerate wrappers for densor and non-densor calls."""
@@ -243,7 +396,7 @@ class HFCompatPatchTests(unittest.TestCase):
             big = modules["accelerate.big_modeling"]
 
             normalized = modeling.normalize_device("densor")  # type: ignore[attr-defined]
-            self.assertEqual(normalized, torch.device("densor:0"))
+            self.assertEqual(normalized, "densor:0")
             self.assertEqual(modeling.normalize_device("cpu"), "cpu")  # type: ignore[attr-defined]
 
             modeling.set_module_tensor_to_device(torch.nn.Linear(2, 2), "weight", "densor:0")  # type: ignore[attr-defined]
@@ -252,13 +405,28 @@ class HFCompatPatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 modeling.set_module_tensor_to_device(torch.nn.Linear(2, 2), "weight", "densor:1")  # type: ignore[attr-defined]
 
-            mem = modeling.get_max_memory({"densor:0": "2GiB", "cpu": "1GiB"})  # type: ignore[attr-defined]
-            self.assertEqual(mem["densor:0"], 2 * 1024**3)
+            with mock.patch.object(hf_compat, "_densor_total_capacity_bytes", return_value=4 * 1024**3):
+                mem = modeling.get_max_memory({"cpu": "1GiB", "densor:0": None})  # type: ignore[attr-defined]
+            self.assertEqual(list(mem.keys()), ["densor:0", "cpu"])
+            self.assertEqual(mem["densor:0"], 4 * 1024**3)
             self.assertEqual(mem["cpu"], 1024**3)
             self.assertEqual(modeling.get_max_memory({"cpu": "1GiB"}), {"cpu": "1GiB"})  # type: ignore[attr-defined]
 
             empty = torch.nn.Module()
             self.assertIs(big.dispatch_model(empty, {"": "densor:0"}), empty)  # type: ignore[attr-defined]
+            self.assertEqual(getattr(empty, "hf_device_map", None), {"": "densor:0"})
+
+            class _MixedCpuMeta(torch.nn.Module):
+                """Module with CPU first param and meta second param."""
+
+                def __init__(self) -> None:
+                    """Create mixed CPU and meta parameters."""
+                    super().__init__()
+                    self.cpu_p = torch.nn.Parameter(torch.ones(2, 2))
+                    self.meta_p = torch.nn.Parameter(torch.empty(2, 2, device=Backend.META))
+
+            with self.assertRaises(ValueError):
+                big.dispatch_model(_MixedCpuMeta(), {"": "densor:0"})  # type: ignore[attr-defined]
             with self.assertRaises(ValueError):
                 big.dispatch_model(empty, {"": "densor:0", "x": "cpu"})  # type: ignore[attr-defined]
             self.assertEqual(big.dispatch_model(empty, {"": "cpu"}), "orig_dispatch")  # type: ignore[attr-defined]
@@ -274,6 +442,12 @@ class HFCompatPatchTests(unittest.TestCase):
                     self.assertTrue(loader.call_args.kwargs["strict"])
                 self.assertEqual(big.load_checkpoint_in_model(empty, path, {"": "cpu"}), "orig_load")  # type: ignore[attr-defined]
 
+                # Non-safetensors .bin validation error must propagate rather than being swallowed.
+                bin_path = Path(td) / "pytorch_model.bin"
+                bin_path.write_bytes(b"fake")
+                with self.assertRaises(ValueError):
+                    modeling.load_checkpoint_in_model(empty, bin_path, {"": "densor:0"}, raise_validation=True)  # type: ignore[attr-defined]
+
                 dispatched = big.load_checkpoint_and_dispatch(empty, str(path), "densor:0")  # type: ignore[attr-defined]
                 self.assertEqual(dispatched, "orig_load_dispatch")
                 dispatch_call = [c for c in calls["accelerate"] if c[0] == "load_checkpoint_and_dispatch"][-1]
@@ -285,14 +459,15 @@ class _TinyMetaModel(torch.nn.Module):
 
     counter: torch.Tensor
     inv_freq: torch.Tensor
+    initialized: bool
 
     def __init__(self) -> None:
         """Create meta parameters and buffers mirroring a HuggingFace model."""
         super().__init__()
-        self.linear = torch.nn.Linear(4, 3, bias=True, device="meta")
-        self.lm_head = torch.nn.Linear(4, 3, bias=False, device="meta")
-        self.register_buffer("counter", torch.empty((2,), dtype=torch.int64, device="meta"))
-        self.register_buffer("inv_freq", torch.empty((2,), dtype=torch.float32, device="meta"), persistent=False)
+        self.linear = torch.nn.Linear(4, 3, bias=True, device=Backend.META)
+        self.lm_head = torch.nn.Linear(4, 3, bias=False, device=Backend.META)
+        self.register_buffer("counter", torch.empty((2,), dtype=torch.int64, device=Backend.META))
+        self.register_buffer("inv_freq", torch.empty((2,), dtype=torch.float32, device=Backend.META), persistent=False)
         self.initialized = False
 
     def tie_weights(self) -> None:
@@ -305,11 +480,159 @@ class _TinyMetaModel(torch.nn.Module):
         self.initialized = True
 
 
+class _FakeConfig:
+    """Minimal HuggingFace-style config stub for non-mocked direct-loader tests."""
+
+    def __init__(self, *, dtype: str | None = None, use_cache: bool = True) -> None:
+        """Store minimal config attributes.
+
+        Args:
+            dtype: Optional config dtype string.
+            use_cache: Whether KV cache is enabled.
+        """
+        self.dtype: str | None = dtype
+        self.torch_dtype: str | None = dtype
+        self.use_cache: bool = use_cache
+        self.sliding_window: int | None = None
+        self.quantization_config: Any = None
+
+    @classmethod
+    def from_pretrained(cls, source: Any, **kwargs: Any) -> _FakeConfig:
+        """Load JSON config from a directory or file path.
+
+        Args:
+            source: Directory containing ``config.json`` or path to JSON file.
+            **kwargs: Unused HF loader kwargs.
+
+        Returns:
+            Parsed :class:`_FakeConfig` instance.
+        """
+        _ = kwargs
+        p = Path(source)
+        cfg_file = p / "config.json" if p.is_dir() else p
+        data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        return cls(
+            dtype=data.get("dtype", data.get("torch_dtype")),
+            use_cache=bool(data.get("use_cache", True)),
+        )
+
+
+class _FakeRopeModule(torch.nn.Module):
+    """Rotary embedding stub exposing ``base``, ``dim``, and uninitialized ``inv_freq``."""
+
+    base: float
+    dim: int
+    inv_freq: torch.Tensor
+
+    def __init__(self) -> None:
+        """Register non-persistent ``inv_freq`` buffer."""
+        super().__init__()
+        self.base = 10000.0
+        self.dim = 4
+        self.register_buffer("inv_freq", torch.empty((2,), dtype=torch.float32), persistent=False)
+
+
+class _FakeCoreModule(torch.nn.Module):
+    """Inner model submodule holding linear layers and optional RoPE."""
+
+    linear: torch.nn.Linear
+    keep_fp32: torch.nn.Linear
+    rope: _FakeRopeModule | None
+
+    def __init__(self, *, with_rope: bool) -> None:
+        """Initialize core submodules.
+
+        Args:
+            with_rope: Attach a rotary embedding module when ``True``.
+        """
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 3, bias=True)
+        self.keep_fp32 = torch.nn.Linear(4, 2, bias=False)
+        self.rope = _FakeRopeModule() if with_rope else None
+
+
+class _FakePreTrainedModel(torch.nn.Module):
+    """Lightweight HuggingFace PreTrainedModel stand-in for end-to-end tests."""
+
+    config_class: type[_FakeConfig] = _FakeConfig
+    base_model_prefix: str = "model"
+    _keep_in_fp32_modules: list[str] = ["keep_fp32"]
+
+    def __init__(
+        self,
+        config: _FakeConfig,
+        *,
+        include_prefix: bool = True,
+        with_rope: bool = False,
+        tie_with_missing_keys: bool = True,
+    ) -> None:
+        """Build a meta-capable model supporting HF 4.x/5.x lifecycle hooks.
+
+        Args:
+            config: Config object.
+            include_prefix: Wrap core submodule under ``self.model`` when ``True``.
+            with_rope: Attach a rotary embedding module with ``inv_freq`` when ``True``.
+            tie_with_missing_keys: Control whether ``tie_weights`` takes ``missing_keys``.
+        """
+        super().__init__()
+        self.config: _FakeConfig = config
+        self.hf_device_map: dict[str, str] | None = None
+        self.generation_config: Any = None
+        self._tie_with_missing_keys: bool = tie_with_missing_keys
+        core = _FakeCoreModule(with_rope=with_rope)
+        if include_prefix:
+            self.model: _FakeCoreModule = core
+            self.lm_head: torch.nn.Linear = torch.nn.Linear(4, 3, bias=False)
+        else:
+            self.linear: torch.nn.Linear = core.linear
+            self.keep_fp32: torch.nn.Linear = core.keep_fp32
+            if core.rope is not None:
+                self.rope: _FakeRopeModule = core.rope
+
+    @classmethod
+    def _from_config(cls, config: _FakeConfig, **kwargs: Any) -> _FakePreTrainedModel:
+        """Construct model from config, forwarding recognized init kwargs.
+
+        Args:
+            config: Model configuration.
+            **kwargs: Extra model kwargs.
+
+        Returns:
+            Instantiated model on current torch device context.
+        """
+        _ = kwargs
+        return cls(config)
+
+    def can_generate(self) -> bool:
+        """Return ``True`` when the model exposes a causal LM head.
+
+        Returns:
+            ``True`` for prefixed causal models.
+        """
+        return hasattr(self, "lm_head")
+
+    def tie_weights(self, missing_keys: set[str] | None = None) -> None:
+        """Tie ``lm_head.weight`` to ``model.linear.weight`` when present.
+
+        Args:
+            missing_keys: Optional missing key set from HF 5.x.
+        """
+        if hasattr(self, "lm_head") and hasattr(self, "model"):
+            self.lm_head.weight = self.model.linear.weight
+            if missing_keys is not None:
+                missing_keys.discard("lm_head.weight")
+
+    def init_weights(self) -> None:
+        """Simulate transformers 4.x ``init_weights`` leaving RoPE ``inv_freq`` uninitialized."""
+        return None
+
+
 class DirectLoaderFinalizationTests(unittest.TestCase):
     """Integration tests for direct safetensors assignment/finalization on a LocalCluster."""
 
     def tearDown(self) -> None:
-        """Reset runtime state between tests."""
+        """Reset HF hooks and runtime state between tests."""
+        densor.disable_hf()
         _reset_runtime()
 
     def test_meta_model_assignment_tied_weights_buffers_and_dtype(self) -> None:
@@ -342,10 +665,10 @@ class DirectLoaderFinalizationTests(unittest.TestCase):
                     finalize=True,
                 )
                 self.assertIn("unused.weight", unexpected)
-                self.assertNotIn("inv_freq", missing)
+                self.assertEqual(missing, [])
                 self.assertTrue(model.initialized)
                 for tensor in list(model.parameters()) + [b for b in model.buffers() if b is not None]:
-                    self.assertEqual(tensor.device.type, "densor")
+                    self.assertEqual(tensor.device.type, Backend.DENSOR)
                 self.assertEqual(model.linear.weight.dtype, torch.float16)
                 self.assertEqual(model.linear.bias.dtype, torch.float16)
                 self.assertEqual(model.counter.dtype, torch.int64)
@@ -353,14 +676,32 @@ class DirectLoaderFinalizationTests(unittest.TestCase):
                 self.assertTrue(torch.equal(model.counter.cpu(), torch.tensor([7, 9])))
                 self.assertTrue(torch.allclose(model.inv_freq.cpu(), torch.ones(2)))
                 self.assertTrue(torch.allclose(model.linear.weight.cpu().float(), torch.arange(12).reshape(3, 4) / 4.0))
-                _ = lc
+                # Unused key must not allocate any shard on workers (4 model tensors * 2 workers = 8 shards).
+                self.assertEqual(len(densor.RUNTIME._storages), 4)
+                self.assertEqual(sum(w._info()["num_shards"] for w in lc.workers), 8)
 
-    def test_wrong_shape_and_strict_keys_raise(self) -> None:
-        """Reject shape mismatches and strict missing/unexpected key failures."""
+    def test_strict_true_with_tied_weights_and_zero_leak_on_error(self) -> None:
+        """Allow strict=True on tied-weight models and leave zero worker shards on failure."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            tied_only = root / "tied.safetensors"
+            _write_safetensors(
+                tied_only,
+                {
+                    "linear.weight": torch.ones(3, 4),
+                    "linear.bias": torch.ones(3),
+                    "counter": torch.zeros(2, dtype=torch.int64),
+                },
+            )
             bad_shape = root / "bad.safetensors"
-            _write_safetensors(bad_shape, {"linear.weight": torch.ones(2, 2), "linear.bias": torch.ones(3)})
+            _write_safetensors(
+                bad_shape,
+                {
+                    "linear.weight": torch.ones(2, 2),
+                    "linear.bias": torch.ones(3),
+                    "counter": torch.zeros(2, dtype=torch.int64),
+                },
+            )
             extra = root / "extra.safetensors"
             _write_safetensors(
                 extra,
@@ -371,6 +712,14 @@ class DirectLoaderFinalizationTests(unittest.TestCase):
                     "extra": torch.ones(1),
                 },
             )
+            missing_param = root / "missing_param.safetensors"
+            _write_safetensors(
+                missing_param,
+                {
+                    "linear.bias": torch.ones(3),
+                    "counter": torch.zeros(2, dtype=torch.int64),
+                },
+            )
             with LocalCluster(
                 num_workers=1,
                 device=Backend.CPU,
@@ -378,14 +727,206 @@ class DirectLoaderFinalizationTests(unittest.TestCase):
                 ram_budget=2 * 1024 * 1024,
                 nvme_cache_dir=str(root / "nvme"),
                 nvme_budget=2 * 1024 * 1024,
-            ):
+            ) as lc:
+                model = _TinyMetaModel()
+                missing, unexpected = load_and_assign_into_model(model, tied_only, strict=True, finalize=True)
+                self.assertEqual(missing, [])
+                self.assertEqual(unexpected, [])
+                del model
+                gc.collect()
+                densor.RUNTIME.sweep_freed()
+
                 with self.assertRaises(ValueError):
                     load_and_assign_into_model(_TinyMetaModel(), bad_shape, finalize=True)
+                self.assertEqual(lc.workers[0]._info()["num_shards"], 0)
+                self.assertEqual(len(densor.RUNTIME._storages), 0)
+
                 with self.assertRaises(ValueError):
                     load_and_assign_into_model(_TinyMetaModel(), extra, strict=True, finalize=True)
+                self.assertEqual(lc.workers[0]._info()["num_shards"], 0)
+                self.assertEqual(len(densor.RUNTIME._storages), 0)
+
+                # Missing parameter must raise RuntimeError rather than CPU-allocating.
+                with self.assertRaises(RuntimeError):
+                    load_and_assign_into_model(_TinyMetaModel(), missing_param, finalize=True)
+                self.assertEqual(lc.workers[0]._info()["num_shards"], 0)
+                self.assertEqual(len(densor.RUNTIME._storages), 0)
+
+    def test_from_pretrained_direct_prefix_alignment_kwargs_and_rejections(self) -> None:
+        """Exercise _from_pretrained_direct end-to-end on LocalCluster without mocking loader."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "ckpt"
+            ckpt.mkdir()
+            (ckpt / "config.json").write_text(json.dumps({"dtype": "float16"}), encoding="utf-8")
+            (ckpt / "generation_config.json").write_text(json.dumps({"max_new_tokens": 7}), encoding="utf-8")
+            _write_safetensors(
+                ckpt / "model.safetensors",
+                {
+                    "linear.weight": torch.arange(12, dtype=torch.float32).reshape(3, 4) / 2.0,
+                    "linear.bias": torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+                    "keep_fp32.weight": torch.ones(2, 4, dtype=torch.float32),
+                },
+            )
+
+            class _FakeGenCfg:
+                """Fake GenerationConfig loader."""
+
+                def __init__(self, max_new_tokens: int) -> None:
+                    """Store generation config token limit.
+
+                    Args:
+                        max_new_tokens: Token limit.
+                    """
+                    self.max_new_tokens: int = max_new_tokens
+
+                @classmethod
+                def from_pretrained(cls, source: Any, **kwargs: Any) -> _FakeGenCfg:
+                    """Load generation_config.json from local directory.
+
+                    Args:
+                        source: Directory path.
+                        **kwargs: Unused kwargs.
+
+                    Returns:
+                        Loaded :class:`_FakeGenCfg`.
+                    """
+                    _ = kwargs
+                    data = json.loads((Path(source) / "generation_config.json").read_text(encoding="utf-8"))
+                    return cls(int(data["max_new_tokens"]))
+
+            fake_tf: Any = ModuleType("transformers")
+            fake_tf.AutoConfig = _FakeConfig
+            fake_tf.GenerationConfig = _FakeGenCfg
+
+            class _WithRopeModel(_FakePreTrainedModel):
+                """Prefixed model with RoPE 4.x init_weights behavior."""
+
+                @classmethod
+                def _from_config(cls, config: _FakeConfig, **kwargs: Any) -> _WithRopeModel:
+                    """Construct prefixed model with RoPE module.
+
+                    Args:
+                        config: Config object.
+                        **kwargs: Ignored kwargs.
+
+                    Returns:
+                        Prefixed model instance.
+                    """
+                    _ = kwargs
+                    return cls(config, include_prefix=True, with_rope=True)
+
+            class _BareModel(_FakePreTrainedModel):
+                """Unprefixed base model (base_model_prefix='model') loading prefixed weights."""
+
+                @classmethod
+                def _from_config(cls, config: _FakeConfig, **kwargs: Any) -> _BareModel:
+                    """Construct unprefixed model.
+
+                    Args:
+                        config: Config object.
+                        **kwargs: Ignored kwargs.
+
+                    Returns:
+                        Unprefixed model instance.
+                    """
+                    _ = kwargs
+                    return cls(config, include_prefix=False, with_rope=False)
+
+            with (
+                mock.patch.dict(sys.modules, {"transformers": fake_tf}),
+                LocalCluster(
+                    num_workers=2,
+                    device=Backend.CPU,
+                    vram_budget=32 * 1024,
+                    ram_budget=4 * 1024 * 1024,
+                    nvme_cache_dir=str(root / "nvme"),
+                    nvme_budget=4 * 1024 * 1024,
+                ),
+            ):
+                # 1. Prepend base_model_prefix, dtype="auto", config=Path, use_cache=False, RoPE 4.x, generation_config.
+                loaded_out = _from_pretrained_direct(
+                    _WithRopeModel,
+                    ckpt,
+                    config=ckpt / "config.json",
+                    dtype="auto",
+                    torch_dtype=torch.float32,
+                    use_cache=False,
+                    device_map="densor:0",
+                    output_loading_info=True,
+                )
+                model, info = loaded_out
+                self.assertFalse(model.config.use_cache)
+                self.assertEqual(model.hf_device_map, {"": "densor:0"})
+                self.assertEqual(model.generation_config.max_new_tokens, 7)
+                self.assertEqual(info["missing_keys"], [])
+                self.assertEqual(info["unexpected_keys"], [])
+                self.assertEqual(model.model.linear.weight.dtype, torch.float16)  # type: ignore[union-attr]
+                self.assertEqual(model.model.keep_fp32.weight.dtype, torch.float32)  # type: ignore[union-attr]
+                expected_inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 4, 2, dtype=torch.int64).float() / 4.0))
+                self.assertEqual(model.model.rope.inv_freq.device.type, Backend.DENSOR)  # type: ignore[union-attr]
+                self.assertTrue(torch.allclose(model.model.rope.inv_freq.cpu(), expected_inv_freq))  # type: ignore[union-attr]
+                del model
+
+                # 2. Strip base_model_prefix when checkpoint has "model." prefix and model expects bare keys.
+                prefixed_ckpt = root / "prefixed_ckpt"
+                prefixed_ckpt.mkdir()
+                (prefixed_ckpt / "config.json").write_text(json.dumps({}), encoding="utf-8")
+                _write_safetensors(
+                    prefixed_ckpt / "model.safetensors",
+                    {
+                        "model.linear.weight": torch.ones(3, 4),
+                        "model.linear.bias": torch.zeros(3),
+                        "model.keep_fp32.weight": torch.ones(2, 4),
+                        "lm_head.weight": torch.ones(3, 4),
+                    },
+                )
+                bare, bare_info = _from_pretrained_direct(
+                    _BareModel,
+                    prefixed_ckpt,
+                    torch_dtype=torch.bfloat16,
+                    output_loading_info=True,
+                )
+                self.assertEqual(bare_info["unexpected_keys"], ["lm_head.weight"])
+                self.assertEqual(bare.linear.weight.dtype, torch.bfloat16)
+                self.assertEqual(bare.keep_fp32.weight.dtype, torch.float32)
+                del bare
+
+                # 3. Reject unsupported quantization, gguf, use_safetensors=False, offload, conversions, PEFT.
+                for bad_kwargs in (
+                    {"quantization_config": {"quant_method": "fp8"}},
+                    {"load_in_4bit": True},
+                    {"load_in_8bit": True},
+                    {"gguf_file": "model.gguf"},
+                    {"use_safetensors": False},
+                    {"offload_folder": str(root / "offload")},
+                    {"offload_state_dict": True},
+                    {"offload_buffers": True},
+                ):
+                    with self.assertRaises(ValueError):
+                        _from_pretrained_direct(_WithRopeModel, ckpt, **bad_kwargs)
+
+                quant_cfg = _FakeConfig()
+                quant_cfg.quantization_config = {"quant_method": "compressed-tensors"}
+                with self.assertRaises(ValueError):
+                    _from_pretrained_direct(_WithRopeModel, ckpt, config=quant_cfg)
+
+                peft_dir = root / "peft"
+                peft_dir.mkdir()
+                (peft_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    _from_pretrained_direct(_WithRopeModel, peft_dir)
+
+                class _ConvModel(_WithRopeModel):
+                    """Model declaring unsupported checkpoint conversion mapping."""
+
+                    _checkpoint_conversion_mapping: dict[str, str] = {"a": "b"}
+
+                with self.assertRaises(ValueError):
+                    _from_pretrained_direct(_ConvModel, ckpt)
 
     def test_subfolder_and_variant_resolution(self) -> None:
-        """Resolve safetensors files inside subfolders and variant-named files."""
+        """Resolve HF sharded variant indexes and fail cleanly on missing variants/paths."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             sub = root / "weights"
@@ -402,6 +943,27 @@ class DirectLoaderFinalizationTests(unittest.TestCase):
                 [path.resolve() for path in resolve_safetensors_paths(root, subfolder="weights", variant="fp16")],
                 [variant.resolve()],
             )
+            with self.assertRaises(FileNotFoundError):
+                resolve_safetensors_paths(root, subfolder="weights", variant="bf16")
+
+            # Primary HF sharded variant index naming: model.safetensors.index.<variant>.json
+            sharded = root / "sharded_var"
+            sharded.mkdir()
+            shard_var = sharded / "model-00001-of-00001.fp16.safetensors"
+            shard_var.write_bytes(b"")
+            (sharded / "model.safetensors.index.fp16.json").write_text(
+                json.dumps({"weight_map": {"w": shard_var.name}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                [path.resolve() for path in resolve_safetensors_paths(sharded, variant="fp16")],
+                [shard_var.resolve()],
+            )
+            # Non-existent local Path must raise FileNotFoundError locally without snapshot_download.
+            with self.assertRaises(FileNotFoundError):
+                resolve_safetensors_paths(root / "does_not_exist")
+            with self.assertRaises(FileNotFoundError):
+                resolve_safetensors_paths("./definitely_missing_local_ckpt")
 
 
 class OptionalRealHFTests(unittest.TestCase):
@@ -413,7 +975,8 @@ class OptionalRealHFTests(unittest.TestCase):
             self.skipTest("transformers/accelerate not installed")
 
     def tearDown(self) -> None:
-        """Reset runtime state between tests."""
+        """Reset HF hooks and runtime state between tests."""
+        densor.disable_hf()
         _reset_runtime()
 
     def test_auto_model_from_pretrained_device_map_densor(self) -> None:

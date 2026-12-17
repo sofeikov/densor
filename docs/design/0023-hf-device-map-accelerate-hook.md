@@ -37,7 +37,8 @@ model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-32B", device_map="den
 - Lazily imports optional `transformers` / `accelerate`; a missing dependency logs a warning and returns `False` rather than breaking `import densor`.
 - Idempotently installs both patches using sentinel attributes on wrapped callables, so repeated calls and repeated `densor.from_pretrained(...)` calls never double-wrap or change pass-through behavior.
 - `densor.is_hf_enabled() -> bool` reports whether the transformers hook is installed.
-- Existing `densor.from_pretrained(...)` and `densor.install_transformers_from_pretrained_hook()` remain supported and become thin compatibility wrappers around the same direct loader.
+- `densor.disable_hf() -> bool` cleanly restores all patched `transformers` / `accelerate` targets and resets hook state.
+- Existing `densor.from_pretrained(...)` and `densor.install_transformers_from_pretrained_hook()` remain supported and live in `densor/hf_compat.py` alongside `enable_hf()` (keeping imports strictly one-way from `hf_compat` to `safetensors_loader`).
 
 ### 2.2 Device specification normalization
 
@@ -62,15 +63,14 @@ A shared helper in `densor/hf_compat.py` (also used by `safetensors_loader.py`):
 
 The direct path must avoid every controller-side full-checkpoint allocation while preserving standard HF semantics:
 
-- Resolve config from `config` kwarg / `cls.config_class` / `AutoConfig` honoring `subfolder`, `revision`, `cache_dir`, `local_files_only`, `token`, `trust_remote_code`, `attn_implementation`, and `experts_implementation`.
-- Resolve checkpoint files through `resolve_safetensors_paths`, extended for `subfolder` and `variant` (`model-<variant>.safetensors`, `model-<variant>.safetensors.index.json`, and inside `subfolder`), plus explicit `use_safetensors` handling.
-- Instantiate the model skeleton under `torch.device("meta")` with dtype/init context compatible with installed `transformers` (falling back to `cls._from_config(config, **init_kwargs)` / `cls(config, *model_args)`).
-- Load tensors directly into worker shards via `load_safetensors(..., dtype=target_dtype)`. Dtype conversion is performed on workers; integer/bool tensors and buffers that must retain their dtype are not cast to a floating target.
-- Assign tensors with `load_state_dict(filtered, strict=False, assign=True)`.
-- Handle tied weights via `model.tie_weights()` and respect HF's tied-weight mapping where available.
-- Materialize missing meta parameters/buffers briefly on CPU only for `initialize_weights()` (never checkpoint weights), then migrate **every** remaining CPU tensor to `densor:0` while preserving parameter attributes and tied aliasing before returning. Non-persistent buffers such as RoPE `inv_freq` therefore live on worker-backed storage and do not introduce CPU fallbacks. Loaded parameters/buffers are marked `_is_hf_initialized` so HF initialization leaves them untouched.
-- Support `output_loading_info=True` by returning `(model, {"missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"})` in the standard shape.
-- Reject unsupported runtime-only options (for example live quantization post-processing, explicit CPU `state_dict=` on the direct path, `offload_*`/`disk` maps) with a clear message; never silently stream full weights through controller RAM.
+- Resolve config from `config` kwarg (`PretrainedConfig` or `str | PathLike`) / `cls.config_class.from_pretrained` / `AutoConfig` honoring `subfolder`, `revision`, `cache_dir`, `local_files_only`, `token`, `trust_remote_code`, and applying `use_cache`/`sliding_window` directly on `config` (while keeping `attn_implementation`, `experts_implementation`, and `dtype` in `_from_config`).
+- Resolve checkpoint files through `resolve_safetensors_paths`, supporting `subfolder` and `variant` (`model.safetensors.index.{variant}.json`, `model.{variant}.safetensors.index.json`, `model.{variant}.safetensors`, raising `FileNotFoundError` if an explicit `variant` has no matching files and failing locally on missing filesystem paths rather than calling `snapshot_download`).
+- Instantiate the model skeleton under `torch.device("meta")`, inspect safetensors JSON headers to align keys via `base_model_prefix` (stripping or prepending `<prefix>.` as needed) while preserving `unexpected_keys` from headers without allocating unused worker shards, and reject non-empty `_checkpoint_conversion_mapping` / `_weight_conversions`.
+- Load only needed checkpoint keys directly into worker shards via `load_safetensors(..., keys=needed_ckpt_keys, dtype=target_dtype, keep_dtype_patterns=...)` (preserving FP8 and `_keep_in_fp32_modules` / `_keep_in_fp32_modules_strict` dtypes).
+- Assign tensors with `load_state_dict(filtered, strict=False, assign=True)`, mark loaded tensors and fully-loaded modules `_is_hf_initialized = True`, and run `tie_weights(missing_keys=...)` (when supported by signature) before pruning tied keys from `missing_keys` and checking `strict`.
+- Never materialize missing **parameters** on controller CPU RAM (`torch.empty(..., device="cpu")`); raise an actionable `RuntimeError` if any parameter or persistent buffer remains on `meta` after `tie_weights()`. Materialize only non-persistent `meta` buffers (such as RoPE `inv_freq`) directly on `densor:0`, run `initialize_weights()` (`transformers 5.x`) or `init_weights()` (`transformers 4.x`) without swallowing errors when buffers were materialized, and recompute RoPE `inv_freq` (`rope_init_fn` / `compute_default_rope_parameters`) if left unpopulated.
+- Set `model.hf_device_map`, load optional `generation_config.json` via `GenerationConfig.from_pretrained` when `model.can_generate()`, and support `output_loading_info=True`.
+- Reject unsupported runtime-only options (`quantization_config`, `load_in_4bit`, `load_in_8bit`, `gguf_file`, `use_safetensors=False`, `offload_folder`/`offload_state_dict`/`offload_buffers`, `state_dict=`, and PEFT `adapter_config.json` checkpoints) with clear `ValueError` messages.
 
 ### 3.2 Checkpoint files
 
@@ -87,10 +87,10 @@ The direct path must avoid every controller-side full-checkpoint allocation whil
 | --- | --- |
 | `accelerate.utils.modeling.normalize_device` (or equivalent) | Canonicalize densor specs to `"densor:0"`. |
 | `accelerate.utils.modeling.set_module_tensor_to_device` | Accept densor device without forcing CPU; preserve parameter/buffer class, tied-parameter map, and `_is_hf_initialized`. |
-| `accelerate.utils.modeling.get_max_memory` / `accelerate.utils.get_max_memory` | Accept `"densor"` / `"densor:0"` keys, resolve byte strings via accelerate's converter, and use connected cluster aggregate capacity (Tier-0 + Tier-1 + Tier-2) when not explicitly provided. |
-| `accelerate.big_modeling.dispatch_model` | Normalize densor map values. For an all-densor map, ensure the model is on `densor:0` (`.to("densor:0")` only if needed) and return it without attaching CPU/disk offload hooks; reject mixed maps clearly. |
-| `accelerate.utils.modeling.load_checkpoint_in_model` | When `device_map` targets densor and checkpoint resolves to safetensors, call `load_and_assign_into_model` directly so no shard is read into controller RAM, then return; apply missing-buffer/init handling consistent with the direct loader. Non-safetensors `.bin` checkpoints log a clear warning and fall back to the original loader with patched device support. |
-| `accelerate.big_modeling.load_checkpoint_and_dispatch` | Normalize string `"densor:0"` into a full device map and route through the patched `load_checkpoint_in_model` + `dispatch_model`, preserving checkpoint path/index/dtype/strict arguments. |
+| `accelerate.utils.modeling.get_max_memory` / `accelerate.utils.get_max_memory` | Accept `"densor"` / `"densor:0"` keys, resolve byte strings via accelerate's converter, order `"densor:0"` before `"cpu"`/`"disk"`, and use connected cluster aggregate capacity (Tier-0 + Tier-1 + Tier-2) when not explicitly provided. |
+| `accelerate.big_modeling.dispatch_model` | Normalize densor map values and set `model.hf_device_map`. For an all-densor map, verify every parameter/buffer is non-`meta` and ensure the model is on `densor:0` (`.to("densor:0")` only if needed) without attaching CPU/disk offload hooks; reject mixed maps clearly. |
+| `accelerate.utils.modeling.load_checkpoint_in_model` | When `device_map` targets densor and checkpoint resolves to safetensors, call `load_and_assign_into_model` directly (with resolved paths, single pass) so no shard is read into controller RAM, then return; apply tied-weight/buffer init consistent with the direct loader. Non-safetensors `.bin` checkpoints log a clear warning, fall back to the original loader (without swallowing validation errors), and ensure weights move to `densor:0`. |
+| `accelerate.big_modeling.load_checkpoint_and_dispatch` | Normalize string `"densor:0"` (and `device_map="auto"` with densor-only `max_memory`) into a full device map and route through the patched `load_checkpoint_in_model` + `dispatch_model`, preserving checkpoint path/index/dtype/strict arguments. |
 
 Wrapper ordering preserves original behavior for non-densor arguments and never raises from patching when accelerate internals differ across versions; optional hooks are feature-detected by attribute presence.
 
@@ -137,7 +137,7 @@ Wrapper ordering preserves original behavior for non-densor arguments and never 
 
 ## 8. Implementation Notes & Measured Verification
 
-- `densor/hf_compat.py` installs idempotent patches on `transformers.PreTrainedModel.from_pretrained` (non-densor calls with unchanged args) and on `accelerate.utils.modeling` / `accelerate.big_modeling` plus their `accelerate` / `accelerate.utils` re-exports for `normalize_device`, `set_module_tensor_to_device`, `get_max_memory`, `dispatch_model`, `load_checkpoint_in_model`, and `load_checkpoint_and_dispatch`.
+- `densor/hf_compat.py` installs idempotent, `RLock`-protected patches (and restores them via `densor.disable_hf()`) on `transformers.PreTrainedModel.from_pretrained` (non-densor calls with unchanged args), `transformers.integrations.accelerate` (`get_max_memory`, `dispatch_model`), and `accelerate` (`accelerate.utils.modeling`, `accelerate.big_modeling`, `accelerate.hooks`, `accelerate.utils.operations`, `accelerate.utils.bnb`, plus `accelerate` / `accelerate.utils` re-exports) for `normalize_device`, `set_module_tensor_to_device`, `get_max_memory`, `dispatch_model`, `load_checkpoint_in_model`, and `load_checkpoint_and_dispatch`.
 - `resolve_safetensors_paths` preserves HuggingFace cache snapshot symlink paths (only resolving the underlying file at open time), supports `subfolder` and `variant`, and rejects non-`.safetensors` local files.
 - `_from_pretrained_direct` resolves config/checkpoint kwargs (`config`, `subfolder`, `variant`, `revision`, `cache_dir`, `local_files_only`, `token`, `trust_remote_code`, `dtype`/`torch_dtype`, `ignore_mismatched_sizes`, `output_loading_info`), loads weights directly on workers with floating-only dtype cast, reports missing/unexpected/mismatched keys, ties weights, initializes missing non-persistent buffers briefly on CPU, and migrates every remaining parameter/buffer to `densor:0` before returning.
 - **Measured on `sofeikov@100.68.165.35`** (temporary 2-worker RTX 5070 Ti CUDA cluster via `DENSOR_WORKERS="cuda-w0=127.0.0.1:7711,cuda-w1=127.0.0.1:7712"`, `PyTorch 2.9.1+cu128`, `transformers 5.27.1`, `accelerate 1.16.0`; `~/.densor/cluster.json` untouched; workers cleaned up on exit):

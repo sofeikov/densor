@@ -327,7 +327,7 @@ import json, time, torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 t0 = time.perf_counter()
 tok = AutoTokenizer.from_pretrained({repo_id!r}, trust_remote_code=True)
-model = AutoModelForCausalLM.from_pretrained({repo_id!r}, torch_dtype=torch.bfloat16, trust_remote_code=True).to("cuda:0")
+model = AutoModelForCausalLM.from_pretrained({repo_id!r}, dtype=torch.bfloat16, trust_remote_code=True).to("cuda:0")
 model.eval()
 torch.cuda.synchronize()
 load_s = time.perf_counter() - t0
@@ -415,7 +415,7 @@ def diagnose_real_checkpoint(
         t0 = time.perf_counter()
         model = transformers.AutoModelForCausalLM.from_pretrained(
             repo_id,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             trust_remote_code=True,
             local_files_only=local_files_only,
         )
@@ -453,32 +453,42 @@ def diagnose_real_checkpoint(
             }
         except Exception as exc:
             direct_error = f"{type(exc).__name__}: {exc}"
-            device_map_probe = {
-                "supported": False,
-                "enable_hf": bool(hf_enabled),
-                "error": direct_error,
-                "fallback": "legacy_cpu_load",
-            }
-            logger.warning("Direct safetensors load failed, falling back to CPU load: %s", direct_error)
-            t_fb = time.perf_counter()
-            model = transformers.AutoModelForCausalLM.from_pretrained(
-                repo_id,
-                torch_dtype=torch.bfloat16,
-                trust_remote_code=True,
-                local_files_only=local_files_only,
-            )
-            model.eval()
-            cpu_load_s = time.perf_counter() - t_fb
-            t_move0 = time.perf_counter()
-            model = model.to("densor:0")
-            densor.synchronize()
-            move_s = time.perf_counter() - t_move0
+            if skip_native_baseline:
+                device_map_probe = {
+                    "supported": False,
+                    "enable_hf": bool(hf_enabled),
+                    "error": direct_error,
+                    "fallback": None,
+                }
+                logger.error("Direct safetensors load failed (--skip-native-baseline prevents CPU fallback): %s", direct_error)
+            else:
+                device_map_probe = {
+                    "supported": False,
+                    "enable_hf": bool(hf_enabled),
+                    "error": direct_error,
+                    "fallback": "legacy_cpu_load",
+                }
+                logger.warning("Direct safetensors load failed, falling back to CPU load: %s", direct_error)
+                t_fb = time.perf_counter()
+                model = transformers.AutoModelForCausalLM.from_pretrained(
+                    repo_id,
+                    dtype=torch.bfloat16,
+                    trust_remote_code=True,
+                    local_files_only=local_files_only,
+                )
+                model.eval()
+                cpu_load_s = time.perf_counter() - t_fb
+                t_move0 = time.perf_counter()
+                model = model.to("densor:0")
+                densor.synchronize()
+                move_s = time.perf_counter() - t_move0
     logger.info("device_map='densor:0' probe: %s", device_map_probe)
 
     move_error: str | None = None
     densor_result: dict[str, Any] = {}
     try:
-        assert model is not None
+        if model is None:
+            raise RuntimeError(direct_error or "Direct checkpoint load failed")
         enc = tok(prompt, return_tensors="pt")
         ids_d = enc["input_ids"].to("densor:0")
         gen_ids: list[int] = []
