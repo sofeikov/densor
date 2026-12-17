@@ -198,7 +198,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 cum_vals = torch.cumprod(mm_out, dim=-1)
                 densor.synchronize()
 
-                # 3. GET /api/cluster reflects live nodes, RTT, shards, and hub-and-spoke topology
+                # 3. GET /api/cluster reflects live nodes, RTT, shards, and mesh P2P topology
                 code, cluster = _http_json(f"{srv.url}/api/cluster")
                 self.assertEqual(code, 200)
                 self.assertEqual(cluster["unified"]["active_nodes"], 2)
@@ -209,15 +209,19 @@ class DashboardIntegrationTests(unittest.TestCase):
                     self.assertGreaterEqual(wk["num_shards"], 1)
 
                 topo = cluster["topology"]
-                self.assertEqual(topo["layout"], TopologyLayout.HUB_AND_SPOKE)
+                self.assertEqual(topo["layout"], TopologyLayout.MESH)
+                self.assertTrue(any(e["kind"] == TopologyEdgeKind.P2P for e in topo["edges"]))
                 ctrl_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.CONTROLLER]
                 wk_nodes = [n for n in topo["nodes"] if n["kind"] == TopologyNodeKind.WORKER]
                 self.assertEqual(len(ctrl_nodes), 1)
                 self.assertEqual(len(wk_nodes), 2)
-                self.assertEqual(len(topo["edges"]), 2)
+                control_edges = [e for e in topo["edges"] if e["kind"] == TopologyEdgeKind.CONTROL]
+                p2p_edges = [e for e in topo["edges"] if e["kind"] == TopologyEdgeKind.P2P]
+                self.assertEqual(len(control_edges), 2)
+                self.assertEqual(len(p2p_edges), 1)
                 ctrl_id = ctrl_nodes[0]["id"]
-                self.assertTrue(all(e["source"] == ctrl_id and e["kind"] == TopologyEdgeKind.CONTROL for e in topo["edges"]))
-                self.assertEqual({e["target"] for e in topo["edges"]}, {n["id"] for n in wk_nodes})
+                self.assertTrue(all(e["source"] == ctrl_id for e in control_edges))
+                self.assertEqual({e["target"] for e in control_edges}, {n["id"] for n in wk_nodes})
 
                 # 4. GET /api/shards reflects live StorageEntry placements & Tier-0/Tier-1 residency
                 code, shards_payload = _http_json(f"{srv.url}/api/shards")
@@ -445,6 +449,47 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertIn("--port", buf.getvalue())
         self.assertTrue(dashboard._is_loopback("127.0.0.1"))
         self.assertFalse(dashboard._is_loopback("0.0.0.0"))
+
+    def test_build_topology_maps_p2p_by_self_id_and_connected(self) -> None:
+        """``build_topology`` resolves peer edges by ``p2p.self_id`` and reflects ``connected``."""
+        state = dashboard.DashboardState(endpoints=[])
+        workers = [
+            {
+                "name": "w-second",
+                "host": "127.0.0.1",
+                "port": 7702,
+                "status": WorkerStatus.ONLINE,
+                "backend": "cpu",
+                "p2p": {
+                    "epoch": 2,
+                    "self_id": 1,
+                    "peers": [{"id": 0, "name": "w-first", "host": "127.0.0.1", "port": 7701, "connected": False}],
+                },
+            },
+            {
+                "name": "w-first",
+                "host": "127.0.0.1",
+                "port": 7701,
+                "status": WorkerStatus.ONLINE,
+                "backend": "cpu",
+                "p2p": {
+                    "epoch": 2,
+                    "self_id": 0,
+                    "peers": [{"id": 1, "name": "w-second", "host": "127.0.0.1", "port": 7702, "connected": False}],
+                },
+            },
+        ]
+        topo = state.build_topology(workers)
+        p2p_edges = [e for e in topo["edges"] if e["kind"] == TopologyEdgeKind.P2P]
+        self.assertEqual(len(p2p_edges), 1)
+        self.assertEqual(p2p_edges[0]["source"], "worker:1:w-first")
+        self.assertEqual(p2p_edges[0]["target"], "worker:0:w-second")
+        self.assertEqual(p2p_edges[0]["status"], WorkerStatus.OFFLINE)
+
+        workers[1]["p2p"]["peers"][0]["connected"] = True
+        topo_conn = state.build_topology(workers)
+        p2p_edges_conn = [e for e in topo_conn["edges"] if e["kind"] == TopologyEdgeKind.P2P]
+        self.assertEqual(p2p_edges_conn[0]["status"], WorkerStatus.ONLINE)
 
     def test_export_dashboard_schema_openapi(self) -> None:
         """Verify ``scripts/export_dashboard_schema.py`` emits OpenAPI 3.1.0 with core schemas."""

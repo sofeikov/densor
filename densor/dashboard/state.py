@@ -256,6 +256,11 @@ class DashboardState:
         }
         nodes: list[dict[str, Any]] = [ctrl_node]
         edges: list[dict[str, Any]] = []
+        worker_ids_by_p2p_id: dict[int, str] = {}
+        worker_online_by_p2p_id: dict[int, bool] = {}
+        worker_hosts_by_p2p_id: dict[int, str] = {}
+        peer_connected: dict[tuple[int, int], bool] = {}
+        src_p2p_ids: list[int] = []
 
         for idx, w in enumerate(workers):
             w_name = str(w.get("name") or f"worker-{idx}")
@@ -271,6 +276,27 @@ class DashboardState:
             host = str(w.get("host") or "")
             endpoint = str(w.get("endpoint") or "")
             transport = TransportKind.LOOPBACK if (_is_loopback(host) or endpoint == "local") else TransportKind.TCP
+            raw_p2p = w.get("p2p")
+            p2p_info: dict[str, Any] = raw_p2p if isinstance(raw_p2p, dict) else {}
+            raw_p2p_stats = p2p_info.get("stats")
+            p2p_stats: dict[str, Any] = raw_p2p_stats if isinstance(raw_p2p_stats, dict) else {}
+            raw_self_id = p2p_info.get("self_id")
+            p2p_self_id = int(raw_self_id) if raw_self_id is not None and int(p2p_info.get("epoch") or 0) > 0 else idx
+            src_p2p_ids.append(p2p_self_id)
+            worker_ids_by_p2p_id[p2p_self_id] = w_id
+            worker_online_by_p2p_id[p2p_self_id] = w_status != WorkerStatus.OFFLINE
+            worker_hosts_by_p2p_id[p2p_self_id] = host
+            raw_peers = p2p_info.get("peers")
+            if isinstance(raw_peers, list):
+                for peer in raw_peers:
+                    if not isinstance(peer, dict):
+                        continue
+                    try:
+                        pid = int(peer.get("id", -1))
+                    except (TypeError, ValueError):
+                        continue
+                    if pid >= 0:
+                        peer_connected[(p2p_self_id, pid)] = bool(peer.get("connected", False))
 
             nodes.append(
                 {
@@ -300,6 +326,12 @@ class DashboardState:
                         "nvme_budget_bytes": w.get("nvme_budget_bytes"),
                         "util_gpu": int(w.get("util_gpu") or 0),
                         "evictions": int(w.get("evictions") or 0),
+                        "p2p_epoch": int(p2p_info.get("epoch") or 0),
+                        "p2p_bytes_sent": int(p2p_stats.get("bytes_sent") or 0),
+                        "p2p_bytes_received": int(p2p_stats.get("bytes_received") or 0),
+                        "p2p_jobs_completed": int(p2p_stats.get("jobs_completed") or 0),
+                        "p2p_jobs_failed": int(p2p_stats.get("jobs_failed") or 0),
+                        "p2p_peers": len(p2p_info.get("peers") or []) if isinstance(p2p_info.get("peers"), list) else 0,
                     },
                 }
             )
@@ -317,8 +349,57 @@ class DashboardState:
                 }
             )
 
+        p2p_edges_added = 0
+        for idx, w in enumerate(workers):
+            raw_p2p = w.get("p2p")
+            if not isinstance(raw_p2p, dict):
+                continue
+            p2p_info: dict[str, Any] = raw_p2p
+            raw_peers = p2p_info.get("peers")
+            if not isinstance(raw_peers, list):
+                continue
+            src_p2p_id = src_p2p_ids[idx]
+            src_id = worker_ids_by_p2p_id.get(src_p2p_id)
+            if src_id is None:
+                continue
+            for peer in raw_peers:
+                if not isinstance(peer, dict):
+                    continue
+                try:
+                    peer_p2p_id = int(peer.get("id", -1))
+                except (TypeError, ValueError):
+                    continue
+                if peer_p2p_id <= src_p2p_id or peer_p2p_id not in worker_ids_by_p2p_id:
+                    continue
+                dst_id = worker_ids_by_p2p_id[peer_p2p_id]
+                both_online = bool(worker_online_by_p2p_id.get(src_p2p_id)) and bool(
+                    worker_online_by_p2p_id.get(peer_p2p_id)
+                )
+                is_connected = bool(peer.get("connected", False)) or peer_connected.get(
+                    (peer_p2p_id, src_p2p_id), False
+                )
+                host = worker_hosts_by_p2p_id.get(src_p2p_id, "")
+                peer_host = worker_hosts_by_p2p_id.get(peer_p2p_id, "")
+                edge_transport = (
+                    TransportKind.LOOPBACK
+                    if (_is_loopback(host) and _is_loopback(peer_host))
+                    else TransportKind.TCP
+                )
+                edges.append(
+                    {
+                        "id": f"p2p:{src_id}->{dst_id}",
+                        "source": src_id,
+                        "target": dst_id,
+                        "kind": TopologyEdgeKind.P2P,
+                        "bidirectional": True,
+                        "status": WorkerStatus.ONLINE if (both_online and is_connected) else WorkerStatus.OFFLINE,
+                        "transport": edge_transport,
+                    }
+                )
+                p2p_edges_added += 1
+
         return {
-            "layout": TopologyLayout.HUB_AND_SPOKE,
+            "layout": TopologyLayout.MESH if p2p_edges_added > 0 else TopologyLayout.HUB_AND_SPOKE,
             "nodes": nodes,
             "edges": edges,
         }

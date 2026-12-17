@@ -262,6 +262,17 @@ Sun Dec 13 19:31:48 2026
           Cross-machine <code>PUT</code>/<code>GET</code> parity was also verified numerically: BF16 max error <code>0.0154</code> and FP8 E4M3FN max error <code>0.185</code> on <code>N(0,1)</code> tensors. Measurements surfaced and fixed a staging-pool budget starvation bug (large size classes now evict idle cached blocks; 64 MiB transfers report <code>fallbacks=0</code>); the native snapshot copy now uses <code>memcpy</code> for contiguous CPU tensors, and the LZ4 decoder uses overlapping bulk copies.
         </p>
 
+        <h2 id="p2p-mesh">Direct P2P mesh, ring collectives &amp; larger-than-memory streaming verification</h2>
+        <p>
+          <code>tests/test_p2p_collectives.py</code> verifies the #10 worker-to-worker data plane and its runtime integration:
+        </p>
+        <ul>
+          <li><strong>Topology &amp; authenticated mesh:</strong> The controller distributes an epoch + shared-token peer map; workers establish direct links on their existing TCP listener, report peer/byte/frame/job counters via <code>INFO</code>/<code>P2P_STATUS</code>, and reject impostor <code>PEER_HELLO</code> handshakes (token rejection increments <code>handshake_failures</code>).</li>
+          <li><strong>Collectives &amp; zero controller payload:</strong> 2-worker tests cover uneven row splits and 16-byte streaming chunks for <code>ALL_GATHER</code>, <code>ALL_REDUCE</code>, <code>REDUCE_SCATTER</code>, and cross-worker <code>SEND_SHARD</code>/<code>RECV_SHARD</code> resharding, asserting exact CPU-reference parity and <strong>0 controller payload bytes</strong> while worker P2P byte counters increase.</li>
+          <li><strong>Runtime paths:</strong> With a capturing RPC observer, <code>x @ w</code> RHS broadcast, transpose-A <code>MM_PARTIAL</code> reduce-scatter, full and non-dim-0 reductions, and cross-worker <code>copy_</code> resharding (reshape view shards 6/4 -&gt; default 5/5 layout) all complete with <strong>0 request/response payload bytes on controller sockets</strong>; <code>DENSOR_P2P_DISABLE=1</code> falls back cleanly to hub-spoke transport.</li>
+          <li><strong>Larger than memory &amp; larger than staging pool:</strong> Two CPU workers with 16 KiB Tier-0/Tier-1 budgets, a 16 MiB Tier-2 NVMe cache, a 32 KiB staging pool, and 16 KiB P2P chunks run <code>ALL_REDUCE</code> over 1 MiB per-worker shards that exceed both worker memory and the staging budget. Input/output shards land in Tier-2, each job streams &gt; 1 chunk, the result matches CPU exactly, and staging-pool in-use bytes remain bounded without full-tensor materialization or OOM.</li>
+        </ul>
+
         <h2 id="async-batching">Async pipelining &amp; TCP <code>BATCH</code> coalescing verification</h2>
         <p>
           <code>tests/test_async_dispatch_and_batching.py</code> validates every async pipelining, batching, error-propagation, and sync-barrier guarantee in continuous CI across Linux and macOS:
@@ -313,6 +324,7 @@ Sun Dec 13 19:31:48 2026
         <li><a href="#direct-load-tier2-proof">Direct load &amp; Tier-2 NVMe proof</a></li>
         <li><a href="#qwen-diagnostic">Qwen bring-up &amp; blockers</a></li>
         <li><a href="#native-transport">Native transport &amp; wire codecs</a></li>
+        <li><a href="#p2p-mesh">P2P mesh &amp; ring collectives</a></li>
         <li><a href="#async-batching">Async &amp; BATCH benchmarks</a></li>
         <li><a href="#judge-verification">densor.judge &amp; LLM parity</a></li>
         <li><a href="#walls">Why not cuda:0?</a></li>

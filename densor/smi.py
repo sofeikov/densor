@@ -220,6 +220,8 @@ def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str,
         "util_gpu": min(max(_as_int(raw.get("util_gpu")), 0), 100),
         "ioreg_in_use_bytes": _as_int(raw.get("ioreg_in_use")),
         "ioreg_alloc_bytes": _as_int(raw.get("ioreg_alloc")),
+        "p2p": raw.get("p2p"),
+        "p2p_endpoint": raw.get("p2p_endpoint"),
         "error": None,
     }
 

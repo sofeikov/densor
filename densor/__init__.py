@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from . import _C, device_module
+from . import _C, collectives, device_module
 from .autograd_cotenant import install_cotenant_autograd_hook
 from .client import WorkerError
 from .enums import (
@@ -21,6 +21,9 @@ from .enums import (
     MatmulOp,
     MemoryTier,
     OpPath,
+    P2PAlgorithm,
+    P2PCollectiveOp,
+    PeerFrameKind,
     ProbeAction,
     ReduceOp,
     RpcCommand,
@@ -243,6 +246,9 @@ __all__ = [
     "MatmulOp",
     "MemoryTier",
     "OpPath",
+    "P2PAlgorithm",
+    "P2PCollectiveOp",
+    "PeerFrameKind",
     "ProbeAction",
     "ReduceOp",
     "RpcCommand",
@@ -262,6 +268,7 @@ __all__ = [
     "WireCompression",
     "WireDtype",
     "WorkerStatus",
+    "collectives",
     "connect",
     "cluster_info",
     "synchronize",

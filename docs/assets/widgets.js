@@ -94,14 +94,14 @@ function mountDispatchTracer(root) {
       label: "out = x @ w  ([128, 64] @ [64, 32])",
       kind: "Native Distributed Matmul",
       verdictCls: "good",
-      wireBytes: "8.2 KiB (or 0 B when co-located shard)",
+      wireBytes: "0 B controller tensor payload with P2P mesh (8.2 KiB fallback)",
       cudaWork: "torch.mm(x[0:64], w) via cuBLAS on RTX 5070 Ti",
       mpsWork: "torch.mm(x[64:128], w) via Metal MPS on Apple M1 Pro",
       stages: [
         "PyTorch calls aten::mm (or aten::mm.out with pre-allocated empty output).",
         "densor_boxed_fallback hands args to runtime._handle_mm; _resolve_out_views aligns output shards/views.",
         "runtime.py dispatches MM asynchronously (or zero-payload co-located addmm inside BATCH when bias/weight shards match).",
-        "RHS w (8 KiB) broadcasts per worker; output rows [0:64] and [64:128] never leave GPU VRAM.",
+        "RHS w replicates worker-to-worker via P2P ALL_GATHER temp shards (or co-located zero-payload addmm); output rows [0:64] and [64:128] never leave GPU VRAM and controller payloads stay 0 B.",
         "RTX 5070 Ti computes top half; Apple M1 Pro computes bottom half in parallel."
       ]
     },
@@ -109,13 +109,13 @@ function mountDispatchTracer(root) {
       label: "loss = lin(a).relu().sum(); loss.backward()",
       kind: "Autograd + Native Backward",
       verdictCls: "good",
-      wireBytes: "~24 KiB (small linear weights + reduced scalar)",
+      wireBytes: "0 B controller tensor payload for MM_PARTIAL reduce-scatter with P2P mesh",
       cudaWork: "addmm + relu + partial sum + threshold_backward + MM_PARTIAL",
       mpsWork: "addmm + relu + partial sum + threshold_backward + MM_PARTIAL",
       stages: [
         "PyTorch AutogradPrivateUse1 records forward graph above PrivateUse1; backward() triggers reverse ATen ops.",
         "DensorHooksInterface + DensorGeneratorImpl satisfy PyTorch's C++ autograd engine checks.",
-        "threshold_backward and MM_PARTIAL (A^T @ B) run natively on workers; transposed-A grads reduce compact partials.",
+        "threshold_backward and MM_PARTIAL (A^T @ B) run natively on workers; partial grads reduce via P2P REDUCE_SCATTER without crossing controller memory.",
         "Backward ops pipeline via async TCP BATCH; freed intermediates enter C++ g_freed_ids immediately on refcount 0.",
         "All gradients match CPU reference (torch.allclose atol=1e-3); loss.item() acts as sync barrier and surfaces any error."
       ]
