@@ -256,9 +256,11 @@ class DashboardState:
         }
         nodes: list[dict[str, Any]] = [ctrl_node]
         edges: list[dict[str, Any]] = []
-        worker_ids_by_index: dict[int, str] = {}
-        worker_online_by_index: dict[int, bool] = {}
-        worker_hosts_by_index: dict[int, str] = {}
+        worker_ids_by_p2p_id: dict[int, str] = {}
+        worker_online_by_p2p_id: dict[int, bool] = {}
+        worker_hosts_by_p2p_id: dict[int, str] = {}
+        peer_connected: dict[tuple[int, int], bool] = {}
+        src_p2p_ids: list[int] = []
 
         for idx, w in enumerate(workers):
             w_name = str(w.get("name") or f"worker-{idx}")
@@ -274,13 +276,27 @@ class DashboardState:
             host = str(w.get("host") or "")
             endpoint = str(w.get("endpoint") or "")
             transport = TransportKind.LOOPBACK if (_is_loopback(host) or endpoint == "local") else TransportKind.TCP
-            worker_ids_by_index[idx] = w_id
-            worker_online_by_index[idx] = w_status != WorkerStatus.OFFLINE
-            worker_hosts_by_index[idx] = host
             raw_p2p = w.get("p2p")
             p2p_info: dict[str, Any] = raw_p2p if isinstance(raw_p2p, dict) else {}
             raw_p2p_stats = p2p_info.get("stats")
             p2p_stats: dict[str, Any] = raw_p2p_stats if isinstance(raw_p2p_stats, dict) else {}
+            raw_self_id = p2p_info.get("self_id")
+            p2p_self_id = int(raw_self_id) if raw_self_id is not None and int(p2p_info.get("epoch") or 0) > 0 else idx
+            src_p2p_ids.append(p2p_self_id)
+            worker_ids_by_p2p_id[p2p_self_id] = w_id
+            worker_online_by_p2p_id[p2p_self_id] = w_status != WorkerStatus.OFFLINE
+            worker_hosts_by_p2p_id[p2p_self_id] = host
+            raw_peers = p2p_info.get("peers")
+            if isinstance(raw_peers, list):
+                for peer in raw_peers:
+                    if not isinstance(peer, dict):
+                        continue
+                    try:
+                        pid = int(peer.get("id", -1))
+                    except (TypeError, ValueError):
+                        continue
+                    if pid >= 0:
+                        peer_connected[(p2p_self_id, pid)] = bool(peer.get("connected", False))
 
             nodes.append(
                 {
@@ -342,22 +358,28 @@ class DashboardState:
             raw_peers = p2p_info.get("peers")
             if not isinstance(raw_peers, list):
                 continue
-            src_id = worker_ids_by_index.get(idx)
+            src_p2p_id = src_p2p_ids[idx]
+            src_id = worker_ids_by_p2p_id.get(src_p2p_id)
             if src_id is None:
                 continue
             for peer in raw_peers:
                 if not isinstance(peer, dict):
                     continue
                 try:
-                    peer_idx = int(peer.get("id", -1))
+                    peer_p2p_id = int(peer.get("id", -1))
                 except (TypeError, ValueError):
                     continue
-                if peer_idx <= idx or peer_idx not in worker_ids_by_index:
+                if peer_p2p_id <= src_p2p_id or peer_p2p_id not in worker_ids_by_p2p_id:
                     continue
-                dst_id = worker_ids_by_index[peer_idx]
-                both_online = bool(worker_online_by_index.get(idx)) and bool(worker_online_by_index.get(peer_idx))
-                host = worker_hosts_by_index.get(idx, "")
-                peer_host = worker_hosts_by_index.get(peer_idx, "")
+                dst_id = worker_ids_by_p2p_id[peer_p2p_id]
+                both_online = bool(worker_online_by_p2p_id.get(src_p2p_id)) and bool(
+                    worker_online_by_p2p_id.get(peer_p2p_id)
+                )
+                is_connected = bool(peer.get("connected", False)) or peer_connected.get(
+                    (peer_p2p_id, src_p2p_id), False
+                )
+                host = worker_hosts_by_p2p_id.get(src_p2p_id, "")
+                peer_host = worker_hosts_by_p2p_id.get(peer_p2p_id, "")
                 edge_transport = (
                     TransportKind.LOOPBACK
                     if (_is_loopback(host) and _is_loopback(peer_host))
@@ -370,7 +392,7 @@ class DashboardState:
                         "target": dst_id,
                         "kind": TopologyEdgeKind.P2P,
                         "bidirectional": True,
-                        "status": WorkerStatus.ONLINE if both_online else WorkerStatus.OFFLINE,
+                        "status": WorkerStatus.ONLINE if (both_online and is_connected) else WorkerStatus.OFFLINE,
                         "transport": edge_transport,
                     }
                 )

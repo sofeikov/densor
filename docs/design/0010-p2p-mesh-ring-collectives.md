@@ -2,7 +2,7 @@
 
 - **Issue:** [#10 — Direct worker-to-worker (P2P) mesh & ring collectives](https://github.com/sofeikov/densor/issues/10)
 - **Milestone:** [#8 — Lazy Graph Fusion, Prefetching & P2P Data Plane](https://github.com/sofeikov/densor/issues/8)
-- **Status:** Accepted (Design-First Commit)
+- **Status:** Accepted (Implemented in [#10](https://github.com/sofeikov/densor/issues/10))
 - **Stacked on:** [#11 — Native data-plane transport, pinned staging, wire codecs](0011-native-transport-pinned-staging-wire-compression.md)
 
 ---
@@ -50,6 +50,7 @@ The controller derives a `TopologyMap` from configured worker endpoints:
 ```json
 {
   "epoch": 3,
+  "topology_id": "hex-controller-topology-id",
   "token": "hex-shared-secret",
   "self_id": 0,
   "self_name": "worker-a",
@@ -61,14 +62,24 @@ The controller derives a `TopologyMap` from configured worker endpoints:
 }
 ```
 
-`P2P_CONFIGURE` is a tiny JSON RPC (<~1 KB for small clusters) sent to every worker in parallel on cluster connect and on topology refresh. Peer endpoints use the worker's advertised host/port (`--advertise-host`/`--advertise-port`, or endpoint `p2p_host`/`p2p_port`). Workers return their effective peer endpoint in `INFO`.
+`P2P_CONFIGURE` is a tiny JSON RPC (<~1 KB for small clusters) sent to every worker in parallel on cluster connect and on topology refresh. Endpoint selection follows strict precedence: explicit controller `p2p_host`/`p2p_port` > non-wildcard worker `advertise_host`/`advertise_port` > control `host`/`port`. `run_worker` resolves `advertise_port` after socket bind (supporting `--port 0`) and never defaults `advertise_host` to wildcard addresses (`0.0.0.0`, `::`, `""`). Workers reject non-monotonic/stale epochs and conflicting `P2P_CONFIGURE` requests from a second controller topology while another topology has active P2P jobs. Workers return their effective peer endpoint and `topology_id` in `INFO` / `P2P_STATUS`.
+
+The `densor/p2p/` package is structured into focused modules:
+
+- `densor/p2p/config.py`: environment/config resolvers (`resolve_p2p_chunk_bytes`, `resolve_p2p_timeout_s`, `resolve_p2p_algo`, `p2p_disabled`) and `_CollectiveGeometry` validation (including rejecting duplicate rank IDs).
+- `densor/p2p/jobs.py`: `P2PJob`, `P2PJobFuture`, job registry, `launch_p2p_job`, bounded-slice `wait_p2p_jobs`, `abort_p2p_jobs`, session-expiration abort cleanup, and thread join on worker close.
+- `densor/p2p/links.py`: `PeerLink` and `PeerTable` persistent authenticated TCP links, handshake rejection (`PEER_HELLO_ACK {ok: false}`), per-`(peer_id, conn_epoch)` inbound socket tracking, and non-blocking frame demultiplexing.
+- `densor/p2p/executors.py`: ring `ALL_GATHER`, `ALL_REDUCE`, `REDUCE_SCATTER`, `SEND_SHARD`, `RECV_SHARD`, sharing `_all_gather_phase()` and `_reduce_scatter_phase()`, plus `float32` scratch accumulation for `float16`/`bfloat16` reductions with atomic output commit.
+- `densor/p2p/controller.py`: `ControllerP2P` (topology distribution, bounded `P2P_WAIT` polling with fail-fast abort) and `rows_for_row_shards`.
+- `densor/p2p/__init__.py`: public/internal package re-exports.
 
 Each worker keeps a `PeerTable` / `PeerLink` layer:
 
 - One persistent directional TCP stream per ordered pair (`self -> peer`), dialed lazily and warmed in the background.
-- On connect, sender sends `PEER_HELLO {epoch, from_id, from_name, token, capabilities}`; receiver validates epoch/token and replies `PEER_HELLO_ACK {ok, self_id, name, capabilities}`. Frames with stale epochs are rejected and the link is closed.
-- Each link has a writer lock/queue and a reader thread that demultiplexes frames by `(job_id, chunk_id)` into bounded job queues. All frames reuse `!QQ` framing and the issue #11 native send/recv path (Python fallback when `_net` is absent).
-- Peer links are independent of controller connections: workers continue serving controller RPCs on their existing listener using a peer handshake mode on the same port, avoiding a second firewall port.
+- On connect, sender sends `PEER_HELLO {epoch, from_id, from_name, token, capabilities}` on frame 0; unconfigured workers (`epoch <= 0` or empty token) or invalid handshakes receive `PEER_HELLO_ACK {ok: false, error}` and are closed. Valid peers receive `PEER_HELLO_ACK {ok: true, epoch, self_id, self_name, capabilities}`.
+- Inbound sockets are tracked per `(peer_id, conn_epoch)`; old-epoch inbound sockets are closed on reconfiguration, and stale-epoch frames or disconnects never abort new-epoch jobs.
+- `PeerTable.deliver()` / `P2PJob.put_frame()` never block the inbound socket reader: `ABORT` frames are processed immediately, late frames for already-aborted jobs are silently dropped without closing the shared peer link, and queue overflows fast-abort only the affected job.
+- Peer links are independent of controller connections: workers continue serving controller RPCs on their existing listener using a frame-0 peer handshake on the same port, avoiding a second firewall port.
 
 ### 3.2 Control/data separation and job lifecycle
 
@@ -76,20 +87,20 @@ Collectives are executed on a dedicated per-worker collective executor, never wh
 
 Controller dispatch is two-phase and metadata-only:
 
-1. **Launch:** Each primitive instruction (`ALL_GATHER`, `ALL_REDUCE`, `REDUCE_SCATTER`, `SEND_SHARD`, `RECV_SHARD`) is fanned out in parallel through the existing per-worker RPC FIFOs with `async: true`. Each worker validates shard IDs/views/dtypes/shapes, allocates destination/scratch shards or job buffers, registers `(job_id, epoch)`, starts a dedicated daemon job thread, and immediately returns `{ok, accepted, job_id}`. Prior operations on each worker finish before launch; subsequent commands queue behind it.
-2. **Wait/abort:** A tiny `P2P_WAIT` instruction waits for the launched job IDs and returns completion metadata/errors only; `P2P_ABORT` cancels launched jobs and notifies peer links. Controllers/servers may also call a primitive synchronously (without `async: true`) for direct tests. `P2P_STATUS` exposes per-worker peer/traffic/job telemetry used by dashboard and tests.
+1. **Launch:** Each primitive instruction (`ALL_GATHER`, `ALL_REDUCE`, `REDUCE_SCATTER`, `SEND_SHARD`, `RECV_SHARD`) is fanned out in parallel through the existing per-worker RPC FIFOs with `async: true`. Each worker registers `(job_id, epoch)`, starts a dedicated daemon job thread, and immediately returns `{ok, accepted, job_id}`. Prior operations on each worker finish before launch; subsequent commands queue behind it.
+2. **Wait/abort:** `ControllerP2P.dispatch_jobs()` polls workers with bounded `P2P_WAIT` slices (`poll_s = max(0.05, min(lease_ttl_s / 3, rpc_timeout / 3, 2.0))`) so `HEARTBEAT` and `P2P_ABORT` interleave freely on the control TCP socket without exceeding `WorkerClient.timeout` or starving session leases. As soon as any worker reports an error, the controller immediately issues `P2P_ABORT` across all workers. `P2P_STATUS` exposes per-worker peer/traffic/job telemetry used by dashboard and tests.
 
-All P2P command RPCs are marked non-batchable (`BATCH` must not coalesce blocking peer coordination). Controller dispatch to participants is always parallel so a ring never deadlocks waiting for a participant that has not received its schedule. Early peer frames for not-yet-registered jobs are briefly buffered per job; unknown/stale epochs are rejected.
+All P2P command RPCs are explicitly rejected inside `BATCH` (`NON_BATCHABLE_COMMANDS`). Controller dispatch to participants is always parallel so a ring never deadlocks waiting for a participant that has not received its schedule. Early peer frames and early `ABORT` frames for not-yet-registered jobs are tracked in bounded caches; unknown/stale epochs are dropped.
 
-Peer frame kinds: `CHUNK` (header + payload), `ACK_DONE`, `ABORT`, `PING`. Every job carries a monotonic `deadline_ms`; receives enforce timeouts. On any failure the worker sends `ABORT` to linked peers, fails all local job waiters, frees temp buffers, and returns a structured `WorkerError`. Destination shards are committed only after the full collective succeeds (staged/temporary output or atomic shard replacement).
+Peer frame kinds: `PEER_HELLO`, `PEER_HELLO_ACK`, `P2P_CHUNK` (header + payload), `P2P_ABORT`. Every job enforces per-frame timeouts. On any failure the worker sends deduplicated `P2P_ABORT` notifications to linked peers, fails all local job waiters, frees scratch shards, and returns a structured `WorkerError`. Destination shards for `ALL_REDUCE` and `REDUCE_SCATTER` are accumulated in unregistered negative-ID scratch shards (excluded from user `LIST_SHARDS`/`INFO` telemetry) and committed atomically to `out_id` only after the collective succeeds (`float16`/`bfloat16` reductions accumulate in `float32`).
 
 ### 3.3 Chunked streaming and memory safety
 
 All bulk transfers use `DENSOR_P2P_CHUNK_BYTES` (default 4 MiB) aligned to element size:
 
 - The chunk size is independent of total tensor size, so a tensor larger than worker VRAM/RAM or the staging pool still transfers.
-- Source data is materialized chunk-by-chunk from the shard store (which may live in Tier-0, Tier-1, or Tier-2 via `ShardStore` promotion/spill). Only the current chunk is copied into a pooled staging snapshot for the wire; it is freed after send.
-- Received chunks reuse `recv_frame_fd`'s pooled `WirePayload` lease and are written into destination shards chunk-by-chunk. Reductions accumulate chunk-wise into destination storage (device buffer when resident, Tier-1/Tier-2 backed shard otherwise), so peak extra memory is O(chunk + metadata), not O(tensor).
+- Source data is sliced chunk-by-chunk as cloned CPU tensors under `worker.lock` via `DensorWorker.p2p_read_flat_cpu` (never returning uncopied Tier-1/Tier-2 mmap views outside `worker.lock`, and rejecting non-contiguous views without per-chunk full-shard copies). Only the current chunk is copied into a pooled staging snapshot for the wire; it is freed after send.
+- Received chunks reuse `recv_frame_fd`'s pooled `WirePayload` lease and are written into destination shards chunk-by-chunk via `DensorWorker.p2p_write_flat_cpu`. Reductions accumulate chunk-wise into scratch storage (allocated via `DensorWorker.p2p_alloc_scratch_locked` with `_run_with_oom_retry_locked` and Tier-1/Tier-2 spill support), so peak extra memory is O(chunk + metadata), not O(tensor).
 - Job metadata carries per-rank chunk byte lengths so uneven row splits, non-divisible sizes, and zero-length shards work without padding corruption.
 - Bounded per-job chunk queues provide backpressure; staging pool exhaustion falls back to non-pooled allocations exactly as in #11.
 

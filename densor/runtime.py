@@ -2023,8 +2023,14 @@ class DensorRuntime:
             if tuple(int(d) for d in view.get("shape", [])) != (v_rows, *src_shape[1:]):
                 return False
         try:
-            self._get_entry(src)
+            src_entry = self._get_entry(src)
         except KeyError:
+            return False
+        if src_entry.storage_id == dst_entry.storage_id:
+            return False
+        src_shard_keys = {(int(v["shard"].worker_idx), int(v["shard"].shard_id)) for v in src_views}
+        dst_shard_keys = {(int(sh.worker_idx), int(sh.shard_id)) for sh in dst_entry.shards}
+        if src_shard_keys & dst_shard_keys:
             return False
         if len(dst_entry.shards) == 0:
             return False
@@ -2145,6 +2151,7 @@ class DensorRuntime:
                     )
         if not jobs:
             return True
+        self._flush_cluster()
         try:
             self._p2p_safe_dispatch(jobs)
             return True
@@ -3017,6 +3024,8 @@ class DensorRuntime:
         controller = self._p2p_ready()
         if controller is None or dtype_norm is not None:
             return None
+        if op == ReduceOp.MEAN and not (t.is_floating_point() or t.is_complex()):
+            return None
         cluster = self._get_cluster()
         n_workers = len(cluster.workers)
         if n_workers <= 1 or not views:
@@ -3026,7 +3035,66 @@ class DensorRuntime:
             return None
         t_shape = tuple(int(d) for d in t.shape)
         worker_dim = norm_dims
-        worker_keepdim = True if norm_dims is not None else False
+        worker_keepdim = keepdim
+        if norm_dims is None:
+            result_shape: tuple[int, ...] = ()
+        elif keepdim:
+            result_shape = tuple(1 if i in norm_dims else s for i, s in enumerate(t_shape))
+        else:
+            result_shape = tuple(s for i, s in enumerate(t_shape) if i not in norm_dims)
+        if len(result_shape) > 0 and result_shape[0] <= 0:
+            return None
+        expected_dtype = torch.empty((), dtype=t.dtype).sum().dtype
+        expected_dtype_name = dtype_to_name(expected_dtype)
+        if out is not None:
+            if not _is_densor(out) or tuple(int(d) for d in out.shape) != result_shape:
+                return None
+            if dtype_to_name(out.dtype) != expected_dtype_name:
+                return None
+            out_entry = self._rebind_if_resized(out, self._get_entry(out))
+            if not self._is_base_view(out, out_entry) or len(out_entry.shards) == 0:
+                return None
+            out_shards = list(out_entry.shards)
+        else:
+            out_shards = self._plan_shards(result_shape)
+
+        if len(result_shape) == 0:
+            rank_rows = [0] * n_workers
+            out_id_by_worker: dict[int, int] = {}
+            if len(out_shards) != 1:
+                return None
+            sh0 = out_shards[0]
+            rank_rows[int(sh0.worker_idx)] = 1
+            out_id_by_worker[int(sh0.worker_idx)] = int(sh0.shard_id)
+        else:
+            shard_tuples = [(int(sh.worker_idx), int(sh.start), int(sh.end)) for sh in out_shards]
+            rank_rows_opt = p2p_mod.rows_for_row_shards(shard_tuples, n_workers)
+            if rank_rows_opt is None:
+                return None
+            rank_rows = rank_rows_opt
+            out_id_by_worker = {}
+            for sh in out_shards:
+                w = int(sh.worker_idx)
+                if w in out_id_by_worker:
+                    return None
+                out_id_by_worker[w] = int(sh.shard_id)
+
+        total_expected_rows = 1 if len(result_shape) == 0 else int(result_shape[0])
+        if sum(rank_rows) != total_expected_rows:
+            return None
+
+        if op == ReduceOp.MEAN:
+            if norm_dims is None:
+                denom = int(t.numel())
+            else:
+                denom = 1
+                for d in norm_dims:
+                    denom *= int(t_shape[d])
+            scale = float("nan") if denom == 0 else (1.0 / denom)
+        else:
+            scale = 1.0
+
+        self._flush_cluster()
         owner_pid = os.getpid()
         temp_ids: dict[int, int] = {}
         items: list[tuple[int, dict[str, Any], bytes]] = []
@@ -3064,102 +3132,44 @@ class DensorRuntime:
             return None
         first_resp, _ = results[0]
         partial_shape = [int(d) for d in first_resp.get("shape", [])]
-        partial_dtype_name = str(first_resp.get("dtype", dtype_to_name(t.dtype)))
-        if norm_dims is None:
-            result_shape: tuple[int, ...] = ()
-            result_dtype_name = partial_dtype_name
-        else:
-            if keepdim:
-                result_shape = tuple(1 if i in norm_dims else s for i, s in enumerate(t_shape))
-            else:
-                result_shape = tuple(s for i, s in enumerate(t_shape) if i not in norm_dims)
-            result_dtype_name = partial_dtype_name
-        if out is not None:
-            if not _is_densor(out) or tuple(int(d) for d in out.shape) != result_shape:
-                self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
-                return None
-            if dtype_to_name(out.dtype) != result_dtype_name:
-                self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
-                return None
-            out_entry = self._rebind_if_resized(out, self._get_entry(out))
-            if not self._is_base_view(out, out_entry) or len(out_entry.shards) == 0:
-                self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
-                return None
-            out_shards = list(out_entry.shards)
-        else:
-            out_shards = self._plan_shards(result_shape)
-        if len(result_shape) == 0:
-            rank_rows = [0] * n_workers
-            out_id_by_worker: dict[int, int] = {}
-            if len(out_shards) != 1:
-                self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
-                return None
-            sh0 = out_shards[0]
-            rank_rows[int(sh0.worker_idx)] = 1
-            out_id_by_worker[int(sh0.worker_idx)] = int(sh0.shard_id)
-        else:
-            if result_shape[0] <= 0:
-                self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
-                return None
-            shard_tuples = [(int(sh.worker_idx), int(sh.start), int(sh.end)) for sh in out_shards]
-            rank_rows_opt = p2p_mod.rows_for_row_shards(shard_tuples, n_workers)
-            if rank_rows_opt is None:
-                self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
-                return None
-            rank_rows = rank_rows_opt
-            out_id_by_worker = {}
-            for sh in out_shards:
-                w = int(sh.worker_idx)
-                if w in out_id_by_worker:
-                    self._free_temp_shards({w2: [sid] for w2, sid in temp_ids.items()})
-                    return None
-                out_id_by_worker[w] = int(sh.shard_id)
+        partial_dtype_name = str(first_resp.get("dtype", expected_dtype_name))
+        result_dtype_name = partial_dtype_name
         total_rows = 1 if len(partial_shape) == 0 else int(partial_shape[0])
-        if sum(rank_rows) != total_rows:
+        if sum(rank_rows) != total_rows or partial_dtype_name != expected_dtype_name:
             self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
             return None
-        if op == ReduceOp.MEAN:
-            if norm_dims is None:
-                denom = int(t.numel())
-            else:
-                denom = 1
-                for d in norm_dims:
-                    denom *= int(t_shape[d])
-            scale = 1.0 / max(1, denom)
-        else:
-            scale = 1.0
         group = list(range(n_workers))
         jobs: list[tuple[int, dict[str, Any]]] = []
         for w in group:
-            jobs.append(
-                (
-                    w,
-                    {
-                        "cmd": RpcCommand.REDUCE_SCATTER,
-                        "group": group,
-                        "full_shape": partial_shape,
-                        "rank_rows": rank_rows,
-                        "dtype": partial_dtype_name,
-                        "op": p2p_mod.P2PCollectiveOp.SUM.value,
-                        "scale": scale,
-                        "in_id": temp_ids[w],
-                        "in_view": None,
-                        "out_id": out_id_by_worker.get(w) if rank_rows[w] > 0 else None,
-                        "out_view": None,
-                        "out_shape": [rank_rows[w], *result_shape[1:]] if (len(result_shape) >= 1 and rank_rows[w] > 0) else ([] if len(result_shape) == 0 else []),
-                        "out_dtype": result_dtype_name,
-                        "session_id": self.session_id,
-                        "owner_pid": owner_pid,
-                    },
-                )
-            )
+            job_req: dict[str, Any] = {
+                "cmd": RpcCommand.REDUCE_SCATTER,
+                "group": group,
+                "full_shape": partial_shape,
+                "rank_rows": rank_rows,
+                "dtype": partial_dtype_name,
+                "op": p2p_mod.P2PCollectiveOp.SUM.value,
+                "scale": scale,
+                "in_id": temp_ids[w],
+                "in_view": None,
+                "out_id": out_id_by_worker.get(w) if rank_rows[w] > 0 else None,
+                "out_view": None,
+                "out_dtype": result_dtype_name,
+                "session_id": self.session_id,
+                "owner_pid": owner_pid,
+            }
+            if len(result_shape) == 0:
+                job_req["out_shape"] = []
+            elif rank_rows[w] > 0:
+                job_req["out_shape"] = [rank_rows[w], *result_shape[1:]]
+            jobs.append((w, job_req))
         try:
             self._p2p_safe_dispatch(jobs)
         except Exception as exc:
             self._p2p_fallback_count += 1
             logger.debug("P2P reduce-scatter failed; falling back: %s", exc)
             self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
-            self._free_temp_shards({int(sh.worker_idx): [int(sh.shard_id)] for sh in out_shards})
+            if out is None:
+                self._free_temp_shards({int(sh.worker_idx): [int(sh.shard_id)] for sh in out_shards})
             return None
         self._free_temp_shards({w: [sid] for w, sid in temp_ids.items()})
         if out is not None:
@@ -3490,6 +3500,7 @@ class DensorRuntime:
             cursor = end
         if cursor != total_rows:
             return None
+        self._flush_cluster()
         src_dtype_name = dtype_to_name(b.dtype)
         temp_ids: dict[int, int] = {}
         jobs: list[tuple[int, dict[str, Any]]] = []
@@ -3557,6 +3568,7 @@ class DensorRuntime:
         if sorted(pair_workers) != list(range(n_workers)):
             return None
         mm_out_shape = (int(a.shape[0]), int(b.shape[1]))
+        self._flush_cluster()
         owner_pid = os.getpid()
         partial_ids: dict[int, int] = {}
         partial_items: list[tuple[int, dict[str, Any], bytes]] = []
@@ -3654,7 +3666,8 @@ class DensorRuntime:
             self._p2p_fallback_count += 1
             logger.debug("P2P MM_PARTIAL reduce-scatter failed; falling back: %s", exc)
             self._free_temp_shards({w: [sid] for w, sid in partial_ids.items()})
-            self._free_temp_shards({int(sh.worker_idx): [int(sh.shard_id)] for sh in out_shards})
+            if out is None:
+                self._free_temp_shards({int(sh.worker_idx): [int(sh.shard_id)] for sh in out_shards})
             return None
         self._free_temp_shards({w: [sid] for w, sid in partial_ids.items()})
         if out is not None:
@@ -3766,58 +3779,60 @@ class DensorRuntime:
         colocated = colocated_b and colocated_bias
 
         owner_pid = os.getpid()
-        if not colocated and b_views is not None and self._p2p_ready() is not None:
+        has_2d_bias = bias is not None and bias.ndim == 2 and int(bias.shape[0]) > 1
+        if not colocated_b and not has_2d_bias and b_views is not None and self._p2p_ready() is not None:
             target_workers = sorted({int(v["shard"].worker_idx) for v in a_views})
             p2p_temps = self._p2p_replicate_matrix(b, b_views, target_workers, dtype_to_name(a.dtype))
             if p2p_temps is not None:
-                bias_raw = b""
-                bias_shape: list[int] | None = None
-                bias_dtype: str | None = None
-                if bias is not None:
-                    bias_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
-                    if bias_cpu.dtype != a.dtype:
-                        bias_cpu = bias_cpu.to(a.dtype)
-                    if bias_cpu.ndim == 2 and bias_cpu.shape[0] > 1:
-                        self._free_temp_shards({w: [sid] for w, sid in p2p_temps.items()})
-                        return None
-                    bias_raw = pack_tensor(bias_cpu)
-                    bias_shape = list(bias_cpu.shape)
-                    bias_dtype = dtype_to_name(bias_cpu.dtype)
-                op_kind = MatmulOp.ADDMM if bias is not None else MatmulOp.MM
-                p2p_items: list[tuple[int, dict[str, Any], bytes]] = []
-                for va, ov in zip(a_views, out_views, strict=True):
-                    w_idx = int(va["shard"].worker_idx)
-                    b_id = p2p_temps.get(w_idx)
-                    if b_id is None:
-                        self._free_temp_shards({w: [sid] for w, sid in p2p_temps.items()})
-                        return None
-                    mm_req: dict[str, Any] = {
-                        "cmd": RpcCommand.MM,
-                        "op": op_kind,
-                        "a_id": va["shard"].shard_id,
-                        "b_id": b_id,
-                        "a_view": va["view"],
-                        "b_view": None,
-                        "out_id": ov["shard"].shard_id,
-                        "out_view": ov["view"],
-                        "b_nbytes": 0,
-                        "session_id": self.session_id,
-                        "owner_pid": owner_pid,
-                        "start": ov["start"],
-                        "end": ov["end"],
-                    }
+                try:
+                    bias_raw = b""
+                    bias_shape: list[int] | None = None
+                    bias_dtype: str | None = None
                     if bias is not None:
-                        mm_req["bias_shape"] = bias_shape
-                        mm_req["bias_dtype"] = bias_dtype
-                        mm_req["bias_nbytes"] = len(bias_raw)
-                        mm_req["beta"] = beta
-                        mm_req["alpha"] = alpha
-                    p2p_items.append((w_idx, mm_req, bias_raw))
-                self._dispatch_rpc(p2p_items, fire_and_forget=True)
-                self._free_temp_shards({w: [sid] for w, sid in p2p_temps.items()}, fire_and_forget=True)
-                if out is not None:
-                    return out
-                return self._wrap_shards(out_shape, a.dtype, [ov["shard"] for ov in out_views])
+                        bias_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
+                        if bias_cpu.dtype != a.dtype:
+                            bias_cpu = bias_cpu.to(a.dtype)
+                        bias_raw = pack_tensor(bias_cpu)
+                        bias_shape = list(bias_cpu.shape)
+                        bias_dtype = dtype_to_name(bias_cpu.dtype)
+                    op_kind = MatmulOp.ADDMM if bias is not None else MatmulOp.MM
+                    p2p_items: list[tuple[int, dict[str, Any], bytes]] = []
+                    for va, ov in zip(a_views, out_views, strict=True):
+                        w_idx = int(va["shard"].worker_idx)
+                        b_id = p2p_temps.get(w_idx)
+                        if b_id is None:
+                            self._free_temp_shards({w: [sid] for w, sid in p2p_temps.items()}, fire_and_forget=False)
+                            return None
+                        mm_req: dict[str, Any] = {
+                            "cmd": RpcCommand.MM,
+                            "op": op_kind,
+                            "a_id": va["shard"].shard_id,
+                            "b_id": b_id,
+                            "a_view": va["view"],
+                            "b_view": None,
+                            "out_id": ov["shard"].shard_id,
+                            "out_view": ov["view"],
+                            "b_nbytes": 0,
+                            "session_id": self.session_id,
+                            "owner_pid": owner_pid,
+                            "start": ov["start"],
+                            "end": ov["end"],
+                        }
+                        if bias is not None:
+                            mm_req["bias_shape"] = bias_shape
+                            mm_req["bias_dtype"] = bias_dtype
+                            mm_req["bias_nbytes"] = len(bias_raw)
+                            mm_req["beta"] = beta
+                            mm_req["alpha"] = alpha
+                        p2p_items.append((w_idx, mm_req, bias_raw))
+                    self._dispatch_rpc(p2p_items, fire_and_forget=True)
+                    self._free_temp_shards({w: [sid] for w, sid in p2p_temps.items()}, fire_and_forget=True)
+                    if out is not None:
+                        return out
+                    return self._wrap_shards(out_shape, a.dtype, [ov["shard"] for ov in out_views])
+                except Exception:
+                    self._free_temp_shards({w: [sid] for w, sid in p2p_temps.items()}, fire_and_forget=False)
+                    raise
 
         if colocated:
             assert b_views is not None

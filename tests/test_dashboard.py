@@ -450,6 +450,47 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertTrue(dashboard._is_loopback("127.0.0.1"))
         self.assertFalse(dashboard._is_loopback("0.0.0.0"))
 
+    def test_build_topology_maps_p2p_by_self_id_and_connected(self) -> None:
+        """``build_topology`` resolves peer edges by ``p2p.self_id`` and reflects ``connected``."""
+        state = dashboard.DashboardState(endpoints=[])
+        workers = [
+            {
+                "name": "w-second",
+                "host": "127.0.0.1",
+                "port": 7702,
+                "status": WorkerStatus.ONLINE,
+                "backend": "cpu",
+                "p2p": {
+                    "epoch": 2,
+                    "self_id": 1,
+                    "peers": [{"id": 0, "name": "w-first", "host": "127.0.0.1", "port": 7701, "connected": False}],
+                },
+            },
+            {
+                "name": "w-first",
+                "host": "127.0.0.1",
+                "port": 7701,
+                "status": WorkerStatus.ONLINE,
+                "backend": "cpu",
+                "p2p": {
+                    "epoch": 2,
+                    "self_id": 0,
+                    "peers": [{"id": 1, "name": "w-second", "host": "127.0.0.1", "port": 7702, "connected": False}],
+                },
+            },
+        ]
+        topo = state.build_topology(workers)
+        p2p_edges = [e for e in topo["edges"] if e["kind"] == TopologyEdgeKind.P2P]
+        self.assertEqual(len(p2p_edges), 1)
+        self.assertEqual(p2p_edges[0]["source"], "worker:1:w-first")
+        self.assertEqual(p2p_edges[0]["target"], "worker:0:w-second")
+        self.assertEqual(p2p_edges[0]["status"], WorkerStatus.OFFLINE)
+
+        workers[1]["p2p"]["peers"][0]["connected"] = True
+        topo_conn = state.build_topology(workers)
+        p2p_edges_conn = [e for e in topo_conn["edges"] if e["kind"] == TopologyEdgeKind.P2P]
+        self.assertEqual(p2p_edges_conn[0]["status"], WorkerStatus.ONLINE)
+
     def test_export_dashboard_schema_openapi(self) -> None:
         """Verify ``scripts/export_dashboard_schema.py`` emits OpenAPI 3.1.0 with core schemas."""
         script_path = Path(__file__).resolve().parent.parent / "scripts" / "export_dashboard_schema.py"

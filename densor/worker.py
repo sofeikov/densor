@@ -32,6 +32,7 @@ from safetensors import safe_open
 from . import p2p, transport
 from .cli_utils import run_typer_cli
 from .enums import (
+    NON_BATCHABLE_COMMANDS,
     P2P_JOB_COMMANDS,
     Backend,
     BinaryOp,
@@ -1601,7 +1602,10 @@ class DensorWorker:
         )
         self._p2p_futures: dict[str, p2p.P2PJobFuture] = {}
         self._p2p_futures_lock: threading.RLock = threading.RLock()
+        self._p2p_futures_cond: threading.Condition = threading.Condition(self._p2p_futures_lock)
+        self._p2p_active_threads: set[threading.Thread] = set()
         self._p2p_scratch_counter: int = 0
+        self._p2p_scratch_sids: set[int] = set()
         self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
 
@@ -1830,7 +1834,9 @@ class DensorWorker:
             and threading.current_thread() is not self._prefetch_thread
         ):
             self._prefetch_thread.join(timeout=1.0)
+        p2p.abort_all_p2p_jobs(self, "worker closing")
         self.peer_table.close_all()
+        p2p.join_p2p_jobs(self, timeout_s=2.0)
         with self.lock:
             self.store.close()
 
@@ -2216,6 +2222,8 @@ class DensorWorker:
         """
         rows: list[dict[str, Any]] = []
         for sid, tensor in sorted(self.shards.items()):
+            if sid in self._p2p_scratch_sids:
+                continue
             meta = self.shard_meta.get(sid, {})
             nbytes = int(tensor.numel() * tensor.element_size())
             tier = meta.get("tier")
@@ -2264,6 +2272,8 @@ class DensorWorker:
                 "status": SessionStatus.ACTIVE,
             }
         for sid, tensor in self.shards.items():
+            if sid in self._p2p_scratch_sids:
+                continue
             meta = self.shard_meta.get(sid, {})
             session_id = str(meta.get("session_id") or "untracked")
             entry: dict[str, Any] | None = by_session.get(session_id)
@@ -2288,6 +2298,282 @@ class DensorWorker:
             entry["num_shards"] += 1
             entry["bytes"] += int(tensor.numel() * tensor.element_size())
         return list(by_session.values())
+
+    def p2p_read_flat_cpu(
+        self,
+        sid: int,
+        view: dict[str, Any] | None,
+        start: int,
+        count: int,
+    ) -> torch.Tensor:
+        """Read a contiguous CPU slice from a stored shard under ``self.lock``.
+
+        Args:
+            sid: Source shard identifier.
+            view: Optional shard-local view descriptor.
+            start: Flat element start offset.
+            count: Number of elements to read.
+
+        Returns:
+            Detached contiguous CPU tensor clone of length ``count``.
+
+        Raises:
+            ValueError: If the source view is non-contiguous or the range is out of bounds.
+        """
+        start_i = int(start)
+        count_i = int(count)
+        if start_i < 0 or count_i < 0:
+            raise ValueError(f"Invalid P2P read range start={start_i}, count={count_i}")
+        with self.lock:
+            base = self.store[sid]
+            if not base.is_contiguous():
+                raise ValueError("P2P source shard storage must be contiguous")
+            if view is not None:
+                base = self._materialize_view(base, view)
+            if not base.is_contiguous():
+                raise ValueError("P2P source shard view must be contiguous")
+            flat = base.reshape(-1)
+            total = int(flat.numel())
+            if start_i + count_i > total:
+                raise ValueError(
+                    f"P2P read range [{start_i}, {start_i + count_i}) out of bounds for {total} elements"
+                )
+            if count_i == 0:
+                return torch.empty(0, dtype=flat.dtype, device=Backend.CPU)
+            sub = flat[start_i : start_i + count_i].detach()
+            if sub.device.type != Backend.CPU:
+                return sub.to(device=Backend.CPU).contiguous()
+            return sub.clone()
+
+    def p2p_write_flat_cpu(
+        self,
+        sid: int,
+        view: dict[str, Any] | None,
+        start: int,
+        chunk: torch.Tensor,
+    ) -> None:
+        """Write a CPU chunk into a stored shard slice under ``self.lock``.
+
+        Args:
+            sid: Destination shard identifier.
+            view: Optional shard-local view descriptor.
+            start: Flat element start offset.
+            chunk: Source CPU chunk tensor.
+
+        Raises:
+            ValueError: If the destination storage is non-contiguous or range is out of bounds.
+        """
+        start_i = int(start)
+        n = int(chunk.numel())
+        if start_i < 0:
+            raise ValueError(f"Invalid P2P write offset start={start_i}")
+        with self.lock:
+            base = self.store[sid]
+            if not base.is_contiguous():
+                raise ValueError("P2P destination shard storage must be contiguous")
+            if view is not None:
+                base = self._materialize_view(base, view)
+            if not base.is_contiguous():
+                raise ValueError("P2P destination shard storage must be contiguous")
+            flat = base.reshape(-1)
+            total = int(flat.numel())
+            if start_i + n > total:
+                raise ValueError(
+                    f"P2P write range [{start_i}, {start_i + n}) out of bounds for {total} elements"
+                )
+            if n == 0:
+                return
+            sub = flat[start_i : start_i + n]
+            cast = chunk.detach().to(device=sub.device, dtype=sub.dtype)
+            sub.copy_(cast.reshape(-1))
+
+    def _p2p_validate_existing_shard_locked(
+        self,
+        sid: int,
+        shape: tuple[int, ...] | None,
+        dtype: torch.dtype,
+        req: dict[str, Any],
+    ) -> None:
+        """Validate that an already-present shard matches expected shape and dtype.
+
+        Args:
+            sid: Shard identifier present in ``self.store``.
+            shape: Expected shape tuple, or ``None`` when shape checking is skipped.
+            dtype: Expected scalar dtype.
+            req: Originating RPC descriptor.
+
+        Raises:
+            ValueError: If the existing shard shape or dtype does not match.
+        """
+        existing = self.store[sid]
+        if existing.dtype != dtype:
+            raise ValueError(
+                f"Existing P2P shard {sid} has dtype {dtype_to_name(existing.dtype)}, "
+                f"expected {dtype_to_name(dtype)}"
+            )
+        if req.get("out_view") is None and shape is not None:
+            existing_shape = tuple(int(d) for d in existing.shape)
+            if existing_shape != tuple(int(d) for d in shape):
+                raise ValueError(
+                    f"Existing P2P shard {sid} has shape {existing_shape}, expected {shape}"
+                )
+
+    def p2p_validate_out_shard(
+        self,
+        req: dict[str, Any],
+        sid: int | None,
+        shape: tuple[int, ...] | None,
+        dtype_name: str,
+    ) -> None:
+        """Validate an existing destination shard without allocating if absent.
+
+        Args:
+            req: Originating RPC descriptor.
+            sid: Destination shard ID or ``None``.
+            shape: Expected shape tuple, or ``None`` when unspecified.
+            dtype_name: Expected dtype name.
+        """
+        if sid is None:
+            return
+        dtype = name_to_dtype(dtype_name)
+        with self.lock:
+            if int(sid) in self.store:
+                self._p2p_validate_existing_shard_locked(int(sid), shape, dtype, req)
+
+    def p2p_alloc_shard_locked(
+        self,
+        sid: int,
+        shape: tuple[int, ...] | None,
+        dtype_name: str,
+        req: dict[str, Any],
+    ) -> None:
+        """Allocate a P2P destination shard if absent, validating existing shards.
+
+        Args:
+            sid: Target shard identifier.
+            shape: Shard shape dimensions, or ``None`` if shard must already exist.
+            dtype_name: Canonical dtype name.
+            req: Originating RPC descriptor containing optional tier/session metadata.
+
+        Raises:
+            ValueError: If an existing shard mismatches or a missing shard lacks shape.
+        """
+        dtype = name_to_dtype(dtype_name)
+        if sid in self.store:
+            self._p2p_validate_existing_shard_locked(sid, shape, dtype, req)
+            return
+        if shape is None:
+            raise ValueError(f"Cannot allocate missing P2P destination shard {sid} without out_shape")
+        nbytes = 1
+        for dim in shape:
+            nbytes *= int(dim)
+        nbytes *= torch.empty((), dtype=dtype).element_size()
+        explicit_tier = req.get("tier")
+        target = self._choose_target_tier_locked(nbytes, explicit_tier)
+        if target == MemoryTier.TIER2 and self.store.tier2_enabled:
+            tensor = self.store.alloc_tier2(sid, shape, dtype)
+            tier = MemoryTier.TIER2
+        elif target == MemoryTier.TIER1:
+            tensor = self.store.alloc_tier1(sid, shape, dtype)
+            tier = self._shard_tier(sid)
+        else:
+            self.store.evict_for_budget(nbytes, protect={sid})
+            device = self._target_device(dtype)
+            try:
+                tensor, _ = self._run_with_oom_retry_locked(
+                    lambda: torch.empty(shape, dtype=dtype, device=device),
+                    protect={sid},
+                )
+                self.store.put_tier0(sid, tensor, protect={sid})
+                tier = MemoryTier.TIER0
+            except Exception as exc:
+                if (self.store.host_tier_enabled or self.store.tier2_enabled) and _is_oom_error(exc):
+                    tensor = self.store.alloc_tier1(sid, shape, dtype)
+                    tier = self._shard_tier(sid)
+                else:
+                    raise
+        self._record_shard_meta(sid, tensor, req, tier=tier)
+
+    def p2p_ensure_out_shard(
+        self,
+        req: dict[str, Any],
+        sid: int | None,
+        shape: tuple[int, ...] | None,
+        dtype_name: str,
+    ) -> None:
+        """Ensure a destination shard exists on the worker and matches shape/dtype.
+
+        Args:
+            req: Originating RPC descriptor.
+            sid: Destination shard ID or ``None`` for an empty rank slice.
+            shape: Destination shard shape, or ``None`` when unspecified.
+            dtype_name: Destination dtype name.
+        """
+        if sid is None:
+            return
+        with self.lock:
+            self.p2p_alloc_shard_locked(int(sid), shape, dtype_name, req)
+
+    def p2p_alloc_scratch_locked(
+        self,
+        shape: tuple[int, ...],
+        dtype_name: str,
+        req: dict[str, Any],
+    ) -> int:
+        """Allocate an unregistered temporary scratch shard for collective accumulation.
+
+        Args:
+            shape: Scratch shard shape.
+            dtype_name: Canonical dtype name.
+            req: Originating RPC descriptor containing optional tier hints.
+
+        Returns:
+            Negative scratch shard identifier excluded from user telemetry.
+        """
+        self._p2p_scratch_counter -= 1
+        sid = self._p2p_scratch_counter
+        self._p2p_scratch_sids.add(sid)
+        dtype = name_to_dtype(dtype_name)
+        nbytes = 1
+        for dim in shape:
+            nbytes *= int(dim)
+        nbytes *= torch.empty((), dtype=dtype).element_size()
+        target = self._choose_target_tier_locked(nbytes, req.get("tier"))
+        try:
+            if target == MemoryTier.TIER2 and self.store.tier2_enabled:
+                self.store.alloc_tier2(sid, shape, dtype)
+            elif target == MemoryTier.TIER1:
+                self.store.alloc_tier1(sid, shape, dtype)
+            else:
+                self.store.evict_for_budget(nbytes, protect={sid})
+                device = self._target_device(dtype)
+                try:
+                    tensor, _ = self._run_with_oom_retry_locked(
+                        lambda: torch.empty(shape, dtype=dtype, device=device),
+                        protect={sid},
+                    )
+                    self.store.put_tier0(sid, tensor, protect={sid})
+                except Exception as exc:
+                    if (self.store.host_tier_enabled or self.store.tier2_enabled) and _is_oom_error(exc):
+                        self.store.alloc_tier1(sid, shape, dtype)
+                    else:
+                        raise
+        except Exception:
+            self._p2p_scratch_sids.discard(sid)
+            raise
+        return sid
+
+    def p2p_free_scratch_locked(self, sid: int) -> None:
+        """Remove a temporary scratch shard and release its backing storage.
+
+        Args:
+            sid: Scratch shard identifier.
+        """
+        self._p2p_scratch_sids.discard(sid)
+        try:
+            self.store.remove(sid)
+        except Exception:
+            pass
 
     def _release_gpu_memory_locked(self) -> None:
         """Run Python GC, synchronize, and flush backend driver allocator caches."""
@@ -2328,6 +2614,7 @@ class DensorWorker:
         if not session_ids:
             return 0, 0
         target_set = set(session_ids)
+        p2p.abort_session_p2p_jobs(self, target_set)
         target_sids = [
             sid
             for sid in list(self.shards.keys())
@@ -2478,7 +2765,6 @@ class DensorWorker:
             Dictionary returned in response to ``INFO`` RPCs.
         """
         with self.lock:
-            num_shards = len(self.store)
             tier1_used = 0
             tier2_used = 0
             tier0_shard_bytes = 0
@@ -2486,6 +2772,8 @@ class DensorWorker:
             tier1_shards = 0
             tier2_shards = 0
             for sid, t in self.store.tier0.items():
+                if sid in self._p2p_scratch_sids:
+                    continue
                 nb = self._nbytes(t)
                 if self._shard_tier(sid) == MemoryTier.TIER1:
                     tier1_used += nb
@@ -2494,6 +2782,8 @@ class DensorWorker:
                     tier0_shard_bytes += nb
                     tier0_shards += 1
             for sid, t in self.store.tier1.items():
+                if sid in self._p2p_scratch_sids:
+                    continue
                 nb = self._nbytes(t)
                 if self._shard_tier(sid) == MemoryTier.TIER2:
                     tier2_used += nb
@@ -2501,9 +2791,10 @@ class DensorWorker:
                 else:
                     tier1_used += nb
                     tier1_shards += 1
-            tier2_entries = list(self.store.tier2.values())
+            tier2_entries = [entry for sid, entry in self.store.tier2.items() if sid not in self._p2p_scratch_sids]
             tier2_used += sum(entry.nbytes for entry in tier2_entries)
             tier2_shards += len(tier2_entries)
+            num_shards = tier0_shards + tier1_shards + tier2_shards
             shard_bytes = tier0_shard_bytes + tier1_used + tier2_used
             tier1_pinned_bytes = self.store.tier1_pinned_bytes()
             sessions = self._sessions_summary_locked()
@@ -6056,18 +6347,24 @@ class DensorWorker:
             future = p2p.launch_p2p_job(self, cmd, req)
             if bool(req.get("async", False)):
                 return {"ok": True, "accepted": True, "job_id": future.job_id}, b""
-            wait_timeout = req.get("wait_timeout_s")
-            result = future.wait(timeout_s=float(wait_timeout) if wait_timeout is not None else None)
-            return result, b""
+            try:
+                wait_timeout = req.get("wait_timeout_s")
+                result = future.wait(timeout_s=float(wait_timeout) if wait_timeout is not None else None)
+                return result, b""
+            finally:
+                with self._p2p_futures_lock:
+                    self._p2p_futures.pop(future.job_id, None)
         if cmd == RpcCommand.P2P_WAIT:
             raw_ids = req.get("job_ids", [])
             if not isinstance(raw_ids, list):
                 raise ValueError("P2P_WAIT requires a list of job_ids")
             wait_timeout = req.get("timeout_s")
+            poll_s = req.get("poll_s")
             result = p2p.wait_p2p_jobs(
                 self,
                 [str(job_id) for job_id in raw_ids],
                 timeout_s=float(wait_timeout) if wait_timeout is not None else None,
+                poll_s=float(poll_s) if poll_s is not None else None,
             )
             return result, b""
         if cmd == RpcCommand.P2P_ABORT:
@@ -6091,6 +6388,12 @@ class DensorWorker:
                 for idx, sub_req in enumerate(commands):
                     if not isinstance(sub_req, dict) or "cmd" not in sub_req:
                         raise ValueError(f"BATCH entry {idx} must be a dict with 'cmd'")
+                    try:
+                        sub_cmd = RpcCommand(sub_req["cmd"])
+                    except ValueError:
+                        sub_cmd = None
+                    if sub_cmd in NON_BATCHABLE_COMMANDS or sub_cmd == RpcCommand.BATCH:
+                        raise ValueError(f"Command {sub_req['cmd']!r} is not allowed inside BATCH")
                     try:
                         sub_resp, _ = self.handle(sub_req, b"")
                     except Exception as exc:
@@ -7101,18 +7404,34 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
     peer_connection = False
     try:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        frame_idx = 0
         while True:
             try:
                 req, payload = recv_frame(conn)
             except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
                 break
             if isinstance(req, dict) and req.get("cmd") == PeerFrameKind.HELLO.value:
+                if frame_idx != 0:
+                    try:
+                        send_frame(
+                            conn,
+                            {
+                                "cmd": PeerFrameKind.HELLO_ACK.value,
+                                "ok": False,
+                                "error": "PEER_HELLO is only accepted on frame 0",
+                            },
+                            b"",
+                        )
+                    except OSError:
+                        pass
+                    break
                 peer_connection = True
                 try:
                     worker.peer_table.serve_inbound(conn, req)
                 except (EOFError, OSError, ValueError):
                     pass
                 break
+            frame_idx += 1
             seq = req.get("seq")
             try:
                 resp, resp_payload = worker.handle(req, payload)
@@ -7237,7 +7556,7 @@ def run_worker(
         typer.Option(
             "--advertise-host",
             envvar="DENSOR_ADVERTISE_HOST",
-            help="Peer-reachable host advertised for direct worker-to-worker P2P links (defaults to --host).",
+            help="Peer-reachable host advertised for direct worker-to-worker P2P links.",
         ),
     ] = None,
     advertise_port: Annotated[
@@ -7271,7 +7590,7 @@ def run_worker(
             envvar="DENSOR_P2P_ALGO",
             help="P2P collective algorithm (ring or tree).",
         ),
-    ] = "ring",
+    ] = P2PAlgorithm.RING.value,
     log_level: Annotated[
         str,
         typer.Option(
@@ -7316,31 +7635,38 @@ def run_worker(
     )
     parsed_staging_budget = parse_byte_size(staging_pool_bytes) if staging_pool_bytes is not None else None
     parsed_p2p_chunk = parse_byte_size(p2p_chunk_bytes) if p2p_chunk_bytes is not None else None
-    effective_advertise_host = advertise_host if advertise_host is not None else host
-    effective_advertise_port = advertise_port if advertise_port is not None else port
-    worker = DensorWorker(
-        name=resolved_name,
-        device=selected_device,
-        vram_budget=parsed_vram_budget,
-        ram_budget=parsed_ram_budget,
-        nvme_cache_dir=effective_nvme_dir,
-        nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
-        default_lease_ttl_s=default_lease_ttl,
-        reap_interval_s=reap_interval,
-        wire_compress=compress,
-        wire_dtype=wire_dtype,
-        staging_pool_bytes=parsed_staging_budget,
-        advertise_host=effective_advertise_host,
-        advertise_port=effective_advertise_port,
-        p2p_chunk_bytes=parsed_p2p_chunk,
-        p2p_timeout_s=p2p_timeout_s,
-        p2p_algo=p2p_algo,
-    )
-
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, port))
     srv.listen(64)
+    bound_port = int(srv.getsockname()[1])
+
+    wildcard_hosts = {"", "0.0.0.0", "::", "[::]"}
+    cleaned_adv_host = advertise_host.strip() if advertise_host is not None else ""
+    effective_advertise_host = cleaned_adv_host if cleaned_adv_host not in wildcard_hosts else None
+    effective_advertise_port = advertise_port if (advertise_port is not None and advertise_port > 0) else bound_port
+    try:
+        worker = DensorWorker(
+            name=resolved_name,
+            device=selected_device,
+            vram_budget=parsed_vram_budget,
+            ram_budget=parsed_ram_budget,
+            nvme_cache_dir=effective_nvme_dir,
+            nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
+            default_lease_ttl_s=default_lease_ttl,
+            reap_interval_s=reap_interval,
+            wire_compress=compress,
+            wire_dtype=wire_dtype,
+            staging_pool_bytes=parsed_staging_budget,
+            advertise_host=effective_advertise_host,
+            advertise_port=effective_advertise_port,
+            p2p_chunk_bytes=parsed_p2p_chunk,
+            p2p_timeout_s=p2p_timeout_s,
+            p2p_algo=p2p_algo,
+        )
+    except Exception:
+        srv.close()
+        raise
 
     logger.info(
         "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, compress=%s, wire_dtype=%s)",
@@ -7348,7 +7674,7 @@ def run_worker(
         worker.device,
         worker.device_name,
         host,
-        port,
+        bound_port,
         worker.default_lease_ttl_s,
         "enabled" if worker.store.tier1_enabled else "disabled",
         str(worker.store.nvme_cache_dir) if worker.store.tier2_enabled else "disabled",
