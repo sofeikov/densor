@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import resource
+import socket
 import struct
 import sys
 import tempfile
@@ -15,15 +16,26 @@ import unittest
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest import mock
 
 import torch
 
 import densor
-from densor import device_module
-from densor.enums import Backend, InplaceInitOp, MemoryTier, RpcCommand
+from densor import device_module, smi
+from densor.enums import (
+    Backend,
+    BinaryOp,
+    InplaceInitOp,
+    MemoryTier,
+    RpcCommand,
+    SafetensorsDtype,
+    TernaryOp,
+    UnaryOp,
+)
 from densor.judge.cluster import LocalCluster
 from densor.protocol import unpack_tensor
 from densor.safetensors_loader import (
+    _MAX_SAFETENSORS_HEADER_BYTES,
     _is_densor_device_spec,
     load_safetensors,
     parse_safetensors_header,
@@ -33,17 +45,19 @@ from densor.worker import DensorWorker, ShardStore
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
 
-_SAFETENSORS_DTYPES: dict[torch.dtype, str] = {
-    torch.float32: "F32",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.float64: "F64",
-    torch.int64: "I64",
-    torch.int32: "I32",
-    torch.int16: "I16",
-    torch.int8: "I8",
-    torch.uint8: "U8",
-    torch.bool: "BOOL",
+_SAFETENSORS_DTYPES: dict[torch.dtype, SafetensorsDtype] = {
+    torch.float32: SafetensorsDtype.F32,
+    torch.float16: SafetensorsDtype.F16,
+    torch.bfloat16: SafetensorsDtype.BF16,
+    torch.float64: SafetensorsDtype.F64,
+    torch.int64: SafetensorsDtype.I64,
+    torch.int32: SafetensorsDtype.I32,
+    torch.int16: SafetensorsDtype.I16,
+    torch.int8: SafetensorsDtype.I8,
+    torch.uint8: SafetensorsDtype.U8,
+    torch.bool: SafetensorsDtype.BOOL,
+    torch.float8_e4m3fn: SafetensorsDtype.F8_E4M3,
+    torch.float8_e5m2: SafetensorsDtype.F8_E5M2,
 }
 
 
@@ -75,7 +89,7 @@ def write_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> None:
     for name, tensor in tensors.items():
         raw = _tensor_bytes(tensor)
         header[name] = {
-            "dtype": _SAFETENSORS_DTYPES[tensor.dtype],
+            "dtype": _SAFETENSORS_DTYPES[tensor.dtype].name,
             "shape": list(tensor.shape),
             "data_offsets": [len(data), len(data) + len(raw)],
         }
@@ -146,8 +160,8 @@ class _HeaderOnlyWorker(DensorWorker):
             numel = 1
             for d in desc["shape"]:
                 numel *= int(d)
-            elem = torch.empty((), dtype=torch.float32).element_size() if desc["dtype"] == "float32" else 1
-            results.append({"shard_id": int(desc["shard_id"]), "tier": "tier0", "nbytes": numel * elem})
+            elem = torch.empty((), dtype=torch.float32).element_size() if desc["dtype"] == SafetensorsDtype.F32 else 1
+            results.append({"shard_id": int(desc["shard_id"]), "tier": MemoryTier.TIER0, "nbytes": numel * elem})
         return {"ok": True, "results": results}
 
 
@@ -384,7 +398,7 @@ class DirectSafetensorsLoaderTests(unittest.TestCase):
                 self.assertEqual(converted["a"].dtype, torch.float16)
                 self.assertTrue(torch.allclose(converted["a"].cpu().float(), tensor_a, atol=1e-2, rtol=1e-3))
 
-                tier2_loaded = load_safetensors(path, tier="tier2")
+                tier2_loaded = load_safetensors(path, tier=MemoryTier.TIER2)
                 self.assertTrue(all(sh.tier == MemoryTier.TIER2 for sh in densor.RUNTIME._get_entry(tier2_loaded["a"]).shards))
                 self.assertTrue(torch.equal(tier2_loaded["a"].cpu(), tensor_a))
                 self.assertGreater(sum(w._info()["tier2_used"] for w in lc.workers), 0)
@@ -418,7 +432,7 @@ class DirectSafetensorsLoaderTests(unittest.TestCase):
                 self.assertTrue(torch.equal(loaded["p2"].cpu(), t2))
                 self.assertEqual(len(densor.RUNTIME._get_entry(loaded["p2"]).shards), 2)
                 # Prefetch API queues Tier-2 shards without error.
-                tier2_loaded = load_safetensors(root, tier="tier2")
+                tier2_loaded = load_safetensors(root, tier=MemoryTier.TIER2)
                 self.assertGreaterEqual(densor.prefetch(tier2_loaded["p1"]), 1)
                 _ = lc
 
@@ -634,6 +648,640 @@ class DirectSafetensorsLoaderTests(unittest.TestCase):
             self.assertEqual(worker_metrics["tier2_shards"], 1)
             self.assertEqual(worker_metrics["tier2_spills"], 2)
             self.assertEqual(worker_metrics["nvme_cache_dir"], "/tmp/nvme")
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Regression tests for Tier-2 mmap lifecycle, multi-host loading, security, and telemetry."""
+
+    def tearDown(self) -> None:
+        """Reset global runtime state between tests."""
+        _reset_runtime()
+
+    def test_tier2_inplace_ops_free_gc_and_reap_close_mmap(self) -> None:
+        """Verify Tier-2 in-place ops avoid mmap aliasing/2x spike and FREE/GC/reap close mmaps."""
+        with tempfile.TemporaryDirectory() as td:
+            # nvme_budget == exact shard size (512B): any 2x temp file would raise MemoryError.
+            worker = DensorWorker(
+                name="t2-inplace",
+                device=torch.device(Backend.CPU),
+                vram_budget=128,
+                ram_budget=256,
+                nvme_cache_dir=td,
+                nvme_budget=512,
+                default_lease_ttl_s=0.15,
+                reap_interval_s=0.03,
+            )
+            try:
+                raw = torch.ones((8, 16), dtype=torch.float32)  # 512B > ram_budget
+                worker.handle(
+                    {"cmd": RpcCommand.PUT, "shard_id": 1, "shape": [8, 16], "dtype": SafetensorsDtype.F32.value},
+                    raw.numpy().tobytes(),
+                )
+                self.assertEqual(worker._shard_tier(1), MemoryTier.TIER2)
+                entry_before = worker.store.tier2[1]
+                mm_before = entry_before._mm
+                path_before = entry_before.path
+                ptr_before = entry_before.tensor.untyped_storage().data_ptr() if entry_before.tensor is not None else 0
+
+                # In-place UNARY & BINARY on Tier-2 must mutate in place without creating a second file.
+                worker.handle(
+                    {"cmd": RpcCommand.UNARY, "in_id": 1, "out_id": 1, "op": UnaryOp.ADD_SCALAR, "scalar": 2.0, "inplace": True},
+                    b"",
+                )
+                worker.handle(
+                    {
+                        "cmd": RpcCommand.BINARY,
+                        "a_id": 1,
+                        "out_id": 1,
+                        "op": BinaryOp.MUL,
+                        "inplace": True,
+                        "b_shape": [8, 16],
+                        "b_dtype": SafetensorsDtype.F32.value,
+                    },
+                    torch.full((8, 16), 3.0, dtype=torch.float32).numpy().tobytes(),
+                )
+                self.assertIs(worker.store.tier2[1], entry_before)
+                self.assertEqual(worker.store.tier2[1].path, path_before)
+                self.assertEqual(len(list(Path(td).glob("*.bin"))), 1)
+                self.assertTrue(torch.allclose(worker.store[1], torch.full((8, 16), 9.0)))
+
+                # put_tier2 with same storage must be an in-place no-op.
+                worker.store.put_tier2(1, worker.store[1])
+                self.assertIs(worker.store.tier2[1], entry_before)
+                self.assertEqual(ptr_before, worker.store[1].untyped_storage().data_ptr())
+
+                # FREE must close _mm immediately and unlink backing file.
+                worker.handle({"cmd": RpcCommand.FREE, "shard_ids": [1]}, b"")
+                self.assertNotIn(1, worker.store)
+                self.assertFalse(path_before.exists())
+                if mm_before is not None:
+                    self.assertTrue(mm_before.closed)
+
+                # put_tier1 on a Tier-2 shard that fits in Tier-1 must copy to RAM and close _mm.
+                small = torch.full((4, 16), 5.0, dtype=torch.float32)  # 256B <= ram_budget
+                worker.store.put_tier2(2, small)
+                t2_entry = worker.store.tier2[2]
+                t2_mm = t2_entry._mm
+                t2_path = t2_entry.path
+                t2_ptr = t2_entry.tensor.untyped_storage().data_ptr() if t2_entry.tensor is not None else 0
+                worker.store.put_tier1(2, worker.store[2])
+                self.assertEqual(worker.store.tier_of(2), MemoryTier.TIER1)
+                self.assertNotEqual(worker.store[2].untyped_storage().data_ptr(), t2_ptr)
+                self.assertFalse(t2_path.exists())
+                if t2_mm is not None:
+                    self.assertTrue(t2_mm.closed)
+
+                # GC and session-lease reap must close _mm and unlink Tier-2 files.
+                worker.handle(
+                    {"cmd": RpcCommand.REGISTER_SESSION, "session_id": "sess-gc", "lease_ttl_s": 5.0},
+                    b"",
+                )
+                worker.handle(
+                    {
+                        "cmd": RpcCommand.ALLOC_EMPTY,
+                        "shard_id": 3,
+                        "shape": [8, 16],
+                        "dtype": SafetensorsDtype.F32.value,
+                        "session_id": "sess-gc",
+                    },
+                    b"",
+                )
+                e3_mm = worker.store.tier2[3]._mm
+                e3_path = worker.store.tier2[3].path
+                gc_resp, _ = worker.handle({"cmd": RpcCommand.GC, "session_id": "sess-gc"}, b"")
+                self.assertEqual(gc_resp["freed"], 1)
+                self.assertEqual(gc_resp["freed_bytes"], 512)
+                self.assertFalse(e3_path.exists())
+                if e3_mm is not None:
+                    self.assertTrue(e3_mm.closed)
+
+                worker.handle(
+                    {"cmd": RpcCommand.REGISTER_SESSION, "session_id": "sess-reap", "lease_ttl_s": 0.05},
+                    b"",
+                )
+                worker.handle(
+                    {
+                        "cmd": RpcCommand.ALLOC_EMPTY,
+                        "shard_id": 4,
+                        "shape": [8, 16],
+                        "dtype": SafetensorsDtype.F32.value,
+                        "session_id": "sess-reap",
+                    },
+                    b"",
+                )
+                e4_mm = worker.store.tier2[4]._mm
+                e4_path = worker.store.tier2[4].path
+                reap_res = worker.reap_expired_sessions(now_mono=time.monotonic() + 10.0)
+                self.assertEqual(reap_res["freed_shards"], 1)
+                self.assertEqual(reap_res["freed_bytes"], 512)
+                self.assertFalse(e4_path.exists())
+                if e4_mm is not None:
+                    self.assertTrue(e4_mm.closed)
+            finally:
+                worker.close()
+
+    def test_tier2_only_mode_ram_budget_zero(self) -> None:
+        """Verify --ram-budget 0 --nvme-cache-dir preserves vram_budget and spills directly T0<->T2."""
+        with tempfile.TemporaryDirectory() as td:
+            worker = DensorWorker(
+                name="t2-only",
+                device=torch.device(Backend.CPU),
+                vram_budget=256,
+                ram_budget=0,
+                nvme_cache_dir=td,
+                nvme_budget=4096,
+            )
+            try:
+                self.assertFalse(worker.store.tier1_enabled)
+                self.assertTrue(worker.store.tier2_enabled)
+                self.assertEqual(worker.vram_budget, 256)
+                self.assertEqual(worker.ram_budget, 0)
+                self.assertTrue(worker.store.explicit_vram_budget)
+                info0 = worker._info()
+                self.assertFalse(info0["tier1_enabled"])
+                self.assertEqual(info0["tier1_total"], 0)
+                self.assertEqual(info0["tier0_total"], 256)
+
+                for sid in (1, 2, 3):
+                    worker.store.put_tier0(sid, torch.full((4, 8), float(sid), dtype=torch.float32))
+                self.assertEqual(worker.store.tier_of(1), MemoryTier.TIER2)
+                self.assertEqual(worker.store.tier_of(2), MemoryTier.TIER0)
+                self.assertEqual(worker.store.tier_of(3), MemoryTier.TIER0)
+                self.assertEqual(worker.store.tier0_to_tier2_bytes, 128)
+                self.assertEqual(worker.store.tier2_spills, 1)
+
+                promoted_t, stats = worker.store.ensure_in_vram(1)
+                self.assertTrue(torch.equal(promoted_t, torch.full((4, 8), 1.0)))
+                self.assertEqual(worker.store.tier_of(1), MemoryTier.TIER0)
+                self.assertGreater(worker.store.tier2_to_tier0_bytes, 0)
+                self.assertGreater(worker.store.tier2_promotions, 0)
+                self.assertGreater(stats.promoted_from_tier2_bytes, 0)
+            finally:
+                worker.close()
+
+    def test_multi_host_missing_file_streaming_fallback_and_worker_path_map(self) -> None:
+        """Verify chunked streaming fallback for missing remote files and explicit worker_path_map."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "controller_models"
+            rem_dir = root / "worker1_models"
+            src_file = src_dir / "weights.safetensors"
+            rem_file = rem_dir / "weights.safetensors"
+            w_tensor = torch.arange(64 * 16, dtype=torch.float32).reshape(64, 16) / 3.0
+            write_safetensors(src_file, {"w": w_tensor})
+            write_safetensors(rem_file, {"w": w_tensor})
+
+            with LocalCluster(
+                num_workers=2,
+                device=Backend.CPU,
+                vram_budget=1024 * 1024,
+                ram_budget=1024 * 1024,
+            ) as lc:
+                # 1. Missing file on worker 1 -> controller streams only worker 1's slice via PUT.
+                cluster = densor.RUNTIME._cluster
+                assert cluster is not None
+                orig_call_rpc = cluster.call_rpc
+                stream_calls: list[str] = []
+
+                def _spy_call_rpc(
+                    items: list[tuple[int, dict[str, Any], bytes]],
+                    *,
+                    op_name: str | None = None,
+                    call_site: Any = None,
+                ) -> list[tuple[dict[str, Any], bytes]]:
+                    if op_name == "densor::load_safetensors_stream":
+                        stream_calls.extend(str(it[0]) for it in items)
+                    return orig_call_rpc(items, op_name=op_name, call_site=call_site)
+
+                with mock.patch.object(cluster, "call_rpc", side_effect=_spy_call_rpc):
+                    loaded = load_safetensors(
+                        src_file,
+                        worker_path_map={1: (str(src_dir), str(root / "missing_dir"))},
+                    )
+                self.assertEqual(stream_calls, ["1"])
+                self.assertTrue(torch.equal(loaded["w"].cpu(), w_tensor))
+                del loaded
+                gc.collect()
+                densor.RUNTIME.sweep_freed()
+
+                # 2. worker_path_map remaps worker 1 to rem_dir without symlink resolution interference.
+                stream_calls.clear()
+                lc.workers[1].allowed_load_roots = (rem_dir.resolve(),)
+                symlink_src = root / "link_models"
+                symlink_src.symlink_to(src_dir)
+                with mock.patch.object(cluster, "call_rpc", side_effect=_spy_call_rpc):
+                    mapped_loaded = load_safetensors(
+                        symlink_src / "weights.safetensors",
+                        worker_path_map={lc.workers[1].name: (str(symlink_src), str(rem_dir))},
+                    )
+                self.assertEqual(stream_calls, [])
+                self.assertTrue(torch.equal(mapped_loaded["w"].cpu(), w_tensor))
+
+    def test_security_header_cap_index_traversal_and_negative_dims(self) -> None:
+        """Verify header size cap, dim/offset bounds, index path traversal, and worker root allowlist."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Header length > 100 MiB rejected.
+            huge_hdr = root / "huge_hdr.safetensors"
+            huge_hdr.write_bytes(struct.pack("<Q", _MAX_SAFETENSORS_HEADER_BYTES + 1) + b"{}")
+            with self.assertRaises(ValueError):
+                parse_safetensors_header(huge_hdr)
+
+            # 2. Negative dim, bool dim, and negative offset rejected.
+            for bad_meta in (
+                {"dtype": SafetensorsDtype.F32.name, "shape": [-2, 4], "data_offsets": [0, 32]},
+                {"dtype": SafetensorsDtype.F32.name, "shape": [True, 4], "data_offsets": [0, 16]},
+                {"dtype": SafetensorsDtype.F32.name, "shape": [2, 2], "data_offsets": [-4, 12]},
+            ):
+                bad_p = root / "bad_meta.safetensors"
+                hb = json.dumps({"w": bad_meta}).encode("utf-8")
+                bad_p.write_bytes(struct.pack("<Q", len(hb)) + hb + b"\x00" * 32)
+                with self.assertRaises(ValueError):
+                    parse_safetensors_header(bad_p)
+
+            # 3. Index path traversal (.. and absolute path) rejected.
+            outside = root / "outside.safetensors"
+            write_safetensors(outside, {"x": torch.zeros(2, 2)})
+            sub = root / "model_dir"
+            sub.mkdir()
+            (sub / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"x": "../outside.safetensors"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_safetensors(sub)
+
+            (sub / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"x": str(outside)}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_safetensors(sub)
+
+            # 4. Non-densor device rejected.
+            with self.assertRaises(ValueError):
+                load_safetensors(outside, device=Backend.CPU)
+
+            # 5. Worker allowed_load_roots and invalid suffix rejected.
+            worker = DensorWorker(
+                name="sec-worker",
+                device=torch.device(Backend.CPU),
+                allowed_load_roots=[sub],
+            )
+            try:
+                with self.assertRaises(PermissionError):
+                    worker._load_shards(
+                        {
+                            "shards": [
+                                {
+                                    "shard_id": 1,
+                                    "path": str(outside),
+                                    "name": "x",
+                                    "start": 0,
+                                    "end": 2,
+                                    "shape": [2, 2],
+                                    "dtype": SafetensorsDtype.F32.value,
+                                }
+                            ]
+                        }
+                    )
+                txt_file = sub / "not_weights.txt"
+                txt_file.write_text("hello", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    worker._load_shards(
+                        {
+                            "shards": [
+                                {
+                                    "shard_id": 2,
+                                    "path": str(txt_file),
+                                    "name": "x",
+                                    "start": 0,
+                                    "end": 2,
+                                    "shape": [2, 2],
+                                    "dtype": SafetensorsDtype.F32.value,
+                                }
+                            ]
+                        }
+                    )
+            finally:
+                worker.close()
+
+    def test_fp8_preservation_and_keys_filter_under_dtype_cast(self) -> None:
+        """Verify dtype=bfloat16 preserves FP8/int64 tensors and keys= filters before LOAD_SHARDS."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "mixed.safetensors"
+            w_f32 = torch.randn(4, 8, dtype=torch.float32)
+            w_e4 = torch.randn(4, 8, dtype=torch.float32).to(torch.float8_e4m3fn)
+            w_e5 = torch.randn(4, 8, dtype=torch.float32).to(torch.float8_e5m2)
+            idx_i64 = torch.arange(8, dtype=torch.int64)
+            unused = torch.ones(4, 4, dtype=torch.float32)
+            write_safetensors(
+                path,
+                {
+                    "w_f32": w_f32,
+                    "w_e4": w_e4,
+                    "w_e5": w_e5,
+                    "idx_i64": idx_i64,
+                    "unused": unused,
+                },
+            )
+            with LocalCluster(num_workers=2, device=Backend.CPU) as _lc:
+                loaded = load_safetensors(
+                    path,
+                    dtype=torch.bfloat16,
+                    keys=["w_f32", "w_e4", "w_e5", "idx_i64"],
+                )
+                self.assertEqual(set(loaded), {"w_f32", "w_e4", "w_e5", "idx_i64"})
+                self.assertEqual(loaded["w_f32"].dtype, torch.bfloat16)
+                self.assertEqual(loaded["w_e4"].dtype, torch.float8_e4m3fn)
+                self.assertEqual(loaded["w_e5"].dtype, torch.float8_e5m2)
+                self.assertEqual(loaded["idx_i64"].dtype, torch.int64)
+                self.assertTrue(torch.equal(loaded["w_e4"].cpu().view(torch.uint8), w_e4.view(torch.uint8)))
+                self.assertTrue(torch.equal(loaded["w_e5"].cpu().view(torch.uint8), w_e5.view(torch.uint8)))
+                self.assertTrue(torch.equal(loaded["idx_i64"].cpu(), idx_i64))
+
+    def test_put_tier0_device_invariant(self) -> None:
+        """Verify ShardStore.put_tier0 moves CPU tensors onto target_device_fn device."""
+        moved_targets: list[torch.device] = []
+        orig_to = torch.Tensor.to
+
+        def _spy_to(self_t: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            dev = kwargs.get("device")
+            if dev is not None:
+                moved_targets.append(torch.device(dev))
+                kwargs["device"] = torch.device(Backend.CPU)
+                kwargs["non_blocking"] = False
+            return orig_to(self_t, *args, **kwargs)
+
+        store = ShardStore(
+            device=torch.device("cuda:0"),
+            total_vram=16 * _GIB,
+            host_ram_total=64 * _GIB,
+            vram_budget=1024,
+            ram_budget=4096,
+            target_device_fn=lambda _dt: torch.device("cuda:0"),
+        )
+        cpu_tensor = torch.ones((4, 8), dtype=torch.float32)
+        with mock.patch.object(torch.Tensor, "to", new=_spy_to):
+            store.put_tier0(7, cpu_tensor)
+        self.assertEqual(moved_targets, [torch.device("cuda:0")])
+        self.assertIn(7, store.tier0)
+
+    def test_full_nvme_budget_prefetch_swap(self) -> None:
+        """Verify promote_tier2_to_tier1 reclaims sid's nvme_budget before spilling a Tier-1 victim."""
+        with tempfile.TemporaryDirectory() as td:
+            store = ShardStore(
+                device=torch.device(Backend.CPU),
+                total_vram=8 * _GIB,
+                host_ram_total=64 * _GIB,
+                vram_budget=128,
+                ram_budget=256,
+                nvme_cache_dir=td,
+                nvme_budget=256,
+            )
+            # 128B per shard: 1 in Tier-0 (128B), 2 in Tier-1 (256B), 2 in Tier-2 (256B -> 100% full!).
+            for sid in range(1, 6):
+                store.put_tier0(sid, torch.full((4, 8), float(sid), dtype=torch.float32))
+            self.assertEqual(store.tier2_bytes(), 256)
+            t2_sid = next(iter(store.tier2))
+            promoted = store.promote_tier2_to_tier1(t2_sid, count_prefetch=True)
+            self.assertEqual(promoted, 128)
+            self.assertEqual(store.tier_of(t2_sid), MemoryTier.TIER1)
+            self.assertEqual(store.tier2_bytes(), 256)
+            store.close()
+
+    def test_mid_load_failure_rollback(self) -> None:
+        """Verify mid-load failure frees already-loaded worker shards and cleans RUNTIME._storages."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f1 = root / "part1.safetensors"
+            f2 = root / "part2.safetensors"
+            write_safetensors(f1, {"w1": torch.ones((8, 8), dtype=torch.float32)})
+            # Exceed nvme_budget in part2 with tier=TIER2 to trigger mid-load failure on file 2.
+            write_safetensors(f2, {"w2": torch.ones((64, 64), dtype=torch.float32)})
+
+            with LocalCluster(
+                num_workers=2,
+                device=Backend.CPU,
+                vram_budget=1024,
+                ram_budget=1024,
+                nvme_cache_dir=str(root / "nvme"),
+                nvme_budget=512,
+            ) as lc:
+                with self.assertRaises((RuntimeError, MemoryError)):
+                    load_safetensors([f1, f2], tier=MemoryTier.TIER2)
+                self.assertEqual(len(densor.RUNTIME._storages), 0)
+                for w in lc.workers:
+                    info = w._info()
+                    self.assertEqual(info["num_shards"], 0)
+                    self.assertEqual(info["tier2_used"], 0)
+
+    def test_profiler_tier2_accounting_and_smi_tier2_table(self) -> None:
+        """Verify DensorProfiler tracks T0<->T2 DMA separately and densor-smi renders Tier-2 rows."""
+        with tempfile.TemporaryDirectory() as td:
+            with LocalCluster(
+                num_workers=2,
+                device=Backend.CPU,
+                vram_budget=256,
+                ram_budget=0,
+                nvme_cache_dir=td,
+                nvme_budget=8192,
+            ) as lc:
+                with densor.profile(print_summary=False) as prof:
+                    a = torch.ones((16, 8), dtype=torch.float32, device=Backend.DENSOR)  # 256B/worker
+                    b = torch.ones((16, 8), dtype=torch.float32, device=Backend.DENSOR)  # spills a to T2
+                    c = a + b  # promotes a back from T2 -> T0
+                    densor.synchronize()
+                    _ = c.cpu()
+                    del a, b, c
+                self.assertGreater(prof.tier0_to_tier2_bytes, 0)
+                self.assertGreater(prof.tier2_to_tier0_bytes, 0)
+                self.assertGreater(prof.tier2_spills, 0)
+                self.assertGreater(prof.tier2_promotions, 0)
+                self.assertEqual(prof.tier0_to_tier1_bytes, 0)
+                self.assertGreaterEqual(
+                    prof.tier2_dma_bytes,
+                    prof.tier0_to_tier2_bytes + prof.tier2_to_tier0_bytes,
+                )
+                d = prof.to_dict()
+                self.assertEqual(d["tier0_to_tier2_bytes"], prof.tier0_to_tier2_bytes)
+                self.assertEqual(d["tier2_to_tier0_bytes"], prof.tier2_to_tier0_bytes)
+                self.assertIn("T0->T2=", prof.summary())
+
+                workers_arg = ",".join(f"{ep['name']}={ep['host']}:{ep['port']}" for ep in lc.endpoints)
+                with smi.ClusterPoller(smi.parse_workers_spec(workers_arg)) as poller:
+                    snap = smi.collect_snapshot(poller=poller, include_local_probe=False)
+                table = smi.render_table(snap, now_str="Sun Dec 13 12:47:15 2026")
+                self.assertIn("Tier-2 NVMe", table)
+                self.assertIn("Tier-2 NVMe Pool", table)
+                for line in table.splitlines():
+                    self.assertEqual(len(line), 91)
+
+    def test_tier2_host_op_fallbacks(self) -> None:
+        """Verify COPY_VIEW, CAT, INDEX_SELECT, TERNARY, SDPA, LN_BWD, RMS_BWD work on Tier-2 shards."""
+        with tempfile.TemporaryDirectory() as td:
+            worker = DensorWorker(
+                name="t2-host-ops",
+                device=torch.device(Backend.CPU),
+                vram_budget=64,
+                ram_budget=0,
+                nvme_cache_dir=td,
+                nvme_budget=1024 * 1024,
+            )
+            try:
+                def _put(sid: int, t: torch.Tensor) -> None:
+                    worker.handle(
+                        {
+                            "cmd": RpcCommand.PUT,
+                            "shard_id": sid,
+                            "shape": list(t.shape),
+                            "dtype": SafetensorsDtype.F32.value,
+                            "tier": MemoryTier.TIER2,
+                        },
+                        t.contiguous().numpy().tobytes(),
+                    )
+
+                x = torch.randn(4, 2, 4, 8, dtype=torch.float32)  # > 64B -> Tier-2
+                _put(1, x)
+                _put(2, x + 1.0)
+
+                # COPY_VIEW
+                r_cv, _ = worker.handle(
+                    {"cmd": RpcCommand.COPY_VIEW, "src_id": 1, "dst_id": 3, "in_view": {"shape": [4, 2, 4, 8]}},
+                    b"",
+                )
+                self.assertTrue(r_cv["ok"])
+
+                # CAT
+                r_cat, _ = worker.handle(
+                    {"cmd": RpcCommand.CAT, "in_ids": [1, 2], "out_id": 4, "dim": 0},
+                    b"",
+                )
+                self.assertTrue(r_cat["ok"])
+
+                # INDEX_SELECT
+                idx_t = torch.tensor([0, 2], dtype=torch.int64)
+                worker.handle(
+                    {
+                        "cmd": RpcCommand.PUT,
+                        "shard_id": 5,
+                        "shape": [2],
+                        "dtype": SafetensorsDtype.I64.value,
+                        "tier": MemoryTier.TIER2,
+                    },
+                    idx_t.numpy().tobytes(),
+                )
+                r_idx, _ = worker.handle(
+                    {"cmd": RpcCommand.INDEX_SELECT, "in_id": 1, "index_id": 5, "out_id": 6, "dim": 0},
+                    b"",
+                )
+                self.assertTrue(r_idx["ok"])
+
+                # TERNARY (WHERE)
+                cond = x > 0
+                worker.handle(
+                    {
+                        "cmd": RpcCommand.PUT,
+                        "shard_id": 7,
+                        "shape": list(cond.shape),
+                        "dtype": SafetensorsDtype.BOOL.value,
+                        "tier": MemoryTier.TIER2,
+                    },
+                    cond.numpy().tobytes(),
+                )
+                r_tern, _ = worker.handle(
+                    {
+                        "cmd": RpcCommand.TERNARY,
+                        "op": TernaryOp.WHERE,
+                        "a_id": 7,
+                        "b_id": 1,
+                        "c_id": 2,
+                        "out_id": 8,
+                    },
+                    b"",
+                )
+                self.assertTrue(r_tern["ok"])
+
+                # SDPA_FWD & SDPA_BWD
+                r_sf, _ = worker.handle(
+                    {"cmd": RpcCommand.SDPA_FWD, "q_id": 1, "k_id": 1, "v_id": 2, "out_id": 9},
+                    b"",
+                )
+                self.assertTrue(r_sf["ok"])
+                r_sb, _ = worker.handle(
+                    {
+                        "cmd": RpcCommand.SDPA_BWD,
+                        "grad_id": 9,
+                        "q_id": 1,
+                        "k_id": 1,
+                        "v_id": 2,
+                        "dq_id": 10,
+                        "dk_id": 11,
+                        "dv_id": 12,
+                    },
+                    b"",
+                )
+                self.assertTrue(r_sb["ok"])
+
+                # LAYER_NORM_FWD + LAYER_NORM_BWD + RMS_NORM_FWD + RMS_NORM_BWD
+                ln_in = torch.randn(4, 16, dtype=torch.float32)
+                _put(20, ln_in)
+                _put(21, torch.ones(4, 16, dtype=torch.float32))
+                worker.handle(
+                    {
+                        "cmd": RpcCommand.LAYER_NORM_FWD,
+                        "in_id": 20,
+                        "out_id": 22,
+                        "mean_id": 23,
+                        "rstd_id": 24,
+                        "normalized_shape": [16],
+                        "eps": 1e-5,
+                    },
+                    b"",
+                )
+                r_lnb, _ = worker.handle(
+                    {
+                        "cmd": RpcCommand.LAYER_NORM_BWD,
+                        "grad_id": 21,
+                        "in_id": 20,
+                        "mean_id": 23,
+                        "rstd_id": 24,
+                        "grad_in_id": 25,
+                        "normalized_shape": [16],
+                        "output_mask": [True, False, False],
+                    },
+                    b"",
+                )
+                self.assertTrue(r_lnb["ok"])
+
+                worker.handle(
+                    {
+                        "cmd": RpcCommand.RMS_NORM_FWD,
+                        "in_id": 20,
+                        "out_id": 26,
+                        "rstd_id": 27,
+                        "normalized_shape": [16],
+                        "eps": 1e-5,
+                    },
+                    b"",
+                )
+                r_rmsb, _ = worker.handle(
+                    {
+                        "cmd": RpcCommand.RMS_NORM_BWD,
+                        "grad_id": 21,
+                        "in_id": 20,
+                        "rstd_id": 27,
+                        "grad_in_id": 28,
+                        "normalized_shape": [16],
+                        "need_x": True,
+                        "need_w": False,
+                    },
+                    b"",
+                )
+                self.assertTrue(r_rmsb["ok"])
+            finally:
+                worker.close()
 
 
 if __name__ == "__main__":

@@ -73,8 +73,10 @@ class ProfileResult:
     tier2_used_bytes: int = 0
     tier2_spills: int = 0
     tier2_promotions: int = 0
+    tier0_to_tier2_bytes: int = 0
     tier1_to_tier2_bytes: int = 0
     tier2_to_tier1_bytes: int = 0
+    tier2_to_tier0_bytes: int = 0
     network_tx_bytes: int = 0
     network_rx_bytes: int = 0
     rpc_count: int = 0
@@ -119,12 +121,17 @@ class ProfileResult:
 
     @property
     def tier2_dma_bytes(self) -> int:
-        """Return total Tier-1 <-> Tier-2 NVMe spill/promotion volume observed during profiling.
+        """Return total Tier-2 NVMe spill/promotion volume observed during profiling.
 
         Returns:
-            Combined Tier-1 -> Tier-2 and Tier-2 -> Tier-1 transfer volume in bytes.
+            Combined Tier-0/Tier-1 <-> Tier-2 transfer volume in bytes.
         """
-        return self.tier1_to_tier2_bytes + self.tier2_to_tier1_bytes
+        return (
+            self.tier0_to_tier2_bytes
+            + self.tier1_to_tier2_bytes
+            + self.tier2_to_tier1_bytes
+            + self.tier2_to_tier0_bytes
+        )
 
     @property
     def network_payload_bytes(self) -> int:
@@ -170,8 +177,10 @@ class ProfileResult:
             "tier2_used_bytes": self.tier2_used_bytes,
             "tier2_spills": self.tier2_spills,
             "tier2_promotions": self.tier2_promotions,
+            "tier0_to_tier2_bytes": self.tier0_to_tier2_bytes,
             "tier1_to_tier2_bytes": self.tier1_to_tier2_bytes,
             "tier2_to_tier1_bytes": self.tier2_to_tier1_bytes,
+            "tier2_to_tier0_bytes": self.tier2_to_tier0_bytes,
             "tier2_dma_bytes": self.tier2_dma_bytes,
             "network_tx_bytes": self.network_tx_bytes,
             "network_rx_bytes": self.network_rx_bytes,
@@ -215,8 +224,10 @@ class ProfileResult:
             ),
             (
                 f"  Tier-2 NVMe: {format_bytes(self.tier2_dma_bytes)} total "
-                f"(T1->T2={format_bytes(self.tier1_to_tier2_bytes)}, "
+                f"(T0->T2={format_bytes(self.tier0_to_tier2_bytes)}, "
+                f"T1->T2={format_bytes(self.tier1_to_tier2_bytes)}, "
                 f"T2->T1={format_bytes(self.tier2_to_tier1_bytes)}, "
+                f"T2->T0={format_bytes(self.tier2_to_tier0_bytes)}, "
                 f"spills={self.tier2_spills}, promotions={self.tier2_promotions}, "
                 f"tier2_used={format_bytes(self.tier2_used_bytes)})"
             ),
@@ -274,8 +285,10 @@ class DensorProfiler:
         self._inline_t1_to_t0: int = 0
         self._inline_evictions: int = 0
         self._inline_promotions: int = 0
+        self._inline_t0_to_t2: int = 0
         self._inline_t1_to_t2: int = 0
         self._inline_t2_to_t1: int = 0
+        self._inline_t2_to_t0: int = 0
         self.result: ProfileResult = ProfileResult()
 
     def __enter__(self) -> DensorProfiler:
@@ -327,8 +340,10 @@ class DensorProfiler:
         promotions_delta = 0
         tier1_used = 0
         tier2_used = 0
+        t0_to_t2_delta = 0
         t1_to_t2_delta = 0
         t2_to_t1_delta = 0
+        t2_to_t0_delta = 0
         tier2_spills_delta = 0
         tier2_promotions_delta = 0
         for name, end in end_tier.items():
@@ -339,8 +354,10 @@ class DensorProfiler:
             promotions_delta += max(0, end.get("promotions", 0) - start.get("promotions", 0))
             tier1_used += end.get("tier1_used", 0)
             tier2_used += end.get("tier2_used", 0)
+            t0_to_t2_delta += max(0, end.get("tier0_to_tier2_bytes", 0) - start.get("tier0_to_tier2_bytes", 0))
             t1_to_t2_delta += max(0, end.get("tier1_to_tier2_bytes", 0) - start.get("tier1_to_tier2_bytes", 0))
             t2_to_t1_delta += max(0, end.get("tier2_to_tier1_bytes", 0) - start.get("tier2_to_tier1_bytes", 0))
+            t2_to_t0_delta += max(0, end.get("tier2_to_tier0_bytes", 0) - start.get("tier2_to_tier0_bytes", 0))
             tier2_spills_delta += max(0, end.get("tier2_spills", 0) - start.get("tier2_spills", 0))
             tier2_promotions_delta += max(0, end.get("tier2_promotions", 0) - start.get("tier2_promotions", 0))
 
@@ -353,8 +370,10 @@ class DensorProfiler:
             self.result.tier2_used_bytes = tier2_used
             self.result.tier2_spills = tier2_spills_delta
             self.result.tier2_promotions = tier2_promotions_delta
+            self.result.tier0_to_tier2_bytes = max(t0_to_t2_delta, self._inline_t0_to_t2)
             self.result.tier1_to_tier2_bytes = max(t1_to_t2_delta, self._inline_t1_to_t2)
             self.result.tier2_to_tier1_bytes = max(t2_to_t1_delta, self._inline_t2_to_t1)
+            self.result.tier2_to_tier0_bytes = max(t2_to_t0_delta, self._inline_t2_to_t0)
 
         if self._print_summary and exc_type is None:
             summary_text = self.summary(top_k=self._top_k)
@@ -433,8 +452,10 @@ class DensorProfiler:
             self._inline_t1_to_t0 += int(resp.get("dma_to_tier0_bytes", 0))
             self._inline_evictions += int(resp.get("evictions_delta", 0))
             self._inline_promotions += int(resp.get("promotions_delta", 0))
+            self._inline_t0_to_t2 += int(resp.get("tier0_to_tier2_bytes", 0))
             self._inline_t1_to_t2 += int(resp.get("tier1_to_tier2_bytes", 0))
             self._inline_t2_to_t1 += int(resp.get("tier2_to_tier1_bytes", 0))
+            self._inline_t2_to_t0 += int(resp.get("tier2_to_tier0_bytes", 0))
 
     @property
     def elapsed_ms(self) -> float:
@@ -570,6 +591,78 @@ class DensorProfiler:
             Tier-1 occupied bytes.
         """
         return self.result.tier1_used_bytes
+
+    @property
+    def tier0_to_tier2_bytes(self) -> int:
+        """Return bytes spilled directly from Tier-0 VRAM to Tier-2 NVMe.
+
+        Returns:
+            Tier-0 to Tier-2 byte volume.
+        """
+        return self.result.tier0_to_tier2_bytes
+
+    @property
+    def tier2_to_tier0_bytes(self) -> int:
+        """Return bytes promoted directly from Tier-2 NVMe to Tier-0 VRAM.
+
+        Returns:
+            Tier-2 to Tier-0 byte volume.
+        """
+        return self.result.tier2_to_tier0_bytes
+
+    @property
+    def tier1_to_tier2_bytes(self) -> int:
+        """Return bytes spilled from Tier-1 RAM to Tier-2 NVMe.
+
+        Returns:
+            Tier-1 to Tier-2 byte volume.
+        """
+        return self.result.tier1_to_tier2_bytes
+
+    @property
+    def tier2_to_tier1_bytes(self) -> int:
+        """Return bytes promoted from Tier-2 NVMe to Tier-1 RAM.
+
+        Returns:
+            Tier-2 to Tier-1 byte volume.
+        """
+        return self.result.tier2_to_tier1_bytes
+
+    @property
+    def tier2_dma_bytes(self) -> int:
+        """Return total Tier-2 NVMe transfer volume observed during profiling.
+
+        Returns:
+            Combined Tier-0/Tier-1 <-> Tier-2 transfer volume in bytes.
+        """
+        return self.result.tier2_dma_bytes
+
+    @property
+    def tier2_spills(self) -> int:
+        """Return number of spills into Tier-2 NVMe.
+
+        Returns:
+            Tier-2 spill count.
+        """
+        return self.result.tier2_spills
+
+    @property
+    def tier2_promotions(self) -> int:
+        """Return number of promotions out of Tier-2 NVMe.
+
+        Returns:
+            Tier-2 promotion count.
+        """
+        return self.result.tier2_promotions
+
+    @property
+    def tier2_used_bytes(self) -> int:
+        """Return Tier-2 NVMe bytes occupied at profiler exit.
+
+        Returns:
+            Tier-2 occupied bytes.
+        """
+        return self.result.tier2_used_bytes
 
     @property
     def network_tx_bytes(self) -> int:
