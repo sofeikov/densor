@@ -226,6 +226,42 @@ Sun Dec 13 19:31:48 2026
           <li><strong><code>Qwen/Qwen4-35B-A3B-FP8</code> (<code>60.16 GB</code>, <code>55.52B</code> params, 256 experts, 10M-row PLE) audit:</strong> Pinpointed v0.3 blockers: (1) <code>Float8_e4m3fn</code> &amp; <code>_scaled_mm</code> (<strong>resolved in <code>#44</code></strong> across C++, wire protocol, CUDA/CPU, and CPU-backed MPS dequant; <code>fp8_probe</code> passes), (2) <code>PrivateUse1</code> <code>convolution_overrideable</code> &amp; backward (<strong>resolved in <code>#44</code></strong>), and all 122 remaining MoE (<code>_grouped_mm</code>, <code>topk</code>, <code>sort</code>, <code>histc</code>, <code>index</code>, <code>_index_put_impl_</code>, <code>floor_divide</code>), GatedDeltaNet (<code>linalg_solve_triangular</code>, <code>masked_fill_</code>, <code>softplus</code>, <code>sign</code>, <code>clamp_min</code>, mixed-dtype <code>mul.out</code>), and PLE (<code>unfold</code>, <code>_cummax_helper</code>, <code>gather</code>, <code>scatter</code>, <code>scatter_add</code>, <code>searchsorted</code>, bitwise, <code>remainder</code>, mismatched-split <code>add.out</code>) fallback ops (<strong>resolved in <a href="https://github.com/sofeikov/densor/issues/48">#48</a></strong>; the 4-layer synthetic <code>Qwen4MoeForCausalLM</code> forward now runs end-to-end on <code>2&times;</code> RTX 5070 Ti at <strong>861 / 861 = 100.0% native ops (0 fallbacks)</strong> in <code>1,312.8 ms</code> and passes <code>densor.strict("error")</code> with <code>max_diff = 0.00293</code> vs CPU <code>bfloat16</code> and <code>0</code> leaked shards), (3) 50/50 sharding ceiling (<code>53.60 GB</code> across <code>2&times;26.80 GB</code> MPS) &lt; <code>60.16 GB</code> (<code>#4</code>), (4) naive CPU float32 PLE init exhausting 30 GiB host RAM (<strong>resolved in <code>#12</code></strong> via direct loading + Tier-2 NVMe, which also removes the controller checkpoint-RAM barrier), and (5) HuggingFace <code>device_map="densor:0"</code> rejected (<strong>resolved in <code>#12</code> and <code>#23</code></strong> via the meta-device direct loader and <code>densor.enable_hf()</code> transformers/accelerate compatibility hooks; full 60.16 GB Qwen4 weight validation remains pending cached weights (#51)).</li>
         </ul>
 
+        <h2 id="native-transport">Native transport, pinned staging &amp; wire codec verification</h2>
+        <p>
+          <code>tests/test_native_transport.py</code> verifies the C++ <code>densor._net</code> data plane across unit and end-to-end worker/client tests:
+        </p>
+        <ul>
+          <li><strong>Native framing parity &amp; fallback:</strong> <code>!QQ</code> header/payload roundtrips over socket pairs match Python framing byte-for-byte for empty and multi-kilobyte payloads; native timeout, EOF, and oversized-header errors map cleanly; patching out <code>_net</code> exercises the pure-Python fallback path.</li>
+          <li><strong>Zero-copy <code>WirePayload</code> &amp; pinned staging pool:</strong> Contiguous CPU tensors roundtrip through zero-copy buffer-protocol views, snapshot copies isolate asynchronous sends from later mutation, sliced views survive parent collection, <code>tensor_from_payload()</code> keeps staging leases alive until the tensor is collected, and constrained pool budgets show reuse hits plus non-pooled fallbacks without failures.</li>
+          <li><strong>Wire codec correctness &amp; traffic reduction:</strong> LZ4 roundtrips compressible tensors, falls back to raw for incompressible payloads, and rejects corrupt streams/unknown codecs; BF16 encoding cuts floating payload bytes <strong>2&times;</strong> and FP8 E4M3FN cuts them <strong>4&times;</strong>, restoring original shape/dtype with bounded error; non-floating dtypes skip casting; malformed metadata/size mismatches are rejected.</li>
+          <li><strong>Negotiation &amp; end-to-end parity:</strong> A wire-enabled worker/client negotiates LZ4 + BF16 via <code>PING</code>, runs <code>PUT</code>/<code>GET</code> with compression and casting verified through <code>global_wire_stats()</code> (compressed/decompressed/cast frame counters and staging reuse), restores tensors within tolerance, and exposes wire fields in worker <code>INFO</code>. A worker with codecs off or legacy <code>PING</code> capabilities forces raw negotiation and exact tensor parity.</li>
+        </ul>
+
+        <h3>Two-machine transport &amp; wire codec measurements</h3>
+        <p>
+          Measured with the Mac M1 Pro controller (PyTorch 2.15.0) against the local MPS worker and the Tailscale-attached Ubuntu RTX 5070 Ti worker (PyTorch 2.9.1+cu128); 3 median repeats per transfer, old path measured with <code>densor._net</code> disabled on controller and workers. Raw WAN transfers are bandwidth-bound and stay within normal Tailscale variance; the wins appear on host-side loopback copies, RTT, and codec-enabled payloads:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Path / Config</th><th>64 MiB PUT</th><th>64 MiB GET</th><th>Wire bytes vs raw</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Mac MPS loopback, old Python path</td><td class="mono">86.3 ms (741 MB/s)</td><td class="mono">26.0 ms (2,458 MB/s)</td><td class="mono">1.0&times;</td><td>Baseline</td></tr>
+              <tr><td>Mac MPS loopback, native <code>densor._net</code></td><td class="pos">74.0 ms (865 MB/s)</td><td class="pos">19.1 ms (3,358 MB/s)</td><td class="mono">1.0&times;</td><td>1.17&times; PUT / 1.37&times; GET</td></tr>
+              <tr><td>Tailscale WAN, old Python path</td><td class="mono">2,045 ms (31.3 MB/s)</td><td class="mono">1,151 ms (55.6 MB/s)</td><td class="mono">1.0&times;</td><td>RTT median 3.42 ms</td></tr>
+              <tr><td>Tailscale WAN, native raw</td><td class="mono">2,042 ms (31.3 MB/s)</td><td class="mono">1,208 ms (53.0 MB/s)</td><td class="mono">1.0&times;</td><td>RTT median 3.17 ms; network-bound</td></tr>
+              <tr><td>Tailscale WAN, LZ4 + BF16 (zero-heavy tensor)</td><td class="pos">143 ms</td><td class="pos">133 ms</td><td class="mono">&lt; 0.01&times;</td><td>Compressible synthetic payload</td></tr>
+              <tr><td>Tailscale WAN, LZ4 + BF16 (random tensor)</td><td class="pos">873 ms</td><td class="mono">996 ms</td><td class="mono">0.5&times; per frame</td><td>LZ4 falls back to raw; BF16 halves payload</td></tr>
+              <tr><td>Tailscale WAN, LZ4 + FP8 E4M3FN (random tensor)</td><td class="pos">744 ms</td><td class="pos">702 ms</td><td class="mono">0.25&times; per frame</td><td>4&times; fewer bytes; bounded lossy error</td></tr>
+              <tr><td>Mac loopback, LZ4 + BF16 (zero-heavy tensor)</td><td class="mono">195 ms</td><td class="mono">128 ms</td><td class="mono">&lt; 0.01&times;</td><td>CPU overhead makes codecs slower on fast loopback</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          Cross-machine <code>PUT</code>/<code>GET</code> parity was also verified numerically: BF16 max error <code>0.0154</code> and FP8 E4M3FN max error <code>0.185</code> on <code>N(0,1)</code> tensors. Measurements surfaced and fixed a staging-pool budget starvation bug (large size classes now evict idle cached blocks; 64 MiB transfers report <code>fallbacks=0</code>); the native snapshot copy now uses <code>memcpy</code> for contiguous CPU tensors, and the LZ4 decoder uses overlapping bulk copies.
+        </p>
+
         <h2 id="async-batching">Async pipelining &amp; TCP <code>BATCH</code> coalescing verification</h2>
         <p>
           <code>tests/test_async_dispatch_and_batching.py</code> validates every async pipelining, batching, error-propagation, and sync-barrier guarantee in continuous CI across Linux and macOS:
@@ -276,6 +312,7 @@ Sun Dec 13 19:31:48 2026
         <li><a href="#overhead-benchmarks">Overhead &amp; DMA tables</a></li>
         <li><a href="#direct-load-tier2-proof">Direct load &amp; Tier-2 NVMe proof</a></li>
         <li><a href="#qwen-diagnostic">Qwen bring-up &amp; blockers</a></li>
+        <li><a href="#native-transport">Native transport &amp; wire codecs</a></li>
         <li><a href="#async-batching">Async &amp; BATCH benchmarks</a></li>
         <li><a href="#judge-verification">densor.judge &amp; LLM parity</a></li>
         <li><a href="#walls">Why not cuda:0?</a></li>

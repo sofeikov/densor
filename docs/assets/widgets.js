@@ -26,7 +26,7 @@ function mountDispatchTracer(root) {
         "Controller calls aten::empty.memory_format + aten::normal_ on device='densor:0'.",
         "csrc/densor_backend.cpp allocates DensorStorageMeta{sid, 1GiB} (0 B local VRAM) and calls on_alloc.",
         "runtime.py splits dim 0 into [0:8192] (Worker 0) and [8192:16384] (Worker 1), queuing ALLOC_EMPTY + INPLACE_INIT asynchronously.",
-        "Consecutive zero-payload ops coalesce into a TCP BATCH frame (!QQ + JSON) over Tailscale / SSH -R with session tags.",
+        "Consecutive zero-payload ops coalesce into a TCP BATCH frame (!QQ + JSON) framed natively by densor._net with the GIL released; received payload leases use the pooled pinned staging buffers.",
         "RTX 5070 Ti allocates 512 MiB Tier-0 CUDA VRAM; Apple M1 Pro allocates 512 MiB Tier-0 Metal VRAM simultaneously."
       ]
     },
@@ -64,14 +64,14 @@ function mountDispatchTracer(root) {
       label: "500-op chain (async pipelining + TCP BATCH)",
       kind: "Async Pipelined (29.6x-33.5x Faster)",
       verdictCls: "good",
-      wireBytes: "12x-32x fewer TCP frames (479.6 ms vs 14,220.7 ms sync)",
+      wireBytes: "12x-32x fewer TCP frames (479.6 ms vs 14,220.7 ms sync); native densor._net framing + opt-in LZ4/BF16/FP8",
       cudaWork: "Executes BATCH sub-commands sequentially under RLock",
       mpsWork: "Executes BATCH sub-commands sequentially under RLock",
       stages: [
         "Python issues 500 elementwise + linear ops on densor:0; O(1) static shapes keep shaperules async fast-path green.",
         "C++ allocates metadata handles and returns immediately; no per-op TCP wait occurs on the controller thread.",
         "WorkerClient._writer_loop lingers up to 200 us (cancelled immediately on flush) and packs <= 64 ops per BATCH frame.",
-        "Wire frames drop >= 10x across Tailscale/SSH while cmd_seq=0 HEARTBEAT frames interleave out-of-band.",
+        "Wire frames drop >= 10x across Tailscale/SSH while cmd_seq=0 HEARTBEAT frames interleave out-of-band; native densor._net I/O releases the GIL and optional PING-negotiated LZ4/BF16/FP8 codecs shrink large payloads 2x-4x.",
         "Workers run every BATCH under RLock with stop-on-error failed_index attribution; ClusterClient.flush() drains in parallel on barrier."
       ]
     },
@@ -226,7 +226,7 @@ function mountDispatchTracer(root) {
     fillNode(n1, "Stage 2", "C++ PrivateUse1 (_C)", "DensorAllocator + densor_boxed_fallback", 1);
     fillNode(n2, "Stage 3", "Python Runtime & Async Queue", "ShardRegistry + BATCH coalescer + shaperules", 2);
 
-    wire.textContent = `Stage 4 · Async TCP Wire (!QQ + JSON + BATCH + uint8 bytes) — ${op.wireBytes}`;
+    wire.textContent = `Stage 4 · Native Wire (densor._net !QQ + JSON + BATCH + WirePayload, optional LZ4/BF16/FP8) — ${op.wireBytes}`;
     wire.classList.toggle("active", stageIdx === 3);
 
     fillNode(w0, "Stage 5a · Worker 0 (:7701)", "Ubuntu RTX 5070 Ti (CUDA 13.2)", op.cudaWork, 4);

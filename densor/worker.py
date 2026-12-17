@@ -32,6 +32,7 @@ import torch
 import typer
 from safetensors import safe_open
 
+from . import transport
 from .cli_utils import run_typer_cli
 from .enums import (
     Backend,
@@ -45,9 +46,21 @@ from .enums import (
     SessionStatus,
     TernaryOp,
     UnaryOp,
+    WireCompression,
+    WireDtype,
 )
 from .logging_utils import configure_logging, get_logger
-from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, pack_tensor, recv_frame, send_frame, unpack_tensor
+from .protocol import (
+    FP8_DTYPES,
+    dtype_to_name,
+    name_to_dtype,
+    pack_tensor,
+    pack_tensor_payload,
+    recv_raw_frame,
+    send_frame,
+    unpack_tensor,
+)
+from .transport import parse_byte_size
 
 logger = get_logger(__name__)
 
@@ -1298,6 +1311,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         tensor: torch.Tensor,
         *,
         count_direct: bool = False,
+        detach_staging: bool = False,
     ) -> None:
         """Store or replace ``sid`` directly in Tier-1 host RAM (pinned on CUDA).
 
@@ -1305,6 +1319,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             sid: Destination shard identifier.
             tensor: Materialized tensor shard.
             count_direct: Increment ``direct_tier1_allocs`` counter when ``True``.
+            detach_staging: Clone CPU tensors backed by native staging pool leases into
+                tightly-sized regular/pinned storage so shards never pin staging blocks.
         """
         new_bytes = self.nbytes(tensor)
         if self.tier2_enabled and not self.fits_in_tier1(new_bytes):
@@ -1318,19 +1334,23 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             self._copy_tensor_into(host, tensor.detach())
             cpu_t = host
         elif tensor.device.type == Backend.CPU:
+            oversized = new_bytes > 0 and tensor.untyped_storage().nbytes() > new_bytes
+            must_clone = detach_staging or oversized
             if self.backend == Backend.CUDA and new_bytes > 0:
-                if self._is_tensor_pinned(tensor):
+                if not must_clone and self._is_tensor_pinned(tensor):
                     cpu_t = tensor.detach()
                 else:
                     try:
-                        cpu_t = tensor.detach().contiguous().pin_memory()
+                        dst = torch.empty(tensor.shape, dtype=tensor.dtype, device=Backend.CPU, pin_memory=True)
+                        dst.copy_(tensor.detach())
+                        cpu_t = dst
                     except RuntimeError as exc:
                         if not self._warned_pin_failure:
                             self._warned_pin_failure = True
                             logger.warning("Falling back to pageable Tier-1 host memory (pin_memory failed): %s", exc)
-                        cpu_t = tensor.detach()
+                        cpu_t = tensor.detach().clone() if must_clone else tensor.detach()
             else:
-                cpu_t = tensor.detach()
+                cpu_t = tensor.detach().clone() if (must_clone and new_bytes > 0) else tensor.detach()
         else:
             cpu_t, _ = self._to_tier1_tensor(tensor)
             if self.backend == Backend.CUDA:
@@ -1609,56 +1629,6 @@ def _query_host_ram() -> tuple[int, int]:
     return 0, 0
 
 
-_BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
-    "": 1,
-    "b": 1,
-    "k": 1024,
-    "kib": 1024,
-    "kb": 1000,
-    "m": 1024**2,
-    "mib": 1024**2,
-    "mb": 1000**2,
-    "g": 1024**3,
-    "gib": 1024**3,
-    "gb": 1000**3,
-    "t": 1024**4,
-    "tib": 1024**4,
-    "tb": 1000**4,
-}
-
-
-def parse_byte_size(spec: str | int) -> int:
-    """Parse a byte budget string (such as ``"128MiB"``) or integer into bytes.
-
-    Args:
-        spec: Human-readable size string or non-negative integer byte count.
-
-    Returns:
-        Parsed size in bytes.
-
-    Raises:
-        ValueError: If ``spec`` is empty, negative, a boolean, or has an
-            unknown unit suffix.
-    """
-    if isinstance(spec, bool):
-        raise ValueError(f"Invalid byte size: {spec!r}")
-    if isinstance(spec, int):
-        if spec < 0:
-            raise ValueError(f"Byte size must be non-negative, got {spec}")
-        return spec
-    text = str(spec).strip()
-    if not text:
-        raise ValueError("Byte size cannot be empty")
-    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)", text)
-    if not m:
-        raise ValueError(f"Invalid byte size: {spec!r}")
-    num = float(m.group(1))
-    unit = m.group(2).lower()
-    if unit not in _BYTE_UNIT_MULTIPLIERS:
-        raise ValueError(f"Unknown byte size unit {m.group(2)!r} in {spec!r}")
-    return int(num * _BYTE_UNIT_MULTIPLIERS[unit])
-
-
 _CONN_COUNTER = itertools.count(1)
 
 
@@ -1692,6 +1662,9 @@ class DensorWorker:
         reap_interval_s: float = 0.5,
         nvme_cache_dir: str | Path | None = None,
         nvme_budget: int | None = None,
+        wire_compress: WireCompression | str | None = None,
+        wire_dtype: WireDtype | str | None = None,
+        staging_pool_bytes: int | str | None = None,
         allowed_load_roots: Sequence[str | Path] | None = None,
     ) -> None:
         """Initialize a worker tiered shard store and launch its lease-reaper thread.
@@ -1707,12 +1680,22 @@ class DensorWorker:
             reap_interval_s: Background reaper polling interval in seconds.
             nvme_cache_dir: Optional NVMe cache directory enabling Tier-2 mmap spill.
             nvme_budget: Optional Tier-2 NVMe capacity cap in bytes.
+            wire_compress: Optional response compression mode (defaults to env/off).
+            wire_dtype: Optional response wire dtype casting mode (defaults to env/off).
+            staging_pool_bytes: Optional native staging buffer pool budget override.
             allowed_load_roots: Optional sequence of root directories permitted for
                 ``LOAD_SHARDS`` safetensors files.
         """
         self.name: str = name
         self.device: torch.device = device
         self.backend: Backend = Backend(device.type)
+        self.wire_compress: WireCompression = transport.resolve_wire_compression(wire_compress)
+        self.wire_dtype: WireDtype = transport.resolve_wire_dtype(wire_dtype)
+        self.wire_compress_min_bytes: int = transport.resolve_wire_compress_min_bytes()
+        if self.wire_compress != WireCompression.OFF or self.wire_dtype != WireDtype.OFF:
+            transport.require_native_feature("wire compression/wire dtype")
+        if staging_pool_bytes is not None:
+            transport.configure_staging_pool(staging_pool_bytes)
         self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
         self.allowed_load_roots: tuple[Path, ...] | None = (
@@ -1775,6 +1758,17 @@ class DensorWorker:
                 daemon=True,
             )
             self._prefetch_thread.start()
+
+    def wire_capabilities(self) -> dict[str, list[str]]:
+        """Return negotiated wire extensions enabled on this worker.
+
+        Returns:
+            Dictionary with ``compression`` and ``wire_dtypes`` capability lists.
+        """
+        return {
+            "compression": [self.wire_compress.value] if self.wire_compress != WireCompression.OFF else [],
+            "wire_dtypes": [self.wire_dtype.value] if self.wire_dtype != WireDtype.OFF else [],
+        }
 
     @property
     def vram_budget(self) -> int | None:
@@ -2801,6 +2795,9 @@ class DensorWorker:
             "tier1_to_tier2_bytes": t1_to_t2,
             "tier2_to_tier1_bytes": t2_to_t1,
             "tier2_to_tier0_bytes": t2_to_t0,
+            "wire_compress": self.wire_compress.value,
+            "wire_dtype": self.wire_dtype.value,
+            "wire_capabilities": self.wire_capabilities(),
             "host_ram_total": host_ram_total,
             "host_ram_used": host_ram_used,
             "driver_vram": driver_vram,
@@ -6730,7 +6727,12 @@ class DensorWorker:
             raise ValueError(f"Unknown RPC command: {req.get('cmd')}") from exc
 
         if cmd == RpcCommand.PING:
-            return {"ok": True, "name": self.name, "backend": self.backend}, b""
+            return {
+                "ok": True,
+                "name": self.name,
+                "backend": self.backend,
+                "wire_capabilities": self.wire_capabilities(),
+            }, b""
 
         if cmd == RpcCommand.INFO:
             return self._info(), b""
@@ -6948,27 +6950,31 @@ class DensorWorker:
                 cpu_t = unpack_tensor(payload, shape, req["dtype"])
                 self._remove_shard_locked(sid)
                 need_bytes = self._nbytes(cpu_t)
+                from_wire_payload = isinstance(payload, transport.WirePayload) and len(payload) > 0
+                oversized_cpu = need_bytes > 0 and cpu_t.untyped_storage().nbytes() > need_bytes
+                detach_cpu = from_wire_payload or oversized_cpu
                 stats = TierMoveStats()
                 target_tier = self._choose_target_tier_locked(need_bytes, req.get("tier"))
                 if target_tier == MemoryTier.TIER2:
                     self.store.put_tier2(sid, cpu_t)
                     self._record_shard_meta(sid, self.store[sid], req, tier=MemoryTier.TIER2)
                 elif target_tier == MemoryTier.TIER1:
-                    self.store.put_tier1(sid, cpu_t, count_direct=True)
+                    self.store.put_tier1(sid, cpu_t, count_direct=True, detach_staging=detach_cpu)
                     self._record_shard_meta(sid, self.store[sid], req, tier=self.store.tier_of(sid))
                 else:
                     stats = self.store.evict_for_budget(need_bytes, protect={sid})
                     dev = self._target_device(dtype)
+                    need_cpu_clone = dev.type == Backend.CPU and detach_cpu
                     try:
                         tensor, oom_stats = self._run_with_oom_retry_locked(
-                            lambda: cpu_t.to(device=dev),
+                            lambda: cpu_t.clone() if need_cpu_clone else cpu_t.to(device=dev),
                             protect={sid},
                         )
                         stats = stats + oom_stats
                         stats = stats + self._store_shard_locked(sid, tensor, req, protect={sid})
                     except Exception as exc:
                         if self.store.host_tier_enabled and _is_oom_error(exc):
-                            self.store.put_tier1(sid, cpu_t, count_direct=True)
+                            self.store.put_tier1(sid, cpu_t, count_direct=True, detach_staging=detach_cpu)
                             self._record_shard_meta(sid, self.store[sid], req, tier=self.store.tier_of(sid))
                         else:
                             raise
@@ -6981,7 +6987,7 @@ class DensorWorker:
                 if sid in self.store.tier0:
                     self.store.tier0.move_to_end(sid)
                     self._sync_device()
-                raw = pack_tensor(t)
+                raw = pack_tensor_payload(t, copy=True)
                 return {
                     "ok": True,
                     "shape": list(t.shape),
@@ -7040,7 +7046,7 @@ class DensorWorker:
                     "shape": list(sub.shape),
                     "dtype": dtype_to_name(sub.dtype),
                     "tier": self._shard_tier(sid),
-                }, pack_tensor(sub)
+                }, pack_tensor_payload(sub, copy=True)
 
             if cmd == RpcCommand.FREE:
                 freed = 0
@@ -7782,6 +7788,47 @@ class DensorWorker:
             raise ValueError(f"Unknown RPC command: {cmd}")
 
 
+def _encode_response_for_peer(
+    worker: DensorWorker,
+    req: dict[str, Any],
+    resp: dict[str, Any],
+    resp_payload: Any,
+) -> tuple[dict[str, Any], Any]:
+    """Encode a response payload when the peer advertised compatible wire extensions.
+
+    Args:
+        worker: Sending worker carrying configured wire modes.
+        req: Incoming request header containing optional ``accept_wire`` hints.
+        resp: Response header dictionary.
+        resp_payload: Response payload bytes or native payload.
+
+    Returns:
+        Tuple of ``(response_header, response_payload)``.
+    """
+    accept = req.get("accept_wire")
+    if not isinstance(accept, dict) or not resp_payload:
+        return resp, resp_payload
+    compression = (
+        worker.wire_compress
+        if accept.get("compress") == worker.wire_compress.value and worker.wire_compress != WireCompression.OFF
+        else WireCompression.OFF
+    )
+    wire_dtype = (
+        worker.wire_dtype
+        if accept.get("dtype") == worker.wire_dtype.value and worker.wire_dtype != WireDtype.OFF
+        else WireDtype.OFF
+    )
+    if compression == WireCompression.OFF and wire_dtype == WireDtype.OFF:
+        return resp, resp_payload
+    return transport.encode_frame_payload(
+        resp,
+        resp_payload,
+        compression=compression,
+        wire_dtype=wire_dtype,
+        min_bytes=worker.wire_compress_min_bytes,
+    )
+
+
 def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
     """Serve framed RPC requests for a single accepted TCP client connection.
 
@@ -7792,13 +7839,35 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
     conn_id = next(_CONN_COUNTER)
     worker._conn_tls.conn_id = conn_id
     try:
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        if hasattr(socket, "SO_NOSIGPIPE"):
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_NOSIGPIPE, 1)
+            except OSError:
+                pass
         while True:
-            req, payload = recv_frame(conn)
+            try:
+                req, payload = recv_raw_frame(conn)
+            except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
+                break
+            except Exception as exc:
+                logger.warning("Closing worker connection %s due to framing error: %s", conn_id, exc)
+                break
+            if not isinstance(req, dict):
+                logger.warning("Closing worker connection %s due to non-dict frame header", conn_id)
+                break
             seq = req.get("seq")
             try:
+                if "wire" in req:
+                    req, payload = transport.decode_frame_payload(req, payload)
                 resp, resp_payload = worker.handle(req, payload)
+                payload = b""
+                resp, resp_payload = _encode_response_for_peer(worker, req, resp, resp_payload)
             except Exception as exc:
+                payload = b""
                 resp = {
                     "ok": False,
                     "error": f"{type(exc).__name__}: {exc}",
@@ -7807,7 +7876,14 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
                 resp_payload = b""
             if seq is not None and "seq" not in resp:
                 resp["seq"] = seq
-            send_frame(conn, resp, resp_payload)
+            try:
+                send_frame(conn, resp, resp_payload)
+                resp_payload = b""
+            except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
+                break
+            except Exception as exc:
+                logger.warning("Closing worker connection %s due to send error: %s", conn_id, exc)
+                break
     except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
         pass
     finally:
@@ -7925,6 +8001,30 @@ def run_worker(
             help="Worker background reaper check interval in seconds.",
         ),
     ] = 0.5,
+    compress: Annotated[
+        str,
+        typer.Option(
+            "--compress",
+            envvar="DENSOR_WIRE_COMPRESS",
+            help="Optional response payload compression codec (off or lz4).",
+        ),
+    ] = WireCompression.OFF.value,
+    wire_dtype: Annotated[
+        str,
+        typer.Option(
+            "--wire-dtype",
+            envvar="DENSOR_WIRE_DTYPE",
+            help="Optional lossy response wire dtype casting (off, bf16, fp8_e4m3fn, fp8_e5m2).",
+        ),
+    ] = WireDtype.OFF.value,
+    staging_pool_bytes: Annotated[
+        str | None,
+        typer.Option(
+            "--staging-pool-bytes",
+            envvar="DENSOR_STAGING_POOL_BYTES",
+            help="Native pinned staging buffer pool budget in bytes (for example 64MiB).",
+        ),
+    ] = None,
     log_level: Annotated[
         str,
         typer.Option(
@@ -7948,6 +8048,9 @@ def run_worker(
         allowed_load_roots: Optional comma/colon-separated root directory allowlist for ``LOAD_SHARDS``.
         default_lease_ttl: Default controller session lease TTL in seconds.
         reap_interval: Background session-reaper polling interval in seconds.
+        compress: Optional response wire compression codec (``off`` or ``lz4``).
+        wire_dtype: Optional lossy response wire dtype (``off``, ``bf16``, ``fp8_e4m3fn``, ``fp8_e5m2``).
+        staging_pool_bytes: Optional native staging pool budget string (for example ``"64MiB"``).
         log_level: Logging severity level name.
     """
     configure_logging(level=log_level)
@@ -7960,6 +8063,7 @@ def run_worker(
     effective_nvme_dir = (
         nvme_cache_dir if parsed_nvme_budget != 0 else None
     )
+    parsed_staging_budget = parse_byte_size(staging_pool_bytes) if staging_pool_bytes is not None else None
     worker = DensorWorker(
         name=resolved_name,
         device=selected_device,
@@ -7969,6 +8073,9 @@ def run_worker(
         nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
         default_lease_ttl_s=default_lease_ttl,
         reap_interval_s=reap_interval,
+        wire_compress=compress,
+        wire_dtype=wire_dtype,
+        staging_pool_bytes=parsed_staging_budget,
         allowed_load_roots=_parse_allowed_load_roots(allowed_load_roots),
     )
 
@@ -7978,7 +8085,7 @@ def run_worker(
     srv.listen(64)
 
     logger.info(
-        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s)",
+        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, compress=%s, wire_dtype=%s)",
         worker.name,
         worker.device,
         worker.device_name,
@@ -7992,6 +8099,8 @@ def run_worker(
         f"{worker.store.nvme_budget // (1024 * 1024)}MiB"
         if worker.store.nvme_budget is not None
         else "unbounded",
+        worker.wire_compress.value,
+        worker.wire_dtype.value,
     )
 
     is_main = threading.current_thread() is threading.main_thread()

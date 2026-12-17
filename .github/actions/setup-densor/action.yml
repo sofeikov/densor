@@ -39,12 +39,12 @@ runs:
         key=$(.venv/bin/python - <<'PY'
         import hashlib, platform, torch
         h = hashlib.sha256()
-        for path in ("csrc/densor_backend.cpp", "setup.py"):
+        for path in ("csrc/densor_backend.cpp", "csrc/densor_net.cpp", "setup.py"):
             with open(path, "rb") as fh:
                 h.update(fh.read())
         os_name = platform.system().lower()
         arch = platform.machine().lower()
-        print(f"densor-ext-{os_name}-{arch}-py312-torch{torch.__version__}-{h.hexdigest()[:16]}")
+        print(f"densor-ext-v2-{os_name}-{arch}-py312-torch{torch.__version__}-{h.hexdigest()[:16]}")
         PY
         )
         echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -53,24 +53,26 @@ runs:
       if: inputs.is-self-hosted != 'true'
       uses: actions/cache@v4
       with:
-        path: densor/_C*.so
+        path: |
+          densor/_C*.so
+          densor/_net*.so
         key: ${{ steps.ext-key.outputs.key }}
 
-    - name: Restore cached C++ extension (self-hosted)
+    - name: Restore cached C++ extensions (self-hosted)
       if: inputs.is-self-hosted == 'true'
       shell: bash
       run: |
         cache_dir="$HOME/.cache/densor-ext/${{ steps.ext-key.outputs.key }}"
-        if compgen -G "$cache_dir/_C*.so" > /dev/null; then
-          cp -f "$cache_dir"/_C*.so densor/
-          echo "Restored cached extension from $cache_dir"
+        if compgen -G "$cache_dir/_C*.so" > /dev/null && compgen -G "$cache_dir/_net*.so" > /dev/null; then
+          cp -f "$cache_dir"/_C*.so "$cache_dir"/_net*.so densor/
+          echo "Restored cached extensions from $cache_dir"
         fi
 
-    - name: Build C++ extension if not cached
+    - name: Build C++ extensions if not cached
       shell: bash
       run: |
-        if compgen -G "densor/_C*.so" > /dev/null; then
-          echo "Using cached densor._C extension"
+        if compgen -G "densor/_C*.so" > /dev/null && compgen -G "densor/_net*.so" > /dev/null; then
+          echo "Using cached densor._C and densor._net extensions"
         elif [ "${{ inputs.is-self-hosted }}" = "true" ]; then
           cache_root="$HOME/.cache/densor-ext"
           cache_dir="$cache_root/${{ steps.ext-key.outputs.key }}"
@@ -83,34 +85,34 @@ runs:
               acquired=1
               break
             fi
-            if compgen -G "$cache_dir/_C*.so" > /dev/null; then
-              cp -f "$cache_dir"/_C*.so densor/
-              echo "Restored cached extension built by sibling runner"
+            if compgen -G "$cache_dir/_C*.so" > /dev/null && compgen -G "$cache_dir/_net*.so" > /dev/null; then
+              cp -f "$cache_dir"/_C*.so "$cache_dir"/_net*.so densor/
+              echo "Restored cached extensions built by sibling runner"
               break
             fi
             sleep 1
           done
           if [ "$acquired" -eq 1 ]; then
             trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-            if compgen -G "$cache_dir/_C*.so" > /dev/null; then
-              cp -f "$cache_dir"/_C*.so densor/
+            if compgen -G "$cache_dir/_C*.so" > /dev/null && compgen -G "$cache_dir/_net*.so" > /dev/null; then
+              cp -f "$cache_dir"/_C*.so "$cache_dir"/_net*.so densor/
             else
               .venv/bin/python setup.py build_ext --inplace
               tmp_dir="$cache_dir.tmp.$$"
               mkdir -p "$tmp_dir"
-              cp -f densor/_C*.so "$tmp_dir/"
+              cp -f densor/_C*.so densor/_net*.so "$tmp_dir/"
               mkdir -p "$cache_dir"
-              mv -f "$tmp_dir"/_C*.so "$cache_dir/"
+              mv -f "$tmp_dir"/_C*.so "$tmp_dir"/_net*.so "$cache_dir/"
               rmdir "$tmp_dir" 2>/dev/null || true
             fi
-          elif ! compgen -G "densor/_C*.so" > /dev/null; then
+          elif ! (compgen -G "densor/_C*.so" > /dev/null && compgen -G "densor/_net*.so" > /dev/null); then
             .venv/bin/python setup.py build_ext --inplace
           fi
         else
           .venv/bin/python setup.py build_ext --inplace
         fi
 
-    - name: Install editable package without rebuilding C++ extension
+    - name: Install editable package without rebuilding C++ extensions
       shell: bash
       env:
         DENSOR_SKIP_EXT_BUILD: "1"

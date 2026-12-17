@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+from . import transport
 from .client import CallSite, ClusterClient, capture_call_site, is_debug_enabled
 from .enums import (
     Backend,
@@ -36,10 +37,20 @@ from .enums import (
     StrictMode,
     TernaryOp,
     UnaryOp,
+    WireCompression,
+    WireDtype,
 )
 from .formatting import compute_corner_plan
 from .logging_utils import ensure_logging, get_logger
-from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor, unpack_tensor
+from .protocol import (
+    FP8_DTYPES,
+    dtype_to_name,
+    name_to_dtype,
+    normalize_dtype,
+    pack_tensor,
+    pack_tensor_payload,
+    unpack_tensor,
+)
 from .sync_barriers import is_data_dependent_op
 
 logger = get_logger(__name__)
@@ -700,6 +711,9 @@ class DensorRuntime:
         lease_ttl_s: float | None = None,
         heartbeat_interval_s: float | None = None,
         ephemeral: bool | None = None,
+        wire_compress: WireCompression | str | None = None,
+        wire_dtype: WireDtype | str | None = None,
+        staging_pool_bytes: int | str | None = None,
     ) -> ClusterClient:
         """Connect to worker endpoints, register session lease, and start the GC sweeper.
 
@@ -708,6 +722,9 @@ class DensorRuntime:
             lease_ttl_s: Optional session lease TTL in seconds.
             heartbeat_interval_s: Optional background heartbeat interval in seconds.
             ephemeral: Optional flag enabling immediate disconnect reaping.
+            wire_compress: Optional wire compression mode for new worker clients.
+            wire_dtype: Optional lossy wire dtype mode for new worker clients.
+            staging_pool_bytes: Optional native staging buffer pool budget override.
 
         Returns:
             Active :class:`ClusterClient` bound to the runtime.
@@ -745,6 +762,9 @@ class DensorRuntime:
                     ephemeral=self.ephemeral,
                     owner_pid=owner_pid,
                     hostname=self._hostname,
+                    wire_compress=wire_compress,
+                    wire_dtype=wire_dtype,
+                    staging_pool_bytes=staging_pool_bytes,
                 )
             elif self._cluster is None:
                 self._endpoints = discover_endpoints()
@@ -756,6 +776,9 @@ class DensorRuntime:
                     ephemeral=self.ephemeral,
                     owner_pid=owner_pid,
                     hostname=self._hostname,
+                    wire_compress=wire_compress,
+                    wire_dtype=wire_dtype,
+                    staging_pool_bytes=staging_pool_bytes,
                 )
             elif lease_ttl_s is not None or heartbeat_interval_s is not None or ephemeral is not None:
                 self._cluster.lease_ttl_s = self.lease_ttl_s
@@ -764,6 +787,24 @@ class DensorRuntime:
                     w.lease_ttl_s = self.lease_ttl_s
                     w.ephemeral = self.ephemeral
                 self._cluster.register_session(best_effort=True)
+
+            if endpoints is None and self._cluster is not None:
+                if staging_pool_bytes is not None:
+                    transport.configure_staging_pool(staging_pool_bytes)
+                if wire_compress is not None:
+                    req_compress = transport.resolve_wire_compression(wire_compress)
+                    if any(w.wire_compress != req_compress for w in self._cluster.workers):
+                        logger.warning(
+                            "Ignoring wire_compress=%s on existing cluster connection; pass endpoints to reconnect",
+                            req_compress.value,
+                        )
+                if wire_dtype is not None:
+                    req_dtype = transport.resolve_wire_dtype(wire_dtype)
+                    if any(w.wire_dtype != req_dtype for w in self._cluster.workers):
+                        logger.warning(
+                            "Ignoring wire_dtype=%s on existing cluster connection; pass endpoints to reconnect",
+                            req_dtype.value,
+                        )
 
             self._last_heartbeat_mono = time.monotonic()
             self._last_heartbeat_at = time.time()
@@ -1347,7 +1388,7 @@ class DensorRuntime:
         owner_pid = os.getpid()
         if len(entry.shards) == 1:
             sh = entry.shards[0]
-            raw = pack_tensor(src)
+            raw = pack_tensor_payload(src, copy=True)
             self._dispatch_rpc(
                 [
                     (
@@ -1373,7 +1414,7 @@ class DensorRuntime:
         items = []
         for sh in entry.shards:
             sl = src[sh.start : sh.end]
-            raw = pack_tensor(sl)
+            raw = pack_tensor_payload(sl, copy=True)
             items.append(
                 (
                     sh.worker_idx,

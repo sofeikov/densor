@@ -37,6 +37,8 @@ from .enums import (
     TopologyNodeKind,
     TransportKind,
     UnaryOp,
+    WireCompression,
+    WireDtype,
     WorkerStatus,
 )
 from .formatting import install_tensor_str_hook
@@ -102,6 +104,9 @@ def connect(
     lease_ttl_s: float | None = None,
     heartbeat_interval_s: float | None = None,
     ephemeral: bool | None = None,
+    wire_compress: WireCompression | str | None = None,
+    wire_dtype: WireDtype | str | None = None,
+    staging_pool_bytes: int | str | None = None,
 ) -> None:
     """Connect explicitly to the given worker endpoints or auto-discover a cluster.
 
@@ -110,12 +115,18 @@ def connect(
         lease_ttl_s: Optional session lease TTL override in seconds.
         heartbeat_interval_s: Optional lease heartbeat period in seconds.
         ephemeral: When ``True``, reap shards immediately when TCP sockets close.
+        wire_compress: Optional wire compression mode (``off`` or ``lz4``).
+        wire_dtype: Optional lossy wire dtype mode (``off``, ``bf16``, ``fp8_e4m3fn``, ``fp8_e5m2``).
+        staging_pool_bytes: Optional native staging buffer pool budget in bytes.
     """
     RUNTIME.connect(
         endpoints,
         lease_ttl_s=lease_ttl_s,
         heartbeat_interval_s=heartbeat_interval_s,
         ephemeral=ephemeral,
+        wire_compress=wire_compress,
+        wire_dtype=wire_dtype,
+        staging_pool_bytes=staging_pool_bytes,
     )
 
 
@@ -248,6 +259,8 @@ __all__ = [
     "TopologyNodeKind",
     "TransportKind",
     "UnaryOp",
+    "WireCompression",
+    "WireDtype",
     "WorkerStatus",
     "connect",
     "cluster_info",

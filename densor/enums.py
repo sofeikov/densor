@@ -348,6 +348,24 @@ class ProbeAction(StrEnum):
     CLEAR_PROBE = "clear_probe"
 
 
+class WireCompression(StrEnum):
+    """Optional wire payload compression codecs."""
+
+    OFF = "off"
+    NONE = "none"
+    RAW = "raw"
+    LZ4 = "lz4"
+
+
+class WireDtype(StrEnum):
+    """Optional lossy wire payload dtype casting modes."""
+
+    OFF = "off"
+    BF16 = "bf16"
+    FP8_E4M3FN = "fp8_e4m3fn"
+    FP8_E5M2 = "fp8_e5m2"
+
+
 __all__ = [
     "Backend",
     "BinaryOp",
@@ -376,5 +394,7 @@ __all__ = [
     "TopologyNodeKind",
     "TransportKind",
     "UnaryOp",
+    "WireCompression",
+    "WireDtype",
     "WorkerStatus",
 ]
