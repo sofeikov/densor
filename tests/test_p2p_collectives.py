@@ -168,6 +168,14 @@ def _get_shard(worker: DensorWorker, shard_id: int) -> torch.Tensor:
 class P2PCollectiveTests(unittest.TestCase):
     """End-to-end P2P mesh, collective, resharding, and streaming tests."""
 
+    def tearDown(self) -> None:
+        """Shut down any controller runtime left open by a test."""
+        try:
+            densor.RUNTIME.shutdown()
+        except Exception:
+            pass
+        gc.collect()
+
     def _make_cluster(
         self,
         n: int = 2,

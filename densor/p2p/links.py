@@ -97,7 +97,7 @@ class PeerLink:
             sock = self.sock
             self.sock = None
             if sock is not None:
-                _close_socket_quietly(sock)
+                _close_socket_quietly(sock, shutdown=True)
 
     def _connect_locked(self) -> socket.socket:
         """Dial the peer, perform the authenticated handshake, and return the socket.
@@ -236,6 +236,7 @@ class PeerTable:
         self.algo: P2PAlgorithm = resolve_p2p_algo(algo)
         self.compression: WireCompression = compression
         self.disabled: bool = p2p_disabled()
+        self._closed: bool = False
         self.stats: dict[str, int] = {
             "bytes_sent": 0,
             "bytes_received": 0,
@@ -351,6 +352,7 @@ class PeerTable:
     def close_all(self) -> None:
         """Abort active jobs and close all outbound and inbound peer sockets."""
         with self.lock:
+            self._closed = True
             links = list(self.links.values())
             self.links = {}
             inbound = [sock for socks in self._inbound_socks.values() for sock in socks]
@@ -371,6 +373,8 @@ class PeerTable:
     def _warm_links(self) -> None:
         """Best-effort background connection establishment for configured peers."""
         with self.lock:
+            if self._closed or self.disabled:
+                return
             peer_ids = list(self.peers.keys())
         for peer_id in peer_ids:
             try:
@@ -428,6 +432,8 @@ class PeerTable:
             KeyError: If the peer is unknown in the topology.
         """
         with self.lock:
+            if self._closed:
+                raise RuntimeError("P2P peer table is closed")
             if self.disabled:
                 raise RuntimeError("P2P transport is disabled")
             info = self.peers.get(int(peer_id))
@@ -734,16 +740,24 @@ class PeerTable:
         try:
             sock.settimeout(min(_HANDSHAKE_TIMEOUT_S, self.timeout_s))
             protocol.send_frame(sock, ack, b"")
-            sock.settimeout(None)
+            # Poll with a bounded read timeout so epoch changes or close_all()
+            # wake blocked readers cleanly across macOS and Linux.
+            sock.settimeout(0.5)
             while True:
-                if self.epoch != conn_epoch:
+                if self._closed or self.epoch != conn_epoch:
                     break
-                header, payload = protocol.recv_frame(sock)
+                try:
+                    header, payload = protocol.recv_frame(sock)
+                except TimeoutError:
+                    continue
                 if not isinstance(header, dict):
                     raise ValueError("Malformed peer frame header")
                 self.deliver(peer_id, header, payload, conn_epoch=conn_epoch)
+                header = {}
+                payload = b""
         except (EOFError, OSError, RuntimeError, ValueError) as exc:
-            self.fail_peer(peer_id, str(exc), conn_epoch=conn_epoch)
+            if not self._closed:
+                self.fail_peer(peer_id, str(exc), conn_epoch=conn_epoch)
         finally:
             with self.lock:
                 socks = self._inbound_socks.get((peer_id, conn_epoch))
