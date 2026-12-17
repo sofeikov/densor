@@ -12,7 +12,7 @@ export interface components {
          * @description Execution device and telemetry backend identifiers across workers and monitoring.
          * @enum {string}
          */
-        Backend: "cuda" | "mps" | "cpu" | "auto" | "controller" | "offline" | "unknown";
+        Backend: "cuda" | "mps" | "cpu" | "densor" | "meta" | "auto" | "controller" | "offline" | "unknown";
         /**
          * ClusterMode
          * @description Collection source modes for cluster snapshots and the debug dashboard.
