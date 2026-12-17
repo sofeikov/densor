@@ -61,10 +61,12 @@ def build_cluster_state_payload(
     tier0_used = sum(_worker_int(i, "tier0_used", "used_vram") for i in infos)
     tier1_total = sum(_worker_int(i, "tier1_total") for i in infos)
     tier1_used = sum(_worker_int(i, "tier1_used") for i in infos)
+    tier2_total = sum(_worker_int(i, "tier2_total") for i in infos)
+    tier2_used = sum(_worker_int(i, "tier2_used") for i in infos)
     evictions = sum(_worker_int(i, "evictions") for i in infos)
     promotions = sum(_worker_int(i, "promotions") for i in infos)
-    total_bytes = tier0_total + tier1_total
-    used_bytes = tier0_used + tier1_used
+    total_bytes = tier0_total + tier1_total + tier2_total
+    used_bytes = tier0_used + tier1_used + tier2_used
     util_gpu = max((int(i.get("util_gpu", 0) or 0) for i in infos), default=0)
 
     # Keep top-level summary fields before "workers" so shim_overrides.c's 4 KiB buffer captures them.
@@ -76,6 +78,8 @@ def build_cluster_state_payload(
         "tier0_used": tier0_used,
         "tier1_total": tier1_total,
         "tier1_used": tier1_used,
+        "tier2_total": tier2_total,
+        "tier2_used": tier2_used,
         "evictions": evictions,
         "promotions": promotions,
         "util_gpu": util_gpu,
@@ -91,10 +95,13 @@ def build_cluster_state_payload(
                 "tier0_used": _worker_int(i, "tier0_used", "used_vram"),
                 "tier1_total": _worker_int(i, "tier1_total"),
                 "tier1_used": _worker_int(i, "tier1_used"),
+                "tier2_total": _worker_int(i, "tier2_total"),
+                "tier2_used": _worker_int(i, "tier2_used"),
                 "evictions": _worker_int(i, "evictions"),
                 "promotions": _worker_int(i, "promotions"),
                 "tier0_shards": _worker_int(i, "tier0_shards"),
                 "tier1_shards": _worker_int(i, "tier1_shards"),
+                "tier2_shards": _worker_int(i, "tier2_shards"),
                 "torch_allocated": i.get("torch_allocated"),
                 "num_shards": i.get("num_shards"),
             }

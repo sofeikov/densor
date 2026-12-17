@@ -70,10 +70,10 @@ cd densor
 uv venv --python 3.12 .venv
 
 # On macOS (MPS):
-uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer shaperules setuptools ninja
+uv pip install --python .venv/bin/python torch numpy fastapi uvicorn typer shaperules safetensors setuptools ninja
 
 # On Ubuntu Linux (CUDA):
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn typer shaperules setuptools ninja
+uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128 numpy fastapi uvicorn typer shaperules safetensors setuptools ninja
 
 # Compile densor._C once (single-arch on macOS) and install editable on both machines:
 .venv/bin/python setup.py build_ext --inplace
@@ -109,8 +109,18 @@ chmod +x build.sh densor-smi
 
 # Audit Qwen4-35B-A3B-FP8 metadata and profile a real Qwen checkpoint (controller w/ HF deps):
 .venv/bin/python scripts/diagnose_qwen.py
+# A/B legacy CPU materialization path:
+.venv/bin/python scripts/diagnose_qwen.py --legacy-cpu-load
+# Direct parallel safetensors loader (controller JSON header only + worker safe_open slice streaming):
+.venv/bin/python -c 'import densor; ts = densor.load_safetensors("Qwen/Qwen2.5-0.5B"); print(len(ts))'
+# HuggingFace from_pretrained hook for device_map="densor:0":
+.venv/bin/python -c 'import densor; m = densor.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="densor:0")'
 
-# Monitor unified VRAM + Tier-1 RAM live on macOS or Ubuntu:
+# Optional Tier-2 NVMe mmap spill (LRU spill + oversized allocations beyond VRAM+RAM):
+#   Add to worker launch: --nvme-cache-dir /mnt/nvme/densor --nvme-budget 512GiB
+#   (or set DENSOR_NVME_CACHE_DIR and DENSOR_NVME_BUDGET before start_cluster.sh)
+
+# Monitor unified VRAM + Tier-1 RAM + Tier-2 NVMe live on macOS or Ubuntu:
 .venv/bin/densor-smi
 .venv/bin/densor-smi -l 1            # or: .venv/bin/densor-smi watch
 .venv/bin/densor-smi --json
@@ -153,7 +163,7 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
 
         <h2 id="dashboard">Embedded debug dashboard (FastAPI + SSE + React UI)</h2>
         <p>
-          Launch a modular FastAPI + Uvicorn server (<code>densor/dashboard/</code> with typed Pydantic v2 OpenAPI schemas, pre-built React + TypeScript + Vite + Tailwind v4 assets bundled under <code>densor/dashboard/static/</code>, and live Server-Sent Events — zero Node/Bun required for end users) directly from Python (<code>densor.serve_dashboard(port=7700)</code>) or from the CLI (<code>python -m densor.dashboard</code> / <code>densor-dashboard</code>) to inspect live cluster topology, per-node Tier-0 VRAM vs. Tier-1 Pinned RAM usage, <code>StorageEntry</code> shard placement, native GPU vs. <code>_cpu_fallback</code> ATen ops, active controller sessions, manual GC triggers, and interactive OpenAPI docs at <code>/docs</code>.
+          Launch a modular FastAPI + Uvicorn server (<code>densor/dashboard/</code> with typed Pydantic v2 OpenAPI schemas, pre-built React + TypeScript + Vite + Tailwind v4 assets bundled under <code>densor/dashboard/static/</code>, and live Server-Sent Events — zero Node/Bun required for end users) directly from Python (<code>densor.serve_dashboard(port=7700)</code>) or from the CLI (<code>python -m densor.dashboard</code> / <code>densor-dashboard</code>) to inspect live cluster topology, per-worker cluster configuration (VRAM cap, RAM cap, NVMe cache directory, NVMe budget, Tier-2 enabled state and spill/promotion/prefetch counters), per-tier binning (Tier-0 VRAM / Tier-1 Pinned RAM / Tier-2 NVMe usage bars, KPI pool split, topology node bins, and T0/T1/T2 shard filters + byte/shard summary), <code>StorageEntry</code> shard placement (<code>tier0</code>/<code>tier1</code>/<code>tier2</code>), native GPU vs. <code>_cpu_fallback</code> ATen ops, active controller sessions, manual GC triggers, and interactive OpenAPI docs at <code>/docs</code>.
         </p>
         <pre class="code"><code># Standalone CLI (serves http://127.0.0.1:7700)
 .venv/bin/python -m densor.dashboard --port 7700
@@ -185,8 +195,8 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
               <tr><td class="mono">GET /</td><td>Pre-built React + TypeScript interactive Web UI (topology, Tier-0/Tier-1 bars, shard table, op feed, GC).</td></tr>
               <tr><td class="mono">GET /docs</td><td>Interactive OpenAPI / Swagger UI backed by typed Pydantic v2 schemas.</td></tr>
               <tr><td class="mono">GET /api/events</td><td>Server-Sent Events (SSE) stream emitting live <code>DashboardSnapshot</code> frames.</td></tr>
-              <tr><td class="mono">GET /api/cluster</td><td>Live per-worker VRAM, Tier-1 RAM, <code>nvidia-smi</code>/<code>ioreg</code> telemetry, RTT, and bandwidth.</td></tr>
-              <tr><td class="mono">GET /api/shards</td><td>All live <code>StorageEntry</code> tensors, shapes, dtypes, worker slice ranges, tier residency, and owner PID.</td></tr>
+              <tr><td class="mono">GET /api/cluster</td><td>Live per-worker VRAM, Tier-1 RAM, Tier-2 NVMe bytes/shards/enabled state, <code>nvidia-smi</code>/<code>ioreg</code> telemetry, RTT, and bandwidth.</td></tr>
+              <tr><td class="mono">GET /api/shards</td><td>All live <code>StorageEntry</code> tensors, shapes, dtypes, worker slice ranges, tier residency (<code>tier0</code>/<code>tier1</code>/<code>tier2</code>/<code>mixed</code>), tier summary bytes, and owner PID.</td></tr>
               <tr><td class="mono">GET /api/ops/recent</td><td>Ring buffer of recent ATen ops (native vs <code>cpu_fallback</code>, latency, wire bytes, evictions).</td></tr>
               <tr><td class="mono">GET /api/sessions</td><td>Active controller session PIDs, uptime, lease TTL / expiry countdown, and live allocated bytes.</td></tr>
               <tr><td class="mono">POST /api/gc</td><td>Flushes Python GC, pending C++ deleter frees, and worker VRAM caches.</td></tr>
@@ -194,6 +204,24 @@ curl -s -X POST http://localhost:7700/api/gc</code></pre>
             </tbody>
           </table>
         </div>
+
+        <h2 id="safetensors">Direct parallel <code>safetensors</code> loading &amp; Tier-2 NVMe</h2>
+        <p>
+          <code>densor.load_safetensors(...)</code> reads only each safetensors JSON header on the controller (no full-file mmap), plans dim-0 row slices, and dispatches metadata-only <code>LOAD_SHARDS</code> RPCs so each worker slices only its assigned rows with <code>safetensors.safe_open</code> and streams them directly into Tier-0 VRAM, Tier-1 pinned RAM, or Tier-2 NVMe <code>mmap</code> storage. <code>densor.from_pretrained(...)</code> / <code>densor.install_transformers_from_pretrained_hook()</code> routes HuggingFace <code>from_pretrained(..., device_map="densor:0")</code> through a <code>meta</code>-device skeleton + the direct loader. Tier-2 is enabled per worker with <code>--nvme-cache-dir</code> (<code>DENSOR_NVME_CACHE_DIR</code>) and optionally capped with <code>--nvme-budget</code> (<code>DENSOR_NVME_BUDGET</code>); LRU Tier-1 shards spill to sparse <code>mmap</code> files, oversized allocations route to Tier-2, <code>GET</code>/<code>GET_SLICE</code> inspect mapped shards without full materialization, and <code>PREFETCH</code> / <code>densor.prefetch(tensors)</code> asynchronously read-ahead Tier-2 &rarr; Tier-1.
+        </p>
+        <pre class="code"><code># Direct tensors (dict name -> densor:0 tensor) from a local file/directory/index or HF repo id
+import densor, torch
+tensors = densor.load_safetensors("Qwen/Qwen2.5-0.5B", dtype=torch.bfloat16)
+# Optional read-ahead for Tier-2-backed shards:
+densor.prefetch(tensors)
+
+# HuggingFace hook (idempotent; only intercepts calls targeting device_map/device="densor*")
+densor.install_transformers_from_pretrained_hook()
+model = densor.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="densor:0", dtype=torch.bfloat16)
+
+# Worker with Tier-2 NVMe spill enabled:
+#   python -m densor.worker --vram-budget 64MiB --ram-budget 64MiB \
+#       --nvme-cache-dir /mnt/nvme/densor --nvme-budget 512GiB --name nvme-node</code></pre>
 
         <h2 id="judge"><code>densor.judge</code> correctness, eviction &amp; leak verifier</h2>
         <p>
@@ -267,11 +295,14 @@ with densor.profile() as prof:
               <tr><td class="mono">densor.default(device="densor:0")</td><td>Context manager setting PyTorch's default device to <code>densor:0</code>.</td></tr>
               <tr><td class="mono">densor.connect(endpoints=None, lease_ttl_s=15.0, heartbeat_interval_s=3.0, ephemeral=False)</td><td>Connect explicitly to <code>[{"name", "host", "port"}, ...]</code> and configure session-lease TTL, heartbeat cadence, and TCP-disconnect reaping.</td></tr>
               <tr><td class="mono">DENSOR_LEASE_TTL_S / DENSOR_HEARTBEAT_INTERVAL_S / DENSOR_EPHEMERAL_SESSION</td><td>Override session lease TTL (default <code>15.0s</code>), heartbeat period (default <code>3.0s</code>), or immediate disconnect reaping (<code>1</code>).</td></tr>
-              <tr><td class="mono">python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB --default-lease-ttl 15 --reap-interval 0.5</td><td>Configure worker Tier-0 VRAM high-water cap (<code>DENSOR_VRAM_BUDGET</code>; defaults to <code>85%</code> on CUDA, off on MPS/CPU, <code>0</code> disables), Tier-1 pinned RAM budget (<code>DENSOR_RAM_BUDGET</code>; defaults to <code>75%</code> host RAM on CUDA), default lease TTL, and reaper polling cadence.</td></tr>
-              <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, Tier-0/Tier-1 residency (<code>tier0_used</code>, <code>tier0_total</code>, <code>tier0_shards</code>, <code>tier1_used</code>, <code>tier1_total</code>, <code>tier1_shards</code>, <code>evictions</code>, <code>promotions</code>), <code>torch_allocated</code>, and OS telemetry per node.</td></tr>
-              <tr><td class="mono">densor.print_status()</td><td>Logs unified pool totals and per-worker breakdown via <code>densor.device_module</code>.</td></tr>
+              <tr><td class="mono">python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB --nvme-cache-dir /mnt/nvme/densor --nvme-budget 512GiB --allowed-load-roots /models,/cache --default-lease-ttl 15 --reap-interval 0.5</td><td>Configure worker Tier-0 VRAM high-water cap (<code>DENSOR_VRAM_BUDGET</code>; defaults to <code>85%</code> on CUDA, off on MPS/CPU, <code>0</code> disables), Tier-1 pinned RAM budget (<code>DENSOR_RAM_BUDGET</code>; defaults to <code>75%</code> host RAM on CUDA; <code>0</code> disables Tier-1 while preserving Tier-2-only mode when <code>--nvme-cache-dir</code> is set), Tier-2 NVMe <code>mmap</code> cache directory (<code>DENSOR_NVME_CACHE_DIR</code>) and capacity cap (<code>DENSOR_NVME_BUDGET</code>; unbounded when omitted, <code>0</code> disables Tier-2), optional <code>LOAD_SHARDS</code> root allowlist (<code>DENSOR_ALLOWED_LOAD_ROOTS</code>), default lease TTL, and reaper polling cadence.</td></tr>
+              <tr><td class="mono">densor.cluster_info()</td><td>Returns live VRAM, Tier-0/Tier-1/Tier-2 residency (<code>tier0_used</code>, <code>tier0_total</code>, <code>tier0_shards</code>, <code>tier1_used</code>, <code>tier1_total</code>, <code>tier1_shards</code>, <code>tier2_used</code>, <code>tier2_total</code>, <code>tier2_shards</code>, <code>tier2_enabled</code>, <code>nvme_cache_dir</code>, <code>nvme_budget</code>, <code>tier2_spills</code>, <code>tier2_promotions</code>, <code>tier2_prefetches</code>, <code>evictions</code>, <code>promotions</code>), <code>torch_allocated</code>, and OS telemetry per node.</td></tr>
+              <tr><td class="mono">densor.print_status()</td><td>Logs unified pool totals and per-worker breakdown (including Tier-2 when enabled) via <code>densor.device_module</code>.</td></tr>
+              <tr><td class="mono">densor.load_safetensors(source, device="densor:0", dtype=None, tier=None, prefetch=False, revision=None, cache_dir=None, local_files_only=False, chunk_size=512, keys=None, worker_path_map=None)</td><td>Parallel safetensors loader returning <code>{name: densor_tensor}</code>; accepts a file, directory, index JSON, sequence of files, or HF repo id, dispatches bounded <code>LOAD_SHARDS</code> tensor-slice descriptors (plus HF coordinates or <code>worker_path_map</code> remapping, with automatic single-slice <code>PUT</code> streaming fallback for remote workers missing local files), and preserves FP8/non-float dtypes under <code>dtype=</code> casts.</td></tr>
+              <tr><td class="mono">densor.from_pretrained(repo_or_path, *, model_cls=None, device="densor:0", dtype=None, **kwargs) / densor.install_transformers_from_pretrained_hook()</td><td>HuggingFace integration that instantiates <code>PreTrainedModel</code> on <code>meta</code>, loads safetensors directly on workers, assigns parameters with <code>assign=True</code>, initializes remaining buffers, and only intercepts calls targeting <code>device_map</code>/<code>device=/&gt;"densor*"</code>.</td></tr>
+              <tr><td class="mono">densor.prefetch(tensors)</td><td>Dispatches <code>PREFETCH</code> RPCs for Tier-2-backed shards so worker daemon threads asynchronously copy them into Tier-1 RAM ahead of compute.</td></tr>
               <tr><td class="mono">densor.configure_logging(level="INFO") / DENSOR_LOG_LEVEL</td><td>Configure structured <code>stderr</code> logging for Densor CLIs and applications (<code>DEBUG</code>, <code>INFO</code>, <code>WARNING</code>, <code>ERROR</code>).</td></tr>
-              <tr><td class="mono">densor.profile(print_summary=True, top_k=10, stream=None, sync=True)</td><td>Context manager reporting native GPU %, top <code>_cpu_fallback</code> ops, Tier-1 DMA bytes, and network payload.</td></tr>
+              <tr><td class="mono">densor.profile(print_summary=True, top_k=10, stream=None, sync=True)</td><td>Context manager reporting native GPU %, top <code>_cpu_fallback</code> ops, Tier-1 DMA bytes, Tier-2 NVMe spill/promotion bytes and prefetch counters, and network payload.</td></tr>
               <tr><td class="mono">densor.strict(mode="error") / densor.get_strict_mode()</td><td>Setter and context manager (<code>"off"</code>, <code>"warn"</code>, or <code>"error"</code>) logging or raising <code>StrictFallbackError</code> whenever an op hits <code>_cpu_fallback</code>.</td></tr>
               <tr><td class="mono">densor.StrictFallbackError / DENSOR_STRICT</td><td>Exception raised in <code>strict("error")</code> mode carrying <code>op_name</code>, <code>overload_name</code>, and <code>full_op</code>; set default mode via <code>DENSOR_STRICT</code>.</td></tr>
               <tr><td class="mono">print(tensor) / repr(tensor)</td><td>Corner-only <code>GET_SLICE</code> summarization for <code>numel &gt; 1024</code> with shard &amp; tier placement summary.</td></tr>
@@ -302,6 +333,7 @@ with densor.profile() as prof:
         <li><a href="#discovery">Worker discovery</a></li>
         <li><a href="#cli">densor-smi CLI</a></li>
         <li><a href="#dashboard">Debug dashboard</a></li>
+        <li><a href="#safetensors">Direct safetensors &amp; Tier-2 NVMe</a></li>
         <li><a href="#judge">densor.judge verifier</a></li>
         <li><a href="#debugging">Profiling &amp; debugging</a></li>
         <li><a href="#api">Python API reference</a></li>

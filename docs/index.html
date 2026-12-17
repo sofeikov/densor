@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Densor: One PyTorch device across CUDA and Apple Silicon</title>
-  <meta name="description" content="A PyTorch PrivateUse1 backend and userspace NVML shim that fuses an NVIDIA RTX 5070 Ti and an Apple M1 Pro into torch.device('densor:0') with async TCP BATCH pipelining, native LLM ops, Tier-0/Tier-1 memory, and cross-platform densor-smi.">
+  <meta name="description" content="A PyTorch PrivateUse1 backend and userspace NVML shim that fuses an NVIDIA RTX 5070 Ti and an Apple M1 Pro into torch.device('densor:0') with async TCP BATCH pipelining, native LLM ops, Tier-0/Tier-1/Tier-2 NVMe memory, direct parallel safetensors loading, and cross-platform densor-smi.">
   <script>
     (function () {
       var t = null;
@@ -44,7 +44,7 @@
       <p class="kicker">PyTorch PrivateUse1 Backend + Async TCP Batching + NVML Virtualization</p>
       <h1>One PyTorch device. Two machines' GPUs.</h1>
       <p class="standfirst">
-        Densor fuses an Ubuntu <strong>NVIDIA GeForce RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch device — <code>torch.device("densor:0")</code> — with default-on async pipelining and TCP <code>BATCH</code> coalescing, native distributed LLM kernels, Tier-0 VRAM ↔ Tier-1 RAM LRU offloading, cross-platform <code>densor-smi</code> + FastAPI/React debug dashboard, and an unmodified <code>/usr/bin/nvidia-smi</code> NVML shim.
+        Densor fuses an Ubuntu <strong>NVIDIA GeForce RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into a single native PyTorch device — <code>torch.device("densor:0")</code> — with default-on async pipelining and TCP <code>BATCH</code> coalescing, native distributed LLM kernels, Tier-0 VRAM ↔ Tier-1 RAM ↔ Tier-2 NVMe <code>mmap</code> LRU offloading, parallel <code>safetensors</code> loading, cross-platform <code>densor-smi</code> + FastAPI/React debug dashboard, and an unmodified <code>/usr/bin/nvidia-smi</code> NVML shim.
       </p>
       <div class="hero-actions">
         <a class="btn primary" href="quickstart.html">Get started</a>
@@ -68,6 +68,14 @@
         <div class="metric-cell">
           <div class="metric-val" style="color:var(--hot)">31.02 GiB</div>
           <div class="metric-lbl">Strict zero-fallback LoRA train step (<code>cuda:0</code> OOMs at 14.1 GiB)</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-val" style="color:var(--good)">+1.4 MiB</div>
+          <div class="metric-lbl">Controller RSS growth loading Qwen2.5-0.5B directly from safetensors (1.153 s, 0 fallbacks)</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-val" style="color:var(--np)">Tier-2 NVMe</div>
+          <div class="metric-lbl">512 MiB tensor allocated/inspected above 256 MiB combined VRAM + RAM on 2&times; RTX 5070 Ti</div>
         </div>
       </div>
     </section>
@@ -95,7 +103,22 @@ with densor.strict("error"), densor.profile() as prof:
     loss = (lin(a).relu() * 1.5).sum()
     loss.backward()</code></pre>
 
-      <h3>2. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</h3>
+      <h3>2. Load 60+ GiB checkpoints without controller RAM</h3>
+      <pre class="code"><code>import torch, densor
+
+# Controller reads only the tiny JSON header; workers stream assigned safe_open row slices
+# directly into Tier-0 VRAM / Tier-1 pinned RAM / Tier-2 NVMe mmap files.
+tensors = densor.load_safetensors("Qwen/Qwen2.5-0.5B")
+
+# HuggingFace hook routes from_pretrained(..., device_map="densor:0") through
+# a meta-device skeleton + direct LOAD_SHARDS stream (no checkpoint materialization in controller RAM).
+model = densor.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="densor:0")
+densor.prefetch(tensors)  # optional async Tier-2 -> Tier-1 read-ahead
+
+# Worker flag: --nvme-cache-dir /mnt/nvme/densor --nvme-budget 512GiB
+# enables Tier-2 mmap spill for weights larger than combined VRAM + RAM.</code></pre>
+
+      <h3>3. Watch real <code>/usr/bin/nvidia-smi</code> on Ubuntu</h3>
       <pre class="code"><code>+-----------------------------------------------------------------------------------------+
 | NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
 +-----------------------------------------+------------------------+----------------------+
@@ -109,7 +132,7 @@ with densor.strict("error"), densor.profile() as prof:
 | N/A   N/A    P0            N/A  /  N/A  |    2607MiB /  41863MiB |     57%      Default |
 +-----------------------------------------+------------------------+----------------------+</code></pre>
       <p>
-        Need the same live view on Apple Silicon or in a browser? <code>densor-smi</code> works identically on both Ubuntu (delegating to unmodified <code>nvidia-smi</code>) and macOS (rendering a matching 91-column <code>IOAccelerator</code> + <code>torch.mps</code> + Tier-1 RAM table with <code>-l 1</code>, <code>watch</code>, and <code>--json</code>, zero SIP changes), and <code>python -m densor.dashboard</code> launches a modular FastAPI + Uvicorn Web UI, SSE stream, typed JSON API, and <code>/docs</code> OpenAPI server on port <code>7700</code> for inspecting shards, Tier-0/Tier-1 residency, and native vs. CPU fallback ops. See <a href="nvml-shim.html#cross-platform">Cross-platform densor-smi</a> and the <a href="quickstart.html#dashboard">Dashboard &amp; CLI reference</a>.
+        Need the same live view on Apple Silicon or in a browser? <code>densor-smi</code> works identically on both Ubuntu (delegating to unmodified <code>nvidia-smi</code>) and macOS (rendering a matching 91-column <code>IOAccelerator</code> + <code>torch.mps</code> + Tier-1 RAM table with <code>-l 1</code>, <code>watch</code>, and <code>--json</code>, zero SIP changes), and <code>python -m densor.dashboard</code> launches a modular FastAPI + Uvicorn Web UI, SSE stream, typed JSON API, and <code>/docs</code> OpenAPI server on port <code>7700</code> for inspecting worker cluster config, T0/T1/T2 per-tier binning and shard filters, native vs. CPU fallback ops. See <a href="nvml-shim.html#cross-platform">Cross-platform densor-smi</a> and the <a href="quickstart.html#dashboard">Dashboard &amp; CLI reference</a>.
       </p>
     </section>
 
@@ -146,9 +169,9 @@ with densor.strict("error"), densor.profile() as prof:
           <span class="more">Kernels &amp; strict mode →</span>
         </a>
         <a class="card" href="architecture.html#tiered-memory">
-          <h3>Tier-0/Tier-1 Memory &amp; Lease GC</h3>
-          <p>Worker VRAM-to-host-RAM LRU eviction (<code>--vram-budget</code>, <code>--ram-budget</code>) plus 3-second <code>HEARTBEAT</code> leases for automatic <code>SIGKILL</code> orphan shard reaping.</p>
-          <span class="more">Memory &amp; crash GC →</span>
+          <h3>Tier-0/Tier-1/Tier-2 Memory, Direct Load &amp; Lease GC</h3>
+          <p>Worker VRAM-to-host-RAM-to-NVMe-<code>mmap</code> LRU eviction (<code>--vram-budget</code>, <code>--ram-budget</code>, <code>--nvme-cache-dir</code>, <code>--nvme-budget</code>), parallel <code>safetensors</code> <code>LOAD_SHARDS</code>/<code>PREFETCH</code> streaming, and 3-second <code>HEARTBEAT</code> leases for automatic <code>SIGKILL</code> orphan shard reaping.</p>
+          <span class="more">Memory, loaders &amp; crash GC →</span>
         </a>
         <a class="card" href="nvml-shim.html">
           <h3>NVML Shim, <code>densor-smi</code> &amp; Dashboard</h3>
@@ -168,7 +191,7 @@ with densor.strict("error"), densor.profile() as prof:
       <div class="cards">
         <a class="card" href="architecture.html">
           <h3>1. Architecture</h3>
-          <p><code>PrivateUse1</code> C++ allocator, dim-0 sharding, Tier-0 VRAM ↔ Tier-1 pinned RAM LRU paging, async <code>BATCH</code> pipelining + <code>shaperules</code> barriers, native LLM ops, <code>densor.strict()</code>, dashboard, and session-lease GC.</p>
+          <p><code>PrivateUse1</code> C++ allocator, dim-0 sharding, Tier-0 VRAM ↔ Tier-1 pinned RAM ↔ Tier-2 NVMe <code>mmap</code> paging, direct parallel <code>safetensors</code> <code>LOAD_SHARDS</code>/<code>PREFETCH</code> loading, async <code>BATCH</code> pipelining + <code>shaperules</code> barriers, native LLM ops, <code>densor.strict()</code>, dashboard, and session-lease GC.</p>
           <span class="more">Chapter 1 →</span>
         </a>
         <a class="card" href="nvml-shim.html">
@@ -178,7 +201,7 @@ with densor.strict("error"), densor.profile() as prof:
         </a>
         <a class="card" href="proof.html">
           <h3>3. Live Proof &amp; Benchmarks</h3>
-          <p>Bidirectional 1 GiB proof, <code>29.6&times;&ndash;33.5&times;</code> async <code>BATCH</code> &amp; <code>3.56 GiB/s</code> DMA timings, <strong>31.02 GiB</strong> Never-OOM LoRA step, and real Qwen bring-up diagnostics.</p>
+          <p>Bidirectional 1 GiB proof, <code>29.6&times;&ndash;33.5&times;</code> async <code>BATCH</code> &amp; <code>3.56 GiB/s</code> DMA timings, <strong>31.02 GiB</strong> Never-OOM LoRA step, direct Qwen2.5-0.5B safetensors loading (<code>+1.4 MiB</code> controller RSS, 0 fallbacks, exact token match), and Tier-2 NVMe beyond-VRAM+RAM proof.</p>
           <span class="more">Chapter 3 →</span>
         </a>
         <a class="card" href="quickstart.html">

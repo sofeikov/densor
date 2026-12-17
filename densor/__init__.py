@@ -24,6 +24,7 @@ from .enums import (
     ProbeAction,
     ReduceOp,
     RpcCommand,
+    SafetensorsDtype,
     SessionStatus,
     ShardSource,
     ShardTierSummary,
@@ -43,6 +44,13 @@ from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
 from .profiler import ProfileResult, profile
 from .runtime import RUNTIME, StrictFallbackError, _StrictModeGuard
+from .safetensors_loader import (
+    from_pretrained,
+    install_transformers_from_pretrained_hook,
+    load_and_assign_into_model,
+    load_safetensors,
+)
+from .safetensors_loader import prefetch_tensors as prefetch
 
 if TYPE_CHECKING:
     from .dashboard import DashboardServer
@@ -221,6 +229,7 @@ __all__ = [
     "ProbeAction",
     "ReduceOp",
     "RpcCommand",
+    "SafetensorsDtype",
     "SessionStatus",
     "ShardSource",
     "ShardTierSummary",
@@ -251,4 +260,9 @@ __all__ = [
     "device_module",
     "serve_dashboard",
     "DashboardServer",
+    "load_safetensors",
+    "from_pretrained",
+    "install_transformers_from_pretrained_hook",
+    "load_and_assign_into_model",
+    "prefetch",
 ]

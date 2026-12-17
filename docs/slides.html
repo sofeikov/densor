@@ -341,13 +341,13 @@
         <div class="eyebrow">Slide 01 / Heterogeneous Virtual Accelerator</div>
         <h1>Densor: One PyTorch Device,<br />Two Machines' VRAM</h1>
         <p class="subtitle">
-          A native PyTorch <code style="font-family:var(--mono);color:#c4b5fd">PrivateUse1</code> backend + userspace NVML shim fusing an Ubuntu <strong>NVIDIA RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into <code style="font-family:var(--mono);color:#38bdf8">torch.device("densor:0")</code> — with async <code>BATCH</code> pipelining, native LLM ops, Tier-0/Tier-1 offloading, and a live Web + CLI dashboard.
+          A native PyTorch <code style="font-family:var(--mono);color:#c4b5fd">PrivateUse1</code> backend + userspace NVML shim fusing an Ubuntu <strong>NVIDIA RTX 5070 Ti (CUDA 13.2)</strong> and a macOS <strong>Apple M1 Pro (MPS)</strong> over TCP into <code style="font-family:var(--mono);color:#38bdf8">torch.device("densor:0")</code> — with async <code>BATCH</code> pipelining, native LLM ops, direct parallel <code>safetensors</code> loading, Tier-0/Tier-1/Tier-2 NVMe offloading, and a live Web + CLI dashboard.
         </p>
 
         <div class="stat-row">
           <div class="stat">
             <div class="val" style="color:var(--accent-densor)">41,863 MiB</div>
-            <div class="lbl">Unified Virtual Pool (<span style="color:var(--accent-cuda)">16,303 CUDA</span> + <span style="color:var(--accent-mps)">25,559 MPS</span> + Tier-1 RAM)</div>
+            <div class="lbl">Unified Virtual Pool (<span style="color:var(--accent-cuda)">16,303 CUDA</span> + <span style="color:var(--accent-mps)">25,559 MPS</span> + Tier-1 RAM + Tier-2 NVMe)</div>
           </div>
           <div class="stat">
             <div class="val" style="color:var(--accent-cuda)">512 + 512 MiB</div>
@@ -367,6 +367,10 @@
 
 <span class="cmt"># Single allocation spans Linux RTX 5070 Ti + Mac M1 Pro MPS</span>
 x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, device=<span class="str">"densor:0"</span>)
+
+<span class="cmt"># Header-only direct safetensors load / HF hook (no controller checkpoint RAM)</span>
+ts = densor.load_safetensors(<span class="str">"Qwen/Qwen2.5-0.5B"</span>)
+model = densor.from_pretrained(<span class="str">"Qwen/Qwen2.5-0.5B"</span>, device_map=<span class="str">"densor:0"</span>)
 
 <span class="kw">with</span> densor.strict(<span class="str">"error"</span>), densor.profile():
     lin = torch.nn.Linear(<span class="num">64</span>, <span class="num">32</span>).to(<span class="str">"densor:0"</span>)
@@ -419,7 +423,7 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
             <code>libnvidia-ml.so.1</code> (413 syms) + FastAPI/React (:7700)
           </div>
           <div class="arch-wire">
-            ▼ Full-Duplex Async TCP Framing (<code>!QQ</code> + JSON + <code>BATCH</code> + <code>uint8</code> bytes) + <code>cmd_seq=0 HEARTBEAT</code> ▼
+            ▼ Full-Duplex Async TCP Framing (<code>!QQ</code> + JSON + <code>BATCH</code> + <code>LOAD_SHARDS</code>/<code>PREFETCH</code> + <code>uint8</code> bytes) + <code>cmd_seq=0 HEARTBEAT</code> ▼
           </div>
         </div>
 
@@ -427,13 +431,13 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
           <div class="arch-node cuda">
             <div class="arch-title">Worker 0 · Ubuntu x86_64 (ubuntu-host:7701)</div>
             <div class="arch-code" style="color:var(--text)">NVIDIA GeForce RTX 5070 Ti · CUDA 13.2 · 16,303 MiB</div>
-            <div class="arch-sub">Owns shard [0 : 8192] · Native cuBLAS/CUDA + Tier-0&harr;Tier-1 LRU eviction</div>
+            <div class="arch-sub">Owns shard [0 : 8192] · Native cuBLAS/CUDA + Tier-0&harr;Tier-1&harr;Tier-2 NVMe LRU</div>
             <div class="arch-sub">PyTorch 2.9.1+cu128 · RLock BATCH exec + crash-safe lease reaper</div>
           </div>
           <div class="arch-node mps">
             <div class="arch-title">Worker 1 · macOS arm64 (127.0.0.1:7702 via -R tunnel)</div>
             <div class="arch-code" style="color:var(--text)">Apple M1 Pro (MPS) · Metal · 25,559 MiB max</div>
-            <div class="arch-sub">Owns shard [8192 : 16384] · Native Metal + Tier-0&harr;Tier-1 LRU eviction</div>
+            <div class="arch-sub">Owns shard [8192 : 16384] · Native Metal + Tier-0&harr;Tier-1&harr;Tier-2 NVMe LRU</div>
             <div class="arch-sub">PyTorch 2.8.0 · f64&rarr;CPU guard + RLock BATCH exec + lease reaper</div>
           </div>
         </div>
@@ -450,11 +454,12 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
 
       <div class="grid-3" style="flex:1; align-items:stretch;">
         <div class="card">
-          <h3><span class="pill densor">1. Allocator, Tier-1 &amp; Lease GC</span></h3>
-          <p><strong>Zero controller VRAM, never OOM, crash-safe cleanup.</strong></p>
+          <h3><span class="pill densor">1. Allocator, Tier-1/2 &amp; Direct Load</span></h3>
+          <p><strong>Zero controller VRAM/RAM, never OOM, crash-safe cleanup.</strong></p>
           <ul>
             <li><code style="font-family:var(--mono)">DensorAllocator</code> issues opaque <code style="font-family:var(--mono)">DensorStorageMeta*</code> handles; GIL-free deleter feeds 50 ms <code style="font-family:var(--mono)">FREE</code> sweeper.</li>
-            <li>Workers enforce <code style="font-family:var(--mono)">--vram-budget</code> via LRU eviction to Tier-1 host RAM &amp; auto-promotion on compute.</li>
+            <li>Workers enforce <code style="font-family:var(--mono)">--vram-budget</code> / <code style="font-family:var(--mono)">--ram-budget</code> via LRU eviction plus optional <code style="font-family:var(--mono)">--nvme-cache-dir</code> Tier-2 sparse <code style="font-family:var(--mono)">mmap</code> spill and <code style="font-family:var(--mono)">PREFETCH</code> async read-ahead.</li>
+            <li>Header-only <code style="font-family:var(--mono)">load_safetensors</code> / <code style="font-family:var(--mono)">from_pretrained</code> hook streams worker-local slices via <code style="font-family:var(--mono)">LOAD_SHARDS</code> (Qwen2.5-0.5B: +1.4 MiB controller RSS, 1.153 s, 0 fallbacks).</li>
             <li>3s <code style="font-family:var(--mono)">HEARTBEAT</code> session leases (15s TTL / <code style="font-family:var(--mono)">ephemeral=True</code>) reap <code style="font-family:var(--mono)">SIGKILL</code>ed controller shards.</li>
           </ul>
         </div>
@@ -475,7 +480,7 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
           <ul>
             <li>Linux <code style="font-family:var(--mono)">libnvidia-ml.so.1</code> shim wraps 413 symbols + <code style="font-family:var(--mono)">nvmlInternalGetExportTable</code> (<code style="font-family:var(--mono)">EXIT=0</code>).</li>
             <li>Zero-SIP macOS <code style="font-family:var(--mono)">densor-smi</code> (<code style="font-family:var(--mono)">--json</code> / <code style="font-family:var(--mono)">watch</code>) + FastAPI/React/SSE dashboard (<code style="font-family:var(--mono)">densor-dashboard</code>).</li>
-            <li><code style="font-family:var(--mono)">densor-judge</code> fuzzing/eviction/leak suite, corner-only <code style="font-family:var(--mono)">print()</code>, <code style="font-family:var(--mono)">densor.profile()</code>, <code style="font-family:var(--mono)">DENSOR_DEBUG=1</code>.</li>
+            <li><code style="font-family:var(--mono)">densor-judge</code> fuzzing/eviction/leak suite, corner-only <code style="font-family:var(--mono)">print()</code>, <code style="font-family:var(--mono)">densor.profile()</code> (Tier-1/Tier-2 DMA + prefetch metrics), <code style="font-family:var(--mono)">DENSOR_DEBUG=1</code>.</li>
           </ul>
         </div>
       </div>
@@ -592,7 +597,8 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
             <strong>v0.2 Verified on Hardware &amp; CI (Linux + macOS):</strong><br/>
             &bull; <strong>31.02 GiB</strong> PLE+Decoder+LoRA step (<code style="font-family:var(--mono)">cuda:0</code> OOMs @ 14.1 GiB) runs in 82.6s (<code style="color:#4ade80">0 fallbacks</code>)<br/>
             &bull; Async <code style="font-family:var(--mono)">BATCH</code> speeds up 500-op chain <code style="color:#4ade80">29.6&times;&ndash;33.5&times;</code>; Tier-1 DMA hits <code style="color:#4ade80">3.56 GiB/s</code><br/>
-            &bull; <code style="font-family:var(--mono)">Qwen2.5-0.5B</code> hits <code style="color:#4ade80">100.0% native (0/4,840 fallbacks)</code> + 100% <code style="font-family:var(--mono)">cuda:0</code> token parity + <code style="font-family:var(--mono)">densor.judge</code> zero-leak CI
+            &bull; <code style="font-family:var(--mono)">Qwen2.5-0.5B</code> direct-loads in <code style="color:#4ade80">1.153 s / +1.4 MiB controller RSS</code>, hits <code style="color:#4ade80">100.0% native (0/4,845 fallbacks)</code> + 100% <code style="font-family:var(--mono)">cuda:0</code> token parity + <code style="font-family:var(--mono)">densor.judge</code> zero-leak CI<br/>
+            &bull; Tier-2 NVMe allocates/inspects <strong>512 MiB</strong> above <code style="font-family:var(--mono)">2&times;(64 MiB VRAM + 64 MiB RAM)</code> on 2&times; RTX 5070 Ti; 4L <code style="font-family:var(--mono)">Qwen4</code> synthetic runs 861/861 = 100% native
           </p>
         </div>
       </div>
@@ -620,8 +626,8 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
           <h3><span class="pill densor">Honest Tradeoffs &amp; v0.3 Roadmap</span></h3>
           <ul>
             <li><strong>Measured WAN Ceiling:</strong> Tailscale/SSH <code style="font-family:var(--mono)">-R</code> tops out at <code style="font-family:var(--mono)">35&ndash;55 MB/s</code> (<code style="font-family:var(--mono)">2.8&ndash;3.45 ms</code> RTT); 50/50 <code style="font-family:var(--mono)">_handle_mm</code> RHS gathers dominate dense LLM time (<code style="font-family:var(--mono)">1.98 GB/pass</code> on Qwen2.5-0.5B).</li>
-            <li><strong>Resolved Co-Tenancy (<code style="font-family:var(--mono)">#45</code>) &amp; Qwen4 Native Gaps (<code style="font-family:var(--mono)">#44</code>, <code style="font-family:var(--mono)">#48</code>):</strong> Native <code style="font-family:var(--mono)">cuda:0</code>/<code style="font-family:var(--mono)">mps:0</code> co-tenancy autograd is fixed, and FP8/<code style="font-family:var(--mono)">_scaled_mm</code>, <code style="font-family:var(--mono)">convolution_overrideable</code>, <code style="font-family:var(--mono)">_grouped_mm</code>, <code style="font-family:var(--mono)">solve_triangular</code>, <code style="font-family:var(--mono)">topk</code>/<code style="font-family:var(--mono)">sort</code>/<code style="font-family:var(--mono)">histc</code>, PLE ops, and <code style="font-family:var(--mono)">.out</code> overloads are shipped (<code style="font-family:var(--mono)">Qwen2.5-0.5B</code> hits 0/4,840 fallbacks; 4L <code style="font-family:var(--mono)">Qwen4</code> hits 861/861 = 100% native under <code style="font-family:var(--mono)">strict("error")</code>).</li>
-            <li><strong>v0.3 Next Steps:</strong> Zero-gather placement algebra (<code style="font-family:var(--mono)">#4</code>) to unlock &gt;53.6 GB asymmetric pools, lazy DAG prefetch/fusion (<code style="font-family:var(--mono)">#9</code>), P2P data plane (<code style="font-family:var(--mono)">#10</code>), parallel safetensors (<code style="font-family:var(--mono)">#12</code>), and HF <code style="font-family:var(--mono)">device_map</code> (<code style="font-family:var(--mono)">#23</code>).</li>
+            <li><strong>Resolved Co-Tenancy (<code style="font-family:var(--mono)">#45</code>), Qwen4 Native Gaps (<code style="font-family:var(--mono)">#44</code>, <code style="font-family:var(--mono)">#48</code>) &amp; Direct Safetensors/Tier-2 (<code style="font-family:var(--mono)">#12</code>):</strong> Native <code style="font-family:var(--mono)">cuda:0</code>/<code style="font-family:var(--mono)">mps:0</code> co-tenancy autograd is fixed, FP8/<code style="font-family:var(--mono)">_scaled_mm</code>, <code style="font-family:var(--mono)">convolution_overrideable</code>, <code style="font-family:var(--mono)">_grouped_mm</code>, <code style="font-family:var(--mono)">solve_triangular</code>, <code style="font-family:var(--mono)">topk</code>/<code style="font-family:var(--mono)">sort</code>/<code style="font-family:var(--mono)">histc</code>, PLE ops, and <code style="font-family:var(--mono)">.out</code> overloads are shipped; parallel safe_open safetensors loading + HuggingFace <code style="font-family:var(--mono)">device_map="densor:0"</code> hook + Tier-2 NVMe <code style="font-family:var(--mono)">mmap</code> spill with async read-ahead are shipped (<code style="font-family:var(--mono)">Qwen2.5-0.5B</code> 0/4,845 fallbacks, +1.4 MiB controller RSS; 512 MiB tensor allocated above 256 MiB VRAM+RAM). Full 60.16 GB <code style="font-family:var(--mono)">Qwen4</code> weight download/validation was not cached on the remote host and remains a follow-up (#51).</li>
+            <li><strong>v0.3 Next Steps:</strong> Zero-gather placement algebra (<code style="font-family:var(--mono)">#4</code>) to unlock &gt;53.6 GB asymmetric pools, lazy DAG prefetch/fusion (<code style="font-family:var(--mono)">#9</code>), and P2P data plane (<code style="font-family:var(--mono)">#10</code>).</li>
           </ul>
         </div>
       </div>
@@ -631,7 +637,9 @@ x = torch.randn(<span class="num">16384</span>, <span class="num">16384</span>, 
         <pre>./scripts/start_cluster.sh                  <span class="cmt"># Start Mac MPS + SSH tunnel + Ubuntu CUDA + NVML updater</span>
 .venv/bin/densor-smi -l 1                   <span class="cmt"># Cross-platform VRAM + Tier-1 monitor (Mac table / Ubuntu NVML)</span>
 .venv/bin/python -m densor.dashboard        <span class="cmt"># FastAPI + React/SSE debug dashboard on http://localhost:7700</span>
-.venv/bin/python -m densor.judge --local    <span class="cmt"># Differential op fuzzer, Tier-0/Tier-1 eviction &amp; zero-leak verifier</span></pre>
+.venv/bin/python -m densor.judge --local    <span class="cmt"># Differential op fuzzer, Tier-0/Tier-1/Tier-2 eviction &amp; zero-leak verifier</span>
+.venv/bin/python -c 'import densor; densor.load_safetensors("Qwen/Qwen2.5-0.5B")'
+.venv/bin/python -m densor.worker --nvme-cache-dir /mnt/nvme/densor --nvme-budget 512GiB</pre>
       </div>
     </section>
 

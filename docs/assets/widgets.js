@@ -42,7 +42,22 @@ function mountDispatchTracer(root) {
         "densor_boxed_fallback converts Tensor args via torch::jit::toPyObject and invokes Python runtime.",
         "runtime.py checks _resolve_shard_views(x, y): matching [0:M/2] and [M/2:M] shards; queues BINARY('add') without waiting for TCP RTT.",
         "_writer_loop coalesces consecutive elementwise RPCs (up to 64/frame) into one TCP BATCH frame.",
-        "Each GPU runs native add on its local shard (promoting from Tier-1 RAM if evicted) and stores output in VRAM."
+        "Each GPU runs native add on its local shard (promoting from Tier-1 RAM or Tier-2 NVMe mmap if evicted) and stores output in VRAM."
+      ]
+    },
+    load: {
+      label: "densor.load_safetensors('Qwen/Qwen2.5-0.5B')",
+      kind: "Direct Parallel Safetensors (Header-Only)",
+      verdictCls: "good",
+      wireBytes: "~metadata only: LOAD_SHARDS tensor dim-0 slices (0 B controller payload)",
+      cudaWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
+      mpsWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
+      stages: [
+        "Controller reads only each .safetensors JSON header and metadata (no full-file mmap or payload reads).",
+        "Loader reads tensor names/shapes/dtypes from the header and wraps unmaterialized densor tensors without fetching weights.",
+        "Bounded LOAD_SHARDS RPCs (metadata only, no tensor payloads) are dispatched in parallel per worker.",
+        "Each worker slices only its assigned dim-0 rows via safetensors.safe_open and copies in 64 MiB chunks directly into Tier-0/Tier-1/Tier-2.",
+        "Optional densor.prefetch() / PREFETCH RPC asynchronously reads Tier-2 shards ahead into Tier-1 pinned RAM; Qwen2.5-0.5B loads in 1.197 s with +2.2 MiB controller RSS and 0 fallbacks."
       ]
     },
     batch: {
@@ -147,7 +162,7 @@ function mountDispatchTracer(root) {
         "C++ densor_deleter(void* ctx) runs WITHOUT acquiring the GIL and pushes storage_id to g_freed_ids.",
         "50 ms background sweeper (alongside 3s HEARTBEAT session leases) drains _C.drain_freed_storage_ids().",
         "FREE(shard_ids) coalesces directly into the worker TCP stream alongside pending BATCH frames.",
-        "Both workers delete Tier-0/Tier-1 shards and reclaim VRAM; SIGKILLed controllers are auto-reaped after lease TTL."
+        "Both workers delete Tier-0/Tier-1/Tier-2 shards, unlink NVMe mmap cache files, and reclaim VRAM; SIGKILLed controllers are auto-reaped after lease TTL."
       ]
     }
   };
@@ -280,6 +295,7 @@ function mountVramPool(root) {
   let shapeIdx = 1;
   let dtype = "float32";
   let splitMode = "even"; // "even" (50/50) | "prop" (39/61)
+  let tier2Enabled = false;
 
   const ctrl = el("div", "w-controls");
   ctrl.appendChild(el("span", "w-label", "Shape"));
@@ -313,6 +329,13 @@ function mountVramPool(root) {
   const bProp = el("button", "", "39 / 61 (VRAM-Proportional)");
   spSeg.append(bEven, bProp);
   ctrl.appendChild(spSeg);
+
+  ctrl.appendChild(el("span", "w-label", "Tier-2 NVMe"));
+  const nvSeg = el("div", "w-seg");
+  const bNvOff = el("button", "on", "Off");
+  const bNvOn = el("button", "", "--nvme-cache-dir");
+  nvSeg.append(bNvOff, bNvOn);
+  ctrl.appendChild(nvSeg);
   root.appendChild(ctrl);
 
   const splitBar = el("div", "split-bar");
@@ -373,21 +396,28 @@ function mountVramPool(root) {
 
     const singleCudaOom = (CUDA_BASE + totalMib) > CUDA_TOTAL;
     const densorSmiUsed = CUDA_BASE + cudaMib + (dtype === "float64" ? 0 : MPS_BASE + mpsMib);
+    const cudaOver = Math.max(0, CUDA_BASE + cudaMib - CUDA_TOTAL);
+    const mpsOver = dtype === "float64" ? 0 : Math.max(0, MPS_BASE + mpsMib - MPS_TOTAL);
+    const tier2SpillMib = cudaOver + mpsOver;
 
     readout.innerHTML = "";
     [
       ["Tensor size", `${totalMib.toFixed(0)} MiB`, "hot"],
-      ["densor-smi GPU 1", `${densorSmiUsed.toFixed(0)} / 41862 MiB`, oomCuda || oomMps ? "bad" : "good"],
-      ["Single RTX 5070 Ti", singleCudaOom ? "WOULD OOM" : "Fits locally", singleCudaOom ? "bad" : ""]
+      ["densor-smi GPU 1", `${densorSmiUsed.toFixed(0)} / 41862 MiB`, (oomCuda || oomMps) && !tier2Enabled ? "bad" : "good"],
+      ["Single RTX 5070 Ti", singleCudaOom ? (tier2Enabled ? "Tier-2 spill" : "WOULD OOM") : "Fits locally", singleCudaOom && !tier2Enabled ? "bad" : ""],
+      ["Tier-2 NVMe spill", tier2Enabled ? `${tier2SpillMib.toFixed(0)} MiB mmap` : "disabled", tier2Enabled ? "good" : ""]
     ].forEach(([lbl, val, cls]) => {
       const s = el("div", `w-stat ${cls}`);
       s.append(el("span", "w-stat-v", val), el("span", "w-stat-l", lbl));
       readout.appendChild(s);
     });
 
-    if (oomCuda || oomMps) {
+    if ((oomCuda || oomMps) && !tier2Enabled) {
       verdict.className = "w-verdict bad";
-      verdict.textContent = `OOM on ${oomCuda ? "RTX 5070 Ti" : "Mac MPS"} under ${splitMode === "even" ? "50/50 split" : "39/61 split"} — switch to 39/61 or float16 to fit!`;
+      verdict.textContent = `OOM on ${oomCuda ? "RTX 5070 Ti" : "Mac MPS"} under ${splitMode === "even" ? "50/50 split" : "39/61 split"} — enable --nvme-cache-dir Tier-2 mmap spill, switch to 39/61, or use float16!`;
+    } else if ((oomCuda || oomMps) && tier2Enabled) {
+      verdict.className = "w-verdict good";
+      verdict.textContent = `Tier-0/Tier-1 overflow (${tier2SpillMib.toFixed(0)} MiB) spills into Tier-2 NVMe mmap files (--nvme-cache-dir / --nvme-budget) with LRU promotion and PREFETCH read-ahead.`;
     } else if (dtype === "float64") {
       verdict.className = "w-verdict np";
       verdict.textContent = `Heterogeneity guard active: Apple MPS lacks float64, so Worker 1 keeps [${cudaRows}:${rows}] on Mac CPU while RTX 5070 Ti runs CUDA.`;
@@ -403,6 +433,8 @@ function mountVramPool(root) {
   shapeSel.addEventListener("change", () => { shapeIdx = Number(shapeSel.value); render(); });
   bEven.addEventListener("click", () => { splitMode = "even"; bEven.classList.add("on"); bProp.classList.remove("on"); render(); });
   bProp.addEventListener("click", () => { splitMode = "prop"; bProp.classList.add("on"); bEven.classList.remove("on"); render(); });
+  bNvOff.addEventListener("click", () => { tier2Enabled = false; bNvOff.classList.add("on"); bNvOn.classList.remove("on"); render(); });
+  bNvOn.addEventListener("click", () => { tier2Enabled = true; bNvOn.classList.add("on"); bNvOff.classList.remove("on"); render(); });
 
   render();
 }
@@ -667,7 +699,7 @@ function mountProofExplorer(root) {
       readout.appendChild(s);
     });
 
-    smiPre.textContent = `Controller: ${d.title}\n$ ~/densor/nvml_shim/densor-smi\n${p.smi}`;
+    smiPre.textContent = `Controller: ${d.title}\n$ ~/densor/nvml_shim/densor-smi\n${p.smi}\n\nTier-2 NVMe proof: 2x(64MiB VRAM+64MiB RAM) allocated 512MiB tensor in Tier-2 mmap (268,435,456 B/worker); Qwen2.5-0.5B direct load +2.2 MiB RSS, 0 fallbacks.`;
     verdict.className = `w-verdict ${p.verdictCls}`;
     verdict.textContent = p.verdict;
   }

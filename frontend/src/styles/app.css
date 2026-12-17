@@ -265,3 +265,4 @@
 .topo-mem-t0.cuda { fill: var(--good); }
 .topo-mem-t0.mps { fill: var(--np); }
 .topo-mem-t1 { fill: #8b5cf6; }
+.topo-mem-t2 { fill: var(--warn); }

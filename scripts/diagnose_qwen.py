@@ -7,6 +7,7 @@ import gc
 import importlib
 import json
 import platform
+import resource
 import socket
 import subprocess
 import sys
@@ -270,6 +271,43 @@ def audit_qwen_moe_metadata(repo_id: str) -> dict[str, Any]:
     }
 
 
+def _current_rss_bytes() -> int:
+    """Return the controller process's current resident set size in bytes.
+
+    Returns:
+        Current RSS in bytes (read from ``/proc/self/status`` on Linux or
+        ``resource.getrusage`` on other platforms).
+    """
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        try:
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+        except Exception:
+            pass
+    usage = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return usage if sys.platform == "darwin" else usage * 1024
+
+
+def _peak_rss_bytes() -> int:
+    """Return the controller process's peak resident set size in bytes.
+
+    Returns:
+        Peak RSS in bytes (``VmHWM`` on Linux or ``ru_maxrss`` elsewhere).
+    """
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        try:
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+        except Exception:
+            pass
+    usage = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return usage if sys.platform == "darwin" else usage * 1024
+
+
 def _run_native_cuda_qwen_subprocess(repo_id: str, prompt: str, max_new_tokens: int) -> dict[str, Any]:
     """Benchmark native ``cuda:0`` Qwen inference in a clean subprocess without ``import densor``.
 
@@ -324,58 +362,109 @@ print(json.dumps({{
     return json.loads(raw.strip().splitlines()[-1])
 
 
-def diagnose_real_checkpoint(repo_id: str, prompt: str, max_new_tokens: int) -> dict[str, Any]:
-    """Load a real Qwen checkpoint on ``densor:0``, test ``device_map``, and profile ops.
+def diagnose_real_checkpoint(
+    repo_id: str,
+    prompt: str,
+    max_new_tokens: int,
+    *,
+    legacy_cpu_load: bool = False,
+    local_files_only: bool = False,
+) -> dict[str, Any]:
+    """Load a real Qwen checkpoint directly on ``densor:0`` and profile ops.
 
     Args:
         repo_id: Pretrained HuggingFace Qwen checkpoint ID.
         prompt: Input prompt string.
         max_new_tokens: Greedy decode step count.
+        legacy_cpu_load: Force the legacy CPU-materialize-then-``.to()`` load path.
+        local_files_only: Restrict HuggingFace resolution to cached files.
 
     Returns:
-        Structured diagnostic report with timings, ``fallback_ops_map``, and leaks check.
+        Structured diagnostic report with timings, controller RSS, ``fallback_ops_map``, and leaks check.
     """
     transformers = _import_optional("transformers")
     logger.info("Diagnosing real pretrained Qwen checkpoint %s...", repo_id)
 
-    # 1. Probe device_map="densor:0" compatibility (expected gap tracked in #23)
-    device_map_probe: dict[str, Any] = {}
-    try:
-        _ = transformers.AutoModelForCausalLM.from_pretrained(
-            repo_id,
-            device_map="densor:0",
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-        )
-        device_map_probe = {"supported": True}
-    except Exception as exc:
-        device_map_probe = {"supported": False, "error": f"{type(exc).__name__}: {exc}"}
-    logger.info("device_map='densor:0' probe: %s", device_map_probe)
+    densor.connect()
+    densor.install_transformers_from_pretrained_hook()
 
-    # 2. Native CUDA baseline in isolated subprocess
     native_baseline = _run_native_cuda_qwen_subprocess(repo_id, prompt, max_new_tokens)
     logger.info("Native CUDA baseline: %s", native_baseline)
 
-    # 3. Load on CPU -> .to("densor:0") and run greedy decode under densor.profile()
-    densor.connect()
-    t0 = time.perf_counter()
-    tok = transformers.AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
-    model = transformers.AutoModelForCausalLM.from_pretrained(
+    tok = transformers.AutoTokenizer.from_pretrained(
         repo_id,
-        torch_dtype=torch.bfloat16,
         trust_remote_code=True,
+        local_files_only=local_files_only,
     )
-    model.eval()
-    cpu_load_s = time.perf_counter() - t0
+    rss_before = _current_rss_bytes()
+    peak_before = _peak_rss_bytes()
+    device_map_probe: dict[str, Any] = {}
+    cpu_load_s = 0.0
+    move_s = 0.0
+    direct_ok = False
+    direct_error: str | None = None
+    model: Any = None
 
-    t_move0 = time.perf_counter()
-    move_error: str | None = None
-    densor_result: dict[str, Any] = {}
-    try:
+    if legacy_cpu_load:
+        t0 = time.perf_counter()
+        model = transformers.AutoModelForCausalLM.from_pretrained(
+            repo_id,
+            torch_dtype=torch.bfloat16,
+            trust_remote_code=True,
+            local_files_only=local_files_only,
+        )
+        model.eval()
+        cpu_load_s = time.perf_counter() - t0
+        t_move0 = time.perf_counter()
         model = model.to("densor:0")
         densor.synchronize()
         move_s = time.perf_counter() - t_move0
+        device_map_probe = {"supported": True, "loader": "legacy_cpu_load"}
+    else:
+        t0 = time.perf_counter()
+        try:
+            model = densor.from_pretrained(
+                repo_id,
+                device_map="densor:0",
+                dtype=torch.bfloat16,
+                trust_remote_code=True,
+                local_files_only=local_files_only,
+            )
+            model.eval()
+            densor.synchronize()
+            cpu_load_s = time.perf_counter() - t0
+            direct_ok = True
+            device_map_probe = {
+                "supported": True,
+                "loader": "direct_safetensors",
+                "controller_rss_before_mib": round(rss_before / (1024 * 1024), 1),
+                "controller_rss_after_load_mib": round(_current_rss_bytes() / (1024 * 1024), 1),
+                "controller_rss_peak_mib": round(max(peak_before, _peak_rss_bytes()) / (1024 * 1024), 1),
+                "load_s": round(cpu_load_s, 3),
+            }
+        except Exception as exc:
+            direct_error = f"{type(exc).__name__}: {exc}"
+            device_map_probe = {"supported": False, "error": direct_error}
+            logger.warning("Direct safetensors load failed, falling back to CPU load: %s", direct_error)
+            t_fb = time.perf_counter()
+            model = transformers.AutoModelForCausalLM.from_pretrained(
+                repo_id,
+                torch_dtype=torch.bfloat16,
+                trust_remote_code=True,
+                local_files_only=local_files_only,
+            )
+            model.eval()
+            cpu_load_s = time.perf_counter() - t_fb
+            t_move0 = time.perf_counter()
+            model = model.to("densor:0")
+            densor.synchronize()
+            move_s = time.perf_counter() - t_move0
+    logger.info("device_map='densor:0' probe: %s", device_map_probe)
 
+    move_error: str | None = None
+    densor_result: dict[str, Any] = {}
+    try:
+        assert model is not None
         enc = tok(prompt, return_tensors="pt")
         ids_d = enc["input_ids"].to("densor:0")
         gen_ids: list[int] = []
@@ -399,6 +488,7 @@ def diagnose_real_checkpoint(repo_id: str, prompt: str, max_new_tokens: int) -> 
 
         densor_result = {
             "ok": True,
+            "direct_safetensors": direct_ok,
             "cpu_load_s": round(cpu_load_s, 3),
             "move_to_densor_s": round(move_s, 3),
             "prefill_ms": round(prefill_ms, 2),
@@ -416,9 +506,10 @@ def diagnose_real_checkpoint(repo_id: str, prompt: str, max_new_tokens: int) -> 
         del cur_ids, ids_d, logits, nxt
     except Exception as exc:
         move_error = f"{type(exc).__name__}: {exc}"
-        densor_result = {"ok": False, "error": move_error}
+        densor_result = {"ok": False, "error": move_error, "direct_safetensors": direct_ok}
     finally:
-        del model
+        if model is not None:
+            del model
         gc.collect()
         densor.empty_cache()
         densor.synchronize()
@@ -432,6 +523,7 @@ def diagnose_real_checkpoint(repo_id: str, prompt: str, max_new_tokens: int) -> 
         "prompt": prompt,
         "max_new_tokens": max_new_tokens,
         "device_map_probe": device_map_probe,
+        "direct_load_error": direct_error,
         "native_cuda_baseline": native_baseline,
         "densor_run": densor_result,
         "leaked_workers_after_cleanup": leaked,
@@ -446,6 +538,8 @@ def run_diagnosis(
     max_new_tokens: Annotated[int, typer.Option("--max-new-tokens", help="Tokens to decode greedily.")] = 5,
     skip_moe_audit: Annotated[bool, typer.Option("--skip-moe-audit", help="Skip Qwen MoE metadata/tiny-config probe.")] = False,
     skip_checkpoint: Annotated[bool, typer.Option("--skip-checkpoint", help="Skip real pretrained Qwen checkpoint run.")] = False,
+    legacy_cpu_load: Annotated[bool, typer.Option("--legacy-cpu-load", help="Force legacy CPU materialization + .to('densor:0') loading.")] = False,
+    local_files_only: Annotated[bool, typer.Option("--local-files-only", help="Use only already-cached HuggingFace files.")] = False,
     json_out: Annotated[Path | None, typer.Option("--json-out", help="Optional path to write JSON report.")] = None,
 ) -> None:
     """Audit Qwen4-35B-A3B-FP8 blockers and profile a real Qwen checkpoint on ``densor:0``.
@@ -457,6 +551,8 @@ def run_diagnosis(
         max_new_tokens: Number of greedy decode steps.
         skip_moe_audit: Skip Part A metadata audit when ``True``.
         skip_checkpoint: Skip Part B checkpoint execution when ``True``.
+        legacy_cpu_load: Force legacy CPU materialization loading when ``True``.
+        local_files_only: Restrict HuggingFace resolution to cached files.
         json_out: Optional path to persist JSON diagnostics.
     """
     configure_logging()
@@ -470,7 +566,13 @@ def run_diagnosis(
     if not skip_moe_audit:
         report["qwen_moe_audit"] = audit_qwen_moe_metadata(moe_repo)
     if not skip_checkpoint:
-        report["qwen_checkpoint_run"] = diagnose_real_checkpoint(checkpoint, prompt, max_new_tokens)
+        report["qwen_checkpoint_run"] = diagnose_real_checkpoint(
+            checkpoint,
+            prompt,
+            max_new_tokens,
+            legacy_cpu_load=legacy_cpu_load,
+            local_files_only=local_files_only,
+        )
 
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)

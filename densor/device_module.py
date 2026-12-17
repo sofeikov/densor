@@ -130,16 +130,22 @@ def format_status() -> str:
     tier0_used = sum(int(i.get("tier0_used", i["used_vram"])) for i in infos)
     tier1_total = sum(int(i.get("tier1_total", 0)) for i in infos)
     tier1_used = sum(int(i.get("tier1_used", 0)) for i in infos)
+    tier2_total = sum(int(i.get("tier2_total", 0)) for i in infos)
+    tier2_used = sum(int(i.get("tier2_used", 0)) for i in infos)
     mib = 1024**2
     has_tier1 = tier1_total > 0 or tier1_used > 0 or any(int(i.get("evictions", 0)) > 0 for i in infos)
+    has_tier2 = tier2_total > 0 or tier2_used > 0 or any(bool(i.get("tier2_enabled", False)) for i in infos)
 
-    if has_tier1:
-        pool_used = tier0_used + tier1_used
-        pool_total = tier0_total + tier1_total
+    if has_tier1 or has_tier2:
+        pool_used = tier0_used + tier1_used + tier2_used
+        pool_total = tier0_total + tier1_total + tier2_total
+        tier2_frag = (
+            f", Tier-2={tier2_used / mib:.1f}/{tier2_total / mib:.1f} MiB" if has_tier2 else ""
+        )
         header = (
             f"Densor Unified Device (densor:0): {pool_used / mib:.1f} MiB / {pool_total / mib:.1f} MiB "
             f"(Tier-0={tier0_used / mib:.1f}/{tier0_total / mib:.1f} MiB, "
-            f"Tier-1={tier1_used / mib:.1f}/{tier1_total / mib:.1f} MiB) across {len(infos)} nodes"
+            f"Tier-1={tier1_used / mib:.1f}/{tier1_total / mib:.1f} MiB{tier2_frag}) across {len(infos)} nodes"
         )
     else:
         header = (
@@ -156,14 +162,18 @@ def format_status() -> str:
         )
         t1_tot = int(i.get("tier1_total", 0))
         t1_use = int(i.get("tier1_used", 0))
+        t2_tot = int(i.get("tier2_total", 0))
+        t2_use = int(i.get("tier2_used", 0))
         ev = int(i.get("evictions", 0))
-        if t1_tot > 0 or t1_use > 0 or ev > 0:
+        if t1_tot > 0 or t1_use > 0 or ev > 0 or t2_tot > 0 or t2_use > 0 or bool(i.get("tier2_enabled", False)):
             t0_tot = int(i.get("tier0_total", i["total_vram"]))
             t0_use = int(i.get("tier0_used", i["used_vram"]))
             line += (
                 f", tier0={t0_use / mib:.1f}/{t0_tot / mib:.1f} MiB, "
                 f"tier1={t1_use / mib:.1f}/{t1_tot / mib:.1f} MiB, evictions={ev}"
             )
+            if t2_tot > 0 or t2_use > 0 or bool(i.get("tier2_enabled", False)):
+                line += f", tier2={t2_use / mib:.1f}/{t2_tot / mib:.1f} MiB"
         lines.append(line)
     return "\n".join(lines)
 
