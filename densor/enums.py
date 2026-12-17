@@ -11,6 +11,8 @@ class Backend(StrEnum):
     CUDA = "cuda"
     MPS = "mps"
     CPU = "cpu"
+    DENSOR = "densor"
+    META = "meta"
     AUTO = "auto"
     CONTROLLER = "controller"
     OFFLINE = "offline"
