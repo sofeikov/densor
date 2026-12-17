@@ -70,6 +70,7 @@ class _CoTenantExecutionEngine:
         inputs: Sequence[Any] = (),
         allow_unreachable: bool = False,
         accumulate_grad: bool = True,
+        **kwargs: Any,
     ) -> tuple[Any, ...]:
         """Execute backward via C++ co-tenant engine or delegate to PyTorch.
 
@@ -81,6 +82,8 @@ class _CoTenantExecutionEngine:
             inputs: Optional target tensors or ``GradientEdge`` objects.
             allow_unreachable: Whether unused/unreachable ``inputs`` are permitted.
             accumulate_grad: Whether to accumulate gradients into leaf ``.grad``.
+            **kwargs: Additional PyTorch version-specific backward flags forwarded to
+                the wrapped engine (e.g. ``disallow_implicit_grad_accumulation``).
 
         Returns:
             Tuple of captured gradients (empty when ``accumulate_grad`` is ``True``).
@@ -113,6 +116,7 @@ class _CoTenantExecutionEngine:
             inputs,
             allow_unreachable,
             accumulate_grad,
+            **kwargs,
         )
 
     def queue_callback(self, callback: Callable[[], Any]) -> None:
