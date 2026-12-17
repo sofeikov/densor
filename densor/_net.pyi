@@ -22,6 +22,9 @@ class WirePayload:
     def __bytes__(self) -> bytes:
         """Copy the payload contents into a Python ``bytes`` object."""
 
+    def __buffer__(self, flags: int, /) -> memoryview:
+        """Expose the buffer protocol view over the underlying payload memory."""
+
     def __getitem__(self, key: int | builtins.slice) -> Any:
         """Return a byte integer or slice view (``WirePayload`` for step-1 slices)."""
 

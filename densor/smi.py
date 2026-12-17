@@ -758,7 +758,25 @@ def collect_snapshot(
             "tier0_used_bytes": tier0_used,
             "tier1_total_bytes": 0,
             "tier1_used_bytes": 0,
+            "tier0_shards": 0,
+            "tier1_shards": 0,
+            "tier1_pinned_bytes": 0,
+            "tier1_enabled": False,
+            "tier2_total_bytes": 0,
+            "tier2_used_bytes": 0,
+            "tier2_shards": 0,
+            "tier2_enabled": False,
+            "tier2_spills": 0,
+            "tier2_promotions": 0,
+            "tier2_prefetches": 0,
+            "nvme_cache_dir": None,
+            "nvme_budget_bytes": None,
+            "vram_budget_bytes": None,
+            "ram_budget_bytes": None,
             "evictions": 0,
+            "promotions": 0,
+            "tier0_to_tier1_bytes": 0,
+            "tier1_to_tier0_bytes": 0,
             "host_ram_total_bytes": _as_int(local_host.get("host_ram_total_bytes")),
             "host_ram_used_bytes": _as_int(local_host.get("host_ram_used_bytes")),
             "torch_allocated_bytes": 0,
@@ -973,6 +991,24 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
 
         lines.append(_format_row(col1_l1, col2_l1, col3_l1))
         lines.append(_format_row(col1_l2, col2_l2, col3_l2))
+        if status != WorkerStatus.OFFLINE and (
+            bool(w.get("tier2_enabled"))
+            or _as_int(w.get("tier2_total_bytes")) > 0
+            or _as_int(w.get("tier2_used_bytes")) > 0
+        ):
+            t2_used = _as_int(w.get("tier2_used_bytes"))
+            t2_total = _as_int(w.get("tier2_total_bytes"))
+            t2_sh = _as_int(w.get("tier2_shards"))
+            t2_sp = _as_int(w.get("tier2_spills"))
+            t2_pr = _as_int(w.get("tier2_promotions"))
+            t2_pf = _as_int(w.get("tier2_prefetches"))
+            lines.append(
+                _format_row(
+                    f"     Tier-2 NVMe (sh:{t2_sh})",
+                    _fmt_pair(t2_used, t2_total, 22),
+                    f"sp:{t2_sp} pr:{t2_pr} pf:{t2_pf}",
+                )
+            )
         lines.append(split)
 
     # Summary unified row
@@ -980,6 +1016,14 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
     u_t0_total = _as_int(unified.get("tier0_total_bytes"))
     u_t1_used = _as_int(unified.get("tier1_used_bytes"))
     u_t1_total = _as_int(unified.get("tier1_total_bytes"))
+    u_t2_used = _as_int(unified.get("tier2_used_bytes"))
+    u_t2_total = _as_int(unified.get("tier2_total_bytes"))
+    u_t2_shards = _as_int(unified.get("tier2_shards"))
+    any_tier2 = (
+        u_t2_total > 0
+        or u_t2_used > 0
+        or any(bool(w.get("tier2_enabled")) for w in workers)
+    )
     pool_used = _as_int(unified.get("pool_used_bytes"), u_t0_used + u_t1_used)
     pool_total = _as_int(unified.get("pool_total_bytes"), u_t0_total + u_t1_total)
     u_shards = _as_int(unified.get("num_shards"))
@@ -1005,6 +1049,14 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
 
     lines.append(_format_row(f"  *  {'Densor Unified (densor:0)':<26} {'UNIFIED':>7}", _fmt_pair(u_t0_used, u_t0_total, 22), _fmt_pair(u_t1_used, u_t1_total, 20)))
     lines.append(_format_row(f"     {nodes_summary}", pool_cand, u_col3_l2))
+    if any_tier2:
+        lines.append(
+            _format_row(
+                f"     Tier-2 NVMe Pool (sh:{u_t2_shards})",
+                _fmt_pair(u_t2_used, u_t2_total, 22),
+                "NVMe mmap active",
+            )
+        )
 
     local_host = snapshot.get("local_host")
     if isinstance(local_host, dict) and _as_int(local_host.get("host_ram_total_bytes")) > 0:

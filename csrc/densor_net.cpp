@@ -6,6 +6,7 @@
 
 #include <torch/extension.h>
 #include <ATen/ATen.h>
+#include <ATen/Context.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Half.h>
 #include <pybind11/pybind11.h>
@@ -93,8 +94,11 @@ struct NetError {
 }
 
 // ---------------------------------------------------------------------------
-// Staging buffer pool
+// Limits & Staging buffer pool
 // ---------------------------------------------------------------------------
+
+static constexpr uint64_t kMaxHeaderBytes = 64ULL * 1024ULL * 1024ULL;
+static constexpr size_t kMaxPayloadBytes = static_cast<size_t>(16ULL * 1024ULL * 1024ULL * 1024ULL);
 
 class StagingPool;
 
@@ -109,28 +113,32 @@ struct Block {
 
 class StagingPool {
  public:
-  explicit StagingPool(size_t budget) : budget_bytes_(budget) {}
+  explicit StagingPool(size_t budget) : budget_bytes_(budget), can_pin_(at::hasCUDA()) {}
 
   void set_budget(size_t budget) {
-    std::lock_guard<std::mutex> lock(mu_);
-    budget_bytes_ = budget;
-    // Evict idle cached blocks that no longer fit a lowered/disabled budget so
-    // subsequent large requests deterministically exercise the fallback path.
-    for (auto it = free_lists_.begin();
-         it != free_lists_.end() && (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_);) {
-      auto& vec = it->second;
-      while (!vec.empty() && (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_)) {
-        Block* victim = vec.back();
-        vec.pop_back();
-        allocated_bytes_ -= victim->capacity;
-        freed_++;
-        delete victim;
+    std::vector<Block*> evicted;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      budget_bytes_ = budget;
+      for (auto it = free_lists_.begin();
+           it != free_lists_.end() && (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_);) {
+        auto& vec = it->second;
+        while (!vec.empty() && (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_)) {
+          Block* victim = vec.back();
+          vec.pop_back();
+          allocated_bytes_ = allocated_bytes_ >= victim->capacity ? allocated_bytes_ - victim->capacity : 0;
+          freed_++;
+          evicted.push_back(victim);
+        }
+        if (vec.empty()) {
+          it = free_lists_.erase(it);
+        } else {
+          ++it;
+        }
       }
-      if (vec.empty()) {
-        it = free_lists_.erase(it);
-      } else {
-        ++it;
-      }
+    }
+    for (Block* victim : evicted) {
+      delete victim;
     }
   }
 
@@ -140,54 +148,73 @@ class StagingPool {
   }
 
   static size_t size_class_for(size_t requested) {
-    if (requested <= 4096) {
-      return 4096;
-    }
-    constexpr size_t kPow2Limit = 8 * 1024 * 1024;
-    if (requested <= kPow2Limit) {
-      size_t c = 1;
-      while (c < requested) {
-        c <<= 1;
-      }
-      return c;
-    }
     constexpr size_t kAlign = 1024 * 1024;
-    return ((requested + kAlign - 1) / kAlign) * kAlign;
+    if (requested > kMaxPayloadBytes || requested > std::numeric_limits<size_t>::max() - kAlign + 1) {
+      throw std::invalid_argument("requested payload size exceeds maximum limit");
+    }
+    size_t cls = 0;
+    if (requested <= 4096) {
+      cls = 4096;
+    } else {
+      constexpr size_t kPow2Limit = 8 * 1024 * 1024;
+      if (requested <= kPow2Limit) {
+        size_t c = 1;
+        while (c < requested) {
+          c <<= 1;
+        }
+        cls = c;
+      } else {
+        cls = ((requested + kAlign - 1) / kAlign) * kAlign;
+      }
+    }
+    if (cls > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      throw std::invalid_argument("size class exceeds int64_t limit");
+    }
+    return cls;
   }
 
   std::shared_ptr<Block> acquire(size_t requested) {
+    if (requested > kMaxPayloadBytes) {
+      throw std::invalid_argument("requested payload size exceeds maximum limit");
+    }
     size_t cls = size_class_for(requested == 0 ? 1 : requested);
-    Block* b = nullptr;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      auto it = free_lists_.find(cls);
-      if (it != free_lists_.end() && !it->second.empty()) {
-        b = it->second.back();
-        it->second.pop_back();
-        in_use_bytes_ += b->capacity;
-        reuse_hits_++;
-        return std::shared_ptr<Block>(b, [](Block* ptr) { ptr->pool->release(ptr); });
+      if (budget_bytes_ > 0) {
+        auto it = free_lists_.find(cls);
+        if (it != free_lists_.end() && !it->second.empty()) {
+          Block* cached = it->second.back();
+          it->second.pop_back();
+          if (it->second.empty()) {
+            free_lists_.erase(it);
+          }
+          in_use_bytes_ += cached->capacity;
+          reuse_hits_++;
+          return std::shared_ptr<Block>(cached, [](Block* ptr) { ptr->pool->release(ptr); });
+        }
       }
     }
 
-    b = new Block();
+    auto b = std::make_unique<Block>();
     b->pool = this;
     b->capacity = cls;
     b->size_class = cls;
     bool allocate_pooled = false;
+    std::vector<Block*> evicted;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (budget_bytes_ > 0 && allocated_bytes_ + cls > budget_bytes_) {
+      if (budget_bytes_ > 0 && cls <= budget_bytes_ && allocated_bytes_ > budget_bytes_ - cls) {
         // Reclaim idle cached blocks from other size classes so a large
         // transfer can use the budget instead of leaking it to small blocks.
-        for (auto it = free_lists_.begin(); it != free_lists_.end() && allocated_bytes_ + cls > budget_bytes_;) {
+        for (auto it = free_lists_.begin();
+             it != free_lists_.end() && allocated_bytes_ > budget_bytes_ - cls;) {
           auto& vec = it->second;
-          while (!vec.empty() && allocated_bytes_ + cls > budget_bytes_) {
+          while (!vec.empty() && allocated_bytes_ > budget_bytes_ - cls) {
             Block* victim = vec.back();
             vec.pop_back();
-            allocated_bytes_ -= victim->capacity;
+            allocated_bytes_ = allocated_bytes_ >= victim->capacity ? allocated_bytes_ - victim->capacity : 0;
             freed_++;
-            delete victim;
+            evicted.push_back(victim);
           }
           if (vec.empty()) {
             it = free_lists_.erase(it);
@@ -196,7 +223,7 @@ class StagingPool {
           }
         }
       }
-      allocate_pooled = budget_bytes_ > 0 && (allocated_bytes_ + cls <= budget_bytes_);
+      allocate_pooled = budget_bytes_ > 0 && cls <= budget_bytes_ && allocated_bytes_ <= budget_bytes_ - cls;
       if (allocate_pooled) {
         allocated_bytes_ += cls;
         in_use_bytes_ += cls;
@@ -206,25 +233,46 @@ class StagingPool {
         allocations_++;
       }
     }
+    for (Block* victim : evicted) {
+      delete victim;
+    }
+
     b->pooled = allocate_pooled;
     try {
-      b->storage = at::empty({static_cast<int64_t>(cls)},
-                             at::TensorOptions().dtype(at::kByte).pinned_memory(true));
+      if (can_pin_.load(std::memory_order_relaxed)) {
+        try {
+          b->storage = at::empty({static_cast<int64_t>(cls)},
+                                 at::TensorOptions().dtype(at::kByte).pinned_memory(true));
+        } catch (...) {
+          can_pin_.store(false, std::memory_order_relaxed);
+          b->storage = at::empty({static_cast<int64_t>(cls)},
+                                 at::TensorOptions().dtype(at::kByte));
+        }
+      } else {
+        b->storage = at::empty({static_cast<int64_t>(cls)},
+                               at::TensorOptions().dtype(at::kByte));
+      }
+      b->data = b->storage.data_ptr<uint8_t>();
     } catch (...) {
-      b->storage = at::empty({static_cast<int64_t>(cls)},
-                             at::TensorOptions().dtype(at::kByte));
+      if (allocate_pooled) {
+        std::lock_guard<std::mutex> lock(mu_);
+        allocated_bytes_ = allocated_bytes_ >= cls ? allocated_bytes_ - cls : 0;
+        in_use_bytes_ = in_use_bytes_ >= cls ? in_use_bytes_ - cls : 0;
+      }
+      throw;
     }
-    b->data = b->storage.data_ptr<uint8_t>();
+
     if (allocate_pooled) {
       std::lock_guard<std::mutex> lock(mu_);
       // If the budget was lowered concurrently, re-check and demote if over.
       if (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_) {
-        allocated_bytes_ -= cls;
-        in_use_bytes_ -= cls;
+        allocated_bytes_ = allocated_bytes_ >= cls ? allocated_bytes_ - cls : 0;
+        in_use_bytes_ = in_use_bytes_ >= cls ? in_use_bytes_ - cls : 0;
         b->pooled = false;
       }
     }
-    return std::shared_ptr<Block>(b, [](Block* ptr) { ptr->pool->release(ptr); });
+    Block* raw_b = b.release();
+    return std::shared_ptr<Block>(raw_b, [](Block* ptr) { ptr->pool->release(ptr); });
   }
 
   void release(Block* b) {
@@ -235,37 +283,68 @@ class StagingPool {
       delete b;
       return;
     }
-    std::lock_guard<std::mutex> lock(mu_);
-    in_use_bytes_ = in_use_bytes_ >= b->capacity ? in_use_bytes_ - b->capacity : 0;
-    free_lists_[b->size_class].push_back(b);
-    releases_++;
+    bool should_free = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      in_use_bytes_ = in_use_bytes_ >= b->capacity ? in_use_bytes_ - b->capacity : 0;
+      releases_++;
+      if (budget_bytes_ == 0 || allocated_bytes_ > budget_bytes_) {
+        allocated_bytes_ = allocated_bytes_ >= b->capacity ? allocated_bytes_ - b->capacity : 0;
+        freed_++;
+        should_free = true;
+      } else {
+        free_lists_[b->size_class].push_back(b);
+      }
+    }
+    if (should_free) {
+      delete b;
+    }
   }
 
   py::dict stats() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    size_t free_blocks = 0;
+    size_t budget_bytes = 0;
+    size_t allocated_bytes = 0;
+    size_t in_use_bytes = 0;
     size_t free_bytes = 0;
-    for (const auto& kv : free_lists_) {
-      free_blocks += kv.second.size();
-      free_bytes += kv.second.size() * kv.first;
+    size_t free_blocks = 0;
+    size_t allocations = 0;
+    size_t reuse_hits = 0;
+    size_t releases = 0;
+    size_t fallbacks = 0;
+    size_t freed = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      budget_bytes = budget_bytes_;
+      allocated_bytes = allocated_bytes_;
+      in_use_bytes = in_use_bytes_;
+      allocations = allocations_;
+      reuse_hits = reuse_hits_;
+      releases = releases_;
+      fallbacks = fallbacks_;
+      freed = freed_;
+      for (const auto& kv : free_lists_) {
+        free_blocks += kv.second.size();
+        free_bytes += kv.second.size() * kv.first;
+      }
     }
     py::dict d;
-    d["budget_bytes"] = budget_bytes_;
-    d["allocated_bytes"] = allocated_bytes_;
-    d["in_use_bytes"] = in_use_bytes_;
+    d["budget_bytes"] = budget_bytes;
+    d["allocated_bytes"] = allocated_bytes;
+    d["in_use_bytes"] = in_use_bytes;
     d["free_bytes"] = free_bytes;
     d["free_blocks"] = free_blocks;
-    d["allocations"] = allocations_;
-    d["reuse_hits"] = reuse_hits_;
-    d["releases"] = releases_;
-    d["fallbacks"] = fallbacks_;
-    d["freed"] = freed_;
+    d["allocations"] = allocations;
+    d["reuse_hits"] = reuse_hits;
+    d["releases"] = releases;
+    d["fallbacks"] = fallbacks;
+    d["freed"] = freed;
     return d;
   }
 
  private:
   mutable std::mutex mu_;
   size_t budget_bytes_;
+  std::atomic<bool> can_pin_{false};
   size_t allocated_bytes_ = 0;
   size_t in_use_bytes_ = 0;
   size_t allocations_ = 0;
@@ -329,7 +408,7 @@ class WirePayload {
     sub->data = buf_->data + start;
     sub->size = length;
     sub->writable = buf_->writable;
-    sub->owner = buf_;
+    sub->owner = buf_->owner ? buf_->owner : buf_;
     return WirePayload(std::move(sub));
   }
 
@@ -369,12 +448,12 @@ static WirePayload payload_from_tensor(const at::Tensor& input) {
     return WirePayload();
   }
   const size_t nbytes = static_cast<size_t>(t.numel()) * static_cast<size_t>(t.element_size());
-  if (t.device().is_cpu() && t.is_contiguous()) {
+  if (t.device().is_cpu() && t.is_contiguous() && !t.is_neg() && !t.is_conj()) {
     auto owner_t = std::make_shared<at::Tensor>(t);
     auto buf = std::make_shared<Buffer>();
     buf->data = static_cast<uint8_t*>(t.data_ptr());
     buf->size = nbytes;
-    buf->writable = true;
+    buf->writable = false;
     buf->owner = owner_t;
     return WirePayload(std::move(buf));
   }
@@ -399,7 +478,7 @@ static WirePayload payload_copy_from_tensor(const at::Tensor& input) {
   }
   const size_t nbytes = static_cast<size_t>(t.numel()) * static_cast<size_t>(t.element_size());
   auto block = g_pool->acquire(nbytes);
-  if (t.device().is_cpu() && t.is_contiguous()) {
+  if (t.device().is_cpu() && t.is_contiguous() && !t.is_neg() && !t.is_conj()) {
     GilRelease release;
     std::memcpy(block->data, t.data_ptr(), nbytes);
     return payload_from_block(block, nbytes);
@@ -429,6 +508,9 @@ static at::Tensor tensor_from_payload(const WirePayload& payload) {
 static WirePayload concat_payloads(const std::vector<WirePayload>& payloads) {
   size_t total = 0;
   for (const auto& p : payloads) {
+    if (p.size() > kMaxPayloadBytes - total) {
+      throw std::invalid_argument("concatenated payload exceeds maximum payload limit");
+    }
     total += p.size();
   }
   if (total == 0) {
@@ -488,7 +570,10 @@ static void poll_fd(int fd, short events, double deadline) {
 }
 
 static double make_deadline(double timeout) {
-  if (timeout < 0.0) {
+  if (std::isnan(timeout)) {
+    throw NetError{NetErrKind::VALUE_ERROR, 0, "socket timeout cannot be NaN"};
+  }
+  if (timeout < 0.0 || std::isinf(timeout)) {
     return -1.0;
   }
   return monotonic_seconds() + timeout;
@@ -606,8 +691,6 @@ struct RecvFrameResult {
 };
 
 static RecvFrameResult recv_frame_nogil(int fd, double deadline) {
-  static constexpr uint64_t kMaxHeaderBytes = 64ULL * 1024ULL * 1024ULL;
-  static constexpr uint64_t kMaxPayloadBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
   uint8_t prefix[16];
   recv_exact_nogil(fd, prefix, 16, deadline);
   uint64_t header_len = read_be64(prefix);
@@ -615,7 +698,7 @@ static RecvFrameResult recv_frame_nogil(int fd, double deadline) {
   if (header_len > kMaxHeaderBytes) {
     throw NetError{NetErrKind::VALUE_ERROR, 0, "frame header length exceeds limit"};
   }
-  if (payload_len > kMaxPayloadBytes) {
+  if (payload_len > static_cast<uint64_t>(kMaxPayloadBytes)) {
     throw NetError{NetErrKind::VALUE_ERROR, 0, "frame payload length exceeds limit"};
   }
   RecvFrameResult result;
@@ -654,6 +737,9 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
   if (src_size == 0) {
     return WirePayload();
   }
+  if (src_size > kMaxPayloadBytes) {
+    throw std::invalid_argument("lz4 input exceeds maximum payload limit");
+  }
   const uint8_t* src = in.data();
   const size_t bound = lz4_compress_bound(src_size);
   auto block = g_pool->acquire(bound);
@@ -679,7 +765,7 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
       *token = static_cast<uint8_t>(lit_len << 4);
     }
     if (lit_len > 0) {
-      if (op + lit_len > bound) throw std::runtime_error("lz4 output overflow");
+      if (lit_len > bound - op) throw std::runtime_error("lz4 output overflow");
       std::memcpy(dst + op, lit, lit_len);
       op += lit_len;
     }
@@ -690,7 +776,7 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
     return payload_from_block(block, op);
   }
 
-  std::vector<int32_t> table(1u << 14, -1);
+  std::vector<int64_t> table(1u << 14, -1);
   const size_t mf_limit = src_size - 12;
   const size_t match_limit = src_size - 5;
   size_t anchor = 0;
@@ -698,8 +784,8 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
   while (ip < mf_limit) {
     uint32_t seq = lz4_read32(src + ip);
     uint32_t h = lz4_hash(seq);
-    int32_t ref = table[h];
-    table[h] = static_cast<int32_t>(ip);
+    int64_t ref = table[h];
+    table[h] = static_cast<int64_t>(ip);
     if (ref < 0 || ip - static_cast<size_t>(ref) > 65535 ||
         lz4_read32(src + static_cast<size_t>(ref)) != seq) {
       ip++;
@@ -736,12 +822,12 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
       *token = static_cast<uint8_t>(lit_len << 4);
     }
     if (lit_len > 0) {
-      if (op + lit_len > bound) throw std::runtime_error("lz4 output overflow");
+      if (lit_len > bound - op) throw std::runtime_error("lz4 output overflow");
       std::memcpy(dst + op, src + anchor, lit_len);
       op += lit_len;
     }
     size_t offset = ip - static_cast<size_t>(ref);
-    if (op + 2 > bound) throw std::runtime_error("lz4 output overflow");
+    if (bound - op < 2) throw std::runtime_error("lz4 output overflow");
     dst[op++] = static_cast<uint8_t>(offset & 0xff);
     dst[op++] = static_cast<uint8_t>((offset >> 8) & 0xff);
     size_t ml = match_len - 4;
@@ -761,7 +847,7 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
     ip += match_len;
     anchor = ip;
     if (ip < mf_limit && ip >= 2) {
-      table[lz4_hash(lz4_read32(src + ip - 2))] = static_cast<int32_t>(ip - 2);
+      table[lz4_hash(lz4_read32(src + ip - 2))] = static_cast<int64_t>(ip - 2);
     }
   }
   emit_last_literals(src + anchor, src_size - anchor);
@@ -769,7 +855,13 @@ static WirePayload lz4_compress_payload(const WirePayload& in) {
 }
 
 static WirePayload lz4_decompress_payload(const WirePayload& in, size_t expected_size) {
+  if (expected_size > kMaxPayloadBytes) {
+    throw std::invalid_argument("lz4 expected_size exceeds maximum payload limit");
+  }
   if (expected_size == 0) {
+    if (in.size() != 0) {
+      throw std::invalid_argument("non-empty lz4 payload for zero expected_size");
+    }
     return WirePayload();
   }
   const uint8_t* src = in.data();
@@ -787,13 +879,17 @@ static WirePayload lz4_decompress_payload(const WirePayload& in, size_t expected
           throw std::invalid_argument("truncated lz4 literal length");
         }
         uint8_t b = src[ip++];
+        if (lit_len > src_size - ip || static_cast<size_t>(b) > (src_size - ip) - lit_len ||
+            lit_len > expected_size - op || static_cast<size_t>(b) > (expected_size - op) - lit_len) {
+          throw std::invalid_argument("corrupt lz4 literal run");
+        }
         lit_len += b;
         if (b != 255) {
           break;
         }
       }
     }
-    if (ip + lit_len > src_size || op + lit_len > expected_size) {
+    if (lit_len > src_size - ip || lit_len > expected_size - op) {
       throw std::invalid_argument("corrupt lz4 literal run");
     }
     if (lit_len > 0) {
@@ -804,7 +900,7 @@ static WirePayload lz4_decompress_payload(const WirePayload& in, size_t expected
     if (ip == src_size) {
       break;
     }
-    if (ip + 2 > src_size) {
+    if (src_size - ip < 2) {
       throw std::invalid_argument("truncated lz4 match offset");
     }
     size_t offset = static_cast<size_t>(src[ip]) | (static_cast<size_t>(src[ip + 1]) << 8);
@@ -819,16 +915,20 @@ static WirePayload lz4_decompress_payload(const WirePayload& in, size_t expected
           throw std::invalid_argument("truncated lz4 match length");
         }
         uint8_t b = src[ip++];
+        if (expected_size - op < 4 || match_len > (expected_size - op - 4) ||
+            static_cast<size_t>(b) > (expected_size - op - 4) - match_len) {
+          throw std::invalid_argument("corrupt lz4 match run");
+        }
         match_len += b;
         if (b != 255) {
           break;
         }
       }
     }
-    match_len += 4;
-    if (op + match_len > expected_size) {
+    if (expected_size - op < 4 || match_len > (expected_size - op - 4)) {
       throw std::invalid_argument("corrupt lz4 match run");
     }
+    match_len += 4;
     size_t match_pos = op - offset;
     if (offset >= match_len) {
       std::memcpy(dst + op, dst + match_pos, match_len);
@@ -940,8 +1040,11 @@ static uint8_t float_to_fp8_e4m3(float value) {
     return 0x7f;
   }
   uint8_t sign = std::signbit(value) ? 0x80 : 0x00;
+  if (std::isinf(value)) {
+    return static_cast<uint8_t>(sign | 0x7f);
+  }
   float ax = std::fabs(value);
-  if (std::isinf(ax) || ax > 448.0f) {
+  if (ax > 448.0f) {
     ax = 448.0f;
   }
   if (ax == 0.0f) {
@@ -1124,19 +1227,15 @@ static std::pair<WirePayload, double> cast_to_wire(const WirePayload& input,
   double scale = 1.0;
   if (wire == DType::FP8_E4M3 || wire == DType::FP8_E5M2) {
     double amax = 0.0;
-    bool has_nonfinite = false;
     for (size_t i = 0; i < numel; ++i) {
       double v = read_double_element(orig, input.data() + i * in_elem);
       if (!std::isfinite(v)) {
-        has_nonfinite = true;
         continue;
       }
       amax = std::max(amax, std::fabs(v));
     }
     double max_repr = (wire == DType::FP8_E4M3) ? 448.0 : 57344.0;
-    if (amax > 0.0 && !has_nonfinite) {
-      scale = amax / max_repr;
-    } else if (amax > 0.0 && has_nonfinite) {
+    if (amax > 0.0) {
       scale = amax / max_repr;
     }
     if (!std::isfinite(scale) || scale <= 0.0) {
@@ -1145,16 +1244,15 @@ static std::pair<WirePayload, double> cast_to_wire(const WirePayload& input,
   }
   auto block = g_pool->acquire(numel * out_elem);
   uint8_t* out = block->data;
-  double inv_scale = 1.0 / scale;
   for (size_t i = 0; i < numel; ++i) {
     double v = read_double_element(orig, input.data() + i * in_elem);
     if (wire == DType::BF16) {
       write_double_element(wire, out + i * out_elem, v);
     } else if (wire == DType::FP8_E4M3) {
-      float sv = static_cast<float>(v * inv_scale);
+      float sv = static_cast<float>(v / scale);
       *reinterpret_cast<uint8_t*>(out + i * out_elem) = float_to_fp8_e4m3(sv);
     } else {
-      float sv = static_cast<float>(v * inv_scale);
+      float sv = static_cast<float>(v / scale);
       *reinterpret_cast<uint8_t*>(out + i * out_elem) = float_to_fp8_e5m2(sv);
     }
   }
@@ -1178,8 +1276,8 @@ static WirePayload cast_from_wire(const WirePayload& input,
   if (in_elem == 0 || out_elem == 0 || input.size() % in_elem != 0) {
     throw std::invalid_argument("wire payload size is not aligned to wire dtype");
   }
-  if (!std::isfinite(scale) || scale == 0.0) {
-    scale = 1.0;
+  if (!std::isfinite(scale) || scale <= 0.0) {
+    throw std::invalid_argument("wire cast scale must be finite and positive");
   }
   size_t numel = input.size() / in_elem;
   if (numel == 0) {
@@ -1289,10 +1387,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("staging_stats", []() { return g_pool->stats(); });
   m.def("codec_stats", &codec_stats);
 
+  struct PyBufferGuard {
+    Py_buffer view{};
+    bool active = false;
+    ~PyBufferGuard() { release(); }
+    void release() {
+      if (active) {
+        PyBuffer_Release(&view);
+        active = false;
+      }
+    }
+  };
+
   m.def("send_frame_fd",
         [](int fd, py::object header_obj, py::object payload_obj, double timeout) -> uint64_t {
-          Py_buffer hview;
-          bool have_h = false;
+          PyBufferGuard hguard;
           bool header_is_unicode = false;
           const char* hptr = nullptr;
           Py_ssize_t hlen = 0;
@@ -1303,25 +1412,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
               throw py::error_already_set();
             }
           } else {
-            if (PyObject_GetBuffer(header_obj.ptr(), &hview, PyBUF_SIMPLE) != 0) {
+            if (PyObject_GetBuffer(header_obj.ptr(), &hguard.view, PyBUF_SIMPLE) != 0) {
               throw py::error_already_set();
             }
-            have_h = true;
-            hptr = static_cast<const char*>(hview.buf);
-            hlen = hview.len;
+            hguard.active = true;
+            hptr = static_cast<const char*>(hguard.view.buf);
+            hlen = hguard.view.len;
           }
-          Py_buffer pview;
-          bool have_p = false;
+          if (hlen < 0 || static_cast<uint64_t>(hlen) > kMaxHeaderBytes) {
+            throw std::invalid_argument("frame header length exceeds limit");
+          }
+          PyBufferGuard pguard;
           const uint8_t* pptr = nullptr;
           size_t plen = 0;
           if (!payload_obj.is_none()) {
-            if (PyObject_GetBuffer(payload_obj.ptr(), &pview, PyBUF_SIMPLE) != 0) {
-              if (have_h) PyBuffer_Release(&hview);
+            if (PyObject_GetBuffer(payload_obj.ptr(), &pguard.view, PyBUF_SIMPLE) != 0) {
               throw py::error_already_set();
             }
-            have_p = true;
-            pptr = static_cast<const uint8_t*>(pview.buf);
-            plen = static_cast<size_t>(pview.len);
+            pguard.active = true;
+            if (pguard.view.len < 0 || static_cast<uint64_t>(pguard.view.len) > static_cast<uint64_t>(kMaxPayloadBytes)) {
+              throw std::invalid_argument("frame payload length exceeds limit");
+            }
+            pptr = static_cast<const uint8_t*>(pguard.view.buf);
+            plen = static_cast<size_t>(pguard.view.len);
           }
           std::vector<uint8_t> header_frame(16 + static_cast<size_t>(hlen));
           write_be64(header_frame.data(), static_cast<uint64_t>(hlen));
@@ -1344,8 +1457,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             err = NetError{NetErrKind::VALUE_ERROR, 0, e.what()};
             failed = true;
           }
-          if (have_p) PyBuffer_Release(&pview);
-          if (have_h) PyBuffer_Release(&hview);
+          pguard.release();
+          hguard.release();
           (void)header_is_unicode;
           if (failed) {
             raise_net_error(err);

@@ -11,8 +11,8 @@ class Backend(StrEnum):
     CUDA = "cuda"
     MPS = "mps"
     CPU = "cpu"
-    META = "meta"
     DENSOR = "densor"
+    META = "meta"
     AUTO = "auto"
     CONTROLLER = "controller"
     OFFLINE = "offline"
@@ -415,6 +415,8 @@ class WireCompression(StrEnum):
     """Optional wire payload compression codecs."""
 
     OFF = "off"
+    NONE = "none"
+    RAW = "raw"
     LZ4 = "lz4"
 
 

@@ -54,7 +54,7 @@ Exposed API:
 | `payload_copy_from_tensor(tensor)` | Snapshot copy into a pooled CPU/pinned staging buffer (used for asynchronous PUT and mutable worker shards so later source mutation cannot race with the wire). |
 | `tensor_from_payload(payload)` | Zero-copy `uint8` Torch tensor backed by the payload buffer with a custom deleter retaining the buffer/lease until the tensor is collected. |
 | `cast_to_wire(payload, orig_dtype, wire_dtype)` / `cast_from_wire(payload, wire_dtype, orig_dtype, scale)` | Native floating-point conversion including BF16 and FP8 E4M3FN/E5M2 with per-segment scale. |
-| `lz4_compress(payload)` / `lz4_decompress(payload, raw_nbytes)` | Vendored LZ4 block codec operating natively on buffers. |
+| `lz4_compress(payload)` / `lz4_decompress(payload, raw_nbytes)` | Minimal LZ4 block-format compatible encoder/decoder operating natively on `WirePayload` buffers with `kMaxPayloadBytes` (16 GiB) bounds enforcement. |
 | `concat_payloads(payloads)` | Single native copy concatenating encoded segments into one pooled buffer. |
 | `configure_staging_budget(bytes)` / `staging_stats()` / `codec_stats()` | Staging pool configuration, pool telemetry, and wire codec counters. |
 
@@ -62,10 +62,10 @@ Python facade `densor/transport.py` wraps optional import, configuration resolut
 
 ### 3.2 Staging Buffer Pool
 
-- Process-global `StagingPool` with size-class reuse, configurable byte budget (`DENSOR_STAGING_POOL_BYTES`, default 64 MiB), and thread-safe free lists.
-- Attempts pinned host allocation via `at::empty(..., pinned_memory(true))` (uses PyTorch's caching host allocator / `cudaHostAlloc` underneath on CUDA builds). If pinned allocation is unavailable, falls back to regular CPU storage.
-- Returned `std::shared_ptr` blocks carry a release hook that returns the block to the pool when the last `WirePayload` or tensor view is destroyed. When a new size class would exceed the budget, idle cached blocks from other classes are evicted first (`staging_stats()["freed"]`) so large transfers can reuse the full budget; blocks still exceeding the budget are served as non-pooled allocations so correctness never depends on pool capacity.
-- Large receive buffers are allocated directly from the pool; payloads are filled in-place by the native recv loop, avoiding intermediate byte strings.
+- Process-global `StagingPool` with size-class reuse, configurable byte budget (`DENSOR_STAGING_POOL_BYTES`, default 64 MiB; supports integer bytes or human-readable sizes such as `"128MiB"`), and thread-safe free lists.
+- Uses `at::hasCUDA()` (with an atomic fallback latch) to allocate pinned host buffers via `at::empty(..., pinned_memory(true))` on CUDA builds while avoiding C++ exception overhead on CPU/macOS builds.
+- Returned `std::shared_ptr` blocks carry a release hook that returns the block to the pool (or frees it immediately outside the mutex when the budget was lowered or set to `0`) when the last `WirePayload` or tensor view is destroyed. When a new size class would exceed the budget, idle cached blocks from other classes are evicted first (`staging_stats()["freed"]`) outside the pool mutex so large transfers can reuse the budget without GC re-entrancy deadlocks; blocks still exceeding the budget are served as non-pooled allocations so correctness never depends on pool capacity.
+- Large receive buffers are allocated directly from the pool; payloads are filled in-place by the native recv loop, avoiding intermediate byte strings. Long-lived CPU worker Tier-0 and Tier-1 shard storage clones incoming `WirePayload`-backed CPU tensors into tightly-sized regular/pinned tensors so persistent shards do not pin `StagingPool` blocks.
 - Large `GET`/`GET_SLICE` responses and `PUT` uploads use `WirePayload` snapshot copies backed by pooled buffers; contiguous CPU views are available through `payload_from_tensor()` where caller ownership guarantees immutability. `unpack_tensor()` wraps native payloads via `tensor_from_payload()` and zero-copy dtype/shape views instead of copying into `bytearray`.
 - Telemetry reports pooled bytes, in-use bytes, allocation count, reuse hits, and budget fallback count.
 
@@ -79,14 +79,20 @@ The frame layout remains `!QQ` (`header_len`, `payload_len`) + UTF-8 JSON header
 ```json
 "wire": {
   "codec": "lz4" | "none",
-  "wire_dtype": "bf16" | "fp8_e4m3fn" | "fp8_e5m2" | null,
-  "orig_dtype": "float32" | ...,
+  "wire_dtype": "bf16" | "fp8_e4m3fn" | "fp8_e5m2",
   "raw_nbytes": 4194304,
-  "scale": 0.001234,
-  "segments": [ ... ]
+  "segments": [
+    {
+      "dtype": "float32",
+      "wire_dtype": "fp8_e4m3fn",
+      "scale": 0.001234,
+      "nbytes": 4194304,
+      "wire_nbytes": 1048576
+    }
+  ]
 }
 ```
-`raw_nbytes` is the uncompressed byte length of the (possibly cast) payload; `segments` is present for concatenated multi-tensor payloads. `scale` is the absmax scaling factor for FP8. The receiver validates sizes, decompresses, and casts back to the original dtype; `wire` is removed from the header before Python dispatch so handlers observe the unchanged logical request/response.
+`raw_nbytes` is present when `codec == "lz4"` and equals the uncompressed byte length of the (possibly cast) payload. When dtype casting is applied, `wire_dtype` and `segments` are emitted; each segment records its original `dtype`, target `wire_dtype` (or `""` if uncast, such as `float16`/`bfloat16` under `wire_dtype="bf16"`), positive finite FP8 absmax `scale`, original `nbytes`, and `wire_nbytes`. The receiver validates all sizes, decompresses, and casts back to the original dtype; `wire` is removed from the header before Python dispatch so handlers observe the unchanged logical request/response.
 
 **Ordering:** cast → compress. Compression is attempted only for payloads at least `DENSOR_WIRE_COMPRESS_MIN_BYTES` (default 4096); if LZ4 output is not smaller than the input, the frame falls back to `codec: "none"`. Cast is applied only to floating-point tensor descriptors (`float16`, `bfloat16`, `float32`, `float64`); int/bool/complex/unknown payloads skip casting. If neither layer applies, no `wire` metadata is emitted and raw bytes are sent.
 
@@ -121,7 +127,7 @@ The frame layout remains `!QQ` (`header_len`, `payload_len`) + UTF-8 JSON header
 - Pool exhaustion serves regular allocations; high-water telemetry records fallback.
 - `bytes(payload)` remains available for explicit legacy conversions/tests but is not used in hot paths.
 - Incompressible payloads fall back to raw without failing; invalid LZ4 streams or mismatched `raw_nbytes` are rejected before casting.
-- FP8 scaling uses per-segment absmax with representable max 448 (`e4m3fn`) / 57344 (`e5m2`); all-zero tensors use scale 1.0. NaN/Inf handling follows IEEE/FP8 conversion rules with clamping for finite values.
+- FP8 scaling uses per-segment absmax with representable max 448 (`e4m3fn`) / 57344 (`e5m2`); all-zero tensors use scale 1.0. Native scaling divides directly by `scale` (`v / scale`) to avoid reciprocal overflow on tiny `float64` values, and `e4m3fn` maps `±Inf` to NaN (`sign | 0x7f`) matching OCP E4M3FN / `torch.float8_e4m3fn`.
 - Lossy cast is opt-in; both controller and worker must enable compatible settings and negotiate via `PING`.
 - Pin memory allocation may fail on some CI environments; the pool transparently falls back to page-aligned regular CPU storage.
 

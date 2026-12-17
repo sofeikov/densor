@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import json
+import math
 import os
 import socket
 import struct
@@ -15,7 +17,7 @@ import torch
 import densor._net as net
 import densor.protocol as protocol
 from densor import transport
-from densor.client import ClusterClient
+from densor.client import ClusterClient, WorkerClient
 from densor.enums import RpcCommand, WireCompression, WireDtype
 from densor.protocol import pack_tensor_payload, unpack_tensor
 from densor.worker import DensorWorker, _serve_client
@@ -136,30 +138,23 @@ class NativeTransportTests(unittest.TestCase):
         del data
         gc.collect()
         self.assertEqual(bytes(sliced), b"cdef")
-        # Release earlier lease holders before tightening the pool budget so
-        # accounting is independent of test execution order.
         del snap_t, sliced
         gc.collect()
 
-        # Small pool budget exercises reuse and fallback telemetry. Include any
-        # still-live leases left by earlier tests in the base budget so the
-        # assertions are deterministic regardless of test execution order.
-        in_use_before = int(net.staging_stats()["in_use_bytes"])
-        budget = in_use_before + 8192
-        net.configure_staging_budget(budget)
+        # Small pool budget exercises reuse and fallback telemetry.
+        net.configure_staging_budget(8192)
         before = net.staging_stats()
         p1 = net.payload_from_bytes(b"x" * 4096)
         p2 = net.payload_from_bytes(b"y" * 4096)
         del p1, p2
         gc.collect()
         p3 = net.payload_from_bytes(b"z" * 4096)
-        large_size = budget + 4096
-        large = net.payload_from_bytes(b"q" * large_size)
+        large = net.payload_from_bytes(b"q" * (256 * 1024))
         after = net.staging_stats()
         self.assertGreaterEqual(after["reuse_hits"], before["reuse_hits"] + 1)
         self.assertGreaterEqual(after["fallbacks"], before["fallbacks"] + 1)
         self.assertEqual(len(p3), 4096)
-        self.assertEqual(len(large), large_size)
+        self.assertEqual(len(large), 256 * 1024)
         del p3, large
         gc.collect()
 
@@ -374,6 +369,234 @@ class NativeTransportTests(unittest.TestCase):
             transport.resolve_wire_compression("gzip")
         with self.assertRaises(ValueError):
             transport.resolve_wire_dtype("int4")
+
+    def test_lz4_integer_overflow_and_zero_expected_guards(self) -> None:
+        """LZ4 decompression rejects 2^64-1 raw_nbytes, non-empty zero-expected, and bad frames."""
+        with self.assertRaises(ValueError):
+            net.lz4_decompress(net.payload_from_bytes(b"\x10a"), (1 << 64) - 1)
+        with self.assertRaises(ValueError):
+            net.lz4_decompress(net.payload_from_bytes(b"\x10a"), 0)
+        with self.assertRaises(ValueError):
+            net.lz4_decompress(net.payload_from_bytes(b"\xf0" + b"\xff" * 8 + b"\x00"), 32)
+        with self.assertRaises(ValueError):
+            transport.decode_frame_payload(
+                {"wire": {"codec": WireCompression.LZ4.value, "raw_nbytes": (1 << 64) - 1}},
+                b"\x10a",
+            )
+        with self.assertRaises(ValueError):
+            transport.decode_frame_payload(
+                {"wire": {"codec": WireCompression.LZ4.value, "raw_nbytes": True}},
+                b"\x10a",
+            )
+
+    def test_staging_budget_zero_evicts_and_prevents_reuse(self) -> None:
+        """Setting staging budget to 0 frees idle and in-flight blocks on release without reuse."""
+        net.configure_staging_budget(65536)
+        inflight = net.payload_from_bytes(b"a" * 4096)
+        idle = net.payload_from_bytes(b"b" * 4096)
+        del idle
+        gc.collect()
+
+        net.configure_staging_budget(0)
+        stats_mid = net.staging_stats()
+        self.assertEqual(stats_mid["free_blocks"], 0)
+        self.assertEqual(stats_mid["budget_bytes"], 0)
+        freed_before = stats_mid["freed"]
+        hits_before = stats_mid["reuse_hits"]
+
+        del inflight
+        gc.collect()
+        stats_after_release = net.staging_stats()
+        self.assertGreaterEqual(stats_after_release["freed"], freed_before + 1)
+        self.assertEqual(stats_after_release["free_blocks"], 0)
+        self.assertEqual(stats_after_release["allocated_bytes"], 0)
+
+        fresh = net.payload_from_bytes(b"c" * 4096)
+        self.assertEqual(net.staging_stats()["reuse_hits"], hits_before)
+        del fresh
+        gc.collect()
+
+    def test_malformed_wire_frames_worker_and_reader_loop(self) -> None:
+        """Malformed wire frames yield RPC errors in _serve_client and never hang _reader_loop."""
+        worker = DensorWorker(name="malformed-cpu", device=torch.device("cpu"))
+        left, right = socket.socketpair()
+        srv_thread = threading.Thread(target=_serve_client, args=(right, worker), daemon=True)
+        srv_thread.start()
+        try:
+            # Valid JSON header with seq + corrupt wire payload returns an error frame and keeps conn alive.
+            bad_header = json.dumps(
+                {"cmd": RpcCommand.PUT.value, "seq": 17, "wire": {"codec": "lz4", "raw_nbytes": 64}}
+            ).encode("utf-8")
+            net.send_frame_fd(left.fileno(), bad_header, b"\xff\xff", 2.0)
+            resp_hdr_raw, _ = net.recv_frame_fd(left.fileno(), 2.0)
+            resp_hdr = json.loads(resp_hdr_raw.decode("utf-8"))
+            self.assertFalse(resp_hdr["ok"])
+            self.assertEqual(resp_hdr["seq"], 17)
+
+            # Corrupt framing length closes the server loop cleanly without crashing.
+            left.sendall(struct.pack("!QQ", 1024 * 1024 * 1024, 0))
+            srv_thread.join(timeout=2.0)
+            self.assertFalse(srv_thread.is_alive())
+        finally:
+            left.close()
+            right.close()
+            worker.close()
+
+        # _reader_loop settles inflight commands with an error instead of hanging on malformed wire responses.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = int(srv.getsockname()[1])
+
+        def _bad_server() -> None:
+            """Accept one connection and reply with malformed wire metadata."""
+            conn, _ = srv.accept()
+            try:
+                _ = protocol.recv_raw_frame(conn)
+                protocol.send_frame(
+                    conn,
+                    {"ok": True, "seq": 1, "wire": {"codec": "lz4", "raw_nbytes": 999}},
+                    b"\xff",
+                )
+            finally:
+                conn.close()
+
+        bad_thread = threading.Thread(target=_bad_server, daemon=True)
+        bad_thread.start()
+        wc = WorkerClient("127.0.0.1", port, name="bad-wire-peer", timeout=2.0)
+        try:
+            wc.enqueue({"cmd": RpcCommand.PING})
+            with self.assertRaises(ValueError):
+                wc.flush()
+        finally:
+            wc.close()
+            bad_thread.join(timeout=2.0)
+            srv.close()
+
+    def test_fp8_nonfinite_and_tiny_float64_roundtrip(self) -> None:
+        """FP8 E4M3FN maps Inf to NaN and handles subnormal-scale float64 without NaN corruption."""
+        src = torch.tensor([0.0, 1e-308, -1e-308], dtype=torch.float64)
+        raw = net.payload_from_tensor(src)
+        casted, scale = net.cast_to_wire(raw, "float64", WireDtype.FP8_E4M3FN.value)
+        self.assertGreater(scale, 0.0)
+        self.assertTrue(math.isfinite(scale))
+        restored_raw = net.cast_from_wire(casted, WireDtype.FP8_E4M3FN.value, "float64", scale)
+        restored = unpack_tensor(restored_raw, [3], "float64")
+        self.assertFalse(bool(torch.isnan(restored).any().item()))
+        self.assertEqual(float(restored[0].item()), 0.0)
+        self.assertAlmostEqual(float(restored[1].item()), 1e-308, delta=1e-309)
+        self.assertAlmostEqual(float(restored[2].item()), -1e-308, delta=1e-309)
+
+        nonfinite = torch.tensor([1.0, float("inf"), float("-inf"), float("nan")], dtype=torch.float32)
+        nf_casted, nf_scale = net.cast_to_wire(
+            net.payload_from_tensor(nonfinite),
+            "float32",
+            WireDtype.FP8_E4M3FN.value,
+        )
+        nf_out = unpack_tensor(
+            net.cast_from_wire(nf_casted, WireDtype.FP8_E4M3FN.value, "float32", nf_scale),
+            [4],
+            "float32",
+        )
+        self.assertAlmostEqual(float(nf_out[0].item()), 1.0, delta=0.1)
+        self.assertTrue(bool(torch.isnan(nf_out[1]).item()))
+        self.assertTrue(bool(torch.isnan(nf_out[2]).item()))
+        self.assertTrue(bool(torch.isnan(nf_out[3]).item()))
+
+        with self.assertRaises(ValueError):
+            net.cast_from_wire(nf_casted, WireDtype.FP8_E4M3FN.value, "float32", 0.0)
+        with self.assertRaises(ValueError):
+            net.cast_from_wire(nf_casted, WireDtype.FP8_E4M3FN.value, "float32", -1.0)
+
+    def test_bf16_wire_dtype_skips_float16_and_bfloat16(self) -> None:
+        """16-bit floats are never cast or lossy-converted when wire_dtype='bf16'."""
+        for dt, dt_name in ((torch.float16, "float16"), (torch.bfloat16, "bfloat16")):
+            t = torch.linspace(-3.0, 3.0, 256, dtype=dt)
+            raw = pack_tensor_payload(t, copy=True)
+            hdr = {"shape": list(t.shape), "dtype": dt_name}
+            enc_hdr, enc_payload = transport.encode_frame_payload(
+                hdr,
+                raw,
+                compression=WireCompression.OFF,
+                wire_dtype=WireDtype.BF16,
+                min_bytes=10**9,
+            )
+            self.assertNotIn("wire", enc_hdr)
+            self.assertIs(enc_payload, raw)
+
+    def test_unpack_tensor_validation_and_misaligned_slice(self) -> None:
+        """unpack_tensor rejects mismatched lengths and clones misaligned WirePayload views."""
+        with self.assertRaises(ValueError):
+            unpack_tensor(b"", [4], "float32")
+        with self.assertRaises(ValueError):
+            unpack_tensor(net.payload_from_bytes(b""), [4], "float32")
+        with self.assertRaises(ValueError):
+            unpack_tensor(b"\x00\x00\x00\x00", [0], "float32")
+
+        src = torch.tensor([1.5, -2.5, 3.25], dtype=torch.float32)
+        raw_bytes = b"\xaa" + src.view(torch.uint8).numpy().tobytes()
+        payload = net.payload_from_bytes(raw_bytes)
+        misaligned = payload[1:]
+        unpacked = unpack_tensor(misaligned, [3], "float32")
+        self.assertTrue(torch.equal(unpacked, src))
+
+    def test_payload_from_tensor_neg_view_and_readonly_buffer(self) -> None:
+        """Zero-copy payload_from_tensor exposes readonly buffer and materializes _neg_view."""
+        t = torch.arange(8, dtype=torch.float32)
+        zp = net.payload_from_tensor(t)
+        mv = memoryview(zp)
+        self.assertTrue(mv.readonly)
+        mv.release()
+
+        neg_t = t._neg_view()
+        neg_p = net.payload_from_tensor(neg_t)
+        self.assertTrue(torch.equal(unpack_tensor(neg_p, [8], "float32"), -t))
+
+    def test_resolve_staging_pool_bytes_human_readable(self) -> None:
+        """DENSOR_STAGING_POOL_BYTES supports human-readable size strings like '128MiB'."""
+        with patch.dict(os.environ, {"DENSOR_STAGING_POOL_BYTES": "128MiB"}):
+            self.assertEqual(transport.resolve_staging_pool_bytes(), 128 * 1024 * 1024)
+
+    def test_cpu_worker_put_does_not_exhaust_staging_pool(self) -> None:
+        """Long-lived CPU worker shards clone staging payloads so pool memory stays reusable."""
+        budget = 64 * 1024
+        worker = DensorWorker(name="cpu-pool-check", device=torch.device("cpu"), staging_pool_bytes=budget)
+        srv, port, _thread = _start_worker_server(worker)
+        client = ClusterClient([{"name": "cpu-pool-check", "host": "127.0.0.1", "port": port}])
+        try:
+            w = client.workers[0]
+            for sid in range(1, 9):
+                t = torch.full((8192,), float(sid), dtype=torch.float32)  # 32 KiB each (256 KiB total > 64 KiB)
+                raw = t.contiguous().view(torch.uint8).numpy().tobytes()
+                resp, _ = w.call(
+                    {"cmd": RpcCommand.PUT, "shard_id": sid, "shape": [8192], "dtype": "float32"},
+                    raw,
+                )
+                self.assertTrue(resp["ok"])
+            gc.collect()
+            stats = net.staging_stats()
+            self.assertEqual(stats["in_use_bytes"], 0)
+            self.assertLessEqual(stats["allocated_bytes"], budget)
+            self.assertEqual(float(worker.store[1][0].item()), 1.0)
+            self.assertEqual(float(worker.store[8][0].item()), 8.0)
+        finally:
+            client.close()
+            worker.close()
+            srv.close()
+
+    def test_none_staging_pool_bytes_does_not_clobber_global_budget(self) -> None:
+        """Constructing WorkerClient or DensorWorker with staging_pool_bytes=None preserves budget."""
+        transport.configure_staging_pool(123456)
+        wc = WorkerClient("127.0.0.1", 1, staging_pool_bytes=None)
+        self.assertEqual(net.staging_stats()["budget_bytes"], 123456)
+        wc.close()
+
+        worker = DensorWorker(name="preserve-budget", device=torch.device("cpu"), staging_pool_bytes=None)
+        try:
+            self.assertEqual(net.staging_stats()["budget_bytes"], 123456)
+        finally:
+            worker.close()
 
 
 if __name__ == "__main__":

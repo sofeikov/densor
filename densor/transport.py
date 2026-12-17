@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import threading
 from typing import Any
 
@@ -33,6 +35,56 @@ def native_module() -> Any:
 
 _DEFAULT_STAGING_POOL_BYTES = 64 * 1024 * 1024
 _DEFAULT_WIRE_COMPRESS_MIN_BYTES = 4096
+MAX_PAYLOAD_BYTES: int = 16 * 1024 * 1024 * 1024
+
+_BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kib": 1024,
+    "kb": 1000,
+    "m": 1024**2,
+    "mib": 1024**2,
+    "mb": 1000**2,
+    "g": 1024**3,
+    "gib": 1024**3,
+    "gb": 1000**3,
+    "t": 1024**4,
+    "tib": 1024**4,
+    "tb": 1000**4,
+}
+
+
+def parse_byte_size(spec: str | int) -> int:
+    """Parse a byte budget string (such as ``"128MiB"``) or integer into bytes.
+
+    Args:
+        spec: Human-readable size string or non-negative integer byte count.
+
+    Returns:
+        Parsed size in bytes.
+
+    Raises:
+        ValueError: If ``spec`` is empty, negative, a boolean, or has an
+            unknown unit suffix.
+    """
+    if isinstance(spec, bool):
+        raise ValueError(f"Invalid byte size: {spec!r}")
+    if isinstance(spec, int):
+        if spec < 0:
+            raise ValueError(f"Byte size must be non-negative, got {spec}")
+        return spec
+    text = str(spec).strip()
+    if not text:
+        raise ValueError("Byte size cannot be empty")
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)", text)
+    if not m:
+        raise ValueError(f"Invalid byte size: {spec!r}")
+    num = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit not in _BYTE_UNIT_MULTIPLIERS:
+        raise ValueError(f"Unknown byte size unit {m.group(2)!r} in {spec!r}")
+    return int(num * _BYTE_UNIT_MULTIPLIERS[unit])
 
 _DTYPE_ALIASES: dict[str, str] = {
     "float16": "float16",
@@ -71,6 +123,12 @@ _ITEMSIZE_BY_DTYPE: dict[str, int] = {
     "float8_e5m2": 1,
 }
 
+_WIRE_DTYPE_ITEMSIZE: dict[WireDtype, int] = {
+    WireDtype.BF16: 2,
+    WireDtype.FP8_E4M3FN: 1,
+    WireDtype.FP8_E5M2: 1,
+}
+
 _STATS_LOCK = threading.Lock()
 _WIRE_STATS: dict[str, int] = {
     "encode_calls": 0,
@@ -106,11 +164,13 @@ def resolve_wire_compression(explicit: WireCompression | str | None = None) -> W
     """
     raw = explicit if explicit is not None else os.environ.get("DENSOR_WIRE_COMPRESS", "")
     if isinstance(raw, WireCompression):
+        if raw in (WireCompression.OFF, WireCompression.NONE, WireCompression.RAW):
+            return WireCompression.OFF
         return raw
     text = str(raw).strip().lower()
-    if text in ("", "0", "false", "no", "off", "none", "raw"):
+    if text in ("", "0", "false", "no", WireCompression.OFF.value, WireCompression.NONE.value, WireCompression.RAW.value):
         return WireCompression.OFF
-    if text in ("lz4", "lz4-block"):
+    if text in (WireCompression.LZ4.value, "lz4-block"):
         return WireCompression.LZ4
     raise ValueError(f"Unsupported wire compression mode: {raw!r}")
 
@@ -162,27 +222,27 @@ def resolve_wire_compress_min_bytes(explicit: int | None = None) -> int:
         return _DEFAULT_WIRE_COMPRESS_MIN_BYTES
 
 
-def resolve_staging_pool_bytes(explicit: int | None = None) -> int:
+def resolve_staging_pool_bytes(explicit: int | str | None = None) -> int:
     """Resolve the process-wide staging buffer pool byte budget.
 
     Args:
-        explicit: Optional explicit byte budget.
+        explicit: Optional explicit byte budget (integer or size string such as ``"128MiB"``).
 
     Returns:
         Non-negative byte budget (``0`` disables pooled reuse).
     """
     if explicit is not None:
-        return max(0, int(explicit))
+        return parse_byte_size(explicit)
     raw = os.environ.get("DENSOR_STAGING_POOL_BYTES", "").strip()
     if not raw:
         return _DEFAULT_STAGING_POOL_BYTES
     try:
-        return max(0, int(raw))
+        return parse_byte_size(raw)
     except ValueError:
         return _DEFAULT_STAGING_POOL_BYTES
 
 
-def configure_staging_pool(budget_bytes: int | None = None) -> int:
+def configure_staging_pool(budget_bytes: int | str | None = None) -> int:
     """Configure the native staging pool budget.
 
     Args:
@@ -244,12 +304,14 @@ def _extract_segments(header: dict[str, Any], payload_len: int) -> list[dict[str
         for entry in explicit:
             if not isinstance(entry, dict):
                 return None
-            nbytes = int(entry.get("nbytes", 0))
-            dtype = _canonical_dtype_name(entry.get("dtype", ""))
-            if dtype is None or nbytes < 0:
+            raw_nbytes = entry.get("nbytes", 0)
+            if isinstance(raw_nbytes, bool) or not isinstance(raw_nbytes, int) or raw_nbytes < 0:
                 return None
-            segments.append({"offset": cursor, "nbytes": nbytes, "dtype": dtype})
-            cursor += nbytes
+            dtype = _canonical_dtype_name(entry.get("dtype", ""))
+            if dtype is None:
+                return None
+            segments.append({"offset": cursor, "nbytes": raw_nbytes, "dtype": dtype})
+            cursor += raw_nbytes
         if cursor != payload_len:
             return None
         return segments
@@ -263,10 +325,15 @@ def _extract_segments(header: dict[str, Any], payload_len: int) -> list[dict[str
         return None
     numel = 1
     for dim in shape:
+        if isinstance(dim, bool):
+            return None
         try:
-            numel *= int(dim)
+            dim_val = int(dim)
         except (TypeError, ValueError):
             return None
+        if dim_val < 0:
+            return None
+        numel *= dim_val
     itemsize = _ITEMSIZE_BY_DTYPE.get(dtype)
     if itemsize is None or numel * itemsize != payload_len:
         return None
@@ -359,29 +426,42 @@ def encode_frame_payload(
     cast_payload: PayloadLike = payload
     seg_meta: list[dict[str, Any]] = []
 
-    if wire_dtype != WireDtype.OFF and segments:
-        cast_ok = bool(segments) and all(
-            seg["dtype"] in _FLOAT_WIRE_DTYPES and seg["nbytes"] >= 0 for seg in segments
-        )
-        if cast_ok:
+    target_itemsize = _WIRE_DTYPE_ITEMSIZE.get(wire_dtype)
+    if wire_dtype != WireDtype.OFF and target_itemsize is not None and segments:
+        eligible = [
+            seg["dtype"] in _FLOAT_WIRE_DTYPES and target_itemsize < _ITEMSIZE_BY_DTYPE[seg["dtype"]] and seg["nbytes"] >= 0
+            for seg in segments
+        ]
+        if any(eligible):
             outputs: list[Any] = []
-            for seg in segments:
+            for seg, should_cast in zip(segments, eligible, strict=True):
                 off = int(seg["offset"])
                 nbytes = int(seg["nbytes"])
                 dtype = str(seg["dtype"])
                 seg_raw = payload[off : off + nbytes]
                 seg_native = _as_native_payload(seg_raw)
-                casted, scale = net.cast_to_wire(seg_native, dtype, wire_dtype.value)
-                outputs.append(casted)
-                seg_meta.append(
-                    {
-                        "dtype": dtype,
-                        "wire_dtype": wire_dtype.value,
-                        "scale": float(scale),
-                        "nbytes": nbytes,
-                        "wire_nbytes": len(casted),
-                    }
-                )
+                if should_cast:
+                    casted, scale = net.cast_to_wire(seg_native, dtype, wire_dtype.value)
+                    outputs.append(casted)
+                    seg_meta.append(
+                        {
+                            "dtype": dtype,
+                            "wire_dtype": wire_dtype.value,
+                            "scale": float(scale),
+                            "nbytes": nbytes,
+                            "wire_nbytes": len(casted),
+                        }
+                    )
+                else:
+                    outputs.append(seg_native)
+                    seg_meta.append(
+                        {
+                            "dtype": dtype,
+                            "wire_dtype": "",
+                            "nbytes": nbytes,
+                            "wire_nbytes": len(seg_native),
+                        }
+                    )
             if len(outputs) == 1:
                 cast_payload = outputs[0]
             else:
@@ -390,26 +470,26 @@ def encode_frame_payload(
             _bump_stat("cast_frames")
 
     pre_codec_len = len(cast_payload)
-    codec = "none"
+    codec: WireCompression = WireCompression.NONE
     final_payload: PayloadLike = cast_payload
     if compression == WireCompression.LZ4 and pre_codec_len >= threshold:
         native_payload = _as_native_payload(cast_payload)
         compressed = net.lz4_compress(native_payload)
         if len(compressed) < pre_codec_len:
-            codec = "lz4"
+            codec = WireCompression.LZ4
             final_payload = compressed
             _bump_stat("compressed_frames")
         else:
             _bump_stat("compress_fallbacks")
 
-    if not cast_applied and codec == "none":
+    if not cast_applied and codec == WireCompression.NONE:
         return header, payload
 
-    wire_meta: dict[str, Any] = {"codec": codec}
+    wire_meta: dict[str, Any] = {"codec": codec.value}
     if cast_applied:
         wire_meta["wire_dtype"] = wire_dtype.value
         wire_meta["segments"] = seg_meta
-    if codec == "lz4":
+    if codec == WireCompression.LZ4:
         wire_meta["raw_nbytes"] = pre_codec_len
     out_header = dict(header)
     out_header.pop("wire_segments", None)
@@ -443,17 +523,23 @@ def decode_frame_payload(
     if payload is None:
         payload = b""
     native_payload = _as_native_payload(payload) if len(payload) > 0 else _as_native_payload(b"")
-    codec = str(meta.get("codec", "none"))
-    if codec == "lz4":
+    raw_codec = meta.get("codec", WireCompression.NONE.value)
+    codec = str(raw_codec)
+    if codec == WireCompression.LZ4:
         raw_nbytes = meta.get("raw_nbytes")
-        if not isinstance(raw_nbytes, int) or isinstance(raw_nbytes, bool) or raw_nbytes < 0:
-            raise ValueError("Invalid lz4 wire metadata: missing raw_nbytes")
+        if (
+            not isinstance(raw_nbytes, int)
+            or isinstance(raw_nbytes, bool)
+            or raw_nbytes < 0
+            or raw_nbytes > MAX_PAYLOAD_BYTES
+        ):
+            raise ValueError("Invalid lz4 wire metadata: invalid raw_nbytes")
         decoded: Any = net.lz4_decompress(native_payload, raw_nbytes)
         _bump_stat("decompress_frames")
-    elif codec in ("none", "raw", ""):
+    elif codec in (WireCompression.NONE, WireCompression.RAW, WireCompression.OFF, ""):
         decoded = native_payload
     else:
-        raise ValueError(f"Unsupported wire codec: {codec!r}")
+        raise ValueError(f"Unsupported wire codec: {raw_codec!r}")
 
     segments = meta.get("segments")
     if segments is not None:
@@ -466,7 +552,14 @@ def decode_frame_payload(
                 raise ValueError("Invalid wire segment metadata")
             wire_nbytes = seg.get("wire_nbytes")
             orig_nbytes = seg.get("nbytes")
-            if not isinstance(wire_nbytes, int) or not isinstance(orig_nbytes, int):
+            if (
+                not isinstance(wire_nbytes, int)
+                or isinstance(wire_nbytes, bool)
+                or wire_nbytes < 0
+                or not isinstance(orig_nbytes, int)
+                or isinstance(orig_nbytes, bool)
+                or orig_nbytes < 0
+            ):
                 raise ValueError("Invalid wire segment sizes")
             expected_wire_total += wire_nbytes
             expected_orig_total += orig_nbytes
@@ -477,9 +570,18 @@ def decode_frame_payload(
         for seg in segments:
             wire_nbytes = int(seg["wire_nbytes"])
             orig_nbytes = int(seg["nbytes"])
-            wire_dtype = str(seg.get("wire_dtype", ""))
+            raw_wire_dtype = seg.get("wire_dtype")
+            wire_dtype = "" if raw_wire_dtype is None else str(raw_wire_dtype)
             orig_dtype = str(seg.get("dtype", ""))
-            scale = float(seg.get("scale", 1.0))
+            raw_scale = seg.get("scale", 1.0)
+            if isinstance(raw_scale, bool):
+                raise ValueError("Invalid wire segment scale")
+            try:
+                scale = float(raw_scale)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid wire segment scale: {raw_scale!r}") from exc
+            if not math.isfinite(scale) or scale <= 0.0:
+                raise ValueError(f"Invalid wire segment scale: {scale!r}")
             seg_payload = decoded[offset : offset + wire_nbytes]
             offset += wire_nbytes
             if wire_dtype:
@@ -488,6 +590,8 @@ def decode_frame_payload(
                     raise ValueError("Restored wire segment size mismatch")
                 outputs.append(restored)
             else:
+                if len(seg_payload) != orig_nbytes:
+                    raise ValueError("Uncast wire segment size mismatch")
                 outputs.append(seg_payload)
         if len(outputs) == 1:
             result: PayloadLike = outputs[0]
