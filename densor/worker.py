@@ -757,6 +757,9 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             fh = os.fdopen(fd, "r+b")
             fd = None
             mm = mmap.mmap(fh.fileno(), nbytes)
+            # On POSIX an mmap stays valid after closing the file descriptor; keeping
+            # one fd per Tier-2 shard exhausts RLIMIT_NOFILE for large models with
+            # hundreds of tensors. Retain the handle only on Windows.
             if os.name == "posix":
                 fh.close()
                 fh = None

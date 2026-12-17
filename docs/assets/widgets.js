@@ -46,18 +46,18 @@ function mountDispatchTracer(root) {
       ]
     },
     load: {
-      label: "densor.load_safetensors('Qwen/Qwen2.5-0.5B')",
-      kind: "Direct Parallel Safetensors (Header-Only)",
+      label: "AutoModelForCausalLM.from_pretrained(..., device_map='densor:0')",
+      kind: "Direct Parallel Safetensors (Header-Only) + HuggingFace/accelerate Hook",
       verdictCls: "good",
       wireBytes: "~metadata only: LOAD_SHARDS tensor dim-0 slices (0 B controller payload)",
       cudaWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
       mpsWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
       stages: [
-        "Controller reads only each .safetensors JSON header and metadata (no full-file mmap or payload reads).",
-        "Loader reads tensor names/shapes/dtypes from the header and wraps unmaterialized densor tensors without fetching weights.",
+        "densor.enable_hf() idempotently patches transformers/accelerate so device_map='densor:0' is recognized; non-densor calls pass through untouched.",
+        "Controller reads config + only each .safetensors JSON header/metadata (or subfolder/variant/index; no full-file mmap), plans dim-0 row slices, and instantiates a meta-device skeleton.",
         "Bounded LOAD_SHARDS RPCs (metadata only, no tensor payloads) are dispatched in parallel per worker.",
-        "Each worker slices only its assigned dim-0 rows via safetensors.safe_open and copies in 64 MiB chunks directly into Tier-0/Tier-1/Tier-2.",
-        "Optional densor.prefetch() / PREFETCH RPC asynchronously reads Tier-2 shards ahead into Tier-1 pinned RAM; Qwen2.5-0.5B loads in 1.197 s with +2.2 MiB controller RSS and 0 fallbacks."
+        "Each worker slices only its assigned dim-0 rows via safetensors.safe_open and copies in 64 MiB chunks directly into Tier-0/Tier-1/Tier-2; missing non-persistent buffers migrate to densor:0.",
+        "Optional densor.prefetch() / PREFETCH RPC reads Tier-2 shards ahead into Tier-1 pinned RAM; unmodified Qwen2.5-0.5B loads in 1.097 s with +1.1 MiB controller RSS, 0 fallbacks, and exact token parity."
       ]
     },
     batch: {
@@ -699,7 +699,7 @@ function mountProofExplorer(root) {
       readout.appendChild(s);
     });
 
-    smiPre.textContent = `Controller: ${d.title}\n$ ~/densor/nvml_shim/densor-smi\n${p.smi}\n\nTier-2 NVMe proof: 2x(64MiB VRAM+64MiB RAM) allocated 512MiB tensor in Tier-2 mmap (268,435,456 B/worker); Qwen2.5-0.5B direct load +2.2 MiB RSS, 0 fallbacks.`;
+    smiPre.textContent = `Controller: ${d.title}\n$ ~/densor/nvml_shim/densor-smi\n${p.smi}\n\nTier-2 NVMe proof: 2x(64MiB VRAM+64MiB RAM) allocated 512MiB tensor in Tier-2 mmap (268,435,456 B/worker); Qwen2.5-0.5B via unmodified AutoModel device_map="densor:0" +1.1 MiB RSS, 1.097 s, 0 fallbacks; Qwen2.5-32B (61 GiB > any single machine's memory) 46.66 GiB Tier-2 NVMe spill, 86.1 s load, +6.4 MiB RSS, 0 fallbacks, 0 leaks.`;
     verdict.className = `w-verdict ${p.verdictCls}`;
     verdict.textContent = p.verdict;
   }

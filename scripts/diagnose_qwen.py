@@ -327,7 +327,7 @@ import json, time, torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 t0 = time.perf_counter()
 tok = AutoTokenizer.from_pretrained({repo_id!r}, trust_remote_code=True)
-model = AutoModelForCausalLM.from_pretrained({repo_id!r}, torch_dtype=torch.bfloat16, trust_remote_code=True).to("cuda:0")
+model = AutoModelForCausalLM.from_pretrained({repo_id!r}, dtype=torch.bfloat16, trust_remote_code=True).to("cuda:0")
 model.eval()
 torch.cuda.synchronize()
 load_s = time.perf_counter() - t0
@@ -369,6 +369,7 @@ def diagnose_real_checkpoint(
     *,
     legacy_cpu_load: bool = False,
     local_files_only: bool = False,
+    skip_native_baseline: bool = False,
 ) -> dict[str, Any]:
     """Load a real Qwen checkpoint directly on ``densor:0`` and profile ops.
 
@@ -378,6 +379,8 @@ def diagnose_real_checkpoint(
         max_new_tokens: Greedy decode step count.
         legacy_cpu_load: Force the legacy CPU-materialize-then-``.to()`` load path.
         local_files_only: Restrict HuggingFace resolution to cached files.
+        skip_native_baseline: Skip the native ``cuda:0`` baseline subprocess (useful for
+            checkpoints larger than a single GPU's VRAM).
 
     Returns:
         Structured diagnostic report with timings, controller RSS, ``fallback_ops_map``, and leaks check.
@@ -386,9 +389,12 @@ def diagnose_real_checkpoint(
     logger.info("Diagnosing real pretrained Qwen checkpoint %s...", repo_id)
 
     densor.connect()
-    densor.install_transformers_from_pretrained_hook()
+    hf_enabled = densor.enable_hf()
 
-    native_baseline = _run_native_cuda_qwen_subprocess(repo_id, prompt, max_new_tokens)
+    if skip_native_baseline:
+        native_baseline = {"skipped": True, "reason": "disabled by --skip-native-baseline"}
+    else:
+        native_baseline = _run_native_cuda_qwen_subprocess(repo_id, prompt, max_new_tokens)
     logger.info("Native CUDA baseline: %s", native_baseline)
 
     tok = transformers.AutoTokenizer.from_pretrained(
@@ -409,7 +415,7 @@ def diagnose_real_checkpoint(
         t0 = time.perf_counter()
         model = transformers.AutoModelForCausalLM.from_pretrained(
             repo_id,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             trust_remote_code=True,
             local_files_only=local_files_only,
         )
@@ -423,7 +429,7 @@ def diagnose_real_checkpoint(
     else:
         t0 = time.perf_counter()
         try:
-            model = densor.from_pretrained(
+            model = transformers.AutoModelForCausalLM.from_pretrained(
                 repo_id,
                 device_map="densor:0",
                 dtype=torch.bfloat16,
@@ -436,7 +442,10 @@ def diagnose_real_checkpoint(
             direct_ok = True
             device_map_probe = {
                 "supported": True,
-                "loader": "direct_safetensors",
+                "loader": "hf_auto_device_map_direct",
+                "enable_hf": bool(hf_enabled),
+                "hf_hook_enabled": densor.is_hf_enabled(),
+                "accelerate_patched": densor.is_accelerate_enabled(),
                 "controller_rss_before_mib": round(rss_before / (1024 * 1024), 1),
                 "controller_rss_after_load_mib": round(_current_rss_bytes() / (1024 * 1024), 1),
                 "controller_rss_peak_mib": round(max(peak_before, _peak_rss_bytes()) / (1024 * 1024), 1),
@@ -444,27 +453,42 @@ def diagnose_real_checkpoint(
             }
         except Exception as exc:
             direct_error = f"{type(exc).__name__}: {exc}"
-            device_map_probe = {"supported": False, "error": direct_error}
-            logger.warning("Direct safetensors load failed, falling back to CPU load: %s", direct_error)
-            t_fb = time.perf_counter()
-            model = transformers.AutoModelForCausalLM.from_pretrained(
-                repo_id,
-                torch_dtype=torch.bfloat16,
-                trust_remote_code=True,
-                local_files_only=local_files_only,
-            )
-            model.eval()
-            cpu_load_s = time.perf_counter() - t_fb
-            t_move0 = time.perf_counter()
-            model = model.to("densor:0")
-            densor.synchronize()
-            move_s = time.perf_counter() - t_move0
+            if skip_native_baseline:
+                device_map_probe = {
+                    "supported": False,
+                    "enable_hf": bool(hf_enabled),
+                    "error": direct_error,
+                    "fallback": None,
+                }
+                logger.error("Direct safetensors load failed (--skip-native-baseline prevents CPU fallback): %s", direct_error)
+            else:
+                device_map_probe = {
+                    "supported": False,
+                    "enable_hf": bool(hf_enabled),
+                    "error": direct_error,
+                    "fallback": "legacy_cpu_load",
+                }
+                logger.warning("Direct safetensors load failed, falling back to CPU load: %s", direct_error)
+                t_fb = time.perf_counter()
+                model = transformers.AutoModelForCausalLM.from_pretrained(
+                    repo_id,
+                    dtype=torch.bfloat16,
+                    trust_remote_code=True,
+                    local_files_only=local_files_only,
+                )
+                model.eval()
+                cpu_load_s = time.perf_counter() - t_fb
+                t_move0 = time.perf_counter()
+                model = model.to("densor:0")
+                densor.synchronize()
+                move_s = time.perf_counter() - t_move0
     logger.info("device_map='densor:0' probe: %s", device_map_probe)
 
     move_error: str | None = None
     densor_result: dict[str, Any] = {}
     try:
-        assert model is not None
+        if model is None:
+            raise RuntimeError(direct_error or "Direct checkpoint load failed")
         enc = tok(prompt, return_tensors="pt")
         ids_d = enc["input_ids"].to("densor:0")
         gen_ids: list[int] = []
@@ -486,6 +510,8 @@ def diagnose_real_checkpoint(
             densor.synchronize()
             decode_ms = (time.perf_counter() - t_d0) * 1000.0
 
+        prefill_profile = prof_prefill.result.to_dict()
+        decode_profile = prof_decode.result.to_dict()
         densor_result = {
             "ok": True,
             "direct_safetensors": direct_ok,
@@ -500,8 +526,11 @@ def diagnose_real_checkpoint(
             "token_match_with_native_cuda": (
                 gen_ids == native_baseline.get("generated_ids") if not native_baseline.get("skipped") else None
             ),
-            "prefill_profile": prof_prefill.result.to_dict(),
-            "decode_profile": prof_decode.result.to_dict(),
+            "prefill_fallbacks": int(prefill_profile.get("fallback_ops", 0)),
+            "decode_fallbacks": int(decode_profile.get("fallback_ops", 0)),
+            "total_fallbacks": int(prefill_profile.get("fallback_ops", 0)) + int(decode_profile.get("fallback_ops", 0)),
+            "prefill_profile": prefill_profile,
+            "decode_profile": decode_profile,
         }
         del cur_ids, ids_d, logits, nxt
     except Exception as exc:
@@ -539,6 +568,10 @@ def run_diagnosis(
     skip_moe_audit: Annotated[bool, typer.Option("--skip-moe-audit", help="Skip Qwen MoE metadata/tiny-config probe.")] = False,
     skip_checkpoint: Annotated[bool, typer.Option("--skip-checkpoint", help="Skip real pretrained Qwen checkpoint run.")] = False,
     legacy_cpu_load: Annotated[bool, typer.Option("--legacy-cpu-load", help="Force legacy CPU materialization + .to('densor:0') loading.")] = False,
+    skip_native_baseline: Annotated[
+        bool,
+        typer.Option("--skip-native-baseline", help="Skip native cuda:0 baseline (for checkpoints larger than one GPU)."),
+    ] = False,
     local_files_only: Annotated[bool, typer.Option("--local-files-only", help="Use only already-cached HuggingFace files.")] = False,
     json_out: Annotated[Path | None, typer.Option("--json-out", help="Optional path to write JSON report.")] = None,
 ) -> None:
@@ -552,6 +585,7 @@ def run_diagnosis(
         skip_moe_audit: Skip Part A metadata audit when ``True``.
         skip_checkpoint: Skip Part B checkpoint execution when ``True``.
         legacy_cpu_load: Force legacy CPU materialization loading when ``True``.
+        skip_native_baseline: Skip the native ``cuda:0`` baseline subprocess when ``True``.
         local_files_only: Restrict HuggingFace resolution to cached files.
         json_out: Optional path to persist JSON diagnostics.
     """
@@ -572,6 +606,7 @@ def run_diagnosis(
             max_new_tokens,
             legacy_cpu_load=legacy_cpu_load,
             local_files_only=local_files_only,
+            skip_native_baseline=skip_native_baseline,
         )
 
     if json_out is not None:
