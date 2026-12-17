@@ -826,7 +826,9 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             entry.close(unlink=unlink)
 
     def close(self) -> None:
-        """Close and unlink all Tier-2 cache mappings held by this store."""
+        """Release all stored shards and close/unlink all Tier-2 cache mappings."""
+        self.tier0.clear()
+        self.tier1.clear()
         for sid in list(self.tier2.keys()):
             self._discard_tier2_entry(sid, unlink=True)
 
@@ -6732,7 +6734,9 @@ class DensorWorker:
             return True
         if from_hf:
             return True
-        return resolved_path.parent.name == "blobs" and len(resolved_path.name) >= 32
+        return len(resolved_path.name) >= 32 and (
+            resolved_path.parent.name == "blobs" or resolved_path.parent.parent.name == "blobs"
+        )
 
     def _check_allowed_load_roots(self, candidate: Path) -> None:
         """Enforce ``self.allowed_load_roots`` when configured on the worker.
@@ -6770,7 +6774,8 @@ class DensorWorker:
             st = resolved.stat()
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Safetensors path is not a regular file: {resolved}")
-            if not self._is_valid_safetensors_path(resolved, from_hf=False):
+            is_safetensors_symlink = bool(desc.get("hf_repo_id")) or cand.suffix.lower() == ".safetensors"
+            if not self._is_valid_safetensors_path(resolved, from_hf=is_safetensors_symlink):
                 raise ValueError(f"Invalid safetensors file suffix: {resolved}")
             return resolved
 
