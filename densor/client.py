@@ -23,7 +23,10 @@ from .enums import (
     WireCompression,
     WireDtype,
 )
+from .logging_utils import get_logger
 from .protocol import recv_frame_counted, send_frame_counted
+
+logger = get_logger(__name__)
 
 T = TypeVar("T")
 
@@ -334,7 +337,7 @@ class WorkerClient:
         max_inflight_bytes: int | None = None,
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
-        staging_pool_bytes: int | None = None,
+        staging_pool_bytes: int | str | None = None,
     ) -> None:
         """Initialize a TCP client targeting a single :class:`DensorWorker`.
 
@@ -376,7 +379,8 @@ class WorkerClient:
         self.wire_compress_min_bytes: int = transport.resolve_wire_compress_min_bytes()
         if self.wire_compress != WireCompression.OFF or self.wire_dtype != WireDtype.OFF:
             transport.require_native_feature("wire compression/wire dtype")
-        transport.configure_staging_pool(staging_pool_bytes)
+        if staging_pool_bytes is not None:
+            transport.configure_staging_pool(staging_pool_bytes)
         self._neg_wire_compress: WireCompression = WireCompression.OFF
         self._neg_wire_dtype: WireDtype = WireDtype.OFF
         self._session_supported: bool = True
@@ -421,6 +425,11 @@ class WorkerClient:
         """
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if hasattr(socket, "SO_NOSIGPIPE"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_NOSIGPIPE, 1)
+            except OSError:
+                pass
         return sock
 
     def _ensure_pipeline(self) -> None:
@@ -473,23 +482,26 @@ class WorkerClient:
             self._writer_cond.notify_all()
             self._reader_cond.notify_all()
             self._caller_cond.notify_all()
+        sock_to_close: socket.socket | None = None
         with self._sock_lock:
             if self._sock is not None:
-                try:
-                    self._sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    self._sock.close()
-                except OSError:
-                    pass
+                sock_to_close = self._sock
                 self._sock = None
+                try:
+                    sock_to_close.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             self._session_registered = False
         cur = threading.current_thread()
         if writer is not None and writer.is_alive() and cur is not writer:
             writer.join(timeout=1.0)
         if reader is not None and reader.is_alive() and cur is not reader:
             reader.join(timeout=1.0)
+        if sock_to_close is not None:
+            try:
+                sock_to_close.close()
+            except OSError:
+                pass
 
     def _register_session_on_sock(self, sock: socket.socket) -> None:
         """Register the active controller session lease on a newly opened socket.
@@ -873,34 +885,40 @@ class WorkerClient:
                 batch_ok = self._batch_supported
             is_batch = len(cmds) > 1 and batch_ok
             accept = self._wire_accept_header()
-            if is_batch:
-                wire_req: dict[str, Any] = {
-                    "cmd": RpcCommand.BATCH,
-                    "seq": wire_seq,
-                    "commands": [c.req for c in cmds],
-                }
-                if accept is not None:
-                    wire_req["accept_wire"] = accept
-                wire_payload: Any = b""
-            else:
-                if len(cmds) > 1:
-                    with self._state_lock:
-                        for c in reversed(cmds[1:]):
-                            self._send_queue.appendleft(c)
-                        cmds = [cmds[0]]
-                wire_req = dict(cmds[0].req)
-                wire_req["seq"] = wire_seq
-                if accept is not None:
-                    wire_req["accept_wire"] = accept
-                wire_payload = cmds[0].payload
-                if wire_payload:
-                    wire_req, wire_payload = transport.encode_frame_payload(
-                        wire_req,
-                        wire_payload,
-                        compression=self._neg_wire_compress,
-                        wire_dtype=self._neg_wire_dtype,
-                        min_bytes=self.wire_compress_min_bytes,
-                    )
+            try:
+                if is_batch:
+                    wire_req: dict[str, Any] = {
+                        "cmd": RpcCommand.BATCH,
+                        "seq": wire_seq,
+                        "commands": [c.req for c in cmds],
+                    }
+                    if accept is not None:
+                        wire_req["accept_wire"] = accept
+                    wire_payload: Any = b""
+                else:
+                    if len(cmds) > 1:
+                        with self._state_lock:
+                            for c in reversed(cmds[1:]):
+                                self._send_queue.appendleft(c)
+                            cmds = [cmds[0]]
+                    wire_req = dict(cmds[0].req)
+                    wire_req["seq"] = wire_seq
+                    if accept is not None:
+                        wire_req["accept_wire"] = accept
+                    wire_payload = cmds[0].payload
+                    if wire_payload:
+                        wire_req, wire_payload = transport.encode_frame_payload(
+                            wire_req,
+                            wire_payload,
+                            compression=self._neg_wire_compress,
+                            wire_dtype=self._neg_wire_dtype,
+                            min_bytes=self.wire_compress_min_bytes,
+                        )
+            except Exception as exc:
+                logger.warning("WorkerClient %s failed to encode frame: %s", self.name, exc)
+                with self._state_lock:
+                    self._settle_cmds_error_locked(cmds, exc)
+                continue
 
             t0 = time.perf_counter()
             try:
@@ -926,6 +944,23 @@ class WorkerClient:
                                 f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
                             ),
                         )
+                continue
+            except Exception as exc:
+                logger.warning("WorkerClient %s failed to send frame: %s", self.name, exc)
+                with self._sock_lock:
+                    if self._sock is sock:
+                        self._sock = None
+                        self._session_registered = False
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                with self._state_lock:
+                    self._settle_cmds_error_locked(cmds, exc)
                 continue
 
             frame = _InflightFrame(
@@ -986,11 +1021,36 @@ class WorkerClient:
                             self._settle_cmds_error_locked(f.cmds, conn_err)
                         self._writer_cond.notify_all()
                 continue
+            except Exception as exc:
+                logger.warning("WorkerClient %s failed to receive/decode frame: %s", self.name, exc)
+                with self._sock_lock:
+                    if self._sock is frame.sock:
+                        self._sock = None
+                        self._session_registered = False
+                    try:
+                        frame.sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        frame.sock.close()
+                    except OSError:
+                        pass
+                with self._state_lock:
+                    popped_err: list[_InflightFrame] = []
+                    while self._inflight and self._inflight[0].sock is frame.sock:
+                        popped_err.append(self._inflight.popleft())
+                    if not popped_err and self._inflight and self._inflight[0] is frame:
+                        popped_err.append(self._inflight.popleft())
+                    for f in popped_err:
+                        self._settle_cmds_error_locked(f.cmds, exc)
+                    self._writer_cond.notify_all()
+                continue
 
             elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
             ok = bool(resp.get("ok", False))
             observer: RpcObserver | None = None
-            primary_cmd = RpcCommand.BATCH if frame.is_batch else RpcCommand(frame.cmds[0].req["cmd"])
+            raw_cmd = frame.cmds[0].req.get("cmd", RpcCommand.PING)
+            primary_cmd = RpcCommand.BATCH if frame.is_batch else RpcCommand(str(raw_cmd))
             legacy_batch_fallback = (
                 frame.is_batch
                 and not ok
@@ -1034,13 +1094,16 @@ class WorkerClient:
                     observer = self.rpc_observer
 
             if observer is not None:
-                observer(
-                    self.name,
-                    primary_cmd,
-                    frame.payload_bytes,
-                    len(resp_payload),
-                    resp,
-                )
+                try:
+                    observer(
+                        self.name,
+                        primary_cmd,
+                        frame.payload_bytes,
+                        len(resp_payload),
+                        resp,
+                    )
+                except Exception as exc:
+                    logger.warning("WorkerClient %s rpc_observer failed: %s", self.name, exc)
 
             with self._state_lock:
                 if ok:
@@ -1442,7 +1505,7 @@ class ClusterClient:
         auto_register: bool = True,
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
-        staging_pool_bytes: int | None = None,
+        staging_pool_bytes: int | str | None = None,
     ) -> None:
         """Initialize a cluster fan-out client across all worker endpoints.
 

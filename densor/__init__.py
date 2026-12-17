@@ -99,9 +99,9 @@ def connect(
     lease_ttl_s: float | None = None,
     heartbeat_interval_s: float | None = None,
     ephemeral: bool | None = None,
-    wire_compress: str | None = None,
-    wire_dtype: str | None = None,
-    staging_pool_bytes: int | None = None,
+    wire_compress: WireCompression | str | None = None,
+    wire_dtype: WireDtype | str | None = None,
+    staging_pool_bytes: int | str | None = None,
 ) -> None:
     """Connect explicitly to the given worker endpoints or auto-discover a cluster.
 

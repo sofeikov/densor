@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+from . import transport
 from .client import CallSite, ClusterClient, capture_call_site, is_debug_enabled
 from .enums import (
     Backend,
@@ -710,7 +711,7 @@ class DensorRuntime:
         ephemeral: bool | None = None,
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
-        staging_pool_bytes: int | None = None,
+        staging_pool_bytes: int | str | None = None,
     ) -> ClusterClient:
         """Connect to worker endpoints, register session lease, and start the GC sweeper.
 
@@ -784,6 +785,24 @@ class DensorRuntime:
                     w.lease_ttl_s = self.lease_ttl_s
                     w.ephemeral = self.ephemeral
                 self._cluster.register_session(best_effort=True)
+
+            if endpoints is None and self._cluster is not None:
+                if staging_pool_bytes is not None:
+                    transport.configure_staging_pool(staging_pool_bytes)
+                if wire_compress is not None:
+                    req_compress = transport.resolve_wire_compression(wire_compress)
+                    if any(w.wire_compress != req_compress for w in self._cluster.workers):
+                        logger.warning(
+                            "Ignoring wire_compress=%s on existing cluster connection; pass endpoints to reconnect",
+                            req_compress.value,
+                        )
+                if wire_dtype is not None:
+                    req_dtype = transport.resolve_wire_dtype(wire_dtype)
+                    if any(w.wire_dtype != req_dtype for w in self._cluster.workers):
+                        logger.warning(
+                            "Ignoring wire_dtype=%s on existing cluster connection; pass endpoints to reconnect",
+                            req_dtype.value,
+                        )
 
             self._last_heartbeat_mono = time.monotonic()
             self._last_heartbeat_at = time.time()

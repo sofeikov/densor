@@ -173,21 +173,37 @@ def unpack_tensor(raw: bytes | memoryview | Any, shape: list[int] | tuple[int, .
 
     Returns:
         CPU :class:`torch.Tensor` with the requested shape and dtype.
+
+    Raises:
+        ValueError: If ``shape`` contains negative dimensions or ``len(raw)`` does
+            not match the expected byte size for ``shape`` and ``dtype_name``.
     """
     dtype = name_to_dtype(dtype_name)
     shape_tuple = tuple(int(d) for d in shape)
+    if any(d < 0 for d in shape_tuple):
+        raise ValueError(f"Invalid tensor shape {shape_tuple}: negative dimensions are not allowed")
     numel = 1
     for d in shape_tuple:
         numel *= d
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    expected_nbytes = numel * itemsize
+    raw_len = len(raw)
+    if raw_len != expected_nbytes:
+        raise ValueError(
+            f"Payload size mismatch for shape={shape_tuple} dtype={dtype_name}: "
+            f"expected {expected_nbytes} bytes, got {raw_len}"
+        )
     if numel == 0:
         return torch.empty(shape_tuple, dtype=dtype, device=Backend.CPU)
     if transport.native_available() and isinstance(raw, transport.WirePayload):
-        if len(raw) == 0:
-            return torch.empty(shape_tuple, dtype=dtype, device=Backend.CPU)
         t_u8 = transport.native_module().tensor_from_payload(raw)
+        if itemsize > 1 and t_u8.data_ptr() % itemsize != 0:
+            t_u8 = t_u8.clone()
         return t_u8.view(dtype).reshape(shape_tuple)
     buf = bytearray(raw)
     t_u8 = torch.frombuffer(buf, dtype=torch.uint8)
+    if itemsize > 1 and t_u8.data_ptr() % itemsize != 0:
+        t_u8 = t_u8.clone()
     return t_u8.view(dtype).reshape(shape_tuple)
 
 
@@ -255,6 +271,44 @@ def send_frame(sock: socket.socket, header: dict[str, Any], payload: bytes = b""
     send_frame_counted(sock, header, payload)
 
 
+def recv_raw_frame_counted(sock: socket.socket) -> tuple[Any, Any, int]:
+    """Receive a framed JSON header and raw payload without running wire decoding.
+
+    Args:
+        sock: Connected TCP socket.
+
+    Returns:
+        Tuple of ``(parsed_header, raw_payload, total_wire_bytes)``.
+    """
+    if transport.native_available():
+        timeout = sock.gettimeout()
+        timeout_val = -1.0 if timeout is None else float(timeout)
+        header_bytes, payload = transport.native_module().recv_frame_fd(sock.fileno(), timeout_val)
+        total_bytes = _FRAME_STRUCT.size + len(header_bytes) + len(payload)
+        header = json.loads(bytes(header_bytes).decode("utf-8"))
+        return header, payload, total_bytes
+    prefix = recv_exact(sock, _FRAME_STRUCT.size)
+    header_len, payload_len = _FRAME_STRUCT.unpack(prefix)
+    header_bytes = recv_exact(sock, header_len)
+    header = json.loads(header_bytes.decode("utf-8"))
+    payload = recv_exact(sock, payload_len) if payload_len > 0 else b""
+    total_bytes = _FRAME_STRUCT.size + header_len + payload_len
+    return header, payload, total_bytes
+
+
+def recv_raw_frame(sock: socket.socket) -> tuple[Any, Any]:
+    """Receive a framed JSON header and raw payload without running wire decoding.
+
+    Args:
+        sock: Connected TCP socket.
+
+    Returns:
+        Tuple of ``(parsed_header, raw_payload)``.
+    """
+    header, payload, _ = recv_raw_frame_counted(sock)
+    return header, payload
+
+
 def recv_frame_counted(sock: socket.socket) -> tuple[dict[str, Any], Any, int]:
     """Receive a framed JSON header + binary payload and return total wire bytes read.
 
@@ -264,25 +318,11 @@ def recv_frame_counted(sock: socket.socket) -> tuple[dict[str, Any], Any, int]:
     Returns:
         Tuple of ``(header_dict, payload_bytes_or_wire_payload, total_wire_bytes)``.
     """
-    if transport.native_available():
-        timeout = sock.gettimeout()
-        timeout_val = -1.0 if timeout is None else float(timeout)
-        header_bytes, payload = transport.native_module().recv_frame_fd(sock.fileno(), timeout_val)
-        total_bytes = _FRAME_STRUCT.size + len(header_bytes) + len(payload)
-        header = json.loads(bytes(header_bytes).decode("utf-8"))
-        if isinstance(header, dict) and "wire" in header:
-            header, payload = transport.decode_frame_payload(header, payload)
-        if len(payload) == 0:
-            payload = b""
-        return header, payload, total_bytes
-    prefix = recv_exact(sock, _FRAME_STRUCT.size)
-    header_len, payload_len = _FRAME_STRUCT.unpack(prefix)
-    header_bytes = recv_exact(sock, header_len)
-    header = json.loads(header_bytes.decode("utf-8"))
-    payload = recv_exact(sock, payload_len) if payload_len > 0 else b""
-    total_bytes = _FRAME_STRUCT.size + header_len + payload_len
+    header, payload, total_bytes = recv_raw_frame_counted(sock)
     if isinstance(header, dict) and "wire" in header:
         header, payload = transport.decode_frame_payload(header, payload)
+    if len(payload) == 0:
+        payload = b""
     return header, payload, total_bytes
 
 
