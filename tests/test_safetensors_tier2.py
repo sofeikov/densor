@@ -1283,6 +1283,24 @@ class AuditRegressionTests(unittest.TestCase):
             finally:
                 worker.close()
 
+    def test_hf_nested_blob_symlink_loads_cleanly(self) -> None:
+        """Verify symlinked safetensors resolving into nested ``blobs/<prefix>/<sha>`` paths load."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            blob_dir = root / "hub" / "blobs" / "ae"
+            blob_dir.mkdir(parents=True)
+            blob = blob_dir / ("a" * 64)
+            w_tensor = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+            write_safetensors(blob, {"w": w_tensor})
+            snap_dir = root / "hub" / "models--x" / "snapshots" / "rev1"
+            snap_dir.mkdir(parents=True)
+            snap_file = snap_dir / "model.safetensors"
+            snap_file.symlink_to(blob)
+
+            with LocalCluster(num_workers=2, device=Backend.CPU, vram_budget=1024 * 1024, ram_budget=1024 * 1024):
+                loaded = load_safetensors(snap_file)
+                self.assertTrue(torch.equal(loaded["w"].cpu(), w_tensor))
+
 
 if __name__ == "__main__":
     unittest.main()
