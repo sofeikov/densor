@@ -42,14 +42,19 @@ from .enums import (
     WorkerStatus,
 )
 from .formatting import install_tensor_str_hook
-from .hf_compat import enable_hf, is_accelerate_enabled, is_hf_enabled
+from .hf_compat import (
+    disable_hf,
+    enable_hf,
+    from_pretrained,
+    install_transformers_from_pretrained_hook,
+    is_accelerate_enabled,
+    is_hf_enabled,
+)
 from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
 from .profiler import ProfileResult, profile
 from .runtime import RUNTIME, StrictFallbackError, _StrictModeGuard
 from .safetensors_loader import (
-    from_pretrained,
-    install_transformers_from_pretrained_hook,
     load_and_assign_into_model,
     load_safetensors,
 )
@@ -280,6 +285,7 @@ __all__ = [
     "load_and_assign_into_model",
     "prefetch",
     "enable_hf",
+    "disable_hf",
     "is_hf_enabled",
     "is_accelerate_enabled",
 ]

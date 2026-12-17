@@ -32,13 +32,19 @@ For 0-d tensors (read via `get_tensor(name)`) and tensors whose dim-0 is smaller
 
 ### 2.2 Public API (`densor/safetensors_loader.py`)
 
-- `densor.load_safetensors(path_or_files, *, device="densor:0", dtype=None, tier="auto", prefetch=False) -> dict[str, torch.Tensor]`
-  - Accepts a single file, a directory containing `model.safetensors` / `model.safetensors.index.json` / `*.safetensors`, a sequence of files, a `model.safetensors.index.json` path, or a cached HuggingFace repo id (resolved via `huggingface_hub.snapshot_download(..., allow_patterns=["*.safetensors", "model.safetensors.index.json"])`).
-  - Optional `dtype` converts on the worker during the load copy (no controller materialization).
+- `densor.load_safetensors(source, *, device="densor:0", dtype=None, tier=None, prefetch=False, revision=None, cache_dir=None, local_files_only=False, token=None, chunk_size=512, keys=None, worker_path_map=None) -> dict[str, torch.Tensor]`
+  - Accepts a single file, a directory containing `model.safetensors` / `model.safetensors.index.json` / `*.safetensors`, a sequence of files, a `model.safetensors.index.json` path, or a HuggingFace repo id (resolved via `huggingface_hub.snapshot_download(..., allow_patterns=["*.safetensors", "model.safetensors.index.json"])`).
+  - Validates `torch.device(device).type == "densor"`, enforces a `100 MiB` header-size cap and non-negative integer dimensions/offsets in `parse_safetensors_header`, and validates `model.safetensors.index.json` entries stay strictly within the index directory (`is_relative_to`, rejecting `..` and absolute paths).
+  - Optional `dtype` converts only floating-point non-FP8 tensors on workers (preserving `float8_e4m3fn` / `float8_e5m2` quantized weights alongside integer/boolean buffers unless `dtype` itself is FP8).
+  - Optional `keys` filters tensors before planning shards or dispatching `LOAD_SHARDS`.
+  - Multi-host resolution:
+    1. **HF logical coordinates:** Repo-sourced descriptors carry optional `hf_repo_id`, `hf_revision`, `hf_filename`, and `hf_local_files_only`; if the controller path does not exist on a worker, the worker resolves and caches it locally via `huggingface_hub.hf_hub_download(...)`.
+    2. **Explicit `worker_path_map`:** Optional `{worker_idx_or_name: dst_path | (src_prefix, dst_prefix)}` remaps paths per worker without resolving local symlinks before prefix matching.
+    3. **Chunked streaming fallback:** If a worker still lacks local access to the file (`{"missing_file": True}`), the controller opens its local file via `safe_open`, reads only that worker's assigned `[start:end]` slice one tensor slice at a time (releasing each buffer immediately), and uploads via `PUT` with the target `tier` hint.
   - Returns an ordered mapping of tensor names to `densor:0` tensors backed by freshly registered `StorageEntry` + `ShardSpec` records.
 - `densor.from_pretrained(repo_or_path, *, model_cls=None, device="densor:0", dtype=None, ...)` and `densor.install_transformers_from_pretrained_hook()`
   - The hook wraps `transformers.PreTrainedModel.from_pretrained` (and therefore `AutoModel*.from_pretrained`) when `device_map`, `torch_device`, or `device` targets `densor*`.
-  - It instantiates the model skeleton under `torch.device("meta")` (zero controller RAM), resolves the `safetensors` files, loads tensors directly on workers via the path above, then assigns them via `load_state_dict(..., assign=True)` and ties weights.
+  - It instantiates the model skeleton under `torch.device("meta")` (zero controller RAM), loads tensors directly on workers via `load_safetensors(..., keys=model_keys)`, then assigns them via `load_state_dict(..., assign=True)` and ties weights.
   - Non-`densor` calls pass through to the original `from_pretrained` unchanged.
 - `densor.prefetch(tensors)` dispatches a `PREFETCH` RPC to schedule Tier-2 -> Tier-1 read-ahead.
 
@@ -46,10 +52,10 @@ For 0-d tensors (read via `get_tensor(name)`) and tensors whose dim-0 is smaller
 
 New `RpcCommand` members:
 
-- `LOAD_SHARDS`: request body `{"cmd": "LOAD_SHARDS", "shards": [ShardLoadSpec, ...]}` where each spec carries `shard_id`, `path`, `name`, `start`, `end`, `shape`, `dtype`, optional `tier`, plus standard `storage_id` / `session_id` / `owner_pid`. The worker holds `DensorWorker.lock`, opens the local file with `safe_open`, reads only `get_slice(name)[start:end]` (or `get_tensor(name)` for 0-d), copies in bounded chunks into the target tier, and records shard metadata. The response returns per-shard `[{"shard_id", "tier", "nbytes"}]` plus aggregated movement stats.
-- `PREFETCH`: request body `{"cmd": "PREFETCH", "shard_ids": [...]}` enqueues Tier-2 shard IDs into the worker's background prefetch queue and returns immediately.
+- `LOAD_SHARDS`: request body `{"cmd": "LOAD_SHARDS", "shards": [ShardLoadSpec, ...]}` where each spec carries `shard_id`, `path`, `name`, `start`, `end`, `shape`, `dtype`, optional `tier`, optional `hf_*` coordinates, plus standard `storage_id` / `session_id` / `owner_pid`. Workers validate regular-file `.safetensors` (or resolved HF blob) paths and optional `--allowed-load-roots` / `DENSOR_ALLOWED_LOAD_ROOTS`, group specs by resolved file path, open each file **once** per chunk with `safe_open`, perform slicing/casting/Tier-2 file writes **outside `DensorWorker.lock`** (never starving `HEARTBEAT`/`INFO`), and acquire `DensorWorker.lock` only for budget checks and `ShardStore` commits. Missing local files return `{"shard_id": sid, "missing_file": True, "path": path}` so the controller streams only those slices.
+- `PREFETCH`: request body `{"cmd": "PREFETCH", "shard_ids": [...]}` deduplicates and bounds Tier-2 shard IDs against Tier-1 `ram_budget` in the worker's background prefetch queue and returns immediately.
 
-Loader dispatch groups specs per worker in bounded chunks (default 256 specs) and issues them in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
+Loader dispatch groups specs per worker in bounded chunks (`chunk_size=512`) and issues them in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
 
 ---
 
@@ -61,30 +67,31 @@ Loader dispatch groups specs per worker in bounded chunks (default 256 specs) an
 
 `ShardStore` gains:
 
-- `nvme_cache_dir: Path | None`, `nvme_budget: int | None = None` (new worker CLI flags `--nvme-cache-dir` / `DENSOR_NVME_CACHE_DIR`, `--nvme-budget` / `DENSOR_NVME_BUDGET`).
-- `tier2: dict[int, Tier2Entry]` where `Tier2Entry` owns the cache file path, `mmap` handle, and a CPU tensor view (`torch.frombuffer` over the mapping, shaped/dtyped). Files are allocated with `ftruncate` (sparse for `ALLOC_EMPTY`) and written via chunked tensor copies.
+- `nvme_cache_dir: Path | None`, `nvme_budget: int | None = None` (new worker CLI flags `--nvme-cache-dir` / `DENSOR_NVME_CACHE_DIR`, `--nvme-budget` / `DENSOR_NVME_BUDGET`, plus `--allowed-load-roots` / `DENSOR_ALLOWED_LOAD_ROOTS`).
+- `tier2: dict[int, Tier2Entry]` where `Tier2Entry` owns the cache file path, `mmap` handle, and a CPU tensor view (`torch.frombuffer` over the mapping, shaped/dtyped). `alloc_tier2` uses sparse `ftruncate`; materialized Tier-2 writes (`put_tier2`, `put_tier2_from_source`, `LOAD_SHARDS`) call `os.posix_fallocate` on POSIX when available so `ENOSPC` raises a catchable `OSError` instead of `SIGBUS`, close the backing file descriptor immediately after `mmap` on POSIX, and write via bounded 64 MiB row chunks.
+- Tier-2-only mode (`--ram-budget 0 --nvme-cache-dir ...`): keeps `vram_budget` intact while disabling Tier-1 (`tier1_enabled=False`) so Tier-0 spills directly to Tier-2.
 - `tier1` becomes an `OrderedDict[int, torch.Tensor]` so LRU spill to Tier-2 is deterministic.
 
-`ShardStore` remains a `MutableMapping[int, torch.Tensor]`; `__getitem__`/`__contains__`/`__len__`/`__iter__`/`tier_of`/`remove`/`__delitem__` include Tier-2 and delete/unmap cache files when a shard leaves Tier-2.
+`ShardStore` remains a `MutableMapping[int, torch.Tensor]`; `__getitem__`/`__contains__`/`__len__`/`__iter__`/`tier_of`/`discard`/`remove`/`__delitem__` include Tier-2 and delete/unmap cache files immediately (`discard` closes `mmap` without exporting `entry.tensor`) when a shard leaves Tier-2.
 
 ### 3.2 Spill & promotion policy
 
 - `fits_in_tier1(nbytes)` checks `ram_budget`; `fits_in_tier2(nbytes)` checks `nvme_budget`.
 - `_make_ram_room(add_bytes, protect)` spills LRU Tier-1 shards to Tier-2 when `tier2_enabled`, preserving protection sets. Without Tier-2 the existing `MemoryError` behavior for `ram_budget` overflow is unchanged.
-- `evict_one_lru`: a Tier-0 victim goes to Tier-1 when it fits after spilling older Tier-1 shards to Tier-2; if Tier-1 is disabled or the victim exceeds `ram_budget`, it spills directly to Tier-2. Counter `tier0_to_tier1_bytes` tracks DMA evictions as before; new counters track Tier-1 <-> Tier-2 traffic.
+- `evict_one_lru`: a Tier-0 victim goes to Tier-1 when it fits after spilling older Tier-1 shards to Tier-2; if Tier-1 is disabled or the victim exceeds `ram_budget`, it spills directly to Tier-2 (incrementing `tier0_to_tier2_bytes` and `tier2_spills`). `DensorProfiler` tracks `tier0_to_tier2_bytes` and `tier2_to_tier0_bytes` separately from Tier-1 DMA.
+- In-place ops on Tier-2 shards avoid re-writing or aliasing mmap views; promoting a Tier-2 shard to Tier-1 (`put_tier1` / `promote_tier2_to_tier1`) copies to a real host RAM tensor and reclaims the Tier-2 `nvme_budget` before spilling Tier-1 victims.
 - Oversized allocations (`vram_budget` and `ram_budget` both exceeded) allocate directly in Tier-2 (`alloc_tier2`) with sparse backing files, and `GET` / `GET_SLICE` read mapped slices without promoting to VRAM or loading the whole shard into RAM. This satisfies allocating/inspecting weights larger than combined cluster VRAM + RAM.
 - `ensure_in_vram`:
   - Tier-2 shards that fit in Tier-0 are copied (via pinned host staging on CUDA) to Tier-0, after which the Tier-2 mapping is removed.
-  - Oversized Tier-2 shards remain in Tier-2 (mapped CPU tensor) for CPU-side execution fallback, matching Tier-1 oversized semantics.
-- Async read-ahead: `DensorWorker` runs a daemon prefetch thread when Tier-2 is enabled. `PREFETCH` RPCs / `densor.prefetch()` enqueue shard IDs; `store.promote_tier2_to_tier1(sid)` copies an LRU/requested Tier-2 shard into pinned Tier-1 host memory ahead of compute (spilling other Tier-1 shards as needed) and records read-ahead counters.
+  - Oversized Tier-2 shards remain in Tier-2 (mapped CPU tensor) for CPU-side execution fallback across all worker ops (`UNARY`, `BINARY`, `TERNARY`, `COPY_VIEW`, `CAT`, `INDEX_SELECT`, `MM`, `LAYER_NORM_BWD`, `RMS_NORM_BWD`, `SDPA_FWD/BWD`, etc.), matching Tier-1 oversized semantics.
+- Async read-ahead: `DensorWorker` runs a daemon prefetch thread when Tier-2 is enabled. `PREFETCH` RPCs / `densor.prefetch()` enqueue deduplicated, `ram_budget`-bounded shard IDs; `store.promote_tier2_to_tier1(sid)` copies a Tier-2 shard into pinned Tier-1 host memory ahead of compute (reclaiming its NVMe file first, then spilling other Tier-1 shards as needed) and records read-ahead counters.
 
 ### 3.3 Concurrency & error invariants
 
-
-- All `ShardStore` mutations execute while the worker holds `DensorWorker.lock`; the prefetch thread acquires the same lock per shard.
-- `load_safetensors` validates safetensors metadata via `safe_open`, tensor slice shapes on workers, and dispatches only metadata descriptors. Failures raise `WorkerError`/`ValueError` and clean up partially created shards.
-- Tier-2 writes respect `nvme_budget` with `MemoryError`; mmap/file handles are closed and cache files unlinked on shard removal, session reap, FREE, or worker close.
-- No payload bytes ever traverse the controller sockets during direct loading; responses contain only JSON metadata.
+- `ShardStore` mutations execute under `DensorWorker.lock`, while `LOAD_SHARDS` performs `safe_open` reads, slicing, dtype casts, and Tier-2 file copies outside `self.lock` so `HEARTBEAT`/`INFO` are never starved.
+- `load_safetensors` validates safetensors headers/bounds, tensor slice shapes on workers, and dispatches only metadata descriptors (falling back to single-slice `PUT` streaming only for workers missing the local file). Failures roll back created worker shards and clean `RUNTIME._storages` entries only for workers whose `FREE` succeeded.
+- Tier-2 writes respect `nvme_budget` with `MemoryError`; mmap/file handles are closed and cache files unlinked on `discard`, `FREE`, `GC`, session reap, or worker close / `SIGTERM`.
+- No payload bytes traverse the controller sockets during worker-local direct loading; responses contain only JSON metadata.
 
 ---
 
