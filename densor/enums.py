@@ -32,6 +32,7 @@ class RpcCommand(StrEnum):
     LIST_SHARDS = "LIST_SHARDS"
     GC = "GC"
     SYNC = "SYNC"
+    BENCH_DMA = "BENCH_DMA"
     ALLOC_EMPTY = "ALLOC_EMPTY"
     PUT = "PUT"
     GET = "GET"
@@ -109,6 +110,7 @@ CONTROL_NO_DELAY_COMMANDS: frozenset[RpcCommand] = SESSION_COMMANDS | frozenset(
     {
         RpcCommand.AUTH,
         RpcCommand.INFO,
+        RpcCommand.BENCH_DMA,
         RpcCommand.P2P_CONFIGURE,
         RpcCommand.P2P_STATUS,
         RpcCommand.P2P_WAIT,
@@ -132,6 +134,7 @@ P2P_JOB_COMMANDS: frozenset[RpcCommand] = frozenset(
 NON_BATCHABLE_COMMANDS: frozenset[RpcCommand] = frozenset(
     {
         RpcCommand.AUTH,
+        RpcCommand.BENCH_DMA,
         RpcCommand.P2P_CONFIGURE,
         RpcCommand.P2P_STATUS,
         RpcCommand.P2P_WAIT,
@@ -483,6 +486,25 @@ class CheckpointFormat(StrEnum):
     LEGACY_BIN = "legacy_bin"
 
 
+class DoctorStatus(StrEnum):
+    """Outcome status for an individual ``densor doctor`` diagnostic check."""
+
+    PASS = "pass"
+    WARN = "warn"
+    FAIL = "fail"
+    SKIP = "skip"
+
+
+class DoctorCategory(StrEnum):
+    """Subsystem grouping for ``densor doctor`` diagnostic checks."""
+
+    ENVIRONMENT = "environment"
+    EXTENSION = "extension"
+    CLUSTER = "cluster"
+    BANDWIDTH = "bandwidth"
+    NVML = "nvml"
+
+
 __all__ = [
     "Backend",
     "BinaryOp",
@@ -490,6 +512,8 @@ __all__ = [
     "CheckpointFormat",
     "ClusterMode",
     "DeviceTargetKind",
+    "DoctorCategory",
+    "DoctorStatus",
     "IndexSelectMode",
     "InplaceInitOp",
     "MatmulOp",

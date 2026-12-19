@@ -140,7 +140,10 @@ def configure_logging(
         handler = existing[0]
         handler.setLevel(resolved_level)
         handler.setFormatter(formatter)
-        handler.setStream(target_stream)
+        if getattr(handler.stream, "closed", False):
+            handler.stream = target_stream
+        else:
+            handler.setStream(target_stream)
     else:
         handler = _DensorStreamHandler(target_stream)
         handler.setLevel(resolved_level)

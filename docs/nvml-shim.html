@@ -118,7 +118,10 @@
 alias nvidia-smi="$HOME/densor/nvml_shim/densor-smi"
 
 # Embedded Web UI + JSON debug dashboard (http://localhost:7700)
-.venv/bin/python -m densor.dashboard --port 7700</code></pre>
+.venv/bin/python -m densor.dashboard --port 7700
+
+# Verify nvml_shim/libnvidia-ml.so.1 symbol parity and densor-smi -L after driver updates
+.venv/bin/densor doctor</code></pre>
         <p>
           For shard-level placement tables, native-vs-fallback op feeds, and agent JSON endpoints, see <a href="quickstart.html#dashboard">Embedded debug dashboard</a>.
         </p>

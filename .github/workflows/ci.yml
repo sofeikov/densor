@@ -126,6 +126,10 @@ jobs:
           set -e
           pids=()
           .venv/bin/densor-smi --help >/dev/null & pids+=($!)
+          .venv/bin/densor --help >/dev/null & pids+=($!)
+          .venv/bin/densor doctor --help >/dev/null & pids+=($!)
+          .venv/bin/densor doctor --skip-network --json >/dev/null & pids+=($!)
+          .venv/bin/densor-doctor --skip-network --json >/dev/null & pids+=($!)
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json >/dev/null & pids+=($!)
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
           ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
@@ -162,6 +166,10 @@ jobs:
           set -e
           pids=()
           .venv/bin/densor-smi --help >/dev/null & pids+=($!)
+          .venv/bin/densor --help >/dev/null & pids+=($!)
+          .venv/bin/densor doctor --help >/dev/null & pids+=($!)
+          .venv/bin/densor doctor --skip-network --json >/dev/null & pids+=($!)
+          .venv/bin/densor-doctor --skip-network --json >/dev/null & pids+=($!)
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 --json >/dev/null & pids+=($!)
           .venv/bin/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
           ./nvml_shim/densor-smi --workers offline=127.0.0.1:19999 --timeout 0.5 >/dev/null & pids+=($!)
