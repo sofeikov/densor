@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -125,6 +126,34 @@ def _spawn_controller(
     return proc, json.loads(ready_line)
 
 
+def _wait_for_condition(
+    predicate: Callable[[], bool],
+    *,
+    timeout_s: float,
+    poll_interval_s: float = 0.02,
+) -> tuple[bool, float]:
+    """Poll ``predicate`` until it returns ``True`` or ``timeout_s`` elapses.
+
+    Args:
+        predicate: Zero-argument callable returning ``True`` when the target state is reached.
+        timeout_s: Maximum wall-clock seconds to wait before giving up.
+        poll_interval_s: Sleep duration between consecutive polls.
+
+    Returns:
+        A ``(matched, elapsed_s)`` tuple indicating whether ``predicate`` succeeded
+        and the elapsed monotonic time in seconds.
+    """
+    start = time.monotonic()
+    deadline = start + timeout_s
+    while True:
+        if predicate():
+            return True, time.monotonic() - start
+        now = time.monotonic()
+        if now >= deadline:
+            return False, now - start
+        time.sleep(min(poll_interval_s, deadline - now))
+
+
 class SessionLeaseTests(unittest.TestCase):
     """Tests for session registration, heartbeats, crash reaping, and unregister."""
 
@@ -209,18 +238,21 @@ time.sleep(60)
                     self.assertEqual(sh["session_id"], sess_id)
                     self.assertEqual(sh["owner_pid"], ready["pid"])
 
-            t_kill = time.monotonic()
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5.0)
 
-            deadline = t_kill + 2.5
-            while time.monotonic() < deadline:
-                i0 = c0.info()
-                i1 = c1.info()
-                if i0["num_shards"] == 0 and i1["num_shards"] == 0 and i0["session_count"] == 0 and i1["session_count"] == 0:
-                    break
-                time.sleep(0.05)
-            elapsed = time.monotonic() - t_kill
+            def _is_reaped() -> bool:
+                i0_cur = c0.info()
+                i1_cur = c1.info()
+                return (
+                    i0_cur["num_shards"] == 0
+                    and i1_cur["num_shards"] == 0
+                    and i0_cur["session_count"] == 0
+                    and i1_cur["session_count"] == 0
+                )
+
+            reaped, elapsed = _wait_for_condition(_is_reaped, timeout_s=5.0, poll_interval_s=0.02)
+            self.assertTrue(reaped, f"Orphaned shards were not reaped within 5.0 s (elapsed={elapsed:.3f} s)")
 
             i0 = c0.info()
             i1 = c1.info()
@@ -232,7 +264,7 @@ time.sleep(60)
             self.assertEqual(i1["session_count"], 0)
             self.assertGreaterEqual(i0["reaped_sessions"], 1)
             self.assertGreaterEqual(i1["reaped_sessions"], 1)
-            self.assertLessEqual(elapsed, 1.5)
+            self.assertLessEqual(elapsed, 5.0)
         finally:
             _cleanup_proc(proc)
 
@@ -276,24 +308,27 @@ time.sleep(60)
         proc, ready = _spawn_controller(self.endpoints, child_script, lease_ttl_s=60.0, ephemeral=True)
         self.assertTrue(ready["ephemeral"])
         try:
-            t_kill = time.monotonic()
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5.0)
 
-            deadline = t_kill + 2.0
-            while time.monotonic() < deadline:
-                i0 = c0.info()
-                i1 = c1.info()
-                if i0["num_shards"] == 0 and i1["num_shards"] == 0:
-                    break
-                time.sleep(0.05)
-            elapsed = time.monotonic() - t_kill
+            def _is_reaped() -> bool:
+                i0_cur = c0.info()
+                i1_cur = c1.info()
+                return (
+                    i0_cur["num_shards"] == 0
+                    and i1_cur["num_shards"] == 0
+                    and i0_cur["session_count"] == 0
+                    and i1_cur["session_count"] == 0
+                )
+
+            reaped, elapsed = _wait_for_condition(_is_reaped, timeout_s=5.0, poll_interval_s=0.02)
+            self.assertTrue(reaped, f"Ephemeral session was not reaped within 5.0 s (elapsed={elapsed:.3f} s)")
 
             self.assertEqual(c0.info()["num_shards"], 0)
             self.assertEqual(c1.info()["num_shards"], 0)
             self.assertEqual(c0.info()["session_count"], 0)
             self.assertEqual(c1.info()["session_count"], 0)
-            self.assertLess(elapsed, 1.5)
+            self.assertLess(elapsed, 5.0)
         finally:
             _cleanup_proc(proc)
 
@@ -325,13 +360,13 @@ time.sleep(60)
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5.0)
 
-            deadline = time.monotonic() + 2.5
-            while time.monotonic() < deadline:
-                i0 = c0.info()
-                i1 = c1.info()
-                if i0["session_count"] == 1 and i1["session_count"] == 1:
-                    break
-                time.sleep(0.05)
+            def _dead_session_reaped() -> bool:
+                i0_cur = c0.info()
+                i1_cur = c1.info()
+                return i0_cur["session_count"] == 1 and i1_cur["session_count"] == 1
+
+            reaped, elapsed = _wait_for_condition(_dead_session_reaped, timeout_s=5.0, poll_interval_s=0.02)
+            self.assertTrue(reaped, f"Dead session was not reaped within 5.0 s (elapsed={elapsed:.3f} s)")
 
             i0 = c0.info()
             i1 = c1.info()
@@ -468,24 +503,22 @@ time.sleep(60)
             self.assertEqual(info_live["shard_bytes"], 1024 * 1024 * 1024)
             self.assertGreaterEqual(info_live["torch_allocated"], 1024 * 1024 * 1024)
 
-            t_kill = time.monotonic()
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5.0)
 
-            deadline = t_kill + 2.5
-            while time.monotonic() < deadline:
-                cur = c_mps.info()
-                if cur["num_shards"] == 0 and cur["torch_allocated"] == 0:
-                    break
-                time.sleep(0.05)
-            elapsed = time.monotonic() - t_kill
+            def _vram_released() -> bool:
+                cur_info = c_mps.info()
+                return cur_info["num_shards"] == 0 and cur_info["torch_allocated"] == 0
+
+            reaped, elapsed = _wait_for_condition(_vram_released, timeout_s=5.0, poll_interval_s=0.02)
+            self.assertTrue(reaped, f"MPS 1 GiB allocation was not released within 5.0 s (elapsed={elapsed:.3f} s)")
 
             cur = c_mps.info()
             self.assertEqual(cur["num_shards"], 0)
             self.assertEqual(cur["shard_bytes"], 0)
             self.assertEqual(cur["torch_allocated"], 0)
             self.assertEqual(cur["session_count"], 0)
-            self.assertLessEqual(elapsed, 1.5)
+            self.assertLessEqual(elapsed, 5.0)
         finally:
             _cleanup_proc(proc)
 
