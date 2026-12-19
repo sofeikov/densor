@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import bisect
+import errno
 import mmap
 import os
+import sys
+import threading
 import uuid
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, MutableMapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +30,377 @@ from .hardware import (
 )
 
 logger = get_logger(__name__)
+
+DEFAULT_TIER2_ARENA_BYTES: int = 256 * 1024 * 1024
+_TIER2_SLICE_ALIGN: int = 64
+_TIER2_FALLOC_MIN_CHUNK: int = 64 * 1024
+_TIER2_FALLOC_MAX_CHUNK: int = 16 * 1024 * 1024
+_FALLOC_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EOPNOTSUPP,
+        errno.EINVAL,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+    }
+)
+
+
+def _align_up(size: int, align: int = _TIER2_SLICE_ALIGN) -> int:
+    """Round ``size`` up to the next multiple of ``align``.
+
+    Args:
+        size: Byte count to align.
+        align: Alignment boundary in bytes (must be positive).
+
+    Returns:
+        Aligned byte count greater than or equal to ``size``.
+    """
+    n = int(size)
+    if n <= 0:
+        return 0
+    return ((n + align - 1) // align) * align
+
+
+def _mmap_file(fd: int, length: int) -> mmap.mmap:
+    """Map ``length`` bytes from ``fd``, disabling descriptor tracking on POSIX Python 3.13+.
+
+    Args:
+        fd: Open file descriptor backing the mapping.
+        length: Mapping size in bytes.
+
+    Returns:
+        Read/write :class:`mmap.mmap` object.
+    """
+    if os.name == "posix" and sys.version_info >= (3, 13):
+        kwargs: dict[str, Any] = {"trackfd": False}
+        try:
+            return mmap.mmap(fd, length, **kwargs)
+        except TypeError:
+            pass
+    return mmap.mmap(fd, length)
+
+
+@dataclass
+class Tier2Arena:
+    """Shared memory-mapped arena file hosting multiple aligned Tier-2 shards."""
+
+    arena_id: int
+    path: Path
+    capacity: int
+    dedicated: bool = False
+    mm: mmap.mmap | None = None
+    _file: Any = None
+    free_extents: list[tuple[int, int]] = field(default_factory=list)
+    live_allocs: int = 0
+    used_bytes: int = 0
+    max_free_extent: int = 0
+    fallocated_end: int = 0
+    _next_falloc_chunk: int = _TIER2_FALLOC_MIN_CHUNK
+    fallocate_supported: bool = True
+    closed: bool = False
+
+    def __post_init__(self) -> None:
+        """Initialize the single free extent covering ``capacity`` when unallocated."""
+        if not self.free_extents and self.live_allocs == 0 and self.capacity > 0:
+            self.free_extents = [(0, self.capacity)]
+            self.max_free_extent = self.capacity
+
+    def allocate(self, aligned_size: int) -> int | None:
+        """Carve a first-fit slice of ``aligned_size`` bytes from this arena.
+
+        Args:
+            aligned_size: Positive aligned byte footprint to reserve.
+
+        Returns:
+            Byte offset of the reserved slice, or ``None`` if no hole fits.
+        """
+        if self.closed or self.dedicated or aligned_size > self.max_free_extent:
+            return None
+        for idx, (off, length) in enumerate(self.free_extents):
+            if length < aligned_size:
+                continue
+            rem = length - aligned_size
+            if rem == 0:
+                del self.free_extents[idx]
+            else:
+                self.free_extents[idx] = (off + aligned_size, rem)
+            self.live_allocs += 1
+            self.used_bytes += aligned_size
+            if length == self.max_free_extent:
+                self.max_free_extent = max((ln for _, ln in self.free_extents), default=0)
+            return off
+        return None
+
+    def ensure_fallocated(self, end_offset: int, *, open_fd: int | None = None) -> None:
+        """Reserve backing disk blocks geometrically up to at least ``end_offset``.
+
+        Args:
+            end_offset: Exclusive byte offset that must be backed on disk.
+            open_fd: Optional already-open writable descriptor to avoid reopening ``path``.
+
+        Raises:
+            OSError: If ``os.posix_fallocate`` fails for a reason other than unsupported
+                filesystem operations (for example ``ENOSPC``).
+        """
+        if not hasattr(os, "posix_fallocate") or not self.fallocate_supported:
+            return
+        if end_offset <= self.fallocated_end:
+            return
+        target = min(self.capacity, max(end_offset, self.fallocated_end + self._next_falloc_chunk))
+        length = target - self.fallocated_end
+        if length <= 0:
+            return
+        fd = open_fd
+        owned_fd = False
+        try:
+            if fd is None:
+                fd = os.open(self.path, os.O_RDWR)
+                owned_fd = True
+            os.posix_fallocate(fd, self.fallocated_end, length)
+        except OSError as exc:
+            if exc.errno in _FALLOC_UNSUPPORTED_ERRNOS:
+                self.fallocate_supported = False
+                return
+            raise
+        finally:
+            if owned_fd and fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.fallocated_end = target
+        self._next_falloc_chunk = min(self._next_falloc_chunk * 2, _TIER2_FALLOC_MAX_CHUNK)
+
+    def free(self, offset: int, aligned_size: int, *, unlink: bool = True) -> bool:
+        """Return a reserved slice to the coalescing free list and close when empty.
+
+        Args:
+            offset: Byte offset of the slice to release.
+            aligned_size: Aligned byte length of the slice to release.
+            unlink: Remove the backing arena file when the last slice is released.
+
+        Returns:
+            ``True`` if the arena became empty and was closed, otherwise ``False``.
+        """
+        if self.closed:
+            return True
+        if aligned_size > 0:
+            idx = bisect.bisect_left(self.free_extents, (offset, aligned_size))
+            merged_off = offset
+            merged_len = aligned_size
+            if idx > 0:
+                left_off, left_len = self.free_extents[idx - 1]
+                if left_off + left_len == merged_off:
+                    merged_off = left_off
+                    merged_len += left_len
+                    idx -= 1
+                    del self.free_extents[idx]
+            if idx < len(self.free_extents):
+                right_off, right_len = self.free_extents[idx]
+                if merged_off + merged_len == right_off:
+                    merged_len += right_len
+                    del self.free_extents[idx]
+            self.free_extents.insert(idx, (merged_off, merged_len))
+            if merged_len > self.max_free_extent:
+                self.max_free_extent = merged_len
+            self.used_bytes = max(0, self.used_bytes - aligned_size)
+        self.live_allocs = max(0, self.live_allocs - 1)
+        if self.live_allocs <= 0:
+            self.close(unlink=unlink)
+            return True
+        return False
+
+    def close(self, *, unlink: bool = True) -> None:
+        """Idempotently close the arena mapping, file handle, and backing cache file.
+
+        Args:
+            unlink: Remove the backing cache file when ``True``.
+        """
+        if self.closed:
+            return
+        self.closed = True
+        self.free_extents.clear()
+        self.max_free_extent = 0
+        self.live_allocs = 0
+        self.used_bytes = 0
+        if self.mm is not None:
+            try:
+                self.mm.close()
+            except BufferError as exc:
+                logger.warning("Tier-2 arena mmap close failed for arena %d (%s): %s", self.arena_id, self.path, exc)
+            self.mm = None
+        if self._file is not None:
+            try:
+                self._file.close()
+            except Exception:
+                pass
+            self._file = None
+        if unlink:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+class Tier2ArenaPool:
+    """Thread-safe pool managing shared mmap-backed Tier-2 NVMe arena files."""
+
+    def __init__(self, cache_dir: Path, arena_bytes: int = DEFAULT_TIER2_ARENA_BYTES) -> None:
+        """Initialize a Tier-2 arena pool rooted at ``cache_dir``.
+
+        Args:
+            cache_dir: Directory where arena files are created.
+            arena_bytes: Target capacity per shared arena file in bytes.
+
+        Raises:
+            ValueError: If ``arena_bytes`` is not positive.
+        """
+        if int(arena_bytes) <= 0:
+            raise ValueError(f"arena_bytes must be > 0, got {arena_bytes}")
+        self.cache_dir: Path = cache_dir
+        self.arena_bytes: int = _align_up(int(arena_bytes))
+        self._lock: threading.Lock = threading.Lock()
+        self._next_arena_id: int = 0
+        self._arenas: list[Tier2Arena] = []
+
+    def allocate_slice(self, nbytes: int, *, fallocate: bool = False) -> tuple[Tier2Arena, int, int]:
+        """Reserve an aligned byte slice from an existing or newly created arena.
+
+        Args:
+            nbytes: Logical shard size in bytes (must be positive).
+            fallocate: Preallocate backing disk blocks geometrically via ``os.posix_fallocate``.
+
+        Returns:
+            Tuple of ``(arena, offset, aligned_size)``.
+
+        Raises:
+            ValueError: If ``nbytes`` is not positive.
+            OSError: If backing file creation, mapping, or block reservation fails.
+        """
+        aligned_size = _align_up(nbytes)
+        if aligned_size <= 0:
+            raise ValueError(f"nbytes must be > 0, got {nbytes}")
+        with self._lock:
+            if aligned_size <= self.arena_bytes:
+                for arena in reversed(self._arenas):
+                    offset = arena.allocate(aligned_size)
+                    if offset is not None:
+                        if fallocate:
+                            try:
+                                arena.ensure_fallocated(offset + aligned_size)
+                            except Exception:
+                                if arena.free(offset, aligned_size, unlink=True):
+                                    self._arenas.remove(arena)
+                                raise
+                        return arena, offset, aligned_size
+
+            dedicated = aligned_size > self.arena_bytes
+            capacity = aligned_size if dedicated else self.arena_bytes
+            arena_id = self._next_arena_id
+            self._next_arena_id += 1
+            path = self.cache_dir / f"tier2_arena_{arena_id}_{uuid.uuid4().hex[:12]}.bin"
+            fd: int | None = None
+            fh: Any = None
+            mm: mmap.mmap | None = None
+            arena = Tier2Arena(
+                arena_id=arena_id,
+                path=path,
+                capacity=capacity,
+                dedicated=dedicated,
+            )
+            try:
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.ftruncate(fd, capacity)
+                if fallocate:
+                    arena.ensure_fallocated(aligned_size, open_fd=fd)
+                if os.name == "posix":
+                    mm = _mmap_file(fd, capacity)
+                    os.close(fd)
+                    fd = None
+                else:
+                    fh = os.fdopen(fd, "r+b")
+                    fd = None
+                    mm = _mmap_file(fh.fileno(), capacity)
+                arena.mm = mm
+                arena._file = fh
+                # Reserve [0, aligned_size) directly so dedicated arenas can claim their full capacity.
+                rem = capacity - aligned_size
+                arena.free_extents = [] if rem == 0 else [(aligned_size, rem)]
+                arena.max_free_extent = rem
+                arena.live_allocs = 1
+                arena.used_bytes = aligned_size
+                self._arenas.append(arena)
+                return arena, 0, aligned_size
+            except Exception:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+    def release_slice(
+        self,
+        arena: Tier2Arena,
+        offset: int,
+        aligned_size: int,
+        *,
+        unlink: bool = True,
+    ) -> None:
+        """Release a slice back to ``arena`` and drop the arena once it is empty.
+
+        Args:
+            arena: Owning :class:`Tier2Arena` instance.
+            offset: Byte offset of the slice to release.
+            aligned_size: Aligned byte length of the slice to release.
+            unlink: Remove the backing arena file when the arena becomes empty.
+        """
+        with self._lock:
+            emptied = arena.free(offset, aligned_size, unlink=unlink)
+            if emptied:
+                try:
+                    self._arenas.remove(arena)
+                except ValueError:
+                    pass
+
+    def arena_count(self) -> int:
+        """Return the number of currently active arena files.
+
+        Returns:
+            Active arena count.
+        """
+        with self._lock:
+            return len(self._arenas)
+
+    def total_capacity_bytes(self) -> int:
+        """Return total mapped byte capacity across all active arenas.
+
+        Returns:
+            Sum of active arena capacities in bytes.
+        """
+        with self._lock:
+            return sum(a.capacity for a in self._arenas)
+
+    def close(self) -> None:
+        """Close and unlink every active arena file owned by this pool."""
+        with self._lock:
+            arenas = self._arenas
+            self._arenas = []
+            for arena in arenas:
+                arena.close(unlink=True)
 
 @dataclass(frozen=True)
 class TierMoveStats:
@@ -89,16 +464,30 @@ class Tier2Entry:
     dtype: torch.dtype
     nbytes: int
     tensor: torch.Tensor | None = None
+    offset: int = 0
+    aligned_size: int = 0
     _mm: mmap.mmap | None = None
     _file: Any = None
+    _arena: Tier2Arena | None = None
+    _pool: Tier2ArenaPool | None = None
 
     def close(self, *, unlink: bool = True) -> None:
-        """Release the mapped tensor, mmap handle, file descriptor, and cache file.
+        """Release the mapped tensor, arena slice or standalone mmap, and backing file.
 
         Args:
-            unlink: Remove the backing cache file when ``True``.
+            unlink: Remove the backing cache file when the slice's arena becomes empty
+                (or unconditionally for standalone entries).
         """
         self.tensor = None
+        if self._arena is not None and self._pool is not None:
+            arena = self._arena
+            pool = self._pool
+            self._arena = None
+            self._pool = None
+            self._mm = None
+            self._file = None
+            pool.release_slice(arena, self.offset, self.aligned_size, unlink=unlink)
+            return
         if self._mm is not None:
             try:
                 self._mm.close()
@@ -137,6 +526,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         on_tier_change: Callable[[int, MemoryTier], None] | None = None,
         nvme_cache_dir: str | Path | None = None,
         nvme_budget: int | None = None,
+        nvme_arena_bytes: int | None = None,
     ) -> None:
         """Initialize the tiered shard store and resolve backend-specific tier budgets.
 
@@ -154,9 +544,12 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             on_tier_change: Optional callback invoked with ``(shard_id, tier)`` on tier moves.
             nvme_cache_dir: Optional directory enabling Tier-2 mmap-ed NVMe spill files.
             nvme_budget: Optional Tier-2 NVMe capacity cap in bytes.
+            nvme_arena_bytes: Optional per-arena file size in bytes (defaults to 256 MiB,
+                capped by ``nvme_budget`` when smaller).
 
         Raises:
-            ValueError: If ``vram_budget``, ``ram_budget``, or ``nvme_budget`` is negative.
+            ValueError: If ``vram_budget``, ``ram_budget``, or ``nvme_budget`` is negative,
+                or if ``nvme_arena_bytes`` is not positive.
         """
         if vram_budget is not None and int(vram_budget) < 0:
             raise ValueError(f"vram_budget must be >= 0, got {vram_budget}")
@@ -164,6 +557,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             raise ValueError(f"ram_budget must be >= 0, got {ram_budget}")
         if nvme_budget is not None and int(nvme_budget) < 0:
             raise ValueError(f"nvme_budget must be >= 0, got {nvme_budget}")
+        if nvme_arena_bytes is not None and int(nvme_arena_bytes) <= 0:
+            raise ValueError(f"nvme_arena_bytes must be > 0, got {nvme_arena_bytes}")
 
         self.device: torch.device = device
         self.backend: Backend = Backend(device.type)
@@ -179,9 +574,18 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
 
         self.nvme_cache_dir: Path | None = Path(nvme_cache_dir) if nvme_cache_dir is not None else None
         self.nvme_budget: int | None = int(nvme_budget) if nvme_budget is not None else None
+        if nvme_arena_bytes is not None:
+            resolved_arena_bytes = _align_up(int(nvme_arena_bytes))
+        elif self.nvme_budget is not None and self.nvme_budget > 0:
+            resolved_arena_bytes = min(DEFAULT_TIER2_ARENA_BYTES, _align_up(self.nvme_budget))
+        else:
+            resolved_arena_bytes = DEFAULT_TIER2_ARENA_BYTES
+        self.nvme_arena_bytes: int = resolved_arena_bytes
         self.tier2_enabled: bool = self.nvme_cache_dir is not None
+        self._tier2_pool: Tier2ArenaPool | None = None
         if self.nvme_cache_dir is not None:
             self.nvme_cache_dir.mkdir(parents=True, exist_ok=True)
+            self._tier2_pool = Tier2ArenaPool(self.nvme_cache_dir, arena_bytes=self.nvme_arena_bytes)
 
         vb = int(vram_budget) if vram_budget is not None else None
         rb = int(ram_budget) if ram_budget is not None else None
@@ -379,6 +783,26 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             Sum of Tier-2 shard bytes.
         """
         return sum(entry.nbytes for entry in self.tier2.values())
+
+    def tier2_arena_count(self) -> int:
+        """Return the number of active Tier-2 NVMe arena files.
+
+        Returns:
+            Active arena count, or ``0`` when Tier-2 is disabled.
+        """
+        if self._tier2_pool is None:
+            return 0
+        return self._tier2_pool.arena_count()
+
+    def tier2_arena_bytes(self) -> int:
+        """Return total mapped byte capacity across active Tier-2 NVMe arenas.
+
+        Returns:
+            Total mapped arena capacity in bytes, or ``0`` when Tier-2 is disabled.
+        """
+        if self._tier2_pool is None:
+            return 0
+        return self._tier2_pool.total_capacity_bytes()
 
     def _is_tensor_pinned(self, tensor: torch.Tensor) -> bool:
         """Return whether ``tensor`` resides in page-locked host memory for ``self.device``.
@@ -667,13 +1091,13 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         *,
         fallocate: bool = False,
     ) -> Tier2Entry:
-        """Create a Tier-2 cache file and map it as a CPU tensor.
+        """Allocate a slice from the Tier-2 arena pool and map it as a CPU tensor.
 
         Args:
             sid: Shard identifier.
             shape: Tensor shape dimensions.
             dtype: Tensor scalar dtype.
-            fallocate: Preallocate backing blocks via ``os.posix_fallocate`` when available.
+            fallocate: Preallocate backing blocks geometrically via ``os.posix_fallocate``.
 
         Returns:
             Newly created :class:`Tier2Entry` with mapped tensor.
@@ -681,12 +1105,12 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Raises:
             RuntimeError: If Tier-2 is not enabled.
         """
-        if self.nvme_cache_dir is None:
+        if self.nvme_cache_dir is None or self._tier2_pool is None:
             raise RuntimeError("Tier-2 NVMe cache directory is not configured")
         shape_t = tuple(int(d) for d in shape)
         nbytes = self._shape_nbytes(shape_t, dtype)
-        path = self.nvme_cache_dir / f"tier2_s{sid}_{uuid.uuid4().hex[:12]}.bin"
         if nbytes == 0:
+            path = self.nvme_cache_dir / f"tier2_s{sid}_{uuid.uuid4().hex[:12]}.bin"
             return Tier2Entry(
                 sid=sid,
                 path=path,
@@ -695,56 +1119,27 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 nbytes=0,
                 tensor=torch.empty(shape_t, dtype=dtype, device=Backend.CPU),
             )
-        fd: int | None = None
-        fh: Any = None
-        mm: mmap.mmap | None = None
+        arena, offset, aligned_size = self._tier2_pool.allocate_slice(nbytes, fallocate=fallocate)
         try:
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
-            if fallocate and hasattr(os, "posix_fallocate"):
-                os.posix_fallocate(fd, 0, nbytes)
-            else:
-                os.ftruncate(fd, nbytes)
-            fh = os.fdopen(fd, "r+b")
-            fd = None
-            mm = mmap.mmap(fh.fileno(), nbytes)
-            # On POSIX an mmap stays valid after closing the file descriptor; keeping
-            # one fd per Tier-2 shard exhausts RLIMIT_NOFILE for large models with
-            # hundreds of tensors. Retain the handle only on Windows.
-            if os.name == "posix":
-                fh.close()
-                fh = None
-            raw = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes)
+            assert arena.mm is not None
+            raw = torch.frombuffer(arena.mm, dtype=torch.uint8, count=nbytes, offset=offset)
             tensor = raw.view(dtype).reshape(shape_t)
             return Tier2Entry(
                 sid=sid,
-                path=path,
+                path=arena.path,
                 shape=shape_t,
                 dtype=dtype,
                 nbytes=nbytes,
                 tensor=tensor,
-                _mm=mm,
-                _file=fh,
+                offset=offset,
+                aligned_size=aligned_size,
+                _mm=arena.mm,
+                _file=arena._file,
+                _arena=arena,
+                _pool=self._tier2_pool,
             )
         except Exception:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if mm is not None:
-                try:
-                    mm.close()
-                except Exception:
-                    pass
-            if fh is not None:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._tier2_pool.release_slice(arena, offset, aligned_size, unlink=True)
             raise
 
     def _discard_tier2_entry(self, sid: int, *, unlink: bool = True) -> None:
@@ -759,11 +1154,13 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             entry.close(unlink=unlink)
 
     def close(self) -> None:
-        """Release all stored shards and close/unlink all Tier-2 cache mappings."""
+        """Release all stored shards and close/unlink all Tier-2 arena mappings."""
         self.tier0.clear()
         self.tier1.clear()
         for sid in list(self.tier2.keys()):
             self._discard_tier2_entry(sid, unlink=True)
+        if self._tier2_pool is not None:
+            self._tier2_pool.close()
 
     def put_tier2(self, sid: int, tensor: torch.Tensor) -> None:
         """Store or replace ``sid`` directly in Tier-2 NVMe mmap storage.
@@ -1384,18 +1781,10 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             return t
         entry = self.tier2.pop(sid, None)
         if entry is not None:
-            t = entry.tensor
-            entry.tensor = None
-            if entry._file is not None:
-                try:
-                    entry._file.close()
-                except Exception:
-                    pass
-                entry._file = None
-            try:
-                entry.path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            t: torch.Tensor | None = None
+            if entry.tensor is not None:
+                t = entry.tensor.detach().clone()
+            entry.close(unlink=True)
             return t
         return None
 

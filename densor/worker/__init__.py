@@ -10,6 +10,7 @@ from ..logging_utils import get_logger
 from ..transport import parse_byte_size
 from .cli import (
     _parse_allowed_load_roots,
+    _raise_nofile_soft_limit,
     _sigterm_shutdown_handler,
     app,
     main,
@@ -28,16 +29,26 @@ from .hardware import (
     _select_device,
 )
 from .rpc import DensorWorker, _encode_response_for_peer, _serve_client
-from .store import ShardStore, Tier2Entry, TierMoveStats
+from .store import (
+    DEFAULT_TIER2_ARENA_BYTES,
+    ShardStore,
+    Tier2Arena,
+    Tier2ArenaPool,
+    Tier2Entry,
+    TierMoveStats,
+)
 
 logger = get_logger(__name__)
 
 __all__ = [
     "DEFAULT_CUDA_RAM_FRACTION",
     "DEFAULT_CUDA_VRAM_HIGH_WATER",
+    "DEFAULT_TIER2_ARENA_BYTES",
     "DensorWorker",
     "SessionLease",
     "ShardStore",
+    "Tier2Arena",
+    "Tier2ArenaPool",
     "Tier2Entry",
     "TierMoveStats",
     "_CONN_COUNTER",
@@ -49,6 +60,7 @@ __all__ = [
     "_query_host_ram",
     "_query_ioreg_gpu",
     "_query_nvidia_smi",
+    "_raise_nofile_soft_limit",
     "_select_device",
     "_serve_client",
     "_sigterm_shutdown_handler",

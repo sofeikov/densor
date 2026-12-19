@@ -5,12 +5,14 @@ from __future__ import annotations
 import gc
 import importlib.util
 import json
+import mmap
 import os
 import resource
 import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -19,6 +21,7 @@ from typing import Any
 from unittest import mock
 
 import torch
+from typer.testing import CliRunner
 
 import densor
 from densor import device_module, smi
@@ -40,7 +43,9 @@ from densor.safetensors_loader import (
     load_safetensors,
     parse_safetensors_header,
 )
-from densor.worker import DensorWorker, ShardStore
+from densor.worker import DensorWorker, ShardStore, _raise_nofile_soft_limit
+from densor.worker import cli as worker_cli
+from densor.worker import store as worker_store
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
@@ -208,7 +213,7 @@ class ShardStoreTier2UnitTests(unittest.TestCase):
             self.assertEqual(list(Path(td).glob("*.bin")), [])
 
     def test_tier2_mmap_closes_backing_fd_on_posix(self) -> None:
-        """Creating many Tier-2 mmap shards must not exhaust RLIMIT_NOFILE on POSIX."""
+        """Creating many Tier-2 mmap shards must share an arena and keep open FDs bounded."""
         fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else ("/dev/fd" if os.path.isdir("/dev/fd") else None)
         fd_before = len(os.listdir(fd_dir)) if fd_dir is not None else None
         with tempfile.TemporaryDirectory() as td:
@@ -225,14 +230,13 @@ class ShardStoreTier2UnitTests(unittest.TestCase):
                 for sid in range(256):
                     tensor = store.alloc_tier2(sid, (2, 2), torch.float32)
                     tensor.fill_(float(sid))
+                self.assertEqual(store.tier2_arena_count(), 1)
                 if os.name == "posix":
                     for entry in store.tier2.values():
                         self.assertIsNone(entry._file)
                 if fd_dir is not None and fd_before is not None:
                     fd_after = len(os.listdir(fd_dir))
-                    # One descriptor per active mmap object remains on older CPython,
-                    # but the backing file handle itself must not stay open (2x fds).
-                    self.assertLessEqual(fd_after - fd_before, 256 + 8)
+                    self.assertLessEqual(fd_after - fd_before, 4)
                 victim = next(iter(store.tier2))
                 entry = store.tier2[victim]
                 self.assertIsNotNone(entry.tensor)
@@ -241,6 +245,297 @@ class ShardStoreTier2UnitTests(unittest.TestCase):
                 self.assertEqual(float(entry.tensor.sum().item()), 4.0)
             finally:
                 store.close()
+
+    def test_tier2_arena_10k_shards_bounded_fds(self) -> None:
+        """Allocating 10,000 Tier-2 shards must pack into one arena with bounded open FDs."""
+        fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else ("/dev/fd" if os.path.isdir("/dev/fd") else None)
+        fd_before = len(os.listdir(fd_dir)) if fd_dir is not None else None
+        with tempfile.TemporaryDirectory() as td:
+            store = ShardStore(
+                device=torch.device(Backend.CPU),
+                total_vram=8 * _GIB,
+                host_ram_total=64 * _GIB,
+                vram_budget=256,
+                ram_budget=256,
+                nvme_cache_dir=td,
+                nvme_budget=64 * _MIB,
+            )
+            try:
+                num_shards = 10_000
+                for sid in range(num_shards):
+                    tensor = store.alloc_tier2(sid, (4, 4), torch.float32)
+                    if sid % 1000 == 0 or sid == num_shards - 1:
+                        tensor.fill_(float(sid))
+                self.assertEqual(store.tier2_arena_count(), 1)
+                self.assertEqual(len(list(Path(td).glob("*.bin"))), 1)
+                if fd_dir is not None and fd_before is not None:
+                    fd_after = len(os.listdir(fd_dir))
+                    self.assertLessEqual(fd_after - fd_before, 4)
+                for sid in (0, 1000, 5000, 9000, num_shards - 1):
+                    self.assertEqual(float(store[sid][0, 0].item()), float(sid))
+            finally:
+                store.close()
+            self.assertEqual(store.tier2_arena_count(), 0)
+            self.assertEqual(list(Path(td).glob("*.bin")), [])
+
+    def test_tier2_arena_rollover_coalescing_reuse_and_reclaim(self) -> None:
+        """Small arenas must roll over, coalesce adjacent holes for reuse, and unlink when empty."""
+        with tempfile.TemporaryDirectory() as td:
+            store = ShardStore(
+                device=torch.device(Backend.CPU),
+                total_vram=8 * _GIB,
+                host_ram_total=64 * _GIB,
+                vram_budget=64,
+                ram_budget=64,
+                nvme_cache_dir=td,
+                nvme_budget=8192,
+                nvme_arena_bytes=512,
+            )
+            try:
+                # 128 B shards (32 float32 elements): 4 per 512 B arena -> 12 shards = 3 arenas.
+                for sid in range(12):
+                    t = store.alloc_tier2(sid, (32,), torch.float32)
+                    t.fill_(float(sid + 1))
+                self.assertEqual(store.tier2_arena_count(), 3)
+                arena0 = store.tier2[0]._arena
+                arena1 = store.tier2[4]._arena
+                arena1_mm = store.tier2[4]._mm
+                arena1_path = store.tier2[4].path
+                assert arena0 is not None and arena1 is not None
+
+                # Free two adjacent 128 B shards in arena 0 -> coalesces to one 256 B hole.
+                store.discard(1)
+                store.discard(2)
+                self.assertEqual(store.tier2_arena_count(), 3)
+                reused = store.alloc_tier2(100, (64,), torch.float32)  # 256 B
+                reused.fill_(42.0)
+                self.assertEqual(store.tier2_arena_count(), 3)
+                self.assertIs(store.tier2[100]._arena, arena0)
+                self.assertEqual(store.tier2[100].offset, 128)
+                self.assertEqual(float(store[0][0].item()), 1.0)
+                self.assertEqual(float(store[3][0].item()), 4.0)
+                self.assertEqual(float(store[100][0].item()), 42.0)
+
+                # Free all shards in arena 1 -> immediate close and unlink.
+                for sid in (4, 5, 6, 7):
+                    store.discard(sid)
+                self.assertEqual(store.tier2_arena_count(), 2)
+                self.assertTrue(arena1.closed)
+                self.assertFalse(arena1_path.exists())
+                if arena1_mm is not None:
+                    self.assertTrue(arena1_mm.closed)
+            finally:
+                store.close()
+            self.assertEqual(list(Path(td).glob("*.bin")), [])
+
+    def test_tier2_dedicated_arena_for_oversized_shard(self) -> None:
+        """A single shard larger than nvme_arena_bytes gets a dedicated arena reclaimed on discard."""
+        with tempfile.TemporaryDirectory() as td:
+            store = ShardStore(
+                device=torch.device(Backend.CPU),
+                total_vram=8 * _GIB,
+                host_ram_total=64 * _GIB,
+                vram_budget=64,
+                ram_budget=64,
+                nvme_cache_dir=td,
+                nvme_budget=8192,
+                nvme_arena_bytes=512,
+            )
+            try:
+                small = store.alloc_tier2(1, (16,), torch.float32)  # 64 B
+                small.fill_(1.0)
+                big = store.alloc_tier2(2, (256,), torch.float32)  # 1024 B > 512 B
+                big.copy_(torch.arange(256, dtype=torch.float32))
+                self.assertEqual(store.tier2_arena_count(), 2)
+                big_entry = store.tier2[2]
+                big_arena = big_entry._arena
+                big_mm = big_entry._mm
+                big_path = big_entry.path
+                assert big_arena is not None
+                self.assertTrue(big_arena.dedicated)
+                self.assertEqual(big_arena.capacity, 1024)
+                self.assertTrue(torch.equal(store[2], torch.arange(256, dtype=torch.float32)))
+
+                store.discard(2)
+                self.assertEqual(store.tier2_arena_count(), 1)
+                self.assertTrue(big_arena.closed)
+                self.assertFalse(big_path.exists())
+                if big_mm is not None:
+                    self.assertTrue(big_mm.closed)
+                self.assertEqual(float(store[1][0].item()), 1.0)
+            finally:
+                store.close()
+
+    def test_tier2_remove_returns_detached_tensor_and_releases_arena(self) -> None:
+        """ShardStore.remove() must return a detached CPU clone and close/unlink the arena cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            store = ShardStore(
+                device=torch.device(Backend.CPU),
+                total_vram=8 * _GIB,
+                host_ram_total=64 * _GIB,
+                vram_budget=64,
+                ram_budget=64,
+                nvme_cache_dir=td,
+                nvme_budget=4096,
+                nvme_arena_bytes=512,
+            )
+            try:
+                t = store.alloc_tier2(7, (16,), torch.float32)
+                expected = torch.arange(16, dtype=torch.float32)
+                t.copy_(expected)
+                del t
+                arena_mm = store.tier2[7]._mm
+                arena_path = store.tier2[7].path
+                removed = store.remove(7)
+                self.assertIsNotNone(removed)
+                assert removed is not None
+                self.assertEqual(store.tier2_arena_count(), 0)
+                self.assertFalse(arena_path.exists())
+                if arena_mm is not None:
+                    self.assertTrue(arena_mm.closed)
+                self.assertTrue(torch.equal(removed, expected))
+                removed.add_(1.0)
+                self.assertTrue(torch.equal(removed, expected + 1.0))
+            finally:
+                store.close()
+
+    def test_tier2_arena_concurrent_alloc_and_discard(self) -> None:
+        """Concurrent threads allocating and discarding Tier-2 entries must never overlap or race."""
+        with tempfile.TemporaryDirectory() as td:
+            store = ShardStore(
+                device=torch.device(Backend.CPU),
+                total_vram=8 * _GIB,
+                host_ram_total=64 * _GIB,
+                vram_budget=64,
+                ram_budget=64,
+                nvme_cache_dir=td,
+                nvme_budget=16 * _MIB,
+                nvme_arena_bytes=4096,
+            )
+            errors: list[BaseException] = []
+            live_ptrs: set[int] = set()
+            ptrs_lock = threading.Lock()
+
+            def _worker_fn(tid: int) -> None:
+                try:
+                    for i in range(60):
+                        sid = tid * 1000 + i
+                        entry = store._create_tier2_entry(sid, (32,), torch.float32, fallocate=True)
+                        assert entry.tensor is not None
+                        ptr = entry.tensor.untyped_storage().data_ptr()
+                        with ptrs_lock:
+                            self.assertNotIn(ptr, live_ptrs)
+                            live_ptrs.add(ptr)
+                        entry.tensor.fill_(float(sid))
+                        self.assertEqual(float(entry.tensor[0].item()), float(sid))
+                        with ptrs_lock:
+                            live_ptrs.discard(ptr)
+                        entry.close(unlink=True)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            try:
+                threads = [threading.Thread(target=_worker_fn, args=(tid,)) for tid in range(4)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join()
+                self.assertEqual(errors, [])
+                self.assertEqual(store.tier2_arena_count(), 0)
+                self.assertEqual(list(Path(td).glob("*.bin")), [])
+            finally:
+                store.close()
+
+    def test_mmap_file_trackfd_and_raise_nofile_soft_limit(self) -> None:
+        """Verify _mmap_file trackfd=False/fallback and _raise_nofile_soft_limit edge cases."""
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"\x00" * 4096)
+            f.flush()
+            calls: list[dict[str, Any]] = []
+            real_mmap = mmap.mmap
+
+            def _fake_mmap(fd: int, length: int, **kwargs: Any) -> mmap.mmap:
+                calls.append(dict(kwargs))
+                if "trackfd" in kwargs:
+                    raise TypeError("trackfd unsupported")
+                return real_mmap(fd, length)
+
+            with (
+                mock.patch.object(worker_store.os, "name", "posix"),
+                mock.patch.object(worker_store.sys, "version_info", (3, 13, 0, "final", 0)),
+                mock.patch.object(worker_store.mmap, "mmap", side_effect=_fake_mmap),
+            ):
+                mm = worker_store._mmap_file(f.fileno(), 4096)
+                mm.close()
+            self.assertEqual(calls, [{"trackfd": False}, {}])
+
+        # Normal raise from 1024 -> 65536.
+        fake_res = mock.MagicMock()
+        fake_res.RLIMIT_NOFILE = 7
+        fake_res.RLIM_INFINITY = -1
+        fake_res.getrlimit.return_value = (1024, 524288)
+        with mock.patch.object(worker_cli, "_resource", fake_res):
+            eff, hard, raised = _raise_nofile_soft_limit(65536)
+        self.assertEqual((eff, hard, raised), (65536, 524288, True))
+        fake_res.setrlimit.assert_called_once_with(7, (65536, 524288))
+
+        # Hard-capped raise with low-limit warning (< 4096).
+        fake_res.reset_mock()
+        fake_res.getrlimit.return_value = (512, 2048)
+        with (
+            mock.patch.object(worker_cli, "_resource", fake_res),
+            mock.patch.object(worker_cli.logger, "warning") as warn_mock,
+        ):
+            eff, hard, raised = _raise_nofile_soft_limit(65536)
+        self.assertEqual((eff, hard, raised), (2048, 2048, True))
+        fake_res.setrlimit.assert_called_once_with(7, (2048, 2048))
+        warn_mock.assert_called_once()
+
+        # Already high -> no-op.
+        fake_res.reset_mock()
+        fake_res.getrlimit.return_value = (131072, 524288)
+        with mock.patch.object(worker_cli, "_resource", fake_res):
+            eff, hard, raised = _raise_nofile_soft_limit(65536)
+        self.assertEqual((eff, hard, raised), (131072, 524288, False))
+        fake_res.setrlimit.assert_not_called()
+
+        # macOS RLIM_INFINITY fallback to 10240.
+        fake_res.reset_mock()
+        fake_res.getrlimit.return_value = (1024, -1)
+        fake_res.setrlimit.side_effect = [ValueError("too high"), None]
+        with mock.patch.object(worker_cli, "_resource", fake_res):
+            eff, hard, raised = _raise_nofile_soft_limit(65536)
+        self.assertEqual((eff, hard, raised), (10240, -1, True))
+        self.assertEqual(
+            fake_res.setrlimit.call_args_list,
+            [mock.call(7, (65536, -1)), mock.call(7, (10240, -1))],
+        )
+
+    def test_worker_info_reports_tier2_arenas_and_cli_option(self) -> None:
+        """Verify worker INFO reports tier2_arenas/tier2_arena_bytes and CLI parses --nvme-arena-bytes."""
+        with tempfile.TemporaryDirectory() as td:
+            worker = DensorWorker(
+                name="t2-arena-info",
+                device=torch.device(Backend.CPU),
+                vram_budget=64,
+                ram_budget=64,
+                nvme_cache_dir=td,
+                nvme_budget=8192,
+                nvme_arena_bytes=1024,
+            )
+            try:
+                worker.store.alloc_tier2(1, (16,), torch.float32)
+                info = worker._info()
+                self.assertEqual(info["tier2_arenas"], 1)
+                self.assertEqual(info["tier2_arena_bytes"], 1024)
+            finally:
+                worker.close()
+
+        runner = CliRunner()
+        res = runner.invoke(worker_cli.app, ["--help"])
+        self.assertEqual(res.exit_code, 0)
+        self.assertIn("--nvme-arena-bytes", res.output)
+        self.assertIn("DENSOR_NVME_ARENA_BYTES", res.output)
 
     def test_tier2_budget_exceeded_and_memory_tier_labels(self) -> None:
         """Verify Tier-2 budget enforcement raises ``MemoryError`` when exceeded."""

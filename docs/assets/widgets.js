@@ -417,7 +417,7 @@ function mountVramPool(root) {
       verdict.textContent = `OOM on ${oomCuda ? "RTX 5070 Ti" : "Mac MPS"} under ${splitMode === "even" ? "50/50 split" : "39/61 split"} — enable --nvme-cache-dir Tier-2 mmap spill, switch to 39/61, or use float16!`;
     } else if ((oomCuda || oomMps) && tier2Enabled) {
       verdict.className = "w-verdict good";
-      verdict.textContent = `Tier-0/Tier-1 overflow (${tier2SpillMib.toFixed(0)} MiB) spills into Tier-2 NVMe mmap files (--nvme-cache-dir / --nvme-budget) with LRU promotion and PREFETCH read-ahead.`;
+      verdict.textContent = `Tier-0/Tier-1 overflow (${tier2SpillMib.toFixed(0)} MiB) spills into shared Tier-2 NVMe mmap arenas (--nvme-cache-dir / --nvme-budget / --nvme-arena-bytes) with LRU promotion and PREFETCH read-ahead.`;
     } else if (dtype === "float64") {
       verdict.className = "w-verdict np";
       verdict.textContent = `Heterogeneity guard active: Apple MPS lacks float64, so Worker 1 keeps [${cudaRows}:${rows}] on Mac CPU while RTX 5070 Ti runs CUDA.`;

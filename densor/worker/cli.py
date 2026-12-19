@@ -9,6 +9,11 @@ import threading
 from collections.abc import Sequence
 from typing import Annotated, Any
 
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - Windows
+    _resource = None
+
 import typer
 
 from ..cli_utils import run_typer_cli
@@ -40,6 +45,76 @@ def _parse_allowed_load_roots(spec: str | None) -> list[str] | None:
         return None
     roots = [part.strip() for part in re.split(r"[,:]", spec) if part.strip()]
     return roots or None
+
+
+_DEFAULT_NOFILE_TARGET: int = 65536
+_NOFILE_WARN_THRESHOLD: int = 4096
+_MACOS_NOFILE_FALLBACK: int = 10240
+
+
+def _raise_nofile_soft_limit(target_soft: int = _DEFAULT_NOFILE_TARGET) -> tuple[int, int, bool]:
+    """Raise the process ``RLIMIT_NOFILE`` soft limit on POSIX when below ``target_soft``.
+
+    Args:
+        target_soft: Desired minimum soft limit for open file descriptors.
+
+    Returns:
+        Tuple of ``(effective_soft, hard_limit, raised)``. Returns ``(0, 0, False)``
+        when POSIX ``resource`` is unavailable.
+    """
+    if _resource is None or not hasattr(_resource, "RLIMIT_NOFILE"):
+        return 0, 0, False
+    try:
+        soft, hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+    except (OSError, ValueError) as exc:
+        logger.warning("Unable to query RLIMIT_NOFILE: %s", exc)
+        return 0, 0, False
+
+    if soft >= target_soft:
+        return soft, hard, False
+
+    desired = target_soft if hard == _resource.RLIM_INFINITY else min(target_soft, hard)
+    raised = False
+    new_soft = soft
+    if desired > soft:
+        try:
+            _resource.setrlimit(_resource.RLIMIT_NOFILE, (desired, hard))
+            new_soft = desired
+            raised = True
+        except (OSError, ValueError):
+            # On macOS, hard can be RLIM_INFINITY while setrlimit rejects values
+            # above kern.maxfilesperproc (commonly 10240).
+            fallback = min(desired, _MACOS_NOFILE_FALLBACK)
+            if fallback > soft:
+                try:
+                    _resource.setrlimit(_resource.RLIMIT_NOFILE, (fallback, hard))
+                    new_soft = fallback
+                    raised = True
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        "Failed to raise RLIMIT_NOFILE soft limit from %d to %d (hard=%s): %s",
+                        soft,
+                        desired,
+                        "unlimited" if hard == _resource.RLIM_INFINITY else str(hard),
+                        exc,
+                    )
+
+    if raised:
+        logger.info(
+            "Raised RLIMIT_NOFILE soft limit from %d to %d (hard=%s)",
+            soft,
+            new_soft,
+            "unlimited" if hard == _resource.RLIM_INFINITY else str(hard),
+        )
+    if new_soft < _NOFILE_WARN_THRESHOLD:
+        logger.warning(
+            "Low RLIMIT_NOFILE soft limit (%d, hard=%s); large checkpoints may hit EMFILE. "
+            "Increase with `ulimit -n %d` or systemd LimitNOFILE.",
+            new_soft,
+            "unlimited" if hard == _resource.RLIM_INFINITY else str(hard),
+            target_soft,
+        )
+    return new_soft, hard, raised
 
 
 def _sigterm_shutdown_handler(signum: int, frame: Any) -> None:
@@ -104,6 +179,14 @@ def run_worker(
             "--nvme-budget",
             envvar="DENSOR_NVME_BUDGET",
             help="Tier-2 NVMe capacity budget (default: unbounded; e.g. 256GiB; 0 disables Tier-2).",
+        ),
+    ] = None,
+    nvme_arena_bytes: Annotated[
+        str | None,
+        typer.Option(
+            "--nvme-arena-bytes",
+            envvar="DENSOR_NVME_ARENA_BYTES",
+            help="Tier-2 NVMe shared arena file size (default: 256MiB, capped by --nvme-budget).",
         ),
     ] = None,
     allowed_load_roots: Annotated[
@@ -214,6 +297,7 @@ def run_worker(
         ram_budget: Optional Tier-1 RAM cap string (for example ``"48GiB"``).
         nvme_cache_dir: Optional directory path enabling Tier-2 NVMe mmap spill.
         nvme_budget: Optional Tier-2 NVMe capacity cap string (for example ``"256GiB"``).
+        nvme_arena_bytes: Optional Tier-2 shared arena file size string (for example ``"256MiB"``).
         allowed_load_roots: Optional comma/colon-separated root directory allowlist for ``LOAD_SHARDS``.
         default_lease_ttl: Default controller session lease TTL in seconds.
         reap_interval: Background session-reaper polling interval in seconds.
@@ -228,12 +312,14 @@ def run_worker(
         log_level: Logging severity level name.
     """
     configure_logging(level=log_level)
+    _raise_nofile_soft_limit()
 
     resolved_name = name if name is not None else socket.gethostname()
     selected_device = _select_device(device)
     parsed_vram_budget = parse_byte_size(vram_budget) if vram_budget is not None else None
     parsed_ram_budget = parse_byte_size(ram_budget) if ram_budget is not None else None
     parsed_nvme_budget = parse_byte_size(nvme_budget) if nvme_budget is not None else None
+    parsed_nvme_arena = parse_byte_size(nvme_arena_bytes) if nvme_arena_bytes is not None else None
     effective_nvme_dir = (
         nvme_cache_dir if parsed_nvme_budget != 0 else None
     )
@@ -257,6 +343,7 @@ def run_worker(
             ram_budget=parsed_ram_budget,
             nvme_cache_dir=effective_nvme_dir,
             nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
+            nvme_arena_bytes=parsed_nvme_arena,
             default_lease_ttl_s=default_lease_ttl,
             reap_interval_s=reap_interval,
             wire_compress=compress,
@@ -274,7 +361,7 @@ def run_worker(
         raise
 
     logger.info(
-        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, compress=%s, wire_dtype=%s)",
+        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, nvme_arena=%s, compress=%s, wire_dtype=%s)",
         worker.name,
         worker.device,
         worker.device_name,
@@ -288,6 +375,9 @@ def run_worker(
         f"{worker.store.nvme_budget // (1024 * 1024)}MiB"
         if worker.store.nvme_budget is not None
         else "unbounded",
+        f"{worker.store.nvme_arena_bytes // (1024 * 1024)}MiB"
+        if worker.store.tier2_enabled and worker.store.nvme_arena_bytes >= 1024 * 1024
+        else (f"{worker.store.nvme_arena_bytes}B" if worker.store.tier2_enabled else "disabled"),
         worker.wire_compress.value,
         worker.wire_dtype.value,
     )

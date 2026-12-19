@@ -923,6 +923,16 @@ export interface components {
              */
             tier1_used_bytes: number;
             /**
+             * Tier2 Arena Bytes
+             * @default 0
+             */
+            tier2_arena_bytes: number;
+            /**
+             * Tier2 Arenas
+             * @default 0
+             */
+            tier2_arenas: number;
+            /**
              * Tier2 Enabled
              * @default false
              */
