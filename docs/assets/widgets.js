@@ -25,7 +25,7 @@ function mountDispatchTracer(root) {
       stages: [
         "Controller calls aten::empty.memory_format + aten::normal_ on device='densor:0'.",
         "csrc/densor_backend.cpp allocates DensorStorageMeta{sid, 1GiB} (0 B local VRAM) and calls on_alloc.",
-        "runtime.py splits dim 0 into [0:8192] (Worker 0) and [8192:16384] (Worker 1), queuing ALLOC_EMPTY + INPLACE_INIT asynchronously.",
+        "densor/runtime/ splits dim 0 into [0:8192] (Worker 0) and [8192:16384] (Worker 1), queuing ALLOC_EMPTY + INPLACE_INIT asynchronously.",
         "Consecutive zero-payload ops coalesce into a TCP BATCH frame (!QQ + JSON) framed natively by densor._net with the GIL released; received payload leases use the pooled pinned staging buffers.",
         "RTX 5070 Ti allocates 512 MiB Tier-0 CUDA VRAM; Apple M1 Pro allocates 512 MiB Tier-0 Metal VRAM simultaneously."
       ]
@@ -40,7 +40,7 @@ function mountDispatchTracer(root) {
       stages: [
         "PyTorch dispatches aten::add.Tensor (or aten::add.out with strided/contiguous out_view) on PrivateUse1.",
         "densor_boxed_fallback converts Tensor args via torch::jit::toPyObject and invokes Python runtime.",
-        "runtime.py checks _resolve_shard_views(x, y): matching [0:M/2] and [M/2:M] shards; queues BINARY('add') without waiting for TCP RTT.",
+        "densor/runtime/ checks _resolve_shard_views(x, y): matching [0:M/2] and [M/2:M] shards; queues BINARY('add') without waiting for TCP RTT.",
         "_writer_loop coalesces consecutive elementwise RPCs (up to 64/frame) into one TCP BATCH frame.",
         "Each GPU runs native add on its local shard (promoting from Tier-1 RAM or Tier-2 NVMe mmap if evicted) and stores output in VRAM."
       ]
@@ -100,7 +100,7 @@ function mountDispatchTracer(root) {
       stages: [
         "PyTorch calls aten::mm (or aten::mm.out with pre-allocated empty output).",
         "densor_boxed_fallback hands args to runtime._handle_mm; _resolve_out_views aligns output shards/views.",
-        "runtime.py dispatches MM asynchronously (or zero-payload co-located addmm inside BATCH when bias/weight shards match).",
+        "densor/runtime/ dispatches MM asynchronously (or zero-payload co-located addmm inside BATCH when bias/weight shards match).",
         "RHS w replicates worker-to-worker via P2P ALL_GATHER temp shards (or co-located zero-payload addmm); output rows [0:64] and [64:128] never leave GPU VRAM and controller payloads stay 0 B.",
         "RTX 5070 Ti computes top half; Apple M1 Pro computes bottom half in parallel."
       ]

@@ -1,0 +1,323 @@
+"""Typer CLI entrypoint and process lifecycle helpers for densor workers."""
+
+from __future__ import annotations
+
+import re
+import signal
+import socket
+import threading
+from collections.abc import Sequence
+from typing import Annotated, Any
+
+import typer
+
+from ..cli_utils import run_typer_cli
+from ..enums import (
+    Backend,
+    P2PAlgorithm,
+    WireCompression,
+    WireDtype,
+)
+from ..logging_utils import configure_logging, get_logger
+from ..transport import parse_byte_size
+from .hardware import (
+    _select_device,
+)
+from .rpc import DensorWorker, _serve_client
+
+logger = get_logger(__name__)
+
+def _parse_allowed_load_roots(spec: str | None) -> list[str] | None:
+    """Parse a comma- or colon-separated ``--allowed-load-roots`` specification.
+
+    Args:
+        spec: Raw CLI or environment variable string.
+
+    Returns:
+        List of non-empty root directory strings, or ``None`` when unset.
+    """
+    if spec is None or not spec.strip():
+        return None
+    roots = [part.strip() for part in re.split(r"[,:]", spec) if part.strip()]
+    return roots or None
+
+
+def _sigterm_shutdown_handler(signum: int, frame: Any) -> None:
+    """Convert ``SIGTERM`` into ``SystemExit`` so worker ``finally`` blocks close cleanly.
+
+    Args:
+        signum: Received POSIX signal number.
+        frame: Interrupted stack frame.
+
+    Raises:
+        SystemExit: Always raised to trigger graceful worker cleanup.
+    """
+    del signum, frame
+    raise SystemExit(0)
+
+
+app = typer.Typer(
+    name="densor-worker",
+    help="Densor heterogeneous GPU worker.",
+    add_completion=False,
+    rich_markup_mode=None,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
+
+
+@app.command(help="Start the Densor heterogeneous GPU worker TCP daemon.")
+def run_worker(
+    host: Annotated[str, typer.Option("--host", help="Bind address for the worker TCP server.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="TCP port to listen on.")] = 7701,
+    device: Annotated[str, typer.Option("--device", help="Execution device (auto, cpu, mps, cuda:0).")] = Backend.AUTO,
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="Human-readable worker name (defaults to local hostname)."),
+    ] = None,
+    vram_budget: Annotated[
+        str | None,
+        typer.Option(
+            "--vram-budget",
+            envvar="DENSOR_VRAM_BUDGET",
+            help="Tier-0 VRAM high-water budget before LRU eviction to Tier-1 RAM (default: 85% on CUDA, off on MPS/CPU; 0 disables).",
+        ),
+    ] = None,
+    ram_budget: Annotated[
+        str | None,
+        typer.Option(
+            "--ram-budget",
+            envvar="DENSOR_RAM_BUDGET",
+            help="Tier-1 host RAM capacity budget (default: 75% of host RAM on CUDA, off on MPS; 0 disables).",
+        ),
+    ] = None,
+    nvme_cache_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--nvme-cache-dir",
+            envvar="DENSOR_NVME_CACHE_DIR",
+            help="Optional directory enabling Tier-2 mmap-ed NVMe spill backing.",
+        ),
+    ] = None,
+    nvme_budget: Annotated[
+        str | None,
+        typer.Option(
+            "--nvme-budget",
+            envvar="DENSOR_NVME_BUDGET",
+            help="Tier-2 NVMe capacity budget (default: unbounded; e.g. 256GiB; 0 disables Tier-2).",
+        ),
+    ] = None,
+    allowed_load_roots: Annotated[
+        str | None,
+        typer.Option(
+            "--allowed-load-roots",
+            envvar="DENSOR_ALLOWED_LOAD_ROOTS",
+            help="Optional comma- or colon-separated directory allowlist restricting LOAD_SHARDS file paths.",
+        ),
+    ] = None,
+    default_lease_ttl: Annotated[
+        float,
+        typer.Option(
+            "--default-lease-ttl",
+            envvar="DENSOR_LEASE_TTL_S",
+            help="Default controller session lease TTL in seconds before reaping orphaned shards.",
+        ),
+    ] = 15.0,
+    reap_interval: Annotated[
+        float,
+        typer.Option(
+            "--reap-interval",
+            envvar="DENSOR_REAP_INTERVAL_S",
+            help="Worker background reaper check interval in seconds.",
+        ),
+    ] = 0.5,
+    compress: Annotated[
+        str,
+        typer.Option(
+            "--compress",
+            envvar="DENSOR_WIRE_COMPRESS",
+            help="Optional response payload compression codec (off or lz4).",
+        ),
+    ] = WireCompression.OFF.value,
+    wire_dtype: Annotated[
+        str,
+        typer.Option(
+            "--wire-dtype",
+            envvar="DENSOR_WIRE_DTYPE",
+            help="Optional lossy response wire dtype casting (off, bf16, fp8_e4m3fn, fp8_e5m2).",
+        ),
+    ] = WireDtype.OFF.value,
+    staging_pool_bytes: Annotated[
+        str | None,
+        typer.Option(
+            "--staging-pool-bytes",
+            envvar="DENSOR_STAGING_POOL_BYTES",
+            help="Native pinned staging buffer pool budget in bytes (for example 64MiB).",
+        ),
+    ] = None,
+    advertise_host: Annotated[
+        str | None,
+        typer.Option(
+            "--advertise-host",
+            envvar="DENSOR_ADVERTISE_HOST",
+            help="Peer-reachable host advertised for direct worker-to-worker P2P links.",
+        ),
+    ] = None,
+    advertise_port: Annotated[
+        int | None,
+        typer.Option(
+            "--advertise-port",
+            envvar="DENSOR_ADVERTISE_PORT",
+            help="Peer-reachable TCP port advertised for direct worker-to-worker P2P links.",
+        ),
+    ] = None,
+    p2p_chunk_bytes: Annotated[
+        str | None,
+        typer.Option(
+            "--p2p-chunk-bytes",
+            envvar="DENSOR_P2P_CHUNK_BYTES",
+            help="Streaming chunk size in bytes for P2P transfers (for example 4MiB).",
+        ),
+    ] = None,
+    p2p_timeout_s: Annotated[
+        float | None,
+        typer.Option(
+            "--p2p-timeout-s",
+            envvar="DENSOR_P2P_TIMEOUT_S",
+            help="Per-chunk peer send/receive timeout in seconds.",
+        ),
+    ] = None,
+    p2p_algo: Annotated[
+        str,
+        typer.Option(
+            "--p2p-algo",
+            envvar="DENSOR_P2P_ALGO",
+            help="P2P collective algorithm (ring or tree).",
+        ),
+    ] = P2PAlgorithm.RING.value,
+    log_level: Annotated[
+        str,
+        typer.Option(
+            "--log-level",
+            envvar="DENSOR_LOG_LEVEL",
+            help="Logging level (DEBUG, INFO, WARNING, ERROR).",
+        ),
+    ] = "INFO",
+) -> None:
+    """Start the Densor worker TCP daemon and serve incoming controller RPCs.
+
+    Args:
+        host: Bind address for the worker TCP listener.
+        port: TCP port to listen on.
+        device: Requested device specification (``auto``, ``cpu``, ``mps``, or ``cuda:0``).
+        name: Worker display name; defaults to ``socket.gethostname()`` when omitted.
+        vram_budget: Optional Tier-0 VRAM cap string (for example ``"128MiB"``).
+        ram_budget: Optional Tier-1 RAM cap string (for example ``"48GiB"``).
+        nvme_cache_dir: Optional directory path enabling Tier-2 NVMe mmap spill.
+        nvme_budget: Optional Tier-2 NVMe capacity cap string (for example ``"256GiB"``).
+        allowed_load_roots: Optional comma/colon-separated root directory allowlist for ``LOAD_SHARDS``.
+        default_lease_ttl: Default controller session lease TTL in seconds.
+        reap_interval: Background session-reaper polling interval in seconds.
+        compress: Optional response wire compression codec (``off`` or ``lz4``).
+        wire_dtype: Optional lossy response wire dtype (``off``, ``bf16``, ``fp8_e4m3fn``, ``fp8_e5m2``).
+        staging_pool_bytes: Optional native staging pool budget string (for example ``"64MiB"``).
+        advertise_host: Optional peer-reachable hostname advertised for P2P links.
+        advertise_port: Optional peer-reachable port advertised for P2P links.
+        p2p_chunk_bytes: Optional P2P streaming chunk size string (for example ``"4MiB"``).
+        p2p_timeout_s: Optional per-chunk P2P timeout in seconds.
+        p2p_algo: Optional P2P collective algorithm (``"ring"`` or ``"tree"``).
+        log_level: Logging severity level name.
+    """
+    configure_logging(level=log_level)
+
+    resolved_name = name if name is not None else socket.gethostname()
+    selected_device = _select_device(device)
+    parsed_vram_budget = parse_byte_size(vram_budget) if vram_budget is not None else None
+    parsed_ram_budget = parse_byte_size(ram_budget) if ram_budget is not None else None
+    parsed_nvme_budget = parse_byte_size(nvme_budget) if nvme_budget is not None else None
+    effective_nvme_dir = (
+        nvme_cache_dir if parsed_nvme_budget != 0 else None
+    )
+    parsed_staging_budget = parse_byte_size(staging_pool_bytes) if staging_pool_bytes is not None else None
+    parsed_p2p_chunk = parse_byte_size(p2p_chunk_bytes) if p2p_chunk_bytes is not None else None
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(64)
+    bound_port = int(srv.getsockname()[1])
+
+    wildcard_hosts = {"", "0.0.0.0", "::", "[::]"}
+    cleaned_adv_host = advertise_host.strip() if advertise_host is not None else ""
+    effective_advertise_host = cleaned_adv_host if cleaned_adv_host not in wildcard_hosts else None
+    effective_advertise_port = advertise_port if (advertise_port is not None and advertise_port > 0) else bound_port
+    try:
+        worker = DensorWorker(
+            name=resolved_name,
+            device=selected_device,
+            vram_budget=parsed_vram_budget,
+            ram_budget=parsed_ram_budget,
+            nvme_cache_dir=effective_nvme_dir,
+            nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
+            default_lease_ttl_s=default_lease_ttl,
+            reap_interval_s=reap_interval,
+            wire_compress=compress,
+            wire_dtype=wire_dtype,
+            staging_pool_bytes=parsed_staging_budget,
+            advertise_host=effective_advertise_host,
+            advertise_port=effective_advertise_port,
+            p2p_chunk_bytes=parsed_p2p_chunk,
+            p2p_timeout_s=p2p_timeout_s,
+            p2p_algo=p2p_algo,
+            allowed_load_roots=_parse_allowed_load_roots(allowed_load_roots),
+        )
+    except Exception:
+        srv.close()
+        raise
+
+    logger.info(
+        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, compress=%s, wire_dtype=%s)",
+        worker.name,
+        worker.device,
+        worker.device_name,
+        host,
+        bound_port,
+        worker.default_lease_ttl_s,
+        "enabled" if worker.store.tier1_enabled else "disabled",
+        str(worker.store.nvme_cache_dir) if worker.store.tier2_enabled else "disabled",
+        f"{worker.vram_budget // (1024 * 1024)}MiB" if worker.vram_budget is not None else "unbounded",
+        f"{worker.ram_budget // (1024 * 1024)}MiB" if worker.ram_budget is not None else "unbounded",
+        f"{worker.store.nvme_budget // (1024 * 1024)}MiB"
+        if worker.store.nvme_budget is not None
+        else "unbounded",
+        worker.wire_compress.value,
+        worker.wire_dtype.value,
+    )
+
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main else None
+    if is_main:
+        signal.signal(signal.SIGTERM, _sigterm_shutdown_handler)
+    try:
+        while True:
+            conn, _ = srv.accept()
+            t = threading.Thread(target=_serve_client, args=(conn, worker), daemon=True)
+            t.start()
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Worker %s shutting down", worker.name)
+    finally:
+        if is_main and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        worker.close()
+        srv.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``python -m densor.worker``.
+
+    Args:
+        argv: Optional sequence of CLI arguments. Uses ``sys.argv[1:]`` when ``None``.
+
+    Returns:
+        Process exit code (``0`` on clean exit, non-zero on CLI parse or runtime error).
+    """
+    return run_typer_cli(app, argv=argv, prog_name="densor-worker")
+
