@@ -15,7 +15,9 @@ from .client import WorkerError
 from .enums import (
     Backend,
     BinaryOp,
+    CheckpointFormat,
     ClusterMode,
+    DeviceTargetKind,
     IndexSelectMode,
     InplaceInitOp,
     MatmulOp,
@@ -24,7 +26,9 @@ from .enums import (
     P2PAlgorithm,
     P2PCollectiveOp,
     PeerFrameKind,
+    PeftType,
     ProbeAction,
+    QuantMethod,
     ReduceOp,
     RpcCommand,
     SafetensorsDtype,
@@ -54,7 +58,9 @@ from .hf_compat import (
     install_transformers_from_pretrained_hook,
     is_accelerate_enabled,
     is_hf_enabled,
+    is_peft_enabled,
 )
+from .hf_peft import load_lora_adapter
 from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
 from .profiler import ProfileResult, profile
@@ -245,7 +251,9 @@ def default(device: str = "densor:0") -> Generator[None, None, None]:
 __all__ = [
     "Backend",
     "BinaryOp",
+    "CheckpointFormat",
     "ClusterMode",
+    "DeviceTargetKind",
     "IndexSelectMode",
     "InplaceInitOp",
     "MatmulOp",
@@ -254,7 +262,9 @@ __all__ = [
     "P2PAlgorithm",
     "P2PCollectiveOp",
     "PeerFrameKind",
+    "PeftType",
     "ProbeAction",
+    "QuantMethod",
     "ReduceOp",
     "RpcCommand",
     "SafetensorsDtype",
@@ -302,4 +312,6 @@ __all__ = [
     "disable_hf",
     "is_hf_enabled",
     "is_accelerate_enabled",
+    "is_peft_enabled",
+    "load_lora_adapter",
 ]

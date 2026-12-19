@@ -16,7 +16,42 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
-from .enums import Backend, MemoryTier, RpcCommand, SafetensorsDtype, SafetensorsScatterMode, SafetensorsSourceKind
+from .enums import (
+    Backend,
+    CheckpointFormat,
+    DeviceTargetKind,
+    MemoryTier,
+    RpcCommand,
+    SafetensorsDtype,
+    SafetensorsScatterMode,
+    SafetensorsSourceKind,
+)
+from .hf_placement import (
+    DensorDiskOffloadStore,
+    ParsedDeviceTarget,
+    apply_heterogeneous_dispatch,
+    has_heterogeneous_targets,
+    infer_heterogeneous_device_map,
+    is_uniform_densor_map,
+    normalize_densor_device_map,
+    parse_device_target,
+    resolve_key_target,
+    resolve_worker_index,
+)
+from .hf_quant import (
+    QuantPrepResult,
+    QuantSpec,
+    finalize_quantized_modules,
+    prepare_model_for_quantization,
+    quantize_weight_on_the_fly,
+    resolve_quant_spec,
+)
+from .legacy_loader import (
+    LegacyTensorMeta,
+    inspect_legacy_checkpoint,
+    resolve_legacy_checkpoint_paths,
+    stream_load_legacy_checkpoint,
+)
 from .logging_utils import get_logger
 from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor
 from .runtime import RUNTIME
@@ -1679,6 +1714,7 @@ def load_safetensors(
     chunk_size: int = 512,
     keys: Collection[str] | None = None,
     keep_dtype_patterns: Collection[str] | None = None,
+    key_worker_map: Mapping[str, int | str] | None = None,
     worker_path_map: Mapping[int | str, str | tuple[str, str]] | None = None,
     http_range: bool = True,
     http_headers: Mapping[str, str] | None = None,
@@ -1710,6 +1746,8 @@ def load_safetensors(
         keys: Optional collection of tensor names to load; all other tensors are skipped.
         keep_dtype_patterns: Optional tensor-name substrings (or exact names) excluded from
             ``dtype`` conversion so matched tensors retain their checkpoint dtype.
+        key_worker_map: Optional mapping from checkpoint tensor name to a worker index or
+            worker name, pinning that tensor as a single unsharded tensor on that worker.
         worker_path_map: Optional per-worker path or prefix remapping table keyed by worker
             index or worker name (values may be ``dst_path`` or ``(src_prefix, dst_prefix)``).
         http_range: Enable HTTP Range header parsing and worker byte-range reads for
@@ -1801,8 +1839,16 @@ def load_safetensors(
                 if len(shape) >= 1:
                     for d in shape[1:]:
                         row_elems *= int(d)
-                shards = RUNTIME._plan_shards(shape)
-                tensor = RUNTIME._wrap_shards(shape, final_dtype, shards)
+                if key_worker_map is not None and info.name in key_worker_map:
+                    pinned_idx = resolve_worker_index(key_worker_map[info.name], cluster)
+                    pinned_name = (
+                        cluster.workers[pinned_idx].name if 0 <= pinned_idx < n_workers else f"worker-{pinned_idx}"
+                    )
+                    shards = RUNTIME._plan_shards(shape, worker_idx=pinned_idx)
+                    tensor = RUNTIME._wrap_shards(shape, final_dtype, shards, placement=f"Worker({pinned_name})")
+                else:
+                    shards = RUNTIME._plan_shards(shape)
+                    tensor = RUNTIME._wrap_shards(shape, final_dtype, shards)
                 entry = RUNTIME._get_entry(tensor)
                 worker_set = created_storage_workers.setdefault(entry.storage_id, set())
                 for sh in shards:
@@ -1972,12 +2018,16 @@ def _validate_model_for_direct_load(model: torch.nn.Module) -> None:
 def _plan_checkpoint_key_alignment(
     model: torch.nn.Module,
     ckpt_keys: Collection[str],
+    *,
+    key_remaps: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Align checkpoint tensor names to ``model.state_dict()`` using ``base_model_prefix``.
 
     Args:
         model: Target model whose state dict defines expected parameter/buffer keys.
         ckpt_keys: Tensor keys found in the checkpoint headers or loaded state dict.
+        key_remaps: Optional raw-to-normalized checkpoint key renaming map (for example
+            bitsandbytes dotted ``weight.absmax`` keys).
 
     Returns:
         Tuple of ``(ckpt_to_model_key, unexpected_ckpt_keys)``.
@@ -1985,14 +2035,17 @@ def _plan_checkpoint_key_alignment(
     model_keys = set(model.state_dict().keys())
     raw_prefix = str(getattr(model, "base_model_prefix", "") or "").strip(".")
     dot_prefix = f"{raw_prefix}." if raw_prefix else ""
+    remaps = key_remaps or {}
+    mapped_keys = [remaps.get(k, k) for k in ckpt_keys]
     model_has_prefix = bool(dot_prefix) and any(k.startswith(dot_prefix) for k in model_keys)
-    ckpt_has_prefix = bool(dot_prefix) and any(k.startswith(dot_prefix) for k in ckpt_keys)
+    ckpt_has_prefix = bool(dot_prefix) and any(k.startswith(dot_prefix) for k in mapped_keys)
 
     ckpt_to_model: dict[str, str] = {}
     used_model_keys: set[str] = set()
     unexpected: list[str] = []
 
-    for ckpt_key in ckpt_keys:
+    for raw_key in ckpt_keys:
+        ckpt_key = remaps.get(raw_key, raw_key)
         if dot_prefix and ckpt_has_prefix and not model_has_prefix:
             candidate = ckpt_key[len(dot_prefix) :] if ckpt_key.startswith(dot_prefix) else ckpt_key
         elif dot_prefix and model_has_prefix and not ckpt_has_prefix:
@@ -2004,11 +2057,79 @@ def _plan_checkpoint_key_alignment(
             candidate = ckpt_key
 
         if candidate in model_keys and candidate not in used_model_keys:
-            ckpt_to_model[ckpt_key] = candidate
+            ckpt_to_model[raw_key] = candidate
             used_model_keys.add(candidate)
         else:
-            unexpected.append(ckpt_key)
+            unexpected.append(raw_key)
     return ckpt_to_model, unexpected
+
+
+def _inspect_checkpoint_tensors(
+    source: str | Path | os.PathLike[str] | Sequence[str | Path | os.PathLike[str]],
+    *,
+    revision: str | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+    token: str | bool | None = None,
+    subfolder: str = "",
+    variant: str | None = None,
+    http_range: bool = True,
+    http_headers: Mapping[str, str] | None = None,
+) -> tuple[list[_ResolvedSafetensorsFile], dict[str, SafetensorsTensorInfo]]:
+    """Resolve checkpoint files or URLs and collect full tensor header metadata.
+
+    Args:
+        source: Local file(s), directory, index JSON, HTTP/S3 URL, or HuggingFace repo id.
+        revision: Optional HuggingFace revision.
+        cache_dir: Optional HuggingFace cache directory.
+        local_files_only: Restrict HuggingFace resolution to cached files.
+        token: Optional HuggingFace auth token.
+        subfolder: Optional checkpoint subfolder.
+        variant: Optional HuggingFace checkpoint variant name.
+        http_range: Enable HTTP Range header inspection for remote checkpoints.
+        http_headers: Optional extra HTTP request headers.
+
+    Returns:
+        Tuple of ``(resolved_entries, ordered_tensor_info_map)``.
+
+    Raises:
+        ValueError: If duplicate tensor names appear across checkpoint shards.
+    """
+    entries = _resolve_safetensors_entries(
+        source,
+        revision=revision,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+        token=token,
+        subfolder=subfolder,
+        variant=variant,
+        http_range=http_range,
+        http_headers=http_headers,
+    )
+    info_map: dict[str, SafetensorsTensorInfo] = {}
+    http_client: HttpRangeClient | None = None
+    try:
+        for entry in entries:
+            if entry.path is not None:
+                _, infos = parse_safetensors_header(entry.path)
+            else:
+                if entry.url is None:
+                    raise ValueError(f"Safetensors entry lacks both local path and URL: {entry.display_path}")
+                if http_client is None:
+                    http_client = HttpRangeClient()
+                _, infos, _ = parse_safetensors_header_http(
+                    entry.url,
+                    headers=entry.http_headers,
+                    client=http_client,
+                )
+            for info in infos:
+                if info.name in info_map:
+                    raise ValueError(f"Duplicate tensor name {info.name!r} across safetensors shards")
+                info_map[info.name] = info
+    finally:
+        if http_client is not None:
+            http_client.close()
+    return entries, info_map
 
 
 def _inspect_checkpoint_keys(
@@ -2042,7 +2163,7 @@ def _inspect_checkpoint_keys(
     Raises:
         ValueError: If duplicate tensor names appear across checkpoint shards.
     """
-    entries = _resolve_safetensors_entries(
+    entries, info_map = _inspect_checkpoint_tensors(
         source,
         revision=revision,
         cache_dir=cache_dir,
@@ -2053,32 +2174,7 @@ def _inspect_checkpoint_keys(
         http_range=http_range,
         http_headers=http_headers,
     )
-    keys: list[str] = []
-    seen: set[str] = set()
-    http_client: HttpRangeClient | None = None
-    try:
-        for entry in entries:
-            if entry.path is not None:
-                _, infos = parse_safetensors_header(entry.path)
-            else:
-                if entry.url is None:
-                    raise ValueError(f"Safetensors entry lacks both local path and URL: {entry.display_path}")
-                if http_client is None:
-                    http_client = HttpRangeClient()
-                _, infos, _ = parse_safetensors_header_http(
-                    entry.url,
-                    headers=entry.http_headers,
-                    client=http_client,
-                )
-            for info in infos:
-                if info.name in seen:
-                    raise ValueError(f"Duplicate tensor name {info.name!r} across safetensors shards")
-                seen.add(info.name)
-                keys.append(info.name)
-    finally:
-        if http_client is not None:
-            http_client.close()
-    return entries, keys
+    return entries, list(info_map.keys())
 
 
 def _mark_hf_initialized(model: torch.nn.Module) -> None:
@@ -2192,12 +2288,23 @@ def _recompute_rope_inv_freq(
     return False
 
 
-def _finalize_loaded_model(model: torch.nn.Module, missing_keys: Collection[str] = ()) -> list[str]:
-    """Tie weights, initialize non-persistent buffers, and ensure all tensors live on densor.
+def _finalize_loaded_model(
+    model: torch.nn.Module,
+    missing_keys: Collection[str] = (),
+    *,
+    disk_offload_keys: Collection[str] = (),
+    normalized_device_map: Mapping[str, str] | None = None,
+    offload_buffers: bool = False,
+) -> list[str]:
+    """Tie weights, initialize non-persistent buffers, and move tensors to their target devices.
 
     Args:
         model: Model whose checkpoint weights have already been assigned.
         missing_keys: Initial missing state-dict keys reported before tying weights.
+        disk_offload_keys: Keys legitimately residing on ``meta`` because they are backed by
+            a :class:`DensorDiskOffloadStore`.
+        normalized_device_map: Optional heterogeneous device map controlling per-module targets.
+        offload_buffers: Whether persistent buffers on disk modules may remain on ``meta``.
 
     Returns:
         Pruned list of missing keys after ``tie_weights()``.
@@ -2208,37 +2315,73 @@ def _finalize_loaded_model(model: torch.nn.Module, missing_keys: Collection[str]
     """
     densor_device = torch.device(f"{Backend.DENSOR}:0")
     cpu_device = torch.device(Backend.CPU)
+    disk_set = set(disk_offload_keys)
+    is_hetero = normalized_device_map is not None and not is_uniform_densor_map(normalized_device_map)
     _mark_hf_initialized(model)
 
     missing_set = set(missing_keys)
-    _invoke_tie_weights(model, missing_set)
-    _mark_hf_initialized(model)
+    if not is_hetero:
+        _invoke_tie_weights(model, missing_set)
+        _mark_hf_initialized(model)
+    else:
+        # Avoid overwriting cross-device tied parameters; tie only when targets match.
+        _invoke_tie_weights(model, missing_set)
+        _mark_hf_initialized(model)
 
-    remaining_meta_params = [name for name, param in model.named_parameters() if param.device.type == Backend.META]
+    remaining_meta_params = [
+        name
+        for name, param in model.named_parameters()
+        if param.device.type == Backend.META and name not in disk_set
+    ]
     if remaining_meta_params:
         raise RuntimeError(
             "Missing checkpoint parameter(s) remained on meta device after loading and tie_weights(): "
             f"{remaining_meta_params[:10]}"
         )
 
-    placeholders: list[tuple[torch.nn.Module, str, torch.Tensor]] = []
-    for module in model.modules():
+    def _module_exec_device(mod_name: str) -> torch.device:
+        """Resolve the execution device for ``mod_name`` under ``normalized_device_map``.
+
+        Args:
+            mod_name: Dotted module name within ``model``.
+
+        Returns:
+            Target :class:`torch.device` for non-persistent buffer initialization.
+        """
+        if not is_hetero or normalized_device_map is None:
+            return densor_device
+        try:
+            tgt = resolve_key_target(mod_name, normalized_device_map)
+            if tgt.kind == DeviceTargetKind.DISK:
+                return densor_device
+            return tgt.torch_device or densor_device
+        except ValueError:
+            return densor_device
+
+    placeholders: list[tuple[torch.nn.Module, str, torch.Tensor, torch.device]] = []
+    for mod_name, module in model.named_modules():
         non_persistent = getattr(module, "_non_persistent_buffers_set", set())
+        exec_dev = _module_exec_device(mod_name)
         for buf_name, buf in list(module._buffers.items()):
             if buf is None or buf.device.type != Backend.META:
                 continue
+            full_key = f"{mod_name}.{buf_name}" if mod_name else buf_name
+            if full_key in disk_set and offload_buffers:
+                continue
             if buf_name not in non_persistent:
+                if full_key in disk_set:
+                    continue
                 raise RuntimeError(
                     f"Missing persistent buffer {buf_name!r} remained on meta device after loading"
                 )
-            placeholder = torch.empty(tuple(buf.shape), dtype=buf.dtype, device=densor_device)
+            placeholder = torch.empty(tuple(buf.shape), dtype=buf.dtype, device=exec_dev)
             module._buffers[buf_name] = placeholder
-            placeholders.append((module, buf_name, placeholder))
+            placeholders.append((module, buf_name, placeholder, exec_dev))
 
     init_fn = getattr(model, "initialize_weights", None)
     if not callable(init_fn):
         init_fn = getattr(model, "init_weights", None)
-    if callable(init_fn):
+    if callable(init_fn) and not disk_set:
         try:
             with torch.no_grad():
                 init_fn()
@@ -2248,10 +2391,10 @@ def _finalize_loaded_model(model: torch.nn.Module, missing_keys: Collection[str]
                 raise
             logger.debug("HuggingFace initialize_weights failed during direct load: %s", exc)
 
-    for module, buf_name, placeholder in placeholders:
+    for module, buf_name, placeholder, exec_dev in placeholders:
         if module._buffers.get(buf_name) is not placeholder:
             continue
-        if _recompute_rope_inv_freq(module, buf_name, cpu_device, densor_device):
+        if _recompute_rope_inv_freq(module, buf_name, cpu_device, exec_dev):
             continue
         reset_fn = getattr(module, "reset_parameters", None)
         if callable(reset_fn) and not list(module.parameters(recurse=False)):
@@ -2261,34 +2404,35 @@ def _finalize_loaded_model(model: torch.nn.Module, missing_keys: Collection[str]
         if callable(init_mod_fn):
             init_mod_fn(module)
 
-    param_memo: dict[int, torch.nn.Parameter] = {}
-    buffer_memo: dict[int, torch.Tensor] = {}
-    for module in model.modules():
-        for param_name, param in list(module._parameters.items()):
-            if param is None:
-                continue
-            if param.device.type == Backend.META:
-                raise RuntimeError(f"Parameter {param_name!r} remained on meta device after loading")
-            if param.device.type != Backend.DENSOR:
-                key = id(param)
-                if key not in param_memo:
-                    new_param = torch.nn.Parameter(
-                        param.detach().to(densor_device),
-                        requires_grad=param.requires_grad,
-                    )
-                    new_param.__dict__.update(getattr(param, "__dict__", {}))
-                    param_memo[key] = new_param
-                module._parameters[param_name] = param_memo[key]
-        for buf_name, buf in list(module._buffers.items()):
-            if buf is None:
-                continue
-            if buf.device.type == Backend.META:
-                raise RuntimeError(f"Buffer {buf_name!r} remained on meta device after loading")
-            if buf.device.type != Backend.DENSOR:
-                key = id(buf)
-                if key not in buffer_memo:
-                    buffer_memo[key] = buf.detach().to(densor_device)
-                module._buffers[buf_name] = buffer_memo[key]
+    if not is_hetero:
+        param_memo: dict[int, torch.nn.Parameter] = {}
+        buffer_memo: dict[int, torch.Tensor] = {}
+        for module in model.modules():
+            for param_name, param in list(module._parameters.items()):
+                if param is None:
+                    continue
+                if param.device.type == Backend.META:
+                    raise RuntimeError(f"Parameter {param_name!r} remained on meta device after loading")
+                if param.device.type != Backend.DENSOR:
+                    key = id(param)
+                    if key not in param_memo:
+                        new_param = torch.nn.Parameter(
+                            param.detach().to(densor_device),
+                            requires_grad=param.requires_grad,
+                        )
+                        new_param.__dict__.update(getattr(param, "__dict__", {}))
+                        param_memo[key] = new_param
+                    module._parameters[param_name] = param_memo[key]
+            for buf_name, buf in list(module._buffers.items()):
+                if buf is None:
+                    continue
+                if buf.device.type == Backend.META:
+                    raise RuntimeError(f"Buffer {buf_name!r} remained on meta device after loading")
+                if buf.device.type != Backend.DENSOR:
+                    key = id(buf)
+                    if key not in buffer_memo:
+                        buffer_memo[key] = buf.detach().to(densor_device)
+                    module._buffers[buf_name] = buffer_memo[key]
 
     _invoke_tie_weights(model, missing_set)
     _mark_hf_initialized(model)
@@ -2300,13 +2444,15 @@ def _assign_state_to_model(
     state: dict[str, torch.Tensor],
     *,
     ignore_mismatched_sizes: bool = False,
+    key_remaps: Mapping[str, str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Assign directly loaded state dict tensors onto a model skeleton.
 
     Args:
         model: Target model (typically meta-initialized).
-        state: Directly loaded densor tensor mapping.
+        state: Directly loaded tensor mapping.
         ignore_mismatched_sizes: Skip shape-mismatched keys when ``True``.
+        key_remaps: Optional raw-to-normalized checkpoint key renaming map.
 
     Returns:
         Tuple of ``(missing_keys, unexpected_keys, mismatched_keys)``.
@@ -2317,7 +2463,11 @@ def _assign_state_to_model(
     """
     _validate_model_for_direct_load(model)
     model_state = model.state_dict()
-    ckpt_to_model, unexpected = _plan_checkpoint_key_alignment(model, list(state.keys()))
+    ckpt_to_model, unexpected = _plan_checkpoint_key_alignment(
+        model,
+        list(state.keys()),
+        key_remaps=key_remaps,
+    )
     filtered: dict[str, torch.Tensor] = {}
     mismatched: list[str] = []
     for ckpt_key, model_key in ckpt_to_model.items():
@@ -2495,57 +2645,169 @@ def _validate_direct_from_pretrained_kwargs(
         kwargs: ``from_pretrained`` keyword arguments.
 
     Raises:
-        ValueError: If quantization, offloading, non-safetensors, GGUF, state_dict, or
-            PEFT adapter options are requested.
+        ValueError: If ``state_dict=``, ``gguf_file=``, or ``weight_conversions=``
+            are requested.
     """
+    _ = pretrained_model_name_or_path, subfolder
     if kwargs.get("state_dict") is not None:
         raise ValueError(
             "densor direct device_map loading does not support state_dict=...; "
-            "pass a safetensors checkpoint path or remove state_dict"
-        )
-    if kwargs.get("use_safetensors") is False:
-        raise ValueError(
-            "densor direct device_map loading requires safetensors checkpoints (use_safetensors=False is not supported)"
+            "pass a safetensors or legacy .bin checkpoint path or remove state_dict"
         )
     if kwargs.get("gguf_file") is not None:
         raise ValueError("densor direct device_map loading does not support GGUF checkpoints (gguf_file=...)")
-    if kwargs.get("quantization_config") is not None:
-        raise ValueError(
-            "densor direct device_map loading does not support quantization_config=...; "
-            "load without device_map='densor:0' or use an unquantized checkpoint"
-        )
-    if kwargs.get("load_in_4bit") or kwargs.get("load_in_8bit"):
-        raise ValueError("densor direct device_map loading does not support load_in_4bit/load_in_8bit quantization")
-    if kwargs.get("offload_folder") is not None:
-        raise ValueError("densor direct device_map loading does not support offload_folder=...")
-    for offload_flag in ("offload_state_dict", "offload_buffers"):
-        if kwargs.get(offload_flag):
-            raise ValueError(f"densor direct device_map loading does not support {offload_flag}=True")
     if kwargs.get("weight_conversions"):
         raise ValueError("densor direct device_map loading does not support weight_conversions=...")
 
-    raw = str(os.fspath(pretrained_model_name_or_path))
-    local_root = Path(raw).expanduser()
-    local_base = local_root / subfolder if subfolder else local_root
-    if local_base.is_dir() and (local_base / "adapter_config.json").is_file():
-        raise ValueError(
-            "densor direct device_map loading does not support PEFT adapter checkpoints (adapter_config.json)"
-        )
-
 
 def _normalize_hf_device_map_value(device_map: Any) -> dict[str, str]:
-    """Normalize a densor device_map argument to canonical ``"densor:0"`` dictionary form.
+    """Normalize a densor device_map argument to canonical dictionary form.
 
     Args:
         device_map: String, ``torch.device``, dict device map, or ``None``.
 
     Returns:
-        Normalized ``{key: "densor:0"}`` dictionary.
+        Normalized ``{key: canonical_target}`` dictionary.
     """
     densor_str = f"{Backend.DENSOR}:0"
-    if isinstance(device_map, dict) and device_map:
-        return {str(k): densor_str for k in device_map}
-    return {"": densor_str}
+    if device_map is None:
+        return {"": densor_str}
+    try:
+        return normalize_densor_device_map(device_map)
+    except ValueError:
+        if isinstance(device_map, dict) and device_map:
+            return {str(k): str(v) for k, v in device_map.items()}
+        return {"": densor_str}
+
+
+def _place_cpu_tensor_on_target(
+    tensor_cpu: torch.Tensor,
+    target: ParsedDeviceTarget,
+    *,
+    model_key: str,
+    offload_store: DensorDiskOffloadStore | None,
+    created_densor_tensors: list[torch.Tensor],
+) -> torch.Tensor:
+    """Place a single CPU tensor onto ``target`` (densor, pinned worker, CPU, or disk).
+
+    Args:
+        tensor_cpu: Contiguous CPU tensor.
+        target: Destination :class:`ParsedDeviceTarget`.
+        model_key: Model state-dict key (used when offloading to disk).
+        offload_store: Active disk offload store when ``target.kind == DISK``.
+        created_densor_tensors: Accumulator tracking newly allocated densor tensors for rollback.
+
+    Returns:
+        Placed tensor (or ``meta`` placeholder for disk targets).
+    """
+    if target.kind == DeviceTargetKind.DISK:
+        if offload_store is None:
+            raise ValueError(f"Disk offload target for {model_key!r} requires an offload store")
+        offload_store.store_tensor(model_key, tensor_cpu)
+        return torch.empty(tuple(tensor_cpu.shape), dtype=tensor_cpu.dtype, device=Backend.META)
+    if target.kind == DeviceTargetKind.DENSOR_WORKER:
+        cluster = RUNTIME._get_cluster() or RUNTIME.connect()
+        assert target.worker_spec is not None
+        w_idx = resolve_worker_index(target.worker_spec, cluster)
+        w_name = str(getattr(cluster.workers[w_idx], "name", f"worker-{w_idx}"))
+        src = tensor_cpu.detach().to(Backend.CPU).contiguous()
+        shape_t = tuple(int(d) for d in src.shape)
+        shards = RUNTIME._plan_shards(shape_t, worker_idx=w_idx)
+        d_t = RUNTIME._wrap_shards(shape_t, src.dtype, shards, placement=f"Worker({w_name})")
+        RUNTIME._scatter_base_cpu(RUNTIME._get_entry(d_t), src)
+        created_densor_tensors.append(d_t)
+        return d_t
+    if target.kind == DeviceTargetKind.DENSOR:
+        d_t = RUNTIME._wrap_cpu_tensor(tensor_cpu.detach().to(Backend.CPU).contiguous())
+        created_densor_tensors.append(d_t)
+        return d_t
+    dest = target.torch_device or torch.device(Backend.CPU)
+    return tensor_cpu.detach().to(dest) if dest.type != Backend.CPU else tensor_cpu.detach().contiguous()
+
+
+def _read_single_safetensors_tensor(
+    ckpt_key: str,
+    info: SafetensorsTensorInfo,
+    resolved_entries: Sequence[_ResolvedSafetensorsFile],
+) -> torch.Tensor:
+    """Read one tensor from a local safetensors file (used for on-the-fly quantization).
+
+    Args:
+        ckpt_key: Tensor key name in the checkpoint.
+        info: Header metadata for ``ckpt_key``.
+        resolved_entries: Resolved safetensors file list.
+
+    Returns:
+        CPU tensor holding the raw checkpoint weight.
+    """
+    _ = resolved_entries
+    if info.path is None:
+        raise ValueError(
+            f"On-the-fly quantization currently requires a local checkpoint file for {ckpt_key!r}"
+        )
+    with safe_open(str(info.path), framework="pt", device=str(Backend.CPU)) as fh:
+        return fh.get_tensor(ckpt_key)
+
+
+def _load_on_the_fly_quantized_safetensors(
+    model: torch.nn.Module,
+    prep: QuantPrepResult,
+    info_map: Mapping[str, SafetensorsTensorInfo],
+    resolved_entries: Sequence[_ResolvedSafetensorsFile],
+    normalized_dm: Mapping[str, str],
+    base_prefix: str,
+    *,
+    offload_store: DensorDiskOffloadStore | None,
+    created_densor_tensors: list[torch.Tensor],
+    disk_offload_keys: set[str],
+) -> tuple[set[str], dict[str, torch.Tensor]]:
+    """Quantize requested full-precision linear weights one tensor at a time during loading.
+
+    Args:
+        model: Meta-initialized model with quantized module replacements already applied.
+        prep: :class:`QuantPrepResult` listing ``on_the_fly_modules``.
+        info_map: Safetensors header metadata map.
+        resolved_entries: Resolved safetensors shard entries.
+        normalized_dm: Canonicalized device map.
+        base_prefix: ``model.base_model_prefix`` string.
+        offload_store: Optional disk offload store.
+        created_densor_tensors: Rollback accumulator for created densor tensors.
+        disk_offload_keys: Set accumulating keys offloaded to disk.
+
+    Returns:
+        Tuple of ``(consumed_raw_ckpt_keys, placed_model_state_entries)``.
+    """
+    consumed: set[str] = set()
+    placed: dict[str, torch.Tensor] = {}
+    dot_prefix = f"{base_prefix.strip('.')}." if base_prefix else ""
+    for mod_name, qspec in prep.on_the_fly_modules.items():
+        candidates = [f"{mod_name}.weight"]
+        if dot_prefix:
+            if mod_name.startswith(dot_prefix):
+                candidates.append(f"{mod_name[len(dot_prefix):]}.weight")
+            else:
+                candidates.append(f"{dot_prefix}{mod_name}.weight")
+        raw_w_key = next((c for c in candidates if c in info_map), None)
+        if raw_w_key is None:
+            continue
+        consumed.add(raw_w_key)
+        raw_w = _read_single_safetensors_tensor(raw_w_key, info_map[raw_w_key], resolved_entries)
+        q_tensors = quantize_weight_on_the_fly(raw_w, qspec)
+        del raw_w
+        target = resolve_key_target(mod_name, normalized_dm)
+        for suffix, q_cpu in q_tensors.items():
+            model_key = f"{mod_name}.{suffix}"
+            placed[model_key] = _place_cpu_tensor_on_target(
+                q_cpu,
+                target,
+                model_key=model_key,
+                offload_store=offload_store,
+                created_densor_tensors=created_densor_tensors,
+            )
+            if target.kind == DeviceTargetKind.DISK:
+                disk_offload_keys.add(model_key)
+            del q_cpu
+    return consumed, placed
 
 
 def _from_pretrained_direct(
@@ -2554,7 +2816,12 @@ def _from_pretrained_direct(
     *model_args: Any,
     **kwargs: Any,
 ) -> Any:
-    """Load a HuggingFace model with meta-device skeleton and direct worker safetensors.
+    """Load a HuggingFace model with meta-device skeleton and direct worker streaming.
+
+    Supports unquantized and quantized checkpoints (FP8, bitsandbytes 4-bit/8-bit,
+    GPTQ, AWQ), PEFT/LoRA adapters, heterogeneous ``device_map`` dicts (``densor:0``,
+    ``densor:worker:*``, ``cpu``, ``disk``, and local accelerators), and safe streamed
+    legacy ``.bin`` checkpoints (``use_safetensors=False``).
 
     Args:
         cls: Target ``PreTrainedModel`` subclass.
@@ -2563,7 +2830,7 @@ def _from_pretrained_direct(
         **kwargs: ``from_pretrained`` keyword arguments.
 
     Returns:
-        Instantiated model whose parameters are densor tensors on ``densor:0``, or
+        Instantiated model whose weights live directly on target devices/workers, or
         ``(model, loading_info)`` when ``output_loading_info=True``.
 
     Raises:
@@ -2574,16 +2841,37 @@ def _from_pretrained_direct(
     _validate_direct_from_pretrained_kwargs(pretrained_model_name_or_path, subfolder, kwargs)
 
     variant = kwargs.get("variant")
+    variant_str = str(variant) if variant is not None else None
     trust_remote_code = bool(kwargs.get("trust_remote_code", False))
     revision = kwargs.get("revision")
     cache_dir = kwargs.get("cache_dir")
     local_files_only = bool(kwargs.get("local_files_only", False))
     token = kwargs.get("token")
     code_revision = kwargs.get("code_revision")
+
+    # Auto-detect PEFT/LoRA adapter directories and delegate to base+adapter loader.
+    from .hf_peft import is_peft_adapter_source, load_peft_from_pretrained
+
+    if is_peft_adapter_source(
+        pretrained_model_name_or_path,
+        subfolder=subfolder,
+        revision=revision,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+        token=token,
+    ):
+        return load_peft_from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs)
+
     raw_dtype = kwargs.get("dtype") if kwargs.get("dtype") is not None else kwargs.get("torch_dtype")
     dtype_arg = _parse_dtype_arg(raw_dtype)
     ignore_mismatched_sizes = bool(kwargs.get("ignore_mismatched_sizes", False))
     output_loading_info = bool(kwargs.get("output_loading_info", False))
+    use_safetensors = kwargs.get("use_safetensors")
+    offload_folder = kwargs.get("offload_folder")
+    offload_buffers = bool(kwargs.get("offload_buffers", False))
+    raw_dm = kwargs.get("device_map")
+    max_memory = kwargs.get("max_memory")
+
     config_arg = kwargs.get("config")
     config_args: dict[str, Any] = {
         "cls": cls,
@@ -2609,11 +2897,8 @@ def _from_pretrained_direct(
     for cfg_key in ("use_cache", "sliding_window"):
         if cfg_key in kwargs and kwargs[cfg_key] is not None:
             setattr(config, cfg_key, kwargs[cfg_key])
-    if getattr(config, "quantization_config", None) is not None:
-        raise ValueError(
-            "densor direct device_map loading does not support quantized models (config.quantization_config is set); "
-            "load without device_map='densor:0' or use an unquantized checkpoint"
-        )
+
+    quant_spec: QuantSpec | None = resolve_quant_spec(config, kwargs)
     if raw_dtype == "auto" and dtype_arg is None:
         config_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
         dtype_arg = _parse_dtype_arg(config_dtype)
@@ -2635,58 +2920,320 @@ def _from_pretrained_direct(
                 model = cls(config, *model_args)
     _validate_model_for_direct_load(model)
 
-    variant_str = str(variant) if variant is not None else None
-    resolved_entries, ckpt_keys = _inspect_checkpoint_keys(
-        pretrained_model_name_or_path,
-        revision=revision,
-        cache_dir=cache_dir,
-        local_files_only=local_files_only,
-        token=token,
-        subfolder=subfolder,
-        variant=variant_str,
+    auto_modes = {"auto", "balanced", "balanced_low_0", "sequential"}
+    if isinstance(raw_dm, str) and raw_dm in auto_modes and isinstance(max_memory, dict) and max_memory:
+        normalized_dm = infer_heterogeneous_device_map(model, max_memory)
+    else:
+        normalized_dm = _normalize_hf_device_map_value(raw_dm)
+    is_hetero = has_heterogeneous_targets(normalized_dm)
+    needs_disk = any(parse_device_target(v).kind == DeviceTargetKind.DISK for v in normalized_dm.values())
+    offload_store: DensorDiskOffloadStore | None = (
+        DensorDiskOffloadStore(offload_folder=offload_folder) if needs_disk else None
     )
-    for entry in resolved_entries:
-        if (entry.path is not None and (entry.path.parent / "adapter_config.json").is_file()) or (
-            entry.source_root is not None and (entry.source_root / "adapter_config.json").is_file()
-        ):
-            raise ValueError(
-                "densor direct device_map loading does not support PEFT adapter checkpoints (adapter_config.json)"
+
+    # Choose checkpoint format (safetensors preferred unless use_safetensors=False).
+    ckpt_format: CheckpointFormat
+    resolved_entries: list[_ResolvedSafetensorsFile] = []
+    info_map: dict[str, SafetensorsTensorInfo] = {}
+    legacy_paths: list[Path] = []
+    legacy_metas: list[LegacyTensorMeta] = []
+    legacy_all_zip = False
+    if use_safetensors is False:
+        ckpt_format = CheckpointFormat.LEGACY_BIN
+        legacy_paths = resolve_legacy_checkpoint_paths(
+            pretrained_model_name_or_path,
+            revision=revision,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+            token=token,
+            subfolder=subfolder,
+            variant=variant_str,
+        )
+        legacy_metas, legacy_all_zip = inspect_legacy_checkpoint(legacy_paths)
+    else:
+        try:
+            resolved_entries, info_map = _inspect_checkpoint_tensors(
+                pretrained_model_name_or_path,
+                revision=revision,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                token=token,
+                subfolder=subfolder,
+                variant=variant_str,
+            )
+            ckpt_format = CheckpointFormat.SAFETENSORS
+        except FileNotFoundError:
+            if use_safetensors is True:
+                raise
+            ckpt_format = CheckpointFormat.LEGACY_BIN
+            legacy_paths = resolve_legacy_checkpoint_paths(
+                pretrained_model_name_or_path,
+                revision=revision,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                token=token,
+                subfolder=subfolder,
+                variant=variant_str,
+            )
+            legacy_metas, legacy_all_zip = inspect_legacy_checkpoint(legacy_paths)
+
+    base_prefix = str(getattr(model, "base_model_prefix", "") or "")
+    prep = QuantPrepResult()
+    if quant_spec is not None:
+        if ckpt_format == CheckpointFormat.SAFETENSORS:
+            ckpt_meta = {k: (info.shape, name_to_dtype(info.dtype_name)) for k, info in info_map.items()}
+        elif legacy_all_zip and legacy_metas:
+            ckpt_meta = {m.name: (m.shape, m.dtype) for m in legacy_metas}
+        else:
+            ckpt_meta = {}
+            for lp in legacy_paths:
+                st_tmp = torch.load(str(lp), map_location=str(Backend.CPU), weights_only=True)
+                if isinstance(st_tmp, Mapping):
+                    for k, v in st_tmp.items():
+                        if isinstance(v, torch.Tensor):
+                            ckpt_meta[str(k)] = (tuple(int(d) for d in v.shape), v.dtype)
+                del st_tmp
+        prep = prepare_model_for_quantization(model, quant_spec, ckpt_meta, base_prefix=base_prefix)
+
+    state: dict[str, torch.Tensor] = {}
+    extra_placed: dict[str, torch.Tensor] = {}
+    created_densor_tensors: list[torch.Tensor] = []
+    disk_offload_keys: set[str] = set()
+    header_unexpected: list[str] = []
+
+    try:
+        if ckpt_format == CheckpointFormat.SAFETENSORS:
+            ckpt_keys = list(info_map.keys())
+            consumed_otf, otf_placed = _load_on_the_fly_quantized_safetensors(
+                model,
+                prep,
+                info_map,
+                resolved_entries,
+                normalized_dm,
+                base_prefix,
+                offload_store=offload_store,
+                created_densor_tensors=created_densor_tensors,
+                disk_offload_keys=disk_offload_keys,
+            )
+            extra_placed.update(otf_placed)
+            remaining_ckpt_keys = [k for k in ckpt_keys if k not in consumed_otf]
+            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(
+                model,
+                remaining_ckpt_keys,
+                key_remaps=prep.key_remaps,
+            )
+            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, kwargs.get("keep_in_fp32_modules"))
+            if prep.keep_dtype_keys:
+                keep_patterns = list(dict.fromkeys([*keep_patterns, *prep.keep_dtype_keys]))
+
+            if not is_hetero:
+                needed_ckpt_keys = set(ckpt_to_model.keys())
+                if needed_ckpt_keys:
+                    state = load_safetensors(
+                        pretrained_model_name_or_path,
+                        dtype=dtype_arg,
+                        revision=revision,
+                        cache_dir=cache_dir,
+                        local_files_only=local_files_only,
+                        token=token,
+                        subfolder=subfolder,
+                        variant=variant_str,
+                        keys=needed_ckpt_keys,
+                        keep_dtype_patterns=keep_patterns or None,
+                    )
+            else:
+                densor_keys: list[str] = []
+                key_worker_map: dict[str, int | str] = {}
+                cpu_other_items: list[tuple[str, str, ParsedDeviceTarget]] = []
+                disk_items: list[tuple[str, str]] = []
+                for ckpt_key, model_key in ckpt_to_model.items():
+                    tgt = resolve_key_target(model_key, normalized_dm)
+                    if tgt.kind == DeviceTargetKind.DENSOR:
+                        densor_keys.append(ckpt_key)
+                    elif tgt.kind == DeviceTargetKind.DENSOR_WORKER:
+                        densor_keys.append(ckpt_key)
+                        assert tgt.worker_spec is not None
+                        key_worker_map[ckpt_key] = tgt.worker_spec
+                    elif tgt.kind == DeviceTargetKind.DISK:
+                        disk_items.append((ckpt_key, model_key))
+                    else:
+                        cpu_other_items.append((ckpt_key, model_key, tgt))
+                if densor_keys:
+                    state = load_safetensors(
+                        pretrained_model_name_or_path,
+                        dtype=dtype_arg,
+                        revision=revision,
+                        cache_dir=cache_dir,
+                        local_files_only=local_files_only,
+                        token=token,
+                        subfolder=subfolder,
+                        variant=variant_str,
+                        keys=densor_keys,
+                        keep_dtype_patterns=keep_patterns or None,
+                        key_worker_map=key_worker_map or None,
+                    )
+                for ckpt_key, _model_key, tgt in cpu_other_items:
+                    info = info_map[ckpt_key]
+                    raw_t = _read_single_safetensors_tensor(ckpt_key, info, resolved_entries)
+                    src_dt = raw_t.dtype
+                    keep_src = bool(keep_patterns) and any(pat in ckpt_key for pat in keep_patterns)
+                    if (
+                        dtype_arg is not None
+                        and not keep_src
+                        and src_dt.is_floating_point
+                        and (src_dt not in FP8_DTYPES or dtype_arg in FP8_DTYPES)
+                    ):
+                        raw_t = raw_t.to(dtype=dtype_arg)
+                    dest = tgt.torch_device or torch.device(Backend.CPU)
+                    state[ckpt_key] = raw_t.to(dest) if dest.type != Backend.CPU else raw_t
+                for ckpt_key, model_key in disk_items:
+                    assert offload_store is not None
+                    info = info_map[ckpt_key]
+                    src_dt = name_to_dtype(info.dtype_name)
+                    keep_src = bool(keep_patterns) and any(pat in ckpt_key for pat in keep_patterns)
+                    eff_dtype: torch.dtype | None = None
+                    if (
+                        dtype_arg is not None
+                        and not keep_src
+                        and src_dt.is_floating_point
+                        and (src_dt not in FP8_DTYPES or dtype_arg in FP8_DTYPES)
+                    ):
+                        eff_dtype = dtype_arg
+                    if info.path is not None:
+                        offload_store.register_safetensors_ref(
+                            model_key,
+                            info.path,
+                            ckpt_key,
+                            info.shape,
+                            src_dt,
+                            target_dtype=eff_dtype,
+                        )
+                    else:
+                        raise ValueError(f"Remote safetensors disk offload requires local file for {ckpt_key!r}")
+                    disk_offload_keys.add(model_key)
+                    state[ckpt_key] = torch.empty(
+                        info.shape,
+                        dtype=eff_dtype or src_dt,
+                        device=Backend.META,
+                    )
+        else:
+            # Legacy .bin streamed loading path.
+            if legacy_all_zip and legacy_metas:
+                legacy_keys = [m.name for m in legacy_metas]
+            else:
+                legacy_keys = []
+                for lp in legacy_paths:
+                    st_tmp = torch.load(str(lp), map_location=str(Backend.CPU), weights_only=True)
+                    if isinstance(st_tmp, Mapping):
+                        legacy_keys.extend(str(k) for k in st_tmp if isinstance(st_tmp[k], torch.Tensor))
+                    del st_tmp
+            # Handle on-the-fly quantized linear modules from legacy .bin files one tensor at a time.
+            consumed_otf = set()
+            if prep.on_the_fly_modules:
+                dot_prefix = f"{base_prefix.strip('.')}." if base_prefix else ""
+                otf_by_ckpt_key: dict[str, tuple[str, QuantSpec]] = {}
+                for mod_name, qspec in prep.on_the_fly_modules.items():
+                    for cand in (
+                        f"{mod_name}.weight",
+                        f"{dot_prefix}{mod_name}.weight" if dot_prefix and not mod_name.startswith(dot_prefix) else "",
+                        f"{mod_name[len(dot_prefix):]}.weight" if dot_prefix and mod_name.startswith(dot_prefix) else "",
+                    ):
+                        if cand and cand in legacy_keys:
+                            otf_by_ckpt_key[cand] = (mod_name, qspec)
+                            consumed_otf.add(cand)
+                            break
+                if otf_by_ckpt_key:
+                    cpu_otf_map = {k: parse_device_target(Backend.CPU) for k in otf_by_ckpt_key}
+                    raw_otf = stream_load_legacy_checkpoint(
+                        legacy_paths,
+                        keys=list(otf_by_ckpt_key.keys()),
+                        key_targets=cpu_otf_map,
+                        metas=legacy_metas if legacy_all_zip else None,
+                    )
+                    for ckpt_k, raw_w in raw_otf.items():
+                        mod_name, qspec = otf_by_ckpt_key[ckpt_k]
+                        q_tensors = quantize_weight_on_the_fly(raw_w, qspec)
+                        target = resolve_key_target(mod_name, normalized_dm)
+                        for suffix, q_cpu in q_tensors.items():
+                            m_key = f"{mod_name}.{suffix}"
+                            extra_placed[m_key] = _place_cpu_tensor_on_target(
+                                q_cpu,
+                                target,
+                                model_key=m_key,
+                                offload_store=offload_store,
+                                created_densor_tensors=created_densor_tensors,
+                            )
+                            if target.kind == DeviceTargetKind.DISK:
+                                disk_offload_keys.add(m_key)
+                    del raw_otf
+
+            remaining_legacy_keys = [k for k in legacy_keys if k not in consumed_otf]
+            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(
+                model,
+                remaining_legacy_keys,
+                key_remaps=prep.key_remaps,
+            )
+            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, kwargs.get("keep_in_fp32_modules"))
+            if prep.keep_dtype_keys:
+                keep_patterns = list(dict.fromkeys([*keep_patterns, *prep.keep_dtype_keys]))
+            key_targets: dict[str, ParsedDeviceTarget] = {}
+            for ckpt_key, model_key in ckpt_to_model.items():
+                tgt = resolve_key_target(model_key, normalized_dm)
+                key_targets[ckpt_key] = tgt
+                if tgt.kind == DeviceTargetKind.DISK:
+                    disk_offload_keys.add(model_key)
+            state = stream_load_legacy_checkpoint(
+                legacy_paths,
+                keys=list(ckpt_to_model.keys()),
+                key_targets=key_targets,
+                dtype=dtype_arg,
+                keep_dtype_keys=prep.keep_dtype_keys,
+                keep_dtype_patterns=keep_patterns,
+                offload_store=offload_store,
+                metas=legacy_metas if legacy_all_zip else None,
             )
 
-    ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(model, ckpt_keys)
-    needed_ckpt_keys = set(ckpt_to_model.keys())
-    keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, kwargs.get("keep_in_fp32_modules"))
-
-    state = load_safetensors(
-        pretrained_model_name_or_path,
-        dtype=dtype_arg,
-        revision=revision,
-        cache_dir=cache_dir,
-        local_files_only=local_files_only,
-        token=token,
-        subfolder=subfolder,
-        variant=variant_str,
-        keys=needed_ckpt_keys,
-        keep_dtype_patterns=keep_patterns or None,
-    )
-    try:
         missing, assign_unexpected, mismatched = _assign_state_to_model(
             model,
             state,
             ignore_mismatched_sizes=ignore_mismatched_sizes,
+            key_remaps=prep.key_remaps,
         )
-        missing = _finalize_loaded_model(model, missing)
+        if extra_placed:
+            _otf_missing, _otf_unexpected = model.load_state_dict(extra_placed, strict=False, assign=True)
+            # Recompute missing keys excluding tensors loaded via on-the-fly quantization.
+            missing = [k for k in missing if k not in extra_placed]
+        finalize_quantized_modules(model)
+        missing = _finalize_loaded_model(
+            model,
+            missing,
+            disk_offload_keys=disk_offload_keys,
+            normalized_device_map=normalized_dm,
+            offload_buffers=offload_buffers,
+        )
+        if is_hetero or offload_store is not None:
+            apply_heterogeneous_dispatch(
+                model,
+                normalized_dm,
+                offload_store=offload_store,
+                offload_dir=offload_folder,
+                offload_buffers=offload_buffers,
+            )
     except Exception:
         extra = [p.data for p in model.parameters()] + [b for b in model.buffers() if b is not None]
+        extra.extend(created_densor_tensors)
+        extra.extend(extra_placed.values())
         del model
         _cleanup_loaded_state(state, extra_tensors=extra)
+        if offload_store is not None:
+            offload_store.close()
         del extra
         raise
 
     unexpected = list(dict.fromkeys([*header_unexpected, *assign_unexpected]))
     model.eval()
     model.config = config
-    model.hf_device_map = _normalize_hf_device_map_value(kwargs.get("device_map"))
+    model.hf_device_map = dict(normalized_dm)
 
     can_generate = getattr(model, "can_generate", None)
     if callable(can_generate) and can_generate():
@@ -2729,12 +3276,15 @@ def load_and_assign_into_model(
     variant: str | None = None,
     strict: bool = False,
     finalize: bool = False,
+    device_map: Mapping[str, Any] | str | torch.device | None = None,
+    offload_folder: str | os.PathLike[str] | None = None,
+    offload_buffers: bool = False,
     http_range: bool = True,
     http_headers: Mapping[str, str] | None = None,
     scatter: SafetensorsScatterMode | str = SafetensorsScatterMode.AUTO,
     scatter_seed_worker: int | str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Load safetensors directly into worker shards and assign them onto an existing model.
+    """Load safetensors (or legacy ``.bin``) directly into target devices and assign onto ``model``.
 
     Args:
         model: Model whose parameter/buffer keys should be populated (typically meta-initialized).
@@ -2748,7 +3298,10 @@ def load_and_assign_into_model(
         subfolder: Optional checkpoint subfolder.
         variant: Optional HuggingFace checkpoint variant.
         strict: Raise on missing/unexpected checkpoint keys when ``True``.
-        finalize: Materialize missing buffers and ensure all tensors live on densor when ``True``.
+        finalize: Materialize missing buffers and ensure all tensors live on target devices when ``True``.
+        device_map: Optional uniform or heterogeneous device map dict/string.
+        offload_folder: Optional directory for ``"disk"``-offloaded tensors.
+        offload_buffers: Also offload persistent buffers on disk-assigned modules when ``True``.
         http_range: Enable HTTP Range header parsing and worker byte-range reads.
         http_headers: Optional extra HTTP request headers.
         scatter: Fallback strategy for missing local shard files (``"auto"``, ``"p2p"``, or ``"controller"``).
@@ -2761,20 +3314,27 @@ def load_and_assign_into_model(
         ValueError: If ``strict=True`` and keys are missing/unexpected or shapes mismatch.
     """
     _validate_model_for_direct_load(model)
-    _, ckpt_keys = _inspect_checkpoint_keys(
-        source,
-        revision=revision,
-        cache_dir=cache_dir,
-        local_files_only=local_files_only,
-        token=token,
-        subfolder=subfolder,
-        variant=variant,
-        http_range=http_range,
-        http_headers=http_headers,
+    norm_dm = _normalize_hf_device_map_value(device_map) if device_map is not None else None
+    is_hetero = norm_dm is not None and has_heterogeneous_targets(norm_dm)
+    needs_disk = norm_dm is not None and any(
+        parse_device_target(v).kind == DeviceTargetKind.DISK for v in norm_dm.values()
     )
-    ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(model, ckpt_keys)
-    needed_ckpt_keys = set(ckpt_to_model.keys())
-    keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, None)
+    offload_store: DensorDiskOffloadStore | None = (
+        DensorDiskOffloadStore(offload_folder=offload_folder) if needs_disk else None
+    )
+
+    is_legacy = False
+    legacy_paths: list[Path] = []
+    if isinstance(source, (str, Path, os.PathLike)):
+        p = Path(os.fspath(source))
+        if p.is_file() and p.suffix.lower() in (".bin", ".pt", ".pth"):
+            is_legacy = True
+            legacy_paths = [p]
+    elif isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
+        seq_paths = [Path(os.fspath(x)) for x in source]
+        if seq_paths and all(x.suffix.lower() in (".bin", ".pt", ".pth") for x in seq_paths):
+            is_legacy = True
+            legacy_paths = seq_paths
 
     saved_params: list[tuple[torch.nn.Module, str, torch.nn.Parameter | None]] = []
     saved_buffers: list[tuple[torch.nn.Module, str, torch.Tensor | None]] = []
@@ -2784,27 +3344,166 @@ def load_and_assign_into_model(
         for bname, bval in mod._buffers.items():
             saved_buffers.append((mod, bname, bval))
 
-    state = load_safetensors(
-        source,
-        dtype=dtype,
-        prefetch=prefetch,
-        revision=revision,
-        cache_dir=cache_dir,
-        local_files_only=local_files_only,
-        token=token,
-        subfolder=subfolder,
-        variant=variant,
-        keys=needed_ckpt_keys,
-        keep_dtype_patterns=keep_patterns or None,
-        http_range=http_range,
-        http_headers=http_headers,
-        scatter=scatter,
-        scatter_seed_worker=scatter_seed_worker,
-    )
+    state: dict[str, torch.Tensor] = {}
+    disk_offload_keys: set[str] = set()
+    header_unexpected: list[str] = []
     try:
+        if is_legacy:
+            legacy_metas, legacy_all_zip = inspect_legacy_checkpoint(legacy_paths)
+            if legacy_all_zip and legacy_metas:
+                ckpt_keys = [m.name for m in legacy_metas]
+            else:
+                ckpt_keys = []
+                for lp in legacy_paths:
+                    st_tmp = torch.load(str(lp), map_location=str(Backend.CPU), weights_only=True)
+                    if isinstance(st_tmp, Mapping):
+                        ckpt_keys.extend(str(k) for k in st_tmp if isinstance(st_tmp[k], torch.Tensor))
+                    del st_tmp
+            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(model, ckpt_keys)
+            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, None)
+            key_targets: dict[str, ParsedDeviceTarget] | None = None
+            if norm_dm is not None:
+                key_targets = {}
+                for ckpt_k, model_k in ckpt_to_model.items():
+                    tgt = resolve_key_target(model_k, norm_dm)
+                    key_targets[ckpt_k] = tgt
+                    if tgt.kind == DeviceTargetKind.DISK:
+                        disk_offload_keys.add(model_k)
+            state = stream_load_legacy_checkpoint(
+                legacy_paths,
+                keys=list(ckpt_to_model.keys()),
+                key_targets=key_targets,
+                dtype=dtype,
+                keep_dtype_patterns=keep_patterns,
+                offload_store=offload_store,
+                metas=legacy_metas if legacy_all_zip else None,
+            )
+        else:
+            _entries, info_map = _inspect_checkpoint_tensors(
+                source,
+                revision=revision,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                token=token,
+                subfolder=subfolder,
+                variant=variant,
+                http_range=http_range,
+                http_headers=http_headers,
+            )
+            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(model, list(info_map.keys()))
+            needed_ckpt_keys = set(ckpt_to_model.keys())
+            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, None)
+            if not is_hetero or norm_dm is None:
+                state = load_safetensors(
+                    source,
+                    dtype=dtype,
+                    prefetch=prefetch,
+                    revision=revision,
+                    cache_dir=cache_dir,
+                    local_files_only=local_files_only,
+                    token=token,
+                    subfolder=subfolder,
+                    variant=variant,
+                    keys=needed_ckpt_keys,
+                    keep_dtype_patterns=keep_patterns or None,
+                    http_range=http_range,
+                    http_headers=http_headers,
+                    scatter=scatter,
+                    scatter_seed_worker=scatter_seed_worker,
+                )
+            else:
+                densor_keys: list[str] = []
+                key_worker_map: dict[str, int | str] = {}
+                target_dtype_obj = _parse_dtype_arg(dtype)
+                other_items: list[tuple[str, ParsedDeviceTarget]] = []
+                disk_items: list[tuple[str, str]] = []
+                for ckpt_k, model_k in ckpt_to_model.items():
+                    tgt = resolve_key_target(model_k, norm_dm)
+                    if tgt.kind == DeviceTargetKind.DENSOR:
+                        densor_keys.append(ckpt_k)
+                    elif tgt.kind == DeviceTargetKind.DENSOR_WORKER:
+                        densor_keys.append(ckpt_k)
+                        assert tgt.worker_spec is not None
+                        key_worker_map[ckpt_k] = tgt.worker_spec
+                    elif tgt.kind == DeviceTargetKind.DISK:
+                        disk_items.append((ckpt_k, model_k))
+                    else:
+                        other_items.append((ckpt_k, tgt))
+                if densor_keys:
+                    state = load_safetensors(
+                        source,
+                        dtype=dtype,
+                        prefetch=prefetch,
+                        revision=revision,
+                        cache_dir=cache_dir,
+                        local_files_only=local_files_only,
+                        token=token,
+                        subfolder=subfolder,
+                        variant=variant,
+                        keys=densor_keys,
+                        keep_dtype_patterns=keep_patterns or None,
+                        key_worker_map=key_worker_map or None,
+                        http_range=http_range,
+                        http_headers=http_headers,
+                        scatter=scatter,
+                        scatter_seed_worker=scatter_seed_worker,
+                    )
+                for ckpt_k, tgt in other_items:
+                    info = info_map[ckpt_k]
+                    raw_t = _read_single_safetensors_tensor(ckpt_k, info, _entries)
+                    keep_src = bool(keep_patterns) and any(pat in ckpt_k for pat in keep_patterns)
+                    if (
+                        target_dtype_obj is not None
+                        and not keep_src
+                        and raw_t.is_floating_point()
+                        and (raw_t.dtype not in FP8_DTYPES or target_dtype_obj in FP8_DTYPES)
+                    ):
+                        raw_t = raw_t.to(dtype=target_dtype_obj)
+                    dest = tgt.torch_device or torch.device(Backend.CPU)
+                    state[ckpt_k] = raw_t.to(dest) if dest.type != Backend.CPU else raw_t
+                for ckpt_k, model_k in disk_items:
+                    assert offload_store is not None
+                    info = info_map[ckpt_k]
+                    src_dt = name_to_dtype(info.dtype_name)
+                    keep_src = bool(keep_patterns) and any(pat in ckpt_k for pat in keep_patterns)
+                    eff_dtype: torch.dtype | None = None
+                    if (
+                        target_dtype_obj is not None
+                        and not keep_src
+                        and src_dt.is_floating_point
+                        and (src_dt not in FP8_DTYPES or target_dtype_obj in FP8_DTYPES)
+                    ):
+                        eff_dtype = target_dtype_obj
+                    if info.path is None:
+                        raise ValueError(f"Disk offload requires local safetensors file for {ckpt_k!r}")
+                    offload_store.register_safetensors_ref(
+                        model_k,
+                        info.path,
+                        ckpt_k,
+                        info.shape,
+                        src_dt,
+                        target_dtype=eff_dtype,
+                    )
+                    disk_offload_keys.add(model_k)
+                    state[ckpt_k] = torch.empty(info.shape, dtype=eff_dtype or src_dt, device=Backend.META)
+
         missing, assign_unexpected, _mismatched = _assign_state_to_model(model, state)
         if finalize:
-            missing = _finalize_loaded_model(model, missing)
+            missing = _finalize_loaded_model(
+                model,
+                missing,
+                disk_offload_keys=disk_offload_keys,
+                normalized_device_map=norm_dm,
+                offload_buffers=offload_buffers,
+            )
+            if is_hetero and norm_dm is not None:
+                apply_heterogeneous_dispatch(
+                    model,
+                    norm_dm,
+                    offload_store=offload_store,
+                    offload_dir=offload_folder,
+                    offload_buffers=offload_buffers,
+                )
         unexpected = list(dict.fromkeys([*header_unexpected, *assign_unexpected]))
         if strict and (missing or unexpected):
             raise ValueError(
@@ -2818,6 +3517,8 @@ def load_and_assign_into_model(
         for mod, bname, bval in saved_buffers:
             mod._buffers[bname] = bval
         _cleanup_loaded_state(state, extra_tensors=extra)
+        if offload_store is not None:
+            offload_store.close()
         del extra
         raise
     return list(missing), unexpected

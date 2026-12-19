@@ -299,8 +299,16 @@ class HFDeviceSpecTests(unittest.TestCase):
             normalize_densor_device_map({"model.embed": "densor", "lm_head": torch.device("densor:0")}),
             {"model.embed": "densor:0", "lm_head": "densor:0"},
         )
+        self.assertEqual(
+            normalize_densor_device_map({"model.embed": "densor:0", "lm_head": "cpu"}),
+            {"model.embed": "densor:0", "lm_head": "cpu"},
+        )
+        self.assertEqual(
+            normalize_densor_device_map({"model.layers.0": "densor:worker:0", "model.layers.1": "disk"}),
+            {"model.layers.0": "densor:worker:0", "model.layers.1": "disk"},
+        )
         with self.assertRaises(ValueError):
-            normalize_densor_device_map({"model.embed": "densor:0", "lm_head": "cpu"})
+            normalize_densor_device_map({"model.embed": "cpu", "lm_head": "disk"})
         with self.assertRaises(ValueError):
             normalize_densor_device_map({"": "densor:1"})
 
@@ -347,15 +355,24 @@ class HFCompatPatchTests(unittest.TestCase):
                 )
                 self.assertEqual(auto_routed, "direct")
                 self.assertEqual(direct.call_args.kwargs["device_map"], "densor:0")
+                mixed_auto = model_cls.from_pretrained(
+                    "some/repo",
+                    device_map="auto",
+                    max_memory={"densor:0": "1GiB", "cpu": "1GiB"},
+                )
+                self.assertEqual(mixed_auto, "direct")
+                self.assertEqual(direct.call_args.kwargs["device_map"], "auto")
+                mixed_dict = model_cls.from_pretrained("some/repo", device_map={"": "densor:0", "x": "cpu"})
+                self.assertEqual(mixed_dict, "direct")
                 mixed_result = model_cls.from_pretrained("some/repo", device_map="cpu")
                 self.assertEqual(mixed_result, "orig")
             with self.assertRaises(ValueError):
-                model_cls.from_pretrained("some/repo", device_map={"": "densor:0", "x": "cpu"})
+                model_cls.from_pretrained("some/repo", device_map={"": "densor:1", "x": "cpu"})
             with self.assertRaises(ValueError):
                 model_cls.from_pretrained(
                     "some/repo",
                     device_map="auto",
-                    max_memory={"densor:0": "1GiB", "cpu": "1GiB"},
+                    max_memory={"densor:1": "1GiB", "cpu": "1GiB"},
                 )
 
     def test_disable_hf_restores_all_patched_targets(self) -> None:
@@ -428,7 +445,7 @@ class HFCompatPatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 big.dispatch_model(_MixedCpuMeta(), {"": "densor:0"})  # type: ignore[attr-defined]
             with self.assertRaises(ValueError):
-                big.dispatch_model(empty, {"": "densor:0", "x": "cpu"})  # type: ignore[attr-defined]
+                big.dispatch_model(empty, {"": "densor:1", "x": "cpu"})  # type: ignore[attr-defined]
             self.assertEqual(big.dispatch_model(empty, {"": "cpu"}), "orig_dispatch")  # type: ignore[attr-defined]
 
             with tempfile.TemporaryDirectory() as td:
@@ -892,30 +909,21 @@ class DirectLoaderFinalizationTests(unittest.TestCase):
                 self.assertEqual(bare.keep_fp32.weight.dtype, torch.float32)
                 del bare
 
-                # 3. Reject unsupported quantization, gguf, use_safetensors=False, offload, conversions, PEFT.
+                # 3. Reject unsupported quant methods, conflicting 4/8-bit, gguf, state_dict, conversions.
                 for bad_kwargs in (
-                    {"quantization_config": {"quant_method": "fp8"}},
-                    {"load_in_4bit": True},
-                    {"load_in_8bit": True},
+                    {"quantization_config": {"quant_method": "unknown-quant"}},
+                    {"load_in_4bit": True, "load_in_8bit": True},
                     {"gguf_file": "model.gguf"},
-                    {"use_safetensors": False},
-                    {"offload_folder": str(root / "offload")},
-                    {"offload_state_dict": True},
-                    {"offload_buffers": True},
+                    {"state_dict": {}},
+                    {"weight_conversions": [{"a": "b"}]},
                 ):
                     with self.assertRaises(ValueError):
                         _from_pretrained_direct(_WithRopeModel, ckpt, **bad_kwargs)
 
                 quant_cfg = _FakeConfig()
-                quant_cfg.quantization_config = {"quant_method": "compressed-tensors"}
+                quant_cfg.quantization_config = {"quant_method": "unsupported-quant"}
                 with self.assertRaises(ValueError):
                     _from_pretrained_direct(_WithRopeModel, ckpt, config=quant_cfg)
-
-                peft_dir = root / "peft"
-                peft_dir.mkdir()
-                (peft_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    _from_pretrained_direct(_WithRopeModel, peft_dir)
 
                 class _ConvModel(_WithRopeModel):
                     """Model declaring unsupported checkpoint conversion mapping."""

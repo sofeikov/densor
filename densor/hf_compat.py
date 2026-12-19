@@ -9,9 +9,19 @@ from typing import Any
 
 import torch
 
-from .enums import Backend
+from .enums import Backend, DeviceTargetKind
+from .hf_peft import load_lora_adapter, load_peft_from_pretrained
+from .hf_placement import (
+    _worker_total_capacity_bytes,
+    apply_heterogeneous_dispatch,
+    canonical_densor_device,
+    is_densor_device_spec,
+    is_uniform_densor_map,
+    normalize_densor_device_map,
+    parse_device_target,
+)
+from .legacy_loader import resolve_legacy_checkpoint_paths
 from .logging_utils import get_logger
-from .runtime import RUNTIME
 from .safetensors_loader import (
     _from_pretrained_direct,
     load_and_assign_into_model,
@@ -24,6 +34,7 @@ _DENSOR_DEVICE_STR = f"{Backend.DENSOR}:0"
 _PATCH_LOCK = threading.RLock()
 _TRANSFORMERS_INSTALLED = False
 _ACCELERATE_INSTALLED = False
+_PEFT_INSTALLED = False
 
 _ORIG_FROM_PRETRAINED: Any = None
 _ORIG_FROM_PRETRAINED_CLASS: Any = None
@@ -36,94 +47,17 @@ _ORIG_DISPATCH_MODEL: Any = None
 _ORIG_LOAD_CHECKPOINT_IN_MODEL: Any = None
 _ORIG_LOAD_CHECKPOINT_SIGNATURE: inspect.Signature | None = None
 _ORIG_LOAD_CHECKPOINT_AND_DISPATCH: Any = None
+_ORIG_PEFT_FROM_PRETRAINED: Any = None
+_ORIG_PEFT_CLASS: Any = None
+_ORIG_PEFT_DESCRIPTOR: Any = None
+_ORIG_PEFT_OWN_ATTR = False
+_ORIG_AUTO_PEFT_FROM_PRETRAINED: Any = None
+_ORIG_AUTO_PEFT_CLASS: Any = None
+_ORIG_AUTO_PEFT_DESCRIPTOR: Any = None
+_ORIG_AUTO_PEFT_OWN_ATTR = False
 _ACCELERATE_UTILS_MODULE: Any = None
 _ACCELERATE_MODELING_MODULE: Any = None
 _PATCHED_ATTRS: list[tuple[Any, str, Any]] = []
-
-
-def is_densor_device_spec(spec: Any) -> bool:
-    """Return whether a device or device-map specification targets ``densor``.
-
-    Args:
-        spec: Device string, ``torch.device``, or device-map dictionary/entry.
-
-    Returns:
-        ``True`` when any part of ``spec`` targets a densor device.
-    """
-    if isinstance(spec, torch.device):
-        return spec.type == Backend.DENSOR
-    if isinstance(spec, str):
-        stripped = spec.strip().lower()
-        return stripped == Backend.DENSOR or stripped.startswith(f"{Backend.DENSOR}:")
-    if isinstance(spec, dict):
-        return any(is_densor_device_spec(value) for value in spec.values())
-    if isinstance(spec, (list, tuple)):
-        return any(is_densor_device_spec(value) for value in spec)
-    return False
-
-
-def canonical_densor_device(spec: Any) -> torch.device:
-    """Normalize a densor device specification to ``torch.device("densor:0")``.
-
-    Args:
-        spec: Densor device string or ``torch.device``.
-
-    Returns:
-        Canonical ``densor:0`` device.
-
-    Raises:
-        ValueError: If the specification requests an unsupported densor index.
-    """
-    if isinstance(spec, torch.device):
-        if spec.type != Backend.DENSOR:
-            raise ValueError(f"Expected a densor device, got {spec!r}")
-        if spec.index not in (None, 0):
-            raise ValueError(f"densor exposes a single unified virtual device (densor:0), got {spec}")
-        return torch.device(_DENSOR_DEVICE_STR)
-    if isinstance(spec, str):
-        stripped = spec.strip().lower()
-        if stripped == Backend.DENSOR or stripped == _DENSOR_DEVICE_STR:
-            return torch.device(_DENSOR_DEVICE_STR)
-        if stripped.startswith(f"{Backend.DENSOR}:"):
-            raise ValueError(f"densor exposes a single unified virtual device (densor:0), got {spec!r}")
-        raise ValueError(f"Expected a densor device, got {spec!r}")
-    raise ValueError(f"Expected a densor device string or torch.device, got {spec!r}")
-
-
-def normalize_densor_device_map(device_map: Any) -> dict[str, str]:
-    """Validate and normalize a densor-targeted device map.
-
-    Args:
-        device_map: A densor device string, ``torch.device``, or a device-map dictionary
-            whose entries all target ``densor:0``.
-
-    Returns:
-        Dictionary mapping the original module keys to canonical ``"densor:0"`` strings.
-
-    Raises:
-        ValueError: If the map mixes densor with other devices or requests an invalid index.
-    """
-    if isinstance(device_map, (str, torch.device)):
-        canonical_densor_device(device_map)
-        return {"": _DENSOR_DEVICE_STR}
-    if isinstance(device_map, dict):
-        normalized: dict[str, str] = {}
-        mixed: list[str] = []
-        for key, value in device_map.items():
-            if is_densor_device_spec(value):
-                canonical_densor_device(value)
-                normalized[key] = _DENSOR_DEVICE_STR
-            else:
-                mixed.append(f"{key}={value!r}")
-        if mixed:
-            raise ValueError(
-                "densor:0 currently requires an all-densor device_map; mixed placement entries are unsupported: "
-                + ", ".join(mixed)
-            )
-        if not normalized:
-            raise ValueError("device_map is empty; pass device_map='densor:0'")
-        return normalized
-    raise ValueError(f"Unsupported densor device_map specification: {device_map!r}")
 
 
 def _densor_total_capacity_bytes() -> int:
@@ -135,21 +69,7 @@ def _densor_total_capacity_bytes() -> int:
     Raises:
         RuntimeError: If the cluster cannot be queried.
     """
-    cluster = RUNTIME._get_cluster()
-    if cluster is None:
-        try:
-            cluster = RUNTIME.connect()
-        except Exception as exc:
-            raise RuntimeError(f"Unable to determine densor cluster capacity: {exc}") from exc
-    infos = RUNTIME.cluster_info()
-    total = 0
-    for info in infos:
-        total += int(info.get("tier0_total", info.get("total_vram", 0)))
-        total += int(info.get("tier1_total", 0))
-        total += int(info.get("tier2_total", 0))
-    if total <= 0:
-        raise RuntimeError("densor cluster reported zero unified memory capacity")
-    return total
+    return _worker_total_capacity_bytes(None)
 
 
 def _try_import(module_name: str) -> Any | None:
@@ -192,17 +112,20 @@ _AUTO_DEVICE_MAPS = frozenset({"auto", "balanced", "balanced_low_0", "sequential
 
 
 def _resolve_auto_max_memory_target(device_map: Any, max_memory: Any) -> str | None:
-    """Return ``"densor:0"`` when ``device_map="auto"`` is paired with densor-only ``max_memory``.
+    """Resolve ``device_map="auto"`` paired with a ``max_memory`` map containing densor.
 
     Args:
         device_map: Requested ``device_map`` value.
         max_memory: Optional ``max_memory`` dictionary.
 
     Returns:
-        ``"densor:0"`` when ``max_memory`` targets only densor, otherwise ``None``.
+        ``"densor:0"`` when ``max_memory`` targets only unified ``densor:0``,
+        ``device_map`` (for heterogeneous auto-inference) when ``max_memory`` mixes
+        densor with ``densor:worker:*`` / ``cpu`` / ``disk`` / other devices, or
+        ``None`` when ``max_memory`` contains no densor target.
 
     Raises:
-        ValueError: If ``max_memory`` mixes densor with non-densor entries.
+        ValueError: If any entry in ``max_memory`` is invalid.
     """
     if not (isinstance(device_map, str) and device_map in _AUTO_DEVICE_MAPS):
         return None
@@ -211,15 +134,10 @@ def _resolve_auto_max_memory_target(device_map: Any, max_memory: Any) -> str | N
     has_densor = any(is_densor_device_spec(key) for key in max_memory)
     if not has_densor:
         return None
-    non_densor = [f"{key}={val!r}" for key, val in max_memory.items() if not is_densor_device_spec(key)]
-    if non_densor:
-        raise ValueError(
-            "densor:0 currently requires an all-densor max_memory / device_map; "
-            f"mixed placement entries are unsupported: {', '.join(non_densor)}"
-        )
-    for key in max_memory:
-        canonical_densor_device(key)
-    return _DENSOR_DEVICE_STR
+    parsed_keys = [parse_device_target(key) for key in max_memory]
+    if all(p.kind == DeviceTargetKind.DENSOR for p in parsed_keys):
+        return _DENSOR_DEVICE_STR
+    return device_map
 
 
 def _wrapped_from_pretrained(
@@ -228,7 +146,7 @@ def _wrapped_from_pretrained(
     *model_args: Any,
     **kwargs: Any,
 ) -> Any:
-    """Route densor-targeted ``from_pretrained`` calls through direct safetensors loading.
+    """Route densor-targeted ``from_pretrained`` calls through direct streaming loader.
 
     Args:
         cls: Target ``PreTrainedModel`` subclass.
@@ -262,11 +180,10 @@ def _wrapped_normalize_device(device: Any) -> Any:
         device: Device specification to normalize.
 
     Returns:
-        Canonical ``"densor:0"`` string or accelerate's normalized device.
+        Canonical ``"densor:0"`` / ``"densor:worker:*"`` string or accelerate's normalized device.
     """
     if is_densor_device_spec(device):
-        canonical_densor_device(device)
-        return _DENSOR_DEVICE_STR
+        return parse_device_target(device).canonical
     return _ORIG_NORMALIZE_DEVICE(device)
 
 
@@ -290,7 +207,8 @@ def _wrapped_set_module_tensor_to_device(
         Result of accelerate's original ``set_module_tensor_to_device``.
     """
     if is_densor_device_spec(device):
-        device = canonical_densor_device(device)
+        parsed = parse_device_target(device)
+        device = parsed.torch_device or torch.device(_DENSOR_DEVICE_STR)
     return _ORIG_SET_MODULE_TENSOR_TO_DEVICE(module, tensor_name, device, *args, **kwargs)
 
 
@@ -333,10 +251,13 @@ def _wrapped_get_max_memory(max_memory: dict[Any, Any] | None = None) -> dict[An
     other_entries: dict[Any, Any] = {}
     for key, value in max_memory.items():
         if is_densor_device_spec(key):
-            canonical_densor_device(key)
-            target = _DENSOR_DEVICE_STR
+            parsed = parse_device_target(key)
+            target = parsed.canonical
             if value is None:
-                densor_entries[target] = _densor_total_capacity_bytes()
+                if parsed.kind == DeviceTargetKind.DENSOR_WORKER:
+                    densor_entries[target] = _worker_total_capacity_bytes(parsed.worker_spec)
+                else:
+                    densor_entries[target] = _densor_total_capacity_bytes()
             else:
                 densor_entries[target] = _convert_size(value)
         else:
@@ -370,6 +291,15 @@ def _wrapped_dispatch_model(
     if not is_densor_device_spec(device_map):
         return _ORIG_DISPATCH_MODEL(model, device_map, *args, **kwargs)
     normalized = normalize_densor_device_map(device_map)
+    if not is_uniform_densor_map(normalized):
+        return apply_heterogeneous_dispatch(
+            model,
+            normalized,
+            main_device=kwargs.get("main_device"),
+            offload_dir=kwargs.get("offload_dir"),
+            offload_buffers=bool(kwargs.get("offload_buffers", False)),
+            skip_keys=kwargs.get("skip_keys"),
+        )
     needs_move = False
     for tensor in list(model.parameters()) + [buffer for buffer in model.buffers() if buffer is not None]:
         if tensor.device.type == Backend.META:
@@ -436,27 +366,51 @@ def _wrapped_load_checkpoint_in_model(
     if device_map is None or not is_densor_device_spec(device_map):
         return _ORIG_LOAD_CHECKPOINT_IN_MODEL(model, checkpoint, device_map, *args, **kwargs)
     normalized = normalize_densor_device_map(device_map)
+    bound: inspect.BoundArguments | None = None
+    if _ORIG_LOAD_CHECKPOINT_SIGNATURE is not None:
+        try:
+            bound = _ORIG_LOAD_CHECKPOINT_SIGNATURE.bind_partial(model, checkpoint, device_map, *args, **kwargs)
+        except TypeError:
+            bound = None
+    dtype_arg = _bound_argument(bound, kwargs, "dtype")
+    strict = bool(_bound_argument(bound, kwargs, "strict", False))
+    offload_folder = _bound_argument(bound, kwargs, "offload_folder")
+    offload_buffers = bool(_bound_argument(bound, kwargs, "offload_buffers", False))
+
     try:
         resolved_files = resolve_safetensors_paths(checkpoint)
     except (FileNotFoundError, ValueError, TypeError, OSError, RuntimeError):
         resolved_files = []
     if resolved_files and all(path.suffix.lower() == ".safetensors" for path in resolved_files):
-        bound: inspect.BoundArguments | None = None
-        if _ORIG_LOAD_CHECKPOINT_SIGNATURE is not None:
-            try:
-                bound = _ORIG_LOAD_CHECKPOINT_SIGNATURE.bind_partial(model, checkpoint, device_map, *args, **kwargs)
-            except TypeError:
-                bound = None
-        dtype_arg = _bound_argument(bound, kwargs, "dtype")
-        strict = bool(_bound_argument(bound, kwargs, "strict", False))
         load_and_assign_into_model(
             model,
             resolved_files,
             dtype=dtype_arg,
             finalize=True,
             strict=strict,
+            device_map=normalized,
+            offload_folder=offload_folder,
+            offload_buffers=offload_buffers,
         )
         return None
+
+    try:
+        legacy_files = resolve_legacy_checkpoint_paths(checkpoint)
+    except (FileNotFoundError, ValueError, TypeError, OSError, RuntimeError):
+        legacy_files = []
+    if legacy_files and not kwargs.get("raise_validation"):
+        load_and_assign_into_model(
+            model,
+            legacy_files,
+            dtype=dtype_arg,
+            finalize=True,
+            strict=strict,
+            device_map=normalized,
+            offload_folder=offload_folder,
+            offload_buffers=offload_buffers,
+        )
+        return None
+
     logger.warning(
         "Checkpoint %r is not in safetensors format; falling back to accelerate's loader "
         "(controller RAM may materialize checkpoint tensors).",
@@ -513,6 +467,86 @@ def _wrapped_load_checkpoint_and_dispatch(
     return _ORIG_LOAD_CHECKPOINT_AND_DISPATCH(model, checkpoint, normalized, *args, **kwargs)
 
 
+def _model_has_densor_tensors(model: Any) -> bool:
+    """Return ``True`` when ``model`` owns any parameter or buffer residing on ``densor``.
+
+    Args:
+        model: PyTorch module or arbitrary object.
+
+    Returns:
+        ``True`` if at least one parameter or buffer lives on ``densor``.
+    """
+    if not isinstance(model, torch.nn.Module):
+        return False
+    for tensor in list(model.parameters()) + [b for b in model.buffers() if b is not None]:
+        if tensor.device.type == Backend.DENSOR:
+            return True
+    return False
+
+
+def _wrapped_peft_from_pretrained(
+    cls: Any,
+    model: Any,
+    model_id: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Route ``PeftModel.from_pretrained`` targeting densor base models through densor LoRA loader.
+
+    Args:
+        cls: ``PeftModel`` class or subclass.
+        model: Loaded base model.
+        model_id: Local adapter directory or HuggingFace repo ID.
+        *args: Positional arguments forwarded to original PEFT loader.
+        **kwargs: Keyword arguments forwarded to original or densor loader.
+
+    Returns:
+        Adapted model.
+    """
+    target_dm = kwargs.get("device_map")
+    if not _model_has_densor_tensors(model) and not is_densor_device_spec(target_dm):
+        return _ORIG_PEFT_FROM_PRETRAINED(cls, model, model_id, *args, **kwargs)
+    adapter_name = str(kwargs.get("adapter_name", "default"))
+    return load_lora_adapter(
+        model,
+        model_id,
+        adapter_name=adapter_name,
+        device_map=target_dm,
+        subfolder=str(kwargs.get("subfolder") or ""),
+        revision=kwargs.get("revision"),
+        cache_dir=kwargs.get("cache_dir"),
+        local_files_only=bool(kwargs.get("local_files_only", False)),
+        token=kwargs.get("token"),
+        use_safetensors=kwargs.get("use_safetensors"),
+        dtype=kwargs.get("dtype") if kwargs.get("dtype") is not None else kwargs.get("torch_dtype"),
+    )
+
+
+def _wrapped_auto_peft_from_pretrained(
+    cls: Any,
+    pretrained_model_name_or_path: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Route ``AutoPeftModel*.from_pretrained`` targeting densor through densor PEFT loader.
+
+    Args:
+        cls: ``AutoPeftModel`` subclass.
+        pretrained_model_name_or_path: Adapter directory or HF repo ID.
+        *args: Positional arguments forwarded to original loader.
+        **kwargs: Keyword arguments forwarded to original or densor loader.
+
+    Returns:
+        Loaded base model with LoRA adapter attached.
+    """
+    target_dm = kwargs.get("device_map")
+    if not is_densor_device_spec(target_dm):
+        return _ORIG_AUTO_PEFT_FROM_PRETRAINED(cls, pretrained_model_name_or_path, *args, **kwargs)
+    transformers_mod: Any = importlib.import_module("transformers")
+    base_cls = getattr(transformers_mod, "AutoModelForCausalLM", None) or transformers_mod.PreTrainedModel
+    return load_peft_from_pretrained(base_cls, pretrained_model_name_or_path, *args, **kwargs)
+
+
 vars(_wrapped_from_pretrained)["_densor_hf_hook"] = True
 vars(_wrapped_normalize_device)["_densor_hf_hook"] = True
 vars(_wrapped_set_module_tensor_to_device)["_densor_hf_hook"] = True
@@ -520,6 +554,8 @@ vars(_wrapped_get_max_memory)["_densor_hf_hook"] = True
 vars(_wrapped_dispatch_model)["_densor_hf_hook"] = True
 vars(_wrapped_load_checkpoint_in_model)["_densor_hf_hook"] = True
 vars(_wrapped_load_checkpoint_and_dispatch)["_densor_hf_hook"] = True
+vars(_wrapped_peft_from_pretrained)["_densor_hf_hook"] = True
+vars(_wrapped_auto_peft_from_pretrained)["_densor_hf_hook"] = True
 
 
 def install_transformers_hook() -> bool:
@@ -652,13 +688,69 @@ def install_accelerate_hook() -> bool:
         return True
 
 
-def enable_hf() -> bool:
-    """Enable unmodified HuggingFace ``transformers`` / ``accelerate`` densor support.
+def install_peft_hook() -> bool:
+    """Install idempotent ``peft`` compatibility hooks for densor-backed LoRA loading.
 
-    Installs idempotent hooks so ``device_map="densor:0"`` (and accelerate direct
-    checkpoint loading/dispatch APIs) load safetensors directly onto worker shards.
-    Calling this function repeatedly is safe; non-densor calls always pass through
-    to the original libraries.
+    Returns:
+        ``True`` if ``peft`` is available and patched (or already patched), ``False``
+        when ``peft`` cannot be imported.
+    """
+    global _PEFT_INSTALLED
+    global _ORIG_PEFT_FROM_PRETRAINED, _ORIG_PEFT_CLASS, _ORIG_PEFT_DESCRIPTOR, _ORIG_PEFT_OWN_ATTR
+    global _ORIG_AUTO_PEFT_FROM_PRETRAINED, _ORIG_AUTO_PEFT_CLASS
+    global _ORIG_AUTO_PEFT_DESCRIPTOR, _ORIG_AUTO_PEFT_OWN_ATTR
+    with _PATCH_LOCK:
+        peft_mod = _try_import("peft")
+        if peft_mod is None:
+            logger.debug("peft is not installed; skipping peft compatibility hook")
+            return False
+        patched_any = False
+        peft_model_cls: Any = getattr(peft_mod, "PeftModel", None)
+        if peft_model_cls is not None:
+            current = peft_model_cls.__dict__.get("from_pretrained")
+            current_func = current.__func__ if isinstance(current, classmethod) else current
+            if current_func is not None and getattr(current_func, "_densor_hf_hook", False):
+                patched_any = True
+            else:
+                orig_fn = current_func if current_func is not None else getattr(peft_model_cls, "from_pretrained", None)
+                if orig_fn is not None:
+                    _ORIG_PEFT_FROM_PRETRAINED = orig_fn
+                    _ORIG_PEFT_CLASS = peft_model_cls
+                    _ORIG_PEFT_OWN_ATTR = "from_pretrained" in peft_model_cls.__dict__
+                    _ORIG_PEFT_DESCRIPTOR = current
+                    peft_model_cls.from_pretrained = classmethod(_wrapped_peft_from_pretrained)
+                    patched_any = True
+
+        peft_auto = _try_import("peft.auto")
+        auto_cls: Any = getattr(peft_auto, "_BaseAutoPeftModel", None) if peft_auto is not None else None
+        if auto_cls is not None:
+            current_a = auto_cls.__dict__.get("from_pretrained")
+            current_a_func = current_a.__func__ if isinstance(current_a, classmethod) else current_a
+            if current_a_func is not None and getattr(current_a_func, "_densor_hf_hook", False):
+                patched_any = True
+            else:
+                orig_a_fn = current_a_func if current_a_func is not None else getattr(auto_cls, "from_pretrained", None)
+                if orig_a_fn is not None:
+                    _ORIG_AUTO_PEFT_FROM_PRETRAINED = orig_a_fn
+                    _ORIG_AUTO_PEFT_CLASS = auto_cls
+                    _ORIG_AUTO_PEFT_OWN_ATTR = "from_pretrained" in auto_cls.__dict__
+                    _ORIG_AUTO_PEFT_DESCRIPTOR = current_a
+                    auto_cls.from_pretrained = classmethod(_wrapped_auto_peft_from_pretrained)
+                    patched_any = True
+
+        _PEFT_INSTALLED = patched_any
+        if patched_any:
+            logger.debug("Installed peft compatibility hooks for densor LoRA loading")
+        return patched_any
+
+
+def enable_hf() -> bool:
+    """Enable unmodified HuggingFace ``transformers`` / ``accelerate`` / ``peft`` densor support.
+
+    Installs idempotent hooks so ``device_map="densor:0"``, heterogeneous device maps,
+    quantized checkpoints, legacy ``.bin`` streaming, and PEFT/LoRA adapters load
+    directly onto worker shards. Calling this function repeatedly is safe; non-densor
+    calls always pass through to the original libraries.
 
     Returns:
         ``True`` when the ``transformers`` hook is installed (or already installed),
@@ -667,34 +759,44 @@ def enable_hf() -> bool:
     with _PATCH_LOCK:
         transformers_ok = install_transformers_hook()
         accelerate_ok = install_accelerate_hook()
-        if not transformers_ok and not accelerate_ok:
-            logger.warning("Neither transformers nor accelerate is installed; densor.enable_hf() had no effect")
+        peft_ok = install_peft_hook()
+        if not transformers_ok and not accelerate_ok and not peft_ok:
+            logger.warning("Neither transformers, accelerate, nor peft is installed; densor.enable_hf() had no effect")
         return transformers_ok
 
 
 def disable_hf() -> bool:
-    """Restore original ``transformers`` and ``accelerate`` functions patched by :func:`enable_hf`.
+    """Restore original ``transformers``, ``accelerate``, and ``peft`` functions patched by :func:`enable_hf`.
 
     Returns:
-        ``True`` if any densor HuggingFace/accelerate hook was active and restored,
+        ``True`` if any densor HuggingFace/accelerate/peft hook was active and restored,
         ``False`` when no hook was installed.
     """
     global _ACCELERATE_INSTALLED, _ACCELERATE_MODELING_MODULE, _ACCELERATE_UTILS_MODULE
-    global _ORIG_DISPATCH_MODEL, _ORIG_FROM_PRETRAINED, _ORIG_FROM_PRETRAINED_CLASS
-    global _ORIG_FROM_PRETRAINED_DESCRIPTOR, _ORIG_FROM_PRETRAINED_OWN_ATTR
+    global _ORIG_AUTO_PEFT_CLASS, _ORIG_AUTO_PEFT_DESCRIPTOR, _ORIG_AUTO_PEFT_FROM_PRETRAINED
+    global _ORIG_AUTO_PEFT_OWN_ATTR, _ORIG_DISPATCH_MODEL, _ORIG_FROM_PRETRAINED
+    global _ORIG_FROM_PRETRAINED_CLASS, _ORIG_FROM_PRETRAINED_DESCRIPTOR, _ORIG_FROM_PRETRAINED_OWN_ATTR
     global _ORIG_GET_MAX_MEMORY, _ORIG_LOAD_CHECKPOINT_AND_DISPATCH
     global _ORIG_LOAD_CHECKPOINT_IN_MODEL, _ORIG_LOAD_CHECKPOINT_SIGNATURE
-    global _ORIG_NORMALIZE_DEVICE, _ORIG_SET_MODULE_TENSOR_TO_DEVICE, _TRANSFORMERS_INSTALLED
+    global _ORIG_NORMALIZE_DEVICE, _ORIG_PEFT_CLASS, _ORIG_PEFT_DESCRIPTOR
+    global _ORIG_PEFT_FROM_PRETRAINED, _ORIG_PEFT_OWN_ATTR
+    global _ORIG_SET_MODULE_TENSOR_TO_DEVICE, _PEFT_INSTALLED, _TRANSFORMERS_INSTALLED
     with _PATCH_LOCK:
         restored = False
-        if _ORIG_FROM_PRETRAINED_CLASS is not None:
-            current = _ORIG_FROM_PRETRAINED_CLASS.__dict__.get("from_pretrained")
+        for target_cls, own_attr, descriptor in (
+            (_ORIG_FROM_PRETRAINED_CLASS, _ORIG_FROM_PRETRAINED_OWN_ATTR, _ORIG_FROM_PRETRAINED_DESCRIPTOR),
+            (_ORIG_PEFT_CLASS, _ORIG_PEFT_OWN_ATTR, _ORIG_PEFT_DESCRIPTOR),
+            (_ORIG_AUTO_PEFT_CLASS, _ORIG_AUTO_PEFT_OWN_ATTR, _ORIG_AUTO_PEFT_DESCRIPTOR),
+        ):
+            if target_cls is None:
+                continue
+            current = target_cls.__dict__.get("from_pretrained")
             current_func = current.__func__ if isinstance(current, classmethod) else current
             if current_func is not None and getattr(current_func, "_densor_hf_hook", False):
-                if _ORIG_FROM_PRETRAINED_OWN_ATTR:
-                    _ORIG_FROM_PRETRAINED_CLASS.from_pretrained = _ORIG_FROM_PRETRAINED_DESCRIPTOR
-                elif "from_pretrained" in _ORIG_FROM_PRETRAINED_CLASS.__dict__:
-                    delattr(_ORIG_FROM_PRETRAINED_CLASS, "from_pretrained")
+                if own_attr:
+                    target_cls.from_pretrained = descriptor
+                elif "from_pretrained" in target_cls.__dict__:
+                    delattr(target_cls, "from_pretrained")
                 restored = True
         for mod, name, orig in reversed(_PATCHED_ATTRS):
             current = getattr(mod, name, None)
@@ -706,6 +808,14 @@ def disable_hf() -> bool:
         _ORIG_FROM_PRETRAINED_CLASS = None
         _ORIG_FROM_PRETRAINED_DESCRIPTOR = None
         _ORIG_FROM_PRETRAINED_OWN_ATTR = False
+        _ORIG_PEFT_FROM_PRETRAINED = None
+        _ORIG_PEFT_CLASS = None
+        _ORIG_PEFT_DESCRIPTOR = None
+        _ORIG_PEFT_OWN_ATTR = False
+        _ORIG_AUTO_PEFT_FROM_PRETRAINED = None
+        _ORIG_AUTO_PEFT_CLASS = None
+        _ORIG_AUTO_PEFT_DESCRIPTOR = None
+        _ORIG_AUTO_PEFT_OWN_ATTR = False
         _ORIG_NORMALIZE_DEVICE = None
         _ORIG_SET_MODULE_TENSOR_TO_DEVICE = None
         _ORIG_GET_MAX_MEMORY = None
@@ -717,6 +827,7 @@ def disable_hf() -> bool:
         _ACCELERATE_MODELING_MODULE = None
         _TRANSFORMERS_INSTALLED = False
         _ACCELERATE_INSTALLED = False
+        _PEFT_INSTALLED = False
         return restored
 
 
@@ -779,16 +890,27 @@ def is_accelerate_enabled() -> bool:
     return _ACCELERATE_INSTALLED
 
 
+def is_peft_enabled() -> bool:
+    """Return whether the ``peft`` compatibility patches have been installed.
+
+    Returns:
+        ``True`` if :func:`install_peft_hook` succeeded.
+    """
+    return _PEFT_INSTALLED
+
+
 __all__ = [
     "canonical_densor_device",
     "disable_hf",
     "enable_hf",
     "from_pretrained",
     "install_accelerate_hook",
+    "install_peft_hook",
     "install_transformers_from_pretrained_hook",
     "install_transformers_hook",
     "is_accelerate_enabled",
     "is_densor_device_spec",
     "is_hf_enabled",
+    "is_peft_enabled",
     "normalize_densor_device_map",
 ]

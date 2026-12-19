@@ -15,6 +15,7 @@ from ..enums import (
 )
 from ..logging_utils import get_logger
 from ..protocol import (
+    FP8_DTYPES,
     dtype_to_name,
     name_to_dtype,
     normalize_dtype,
@@ -127,9 +128,16 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         ]
         results = self._dispatch_rpc(items, fire_and_forget=False)
         partials = [unpack_tensor(raw, resp["shape"], resp["dtype"]) for resp, raw in results]
-        total = partials[0]
-        for part in partials[1:]:
-            total = total + part
+        if partials[0].dtype in FP8_DTYPES:
+            orig_dtype = partials[0].dtype
+            total_f32 = partials[0].to(dtype=torch.float32)
+            for part in partials[1:]:
+                total_f32 = total_f32 + part.to(dtype=torch.float32)
+            total = total_f32.to(dtype=orig_dtype)
+        else:
+            total = partials[0]
+            for part in partials[1:]:
+                total = total + part
         return self._wrap_cpu_tensor(total.reshape(out_shape))
 
 
