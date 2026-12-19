@@ -38,6 +38,7 @@ from ..protocol import (
     send_frame,
     unpack_tensor,
 )
+from ..resilience import enable_tcp_keepalive
 from .core import _CONN_COUNTER
 from .hardware import (
     _is_oom_error,
@@ -226,6 +227,9 @@ class DensorWorker(
                 "backend": self.backend,
                 "auth_required": self.auth_token is not None,
                 "wire_capabilities": self.wire_capabilities(),
+                "instance_id": self.instance_id,
+                "wake_count": int(self.wake_count),
+                "last_wake_at": self.last_wake_at,
             }, b""
 
         if cmd == RpcCommand.INFO:
@@ -350,6 +354,7 @@ class DensorWorker(
                 ephemeral = bool(req.get("ephemeral", False))
                 owner_pid = req.get("owner_pid")
                 hostname = req.get("hostname")
+                session_existed = session_id in self.sessions
                 lease = self._register_or_refresh_session_locked(
                     session_id,
                     lease_ttl_s=lease_ttl_s,
@@ -359,9 +364,17 @@ class DensorWorker(
                     create_if_missing=True,
                 )
                 assert lease is not None
+                existing_shards = sum(
+                    1 for meta in self.shard_meta.values() if meta.get("session_id") == lease.session_id
+                )
                 return {
                     "ok": True,
                     "session_id": lease.session_id,
+                    "session_existed": session_existed,
+                    "existing_shards": existing_shards,
+                    "instance_id": self.instance_id,
+                    "wake_count": int(self.wake_count),
+                    "last_wake_at": self.last_wake_at,
                     "lease_ttl_s": lease.lease_ttl_s,
                     "ephemeral": lease.ephemeral,
                     "expires_in_s": round(max(0.0, lease.expires_at_mono - time.monotonic()), 3),
@@ -1394,6 +1407,7 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_NOSIGPIPE, 1)
             except OSError:
                 pass
+        enable_tcp_keepalive(conn)
         frame_idx = 0
         authenticated = worker.auth_token is None
         while True:

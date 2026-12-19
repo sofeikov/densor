@@ -228,6 +228,9 @@ class _WorkerTelemetryMixin(_WorkerCore):
                 "host": self.advertise_host,
                 "port": self.advertise_port,
             },
+            "instance_id": self.instance_id,
+            "wake_count": int(self.wake_count),
+            "last_wake_at": self.last_wake_at,
             "pid": os.getpid(),
         }
 

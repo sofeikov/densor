@@ -9,8 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 if TYPE_CHECKING:
     from ..enums import (
         Backend,
+        ClusterHealth,
         ClusterMode,
         MemoryTier,
+        NodeEventKind,
         OpPath,
         ProbeAction,
         SessionStatus,
@@ -26,8 +28,10 @@ if TYPE_CHECKING:
 elif __package__:
     from ..enums import (
         Backend,
+        ClusterHealth,
         ClusterMode,
         MemoryTier,
+        NodeEventKind,
         OpPath,
         ProbeAction,
         SessionStatus,
@@ -51,8 +55,10 @@ else:
     _enums_mod = importlib.util.module_from_spec(_enums_spec)
     _enums_spec.loader.exec_module(_enums_mod)
     Backend = _enums_mod.Backend
+    ClusterHealth = _enums_mod.ClusterHealth
     ClusterMode = _enums_mod.ClusterMode
     MemoryTier = _enums_mod.MemoryTier
+    NodeEventKind = _enums_mod.NodeEventKind
     OpPath = _enums_mod.OpPath
     ProbeAction = _enums_mod.ProbeAction
     SessionStatus = _enums_mod.SessionStatus
@@ -108,6 +114,8 @@ class UnifiedPoolInfo(_ExtensibleModel):
     shard_bytes: int = 0
     active_nodes: int = 0
     configured_nodes: int = 0
+    degraded_nodes: int = 0
+    cluster_health: ClusterHealth = ClusterHealth.HEALTHY
     avg_rtt_ms: float | None = None
     wire_bytes_total: int = 0
     tx_bytes_total: int = 0
@@ -162,6 +170,12 @@ class WorkerInfo(_ExtensibleModel):
     ioreg_in_use_bytes: int = 0
     ioreg_alloc_bytes: int = 0
     error: str | None = None
+    last_seen_at: float | None = None
+    degraded_since: float | None = None
+    reconnect_attempts: int = 0
+    reconnect_count: int = 0
+    next_retry_in_s: float | None = None
+    wake_count: int = 0
     rtt_ms: float | None = None
     bandwidth_mb_s: float | None = None
     tx_bytes_total: int = 0
@@ -204,6 +218,22 @@ class TopologyGraph(_ExtensibleModel):
     edges: list[TopologyEdge] = Field(default_factory=list)
 
 
+class NodeEvent(_ExtensibleModel):
+    """Worker connectivity transition event emitted during degrade/reconnect cycles."""
+
+    seq: int = 0
+    timestamp: float
+    worker_name: str
+    endpoint: str = ""
+    kind: NodeEventKind
+    previous_status: WorkerStatus
+    status: WorkerStatus
+    reason: str = ""
+    attempt: int = 0
+    next_retry_in_s: float | None = None
+    worker_instance_id: str | None = None
+
+
 class ClusterResponse(_ExtensibleModel):
     """Full ``/api/cluster`` snapshot payload."""
 
@@ -213,6 +243,7 @@ class ClusterResponse(_ExtensibleModel):
     unified: UnifiedPoolInfo
     workers: list[WorkerInfo]
     topology: TopologyGraph | None = None
+    events: list[NodeEvent] = Field(default_factory=list)
     local_host: dict[str, Any] | None = None
     state_file: str | None = None
 

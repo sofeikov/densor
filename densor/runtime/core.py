@@ -20,6 +20,7 @@ from ..client import CallSite, ClusterClient, capture_call_site, is_debug_enable
 from ..enums import (
     Backend,
     MemoryTier,
+    NodeEventKind,
     OpPath,
     RpcCommand,
     SessionStatus,
@@ -37,6 +38,7 @@ from ..protocol import (
     pack_tensor_payload,
     unpack_tensor,
 )
+from ..resilience import BackoffPolicy, NodeTransitionEvent, RejoinListener
 from .config import (
     ShardSpec,
     StorageEntry,
@@ -72,6 +74,9 @@ class _RuntimeCore:
         self._sweeper_started: bool = False
         self._sweeper_thread: threading.Thread | None = None
         self._sweeper_wakeup: threading.Event = threading.Event()
+        self._rejoin_listener: RejoinListener | None = None
+        self._p2p_reconfig_pending: bool = False
+        self._p2p_reconfig_thread: threading.Thread | None = None
         self._c_mod: Any = None
         self.session_id: str = f"ctrl-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.lease_ttl_s: float = _resolve_lease_ttl_s()
@@ -259,6 +264,11 @@ class _RuntimeCore:
         wire_dtype: WireDtype | str | None = None,
         staging_pool_bytes: int | str | None = None,
         auth_token: str | None = None,
+        connect_timeout: float | None = None,
+        probe_timeout: float | None = None,
+        reconnect_initial_s: float | None = None,
+        reconnect_max_s: float | None = None,
+        rejoin_listen_port: int | None = None,
     ) -> ClusterClient:
         """Connect to worker endpoints, register session lease, and start the GC sweeper.
 
@@ -271,10 +281,21 @@ class _RuntimeCore:
             wire_dtype: Optional lossy wire dtype mode for new worker clients.
             staging_pool_bytes: Optional native staging buffer pool budget override.
             auth_token: Optional shared secret for worker RPC authentication.
+            connect_timeout: Optional bounded TCP dial timeout in seconds.
+            probe_timeout: Optional bounded liveness/``INFO`` probe timeout in seconds.
+            reconnect_initial_s: Optional initial exponential reconnect backoff in seconds.
+            reconnect_max_s: Optional maximum exponential reconnect backoff in seconds.
+            rejoin_listen_port: Optional UDP port to listen for worker rejoin beacons
+                (defaults to ``DENSOR_REJOIN_PORT`` when set and ``> 0``).
 
         Returns:
             Active :class:`ClusterClient` bound to the runtime.
         """
+        backoff_policy: BackoffPolicy | None = (
+            BackoffPolicy.from_env(initial_s=reconnect_initial_s, max_s=reconnect_max_s)
+            if (reconnect_initial_s is not None or reconnect_max_s is not None)
+            else None
+        )
         with self._lock:
             self._closed = False
             if endpoints is not None or lease_ttl_s is not None or self._cluster is None:
@@ -314,6 +335,10 @@ class _RuntimeCore:
                     wire_dtype=wire_dtype,
                     staging_pool_bytes=staging_pool_bytes,
                     auth_token=auth_token,
+                    connect_timeout=connect_timeout,
+                    probe_timeout=probe_timeout,
+                    backoff=backoff_policy,
+                    on_node_event=self._on_node_event,
                 )
             elif self._cluster is None:
                 self._endpoints = discover_endpoints()
@@ -330,6 +355,10 @@ class _RuntimeCore:
                     wire_dtype=wire_dtype,
                     staging_pool_bytes=staging_pool_bytes,
                     auth_token=auth_token,
+                    connect_timeout=connect_timeout,
+                    probe_timeout=probe_timeout,
+                    backoff=backoff_policy,
+                    on_node_event=self._on_node_event,
                 )
             elif lease_ttl_s is not None or heartbeat_interval_s is not None or ephemeral is not None:
                 self._cluster.lease_ttl_s = self.lease_ttl_s
@@ -374,7 +403,97 @@ class _RuntimeCore:
                 t.start()
             if cluster_changed or self._p2p_controller is None or self._p2p_controller.cluster is not self._cluster:
                 self._configure_p2p()
+            self._ensure_rejoin_listener(rejoin_listen_port, auth_token=auth_token)
             return self._cluster
+
+    def _on_node_event(self, event: NodeTransitionEvent) -> None:
+        """React to worker state transitions outside cluster/runtime locks.
+
+        Args:
+            event: Emitted :class:`NodeTransitionEvent`.
+        """
+        if event.kind == NodeEventKind.REJOINED:
+            logger.info("Worker %s (%s) rejoined; scheduling P2P reconfigure", event.worker_name, event.endpoint)
+            self._schedule_p2p_reconfigure()
+
+    def _schedule_p2p_reconfigure(self) -> None:
+        """Reconfigure P2P asynchronously after a worker hot-rejoins."""
+        with self._lock:
+            if self._closed or self._cluster is None:
+                return
+            self._p2p_reconfig_pending = True
+            if self._p2p_reconfig_thread is not None and self._p2p_reconfig_thread.is_alive():
+                return
+
+            def _run_reconfig() -> None:
+                while not self._closed:
+                    with self._lock:
+                        if not self._p2p_reconfig_pending or self._closed:
+                            self._p2p_reconfig_thread = None
+                            return
+                        self._p2p_reconfig_pending = False
+                    try:
+                        self._configure_p2p()
+                    except Exception as exc:
+                        logger.debug("Async P2P reconfigure after rejoin failed: %s", exc)
+
+            thr = threading.Thread(target=_run_reconfig, name="densor-p2p-rejoin", daemon=True)
+            self._p2p_reconfig_thread = thr
+            thr.start()
+
+    def _ensure_rejoin_listener(
+        self,
+        explicit_port: int | None,
+        *,
+        auth_token: str | None = None,
+    ) -> None:
+        """Start or stop the optional UDP rejoin beacon listener.
+
+        Args:
+            explicit_port: Explicit UDP port override (``> 0`` enables listener).
+            auth_token: Optional shared secret for verifying signed beacons.
+        """
+        port = 0
+        if explicit_port is not None:
+            port = int(explicit_port)
+        else:
+            raw_port = os.environ.get("DENSOR_REJOIN_PORT", "").strip()
+            if raw_port:
+                try:
+                    port = int(raw_port)
+                except ValueError:
+                    port = 0
+        if port <= 0:
+            return
+        if self._rejoin_listener is not None and self._rejoin_listener.requested_port == port:
+            return
+        if self._rejoin_listener is not None:
+            self._rejoin_listener.close()
+            self._rejoin_listener = None
+
+        resolved_token = auth_token if auth_token is not None else os.environ.get("DENSOR_AUTH_TOKEN")
+
+        def _on_beacon(beacon: dict[str, Any], _addr: tuple[str, int]) -> None:
+            """Forward a verified rejoin beacon to the active cluster client.
+
+            Args:
+                beacon: Decoded and verified beacon dictionary.
+                _addr: Sender ``(ip, port)`` tuple (unused).
+            """
+            cluster = self._cluster
+            if cluster is not None and not self._closed:
+                cluster.handle_rejoin_beacon(beacon, allow_endpoint_update=False)
+
+        listener = RejoinListener(
+            on_beacon=_on_beacon,
+            port=port,
+            auth_token=resolved_token,
+        )
+        try:
+            listener.start()
+            self._rejoin_listener = listener
+        except OSError as exc:
+            logger.debug("Unable to start RejoinListener on UDP port %d: %s", port, exc)
 
 
     def _configure_p2p(self) -> p2p_mod.ControllerP2P | None:
@@ -500,6 +619,8 @@ class _RuntimeCore:
                     if (now_mono - self._last_heartbeat_mono) >= self.heartbeat_interval_s:
                         self._last_heartbeat_mono = now_mono
                         self.send_heartbeat()
+                    if self._cluster.is_degraded():
+                        self._cluster.probe_degraded(force=False)
             except Exception:
                 pass
 
@@ -533,7 +654,7 @@ class _RuntimeCore:
         items = [
             (w_idx, {"cmd": RpcCommand.FREE, "shard_ids": shard_ids}, b"")
             for w_idx, shard_ids in by_worker.items()
-            if 0 <= w_idx < n_workers
+            if 0 <= w_idx < n_workers and not cluster.workers[w_idx].is_degraded()
         ]
         if not items:
             return 0
@@ -550,6 +671,12 @@ class _RuntimeCore:
         self._closed = True
         self._sweeper_started = False
         self._sweeper_wakeup.set()
+        if self._rejoin_listener is not None:
+            try:
+                self._rejoin_listener.close()
+            except Exception:
+                pass
+            self._rejoin_listener = None
         try:
             if self._cluster is not None:
                 self._cluster.unregister_session()
@@ -595,24 +722,46 @@ class _RuntimeCore:
                     end=int(shape[0]) if len(shape) >= 1 else 0,
                 )
             ]
-        if len(shape) >= 1 and shape[0] >= n_workers and n_workers > 1:
-            total = int(shape[0])
-            base = total // n_workers
-            rem = total % n_workers
-            shards: list[ShardSpec] = []
-            cursor = 0
-            for w_idx in range(n_workers):
-                length = base + (1 if w_idx < rem else 0)
-                shards.append(
+        if len(shape) >= 1 and n_workers > 1:
+            active_indices = cluster.online_worker_indices()
+            if not active_indices:
+                active_indices = list(range(n_workers))
+            if len(active_indices) == 1:
+                return [
                     ShardSpec(
-                        worker_idx=w_idx,
+                        worker_idx=active_indices[0],
                         shard_id=next(self._shard_counter),
-                        start=cursor,
-                        end=cursor + length,
+                        start=0,
+                        end=int(shape[0]),
                     )
+                ]
+            if shape[0] >= len(active_indices):
+                total = int(shape[0])
+                n_active = len(active_indices)
+                base = total // n_active
+                rem = total % n_active
+                shards: list[ShardSpec] = []
+                cursor = 0
+                for pos, w_idx in enumerate(active_indices):
+                    length = base + (1 if pos < rem else 0)
+                    shards.append(
+                        ShardSpec(
+                            worker_idx=w_idx,
+                            shard_id=next(self._shard_counter),
+                            start=cursor,
+                            end=cursor + length,
+                        )
+                    )
+                    cursor += length
+                return shards
+            return [
+                ShardSpec(
+                    worker_idx=active_indices[0],
+                    shard_id=next(self._shard_counter),
+                    start=0,
+                    end=int(shape[0]),
                 )
-                cursor += length
-            return shards
+            ]
 
         return [
             ShardSpec(
@@ -1711,18 +1860,55 @@ class _RuntimeCore:
             return sum(e.nbytes for e in self._storages.values())
 
 
-    def cluster_info(self) -> list[dict[str, Any]]:
-        """Flush pending frees and query live telemetry from all connected workers.
+    def cluster_info(
+        self,
+        *,
+        allow_degraded: bool = True,
+        timeout: float | None = None,
+        force_probe: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Flush pending frees and query live telemetry from all configured workers.
+
+        Args:
+            allow_degraded: Return ``WorkerStatus.DEGRADED`` rows for unreachable workers
+                instead of hanging or raising transport errors.
+            timeout: Optional bounded per-worker probe timeout in seconds.
+            force_probe: Bypass exponential backoff cooldowns and probe immediately.
 
         Returns:
             List of per-worker telemetry dictionaries.
         """
         self.sweep_freed()
-        return self._get_cluster().info()
+        return self._get_cluster().info(
+            allow_degraded=allow_degraded,
+            timeout=timeout,
+            force_probe=force_probe,
+        )
+
+    def reconnect(
+        self,
+        *,
+        force: bool = True,
+        timeout: float | None = None,
+    ) -> list[str]:
+        """Probe degraded workers immediately and reconfigure P2P if any hot-rejoin.
+
+        Args:
+            force: Bypass backoff timers when ``True``.
+            timeout: Optional bounded probe timeout in seconds.
+
+        Returns:
+            Names of workers that transitioned back to ``WorkerStatus.ONLINE``.
+        """
+        cluster = self._get_cluster()
+        rejoined = cluster.probe_degraded(force=force, timeout=timeout)
+        if rejoined:
+            self._configure_p2p()
+        return rejoined
 
 
     def synchronize(self, device: Any = None) -> None:
-        """Flush pending frees and synchronize all GPU workers.
+        """Flush pending frees and synchronize all online GPU workers.
 
         Args:
             device: Optional virtual device selector (unused; single ``densor:0`` pool).
@@ -1733,11 +1919,14 @@ class _RuntimeCore:
 
 
     def empty_cache(self) -> None:
-        """Flush pending frees and trigger ``empty_cache()`` on all workers."""
+        """Flush pending frees and trigger ``empty_cache()`` on all online workers."""
         self.sweep_freed()
         cluster = self._get_cluster()
         cluster.flush()
-        cluster.map_workers(lambda _idx, w: w.call({"cmd": RpcCommand.FREE, "shard_ids": []}))
+        online = cluster.online_worker_indices()
+        if not online:
+            return
+        cluster.map_subset([(idx, lambda w: w.call({"cmd": RpcCommand.FREE, "shard_ids": []})) for idx in online])
 
 
     def snapshot_shards(self) -> list[dict[str, Any]]:

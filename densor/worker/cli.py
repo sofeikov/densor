@@ -25,6 +25,12 @@ from ..enums import (
     WireDtype,
 )
 from ..logging_utils import configure_logging, get_logger
+from ..resilience import (
+    DEFAULT_REJOIN_PORT,
+    RejoinAnnouncer,
+    SleepWakeWatcher,
+    parse_rejoin_targets,
+)
 from ..transport import parse_byte_size
 from .hardware import (
     _select_device,
@@ -340,6 +346,38 @@ def run_worker(
             help="P2P collective algorithm (ring or tree).",
         ),
     ] = P2PAlgorithm.RING.value,
+    wake_detect: Annotated[
+        bool,
+        typer.Option(
+            "--wake-detect/--no-wake-detect",
+            envvar="DENSOR_WAKE_DETECT",
+            help="Detect laptop sleep/wake and IP changes to emit wake logs and rejoin beacons.",
+        ),
+    ] = True,
+    rejoin_targets: Annotated[
+        str | None,
+        typer.Option(
+            "--rejoin-targets",
+            envvar="DENSOR_REJOIN_TARGETS",
+            help="Optional comma-separated host[:port] UDP targets or 'auto' (Tailscale peers) for rejoin beacons.",
+        ),
+    ] = None,
+    rejoin_multicast: Annotated[
+        bool,
+        typer.Option(
+            "--rejoin-multicast/--no-rejoin-multicast",
+            envvar="DENSOR_REJOIN_MULTICAST",
+            help="Broadcast LAN UDP multicast rejoin beacons on startup and wake.",
+        ),
+    ] = False,
+    rejoin_port: Annotated[
+        int,
+        typer.Option(
+            "--rejoin-port",
+            envvar="DENSOR_REJOIN_PORT",
+            help="UDP port used for rejoin beacons.",
+        ),
+    ] = DEFAULT_REJOIN_PORT,
     log_level: Annotated[
         str,
         typer.Option(
@@ -375,6 +413,10 @@ def run_worker(
         p2p_chunk_bytes: Optional P2P streaming chunk size string (for example ``"4MiB"``).
         p2p_timeout_s: Optional per-chunk P2P timeout in seconds.
         p2p_algo: Optional P2P collective algorithm (``"ring"`` or ``"tree"``).
+        wake_detect: Enable sleep/wake and IP-roaming detection when ``True``.
+        rejoin_targets: Optional comma-separated UDP targets or ``"auto"`` for Tailscale peers.
+        rejoin_multicast: Enable LAN multicast rejoin beacons when ``True``.
+        rejoin_port: UDP port for rejoin beacons.
         log_level: Logging severity level name.
     """
     configure_logging(level=log_level)
@@ -485,6 +527,30 @@ def run_worker(
     prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main else None
     if is_main:
         signal.signal(signal.SIGTERM, _sigterm_shutdown_handler)
+    parsed_targets, include_tailscale = parse_rejoin_targets(rejoin_targets, default_port=rejoin_port)
+    announcer: RejoinAnnouncer | None = None
+    if parsed_targets or include_tailscale or rejoin_multicast:
+        announcer = RejoinAnnouncer(
+            worker_name=worker.name,
+            worker_port=effective_advertise_port,
+            instance_id=worker.instance_id,
+            worker_host=effective_advertise_host,
+            targets=parsed_targets,
+            multicast=rejoin_multicast,
+            port=rejoin_port,
+            auth_token=normalized_auth_token,
+            include_tailscale_peers=include_tailscale,
+        )
+        announcer.announce(reason="startup", wake_count=worker.wake_count)
+    wake_watcher: SleepWakeWatcher | None = None
+    if wake_detect:
+        def _on_wake(reason: str) -> None:
+            count = worker.record_wake(reason)
+            if announcer is not None:
+                announcer.announce(reason=reason, wake_count=count)
+
+        wake_watcher = SleepWakeWatcher(on_wake=_on_wake)
+        wake_watcher.start()
     try:
         while True:
             conn, _ = srv.accept()
@@ -493,6 +559,8 @@ def run_worker(
     except (KeyboardInterrupt, SystemExit):
         logger.info("Worker %s shutting down", worker.name)
     finally:
+        if wake_watcher is not None:
+            wake_watcher.stop()
         if is_main and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
         worker.close()

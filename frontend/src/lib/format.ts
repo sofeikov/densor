@@ -24,6 +24,7 @@ export function trunc(str: string | null | undefined, maxLen: number): string {
 
 export function edgeLabelText(edge: Pick<TopologyEdge, "status" | "rtt_ms" | "bandwidth_mb_s" | "transport">): string {
   if (edge.status === "offline") return "OFFLINE";
+  if (edge.status === "degraded") return "DEGRADED";
   const parts: string[] = [];
   if (edge.rtt_ms !== undefined && edge.rtt_ms !== null) {
     parts.push(`${edge.rtt_ms} ms`);

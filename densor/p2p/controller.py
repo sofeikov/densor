@@ -101,6 +101,13 @@ class ControllerP2P:
         if not workers:
             self.ready = False
             return False
+        online_fn = getattr(self.cluster, "online_worker_indices", None)
+        if callable(online_fn):
+            online_indices = list(online_fn())
+            if len(online_indices) < 2 and len(workers) >= 2:
+                self.ready = False
+                self.last_error = f"Only {len(online_indices)}/{len(workers)} workers online; deferring P2P configure"
+                return False
         token = uuid.uuid4().hex + uuid.uuid4().hex
         n = len(workers)
         advertised: dict[int, tuple[str | None, int | None]] = {}

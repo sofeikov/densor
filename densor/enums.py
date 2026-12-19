@@ -311,8 +311,28 @@ class WorkerStatus(StrEnum):
     """Availability status values for cluster and local workers."""
 
     ONLINE = "online"
+    DEGRADED = "degraded"
     OFFLINE = "offline"
     LOCAL = "local"
+
+
+class ClusterHealth(StrEnum):
+    """Aggregate health state for the connected Densor cluster."""
+
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    OFFLINE = "offline"
+    LOCAL = "local"
+
+
+class NodeEventKind(StrEnum):
+    """Lifecycle transition event kinds emitted for cluster workers."""
+
+    DEGRADED = "degraded"
+    RECONNECTING = "reconnecting"
+    REJOINED = "rejoined"
+    WAKE_DETECTED = "wake_detected"
+    ENDPOINT_UPDATED = "endpoint_updated"
 
 
 class TelemetrySource(StrEnum):
@@ -321,6 +341,7 @@ class TelemetrySource(StrEnum):
     NVIDIA_SMI = "nvidia-smi"
     IOREG_MPS = "ioreg+mps"
     CPU = "cpu"
+    DEGRADED = "degraded"
     OFFLINE = "offline"
     UNKNOWN = "unknown"
 
@@ -510,6 +531,7 @@ __all__ = [
     "BinaryOp",
     "CONTROL_NO_DELAY_COMMANDS",
     "CheckpointFormat",
+    "ClusterHealth",
     "ClusterMode",
     "DeviceTargetKind",
     "DoctorCategory",
@@ -518,6 +540,7 @@ __all__ = [
     "InplaceInitOp",
     "MatmulOp",
     "MemoryTier",
+    "NodeEventKind",
     "OpPath",
     "ProbeAction",
     "QuantMethod",

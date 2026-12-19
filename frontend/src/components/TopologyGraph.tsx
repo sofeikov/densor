@@ -37,7 +37,7 @@ export function TopologyGraph({
         aria-label="Cluster Topology Graph"
       >
         <defs>
-          {(["online", "offline", "p2p"] as const).map((kind) => (
+          {(["online", "degraded", "offline", "p2p"] as const).map((kind) => (
             <marker
               key={kind}
               id={`topo-arrow-${kind}`}
@@ -83,12 +83,14 @@ export function TopologyGraph({
         {layout.nodes.map(({ node, x, y, w, h }) => {
           const m = (node.metrics ?? {}) as Record<string, unknown>;
           const isCtrl = node.kind === "controller";
+          const isDegraded = node.status === "degraded";
           const isOff = node.status === "offline";
+          const isUnavailable = isOff || isDegraded;
           const backend = String(node.backend || "cpu").toLowerCase();
-          const roleClass = isCtrl ? "controller" : isOff ? "offline" : backend;
+          const roleClass = isCtrl ? "controller" : isDegraded ? "degraded" : isOff ? "offline" : backend;
           const isSelected = !isCtrl && selectedWorkerName === node.label;
 
-          const tagText = isCtrl ? "PYTHON" : backend.toUpperCase();
+          const tagText = isCtrl ? "PYTHON" : isDegraded ? "DEGRADED" : backend.toUpperCase();
           const tagW = Math.max(44, tagText.length * 6.8 + 14);
 
           const barX = x + 14;
@@ -173,13 +175,17 @@ export function TopologyGraph({
                 <text x={x + 14} y={y + 69} className="topo-node-meta">
                   {trunc(ctrlMeta, 36)}
                 </text>
-              ) : isOff ? (
+              ) : isUnavailable ? (
                 <>
                   <text x={x + 14} y={y + 66} className="topo-node-meta">
                     {trunc(node.endpoint || "unreachable", 34)}
                   </text>
-                  <text x={x + 14} y={y + 84} className="topo-node-meta offline">
-                    Offline
+                  <text
+                    x={x + 14}
+                    y={y + 84}
+                    className={`topo-node-meta ${isDegraded ? "degraded" : "offline"}`}
+                  >
+                    {isDegraded ? "Degraded (reconnecting)" : "Offline"}
                   </text>
                 </>
               ) : (
