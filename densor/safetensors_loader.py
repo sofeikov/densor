@@ -2340,6 +2340,14 @@ def _finalize_loaded_model(
         )
 
     def _module_exec_device(mod_name: str) -> torch.device:
+        """Resolve the execution device for ``mod_name`` under ``normalized_device_map``.
+
+        Args:
+            mod_name: Dotted module name within ``model``.
+
+        Returns:
+            Target :class:`torch.device` for non-persistent buffer initialization.
+        """
         if not is_hetero or normalized_device_map is None:
             return densor_device
         try:

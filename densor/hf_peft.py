@@ -697,6 +697,11 @@ def _attach_peft_model_helpers(model: torch.nn.Module) -> None:
         setattr(model, "active_adapters", [])  # noqa: B010
 
     def _set_adapter(adapter_name: str | list[str]) -> None:
+        """Activate one or more named LoRA adapters across all wrapped modules.
+
+        Args:
+            adapter_name: Single adapter name or list of adapter names.
+        """
         names = [adapter_name] if isinstance(adapter_name, str) else list(adapter_name)
         setattr(model, "active_adapters", names)  # noqa: B010
         for mod in model.modules():
@@ -704,11 +709,13 @@ def _attach_peft_model_helpers(model: torch.nn.Module) -> None:
                 mod.active_adapters = [n for n in names if n in mod.scaling]
 
     def _enable_adapters() -> None:
+        """Enable LoRA adapter deltas across all wrapped modules."""
         for mod in model.modules():
             if isinstance(mod, (DensorLoraLinear, DensorLoraEmbedding)):
                 mod.disable_adapters_flag = False
 
     def _disable_adapters() -> None:
+        """Temporarily disable LoRA adapter deltas across all wrapped modules."""
         for mod in model.modules():
             if isinstance(mod, (DensorLoraLinear, DensorLoraEmbedding)):
                 mod.disable_adapters_flag = True
@@ -718,9 +725,27 @@ def _attach_peft_model_helpers(model: torch.nn.Module) -> None:
         adapter_name: str = "default",
         **kw: Any,
     ) -> torch.nn.Module:
+        """Load and attach an additional named LoRA adapter onto ``model``.
+
+        Args:
+            adapter_path: Local adapter directory or HuggingFace repo ID.
+            adapter_name: Name assigned to the loaded adapter.
+            **kw: Extra keyword arguments forwarded to :func:`load_lora_adapter`.
+
+        Returns:
+            The updated ``model``.
+        """
         return load_lora_adapter(model, adapter_path, adapter_name=adapter_name, **kw)
 
     def _merge_and_unload(adapter_names: list[str] | None = None) -> torch.nn.Module:
+        """Merge active LoRA adapters into base linear weights and unwrap layers.
+
+        Args:
+            adapter_names: Optional subset of adapters to merge.
+
+        Returns:
+            The unwrapped ``model``.
+        """
         replacements: list[tuple[str, torch.nn.Module]] = []
         for mod_name, mod in model.named_modules():
             if isinstance(mod, DensorLoraLinear):

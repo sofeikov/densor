@@ -537,6 +537,14 @@ def infer_heterogeneous_device_map(
         raise ValueError("max_memory contains no densor target")
 
     def _priority(item: tuple[str, tuple[ParsedDeviceTarget, int]]) -> int:
+        """Rank device buckets so densor targets fill before other accelerators, CPU, and disk.
+
+        Args:
+            item: Tuple of ``(canonical_device, (parsed_target, budget_bytes))``.
+
+        Returns:
+            Integer sort key (lower is filled first).
+        """
         kind = item[1][0].kind
         if kind == DeviceTargetKind.DENSOR:
             return 0
