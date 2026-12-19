@@ -91,6 +91,8 @@ class _WorkerCore:
         p2p_timeout_s: float | None = None,
         p2p_algo: P2PAlgorithm | str | None = None,
         allowed_load_roots: Sequence[str | Path] | None = None,
+        auth_token: str | None = None,
+        require_allowed_load_roots: bool = False,
     ) -> None:
         """Initialize a worker tiered shard store and launch its lease-reaper thread.
 
@@ -117,6 +119,10 @@ class _WorkerCore:
             p2p_algo: Optional collective algorithm override (``"ring"`` or ``"tree"``).
             allowed_load_roots: Optional sequence of root directories permitted for
                 ``LOAD_SHARDS`` safetensors files.
+            auth_token: Optional shared secret required from controller RPC clients
+                via frame-0 ``AUTH`` handshake before issuing commands.
+            require_allowed_load_roots: When ``True`` and ``allowed_load_roots`` is
+                ``None``, reject all ``LOAD_SHARDS`` filesystem reads.
         """
         self.name: str = name
         self.device: torch.device = device
@@ -150,6 +156,9 @@ class _WorkerCore:
             if allowed_load_roots is not None
             else None
         )
+        cleaned_auth = auth_token.strip() if auth_token is not None else ""
+        self.auth_token: str | None = cleaned_auth if cleaned_auth else None
+        self.require_allowed_load_roots: bool = bool(require_allowed_load_roots)
         self._hf_file_cache: dict[tuple[str, str | None, str, bool], Path] = {}
 
         if self.backend == Backend.CUDA:

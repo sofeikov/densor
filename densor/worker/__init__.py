@@ -9,6 +9,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 from ..logging_utils import get_logger
 from ..transport import parse_byte_size
 from .cli import (
+    _is_loopback_host,
     _parse_allowed_load_roots,
     _raise_nofile_soft_limit,
     _sigterm_shutdown_handler,
@@ -55,6 +56,7 @@ __all__ = [
     "_MPS_UNSUPPORTED_DTYPES",
     "_encode_response_for_peer",
     "_get_mac_chip_name",
+    "_is_loopback_host",
     "_is_oom_error",
     "_parse_allowed_load_roots",
     "_query_host_ram",

@@ -64,6 +64,7 @@ class LocalCluster:
         nvme_cache_dir: str | None = None,
         nvme_budget: int | None = None,
         name_prefix: str = "judge",
+        auth_token: str | None = None,
     ) -> None:
         """Configure an ephemeral loopback cluster context manager.
 
@@ -75,6 +76,7 @@ class LocalCluster:
             nvme_cache_dir: Optional Tier-2 NVMe cache directory (per-worker subdirs created).
             nvme_budget: Optional Tier-2 NVMe capacity cap in bytes per worker.
             name_prefix: Prefix used to construct worker display names.
+            auth_token: Optional shared RPC auth token for workers and controller.
 
         Raises:
             ValueError: If ``num_workers < 1``.
@@ -88,6 +90,7 @@ class LocalCluster:
         self.nvme_cache_dir: str | None = nvme_cache_dir
         self.nvme_budget: int | None = nvme_budget
         self.name_prefix: str = name_prefix
+        self.auth_token: str | None = auth_token
         self.workers: list[DensorWorker] = []
         self.endpoints: list[dict[str, Any]] = []
         self._servers: list[socket.socket] = []
@@ -116,6 +119,7 @@ class LocalCluster:
                 ram_budget=self.ram_budget,
                 nvme_cache_dir=nvme_dir,
                 nvme_budget=self.nvme_budget,
+                auth_token=self.auth_token,
             )
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -142,7 +146,7 @@ class LocalCluster:
             self._servers.append(srv)
             self.endpoints.append({"name": w_name, "host": "127.0.0.1", "port": port})
 
-        densor.connect(self.endpoints)
+        densor.connect(self.endpoints, auth_token=self.auth_token)
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:

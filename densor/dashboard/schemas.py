@@ -124,6 +124,7 @@ class WorkerInfo(_ExtensibleModel):
     status: WorkerStatus
     backend: Backend
     device_name: str
+    auth_enabled: bool = False
     pid: int | None = None
     total_vram_bytes: int = 0
     used_vram_bytes: int = 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import socket
 import time
@@ -63,6 +64,19 @@ class DensorWorker(
 ):
     """Heterogeneous GPU worker executing sharded ATen ops and P2P transfers."""
 
+    def _verify_auth_token(self, token: Any) -> bool:
+        """Verify ``token`` against ``self.auth_token`` in constant time.
+
+        Args:
+            token: Candidate token from an ``AUTH`` frame.
+
+        Returns:
+            ``True`` when auth is disabled or ``token`` matches ``self.auth_token``.
+        """
+        if self.auth_token is None:
+            return True
+        return isinstance(token, str) and hmac.compare_digest(token, self.auth_token)
+
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Dispatch a single decoded RPC request and return response header and payload.
 
@@ -81,11 +95,19 @@ class DensorWorker(
         except (KeyError, ValueError) as exc:
             raise ValueError(f"Unknown RPC command: {req.get('cmd')}") from exc
 
+        if cmd == RpcCommand.AUTH:
+            if self.auth_token is None:
+                return {"ok": True, "authenticated": False, "auth_required": False}, b""
+            if not self._verify_auth_token(req.get("token")):
+                raise PermissionError("Authentication failed: invalid auth token")
+            return {"ok": True, "authenticated": True, "auth_required": True}, b""
+
         if cmd == RpcCommand.PING:
             return {
                 "ok": True,
                 "name": self.name,
                 "backend": self.backend,
+                "auth_required": self.auth_token is not None,
                 "wire_capabilities": self.wire_capabilities(),
             }, b""
 
@@ -1249,6 +1271,7 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
             except OSError:
                 pass
         frame_idx = 0
+        authenticated = worker.auth_token is None
         while True:
             try:
                 req, payload = recv_raw_frame(conn)
@@ -1283,6 +1306,50 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
                 break
             frame_idx += 1
             seq = req.get("seq")
+            if req.get("cmd") == RpcCommand.AUTH.value:
+                if worker.auth_token is not None and not worker._verify_auth_token(req.get("token")):
+                    logger.warning("Closing worker connection %s: invalid AUTH token", conn_id)
+                    err_resp: dict[str, Any] = {
+                        "ok": False,
+                        "error": "PermissionError: Authentication failed: invalid auth token",
+                    }
+                    if seq is not None:
+                        err_resp["seq"] = seq
+                    try:
+                        send_frame(conn, err_resp, b"")
+                    except OSError:
+                        pass
+                    break
+                authenticated = True
+                auth_resp: dict[str, Any] = {
+                    "ok": True,
+                    "authenticated": worker.auth_token is not None,
+                    "auth_required": worker.auth_token is not None,
+                }
+                if seq is not None:
+                    auth_resp["seq"] = seq
+                try:
+                    send_frame(conn, auth_resp, b"")
+                except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
+                    break
+                continue
+            if not authenticated:
+                logger.warning(
+                    "Closing unauthenticated worker connection %s on command %s",
+                    conn_id,
+                    req.get("cmd"),
+                )
+                unauth_resp: dict[str, Any] = {
+                    "ok": False,
+                    "error": "PermissionError: Authentication required: send AUTH with valid token first",
+                }
+                if seq is not None:
+                    unauth_resp["seq"] = seq
+                try:
+                    send_frame(conn, unauth_resp, b"")
+                except OSError:
+                    pass
+                break
             try:
                 if "wire" in req:
                     req, payload = transport.decode_frame_payload(req, payload)

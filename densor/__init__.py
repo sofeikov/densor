@@ -110,6 +110,7 @@ def connect(
     wire_compress: WireCompression | str | None = None,
     wire_dtype: WireDtype | str | None = None,
     staging_pool_bytes: int | str | None = None,
+    auth_token: str | None = None,
 ) -> None:
     """Connect explicitly to the given worker endpoints or auto-discover a cluster.
 
@@ -121,6 +122,7 @@ def connect(
         wire_compress: Optional wire compression mode (``off`` or ``lz4``).
         wire_dtype: Optional lossy wire dtype mode (``off``, ``bf16``, ``fp8_e4m3fn``, ``fp8_e5m2``).
         staging_pool_bytes: Optional native staging buffer pool budget in bytes.
+        auth_token: Optional shared secret for worker RPC authentication (defaults to ``DENSOR_AUTH_TOKEN``).
     """
     RUNTIME.connect(
         endpoints,
@@ -130,6 +132,7 @@ def connect(
         wire_compress=wire_compress,
         wire_dtype=wire_dtype,
         staging_pool_bytes=staging_pool_bytes,
+        auth_token=auth_token,
     )
 
 

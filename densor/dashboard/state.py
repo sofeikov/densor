@@ -334,6 +334,7 @@ class DashboardState:
                         "p2p_jobs_completed": int(p2p_stats.get("jobs_completed") or 0),
                         "p2p_jobs_failed": int(p2p_stats.get("jobs_failed") or 0),
                         "p2p_peers": len(p2p_info.get("peers") or []) if isinstance(p2p_info.get("peers"), list) else 0,
+                        "auth_enabled": bool(w.get("auth_enabled") or False),
                     },
                 }
             )

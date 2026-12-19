@@ -45,6 +45,22 @@ def is_debug_enabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
+def resolve_auth_token(auth_token: str | None = None) -> str | None:
+    """Resolve an optional controller-to-worker RPC auth token.
+
+    Args:
+        auth_token: Explicit token override. When ``None``, reads ``DENSOR_AUTH_TOKEN``.
+
+    Returns:
+        Non-empty stripped token string, or ``None`` when authentication is unset.
+    """
+    raw = os.environ.get("DENSOR_AUTH_TOKEN") if auth_token is None else auth_token
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    return cleaned if cleaned else None
+
+
 @dataclass(frozen=True)
 class CallSite:
     """Lightweight Python caller frame captured when dispatching an RPC."""
@@ -341,6 +357,7 @@ class WorkerClient:
         staging_pool_bytes: int | str | None = None,
         p2p_host: str | None = None,
         p2p_port: int | None = None,
+        auth_token: str | None = None,
     ) -> None:
         """Initialize a TCP client targeting a single :class:`DensorWorker`.
 
@@ -364,12 +381,15 @@ class WorkerClient:
             staging_pool_bytes: Optional native staging buffer pool budget override.
             p2p_host: Optional peer-reachable host override for direct P2P links.
             p2p_port: Optional peer-reachable port override for direct P2P links.
+            auth_token: Optional shared secret sent via frame-0 ``AUTH`` handshake
+                (defaults to ``DENSOR_AUTH_TOKEN`` when ``None``).
         """
         self.host: str = host
         self.port: int = int(port)
         self.p2p_host: str | None = p2p_host
         self.p2p_port: int | None = int(p2p_port) if p2p_port is not None else None
         self.name: str = name or f"{host}:{port}"
+        self.auth_token: str | None = resolve_auth_token(auth_token)
         self.timeout: float = timeout
         self.rpc_observer: RpcObserver | None = rpc_observer
         self.session_id: str | None = session_id
@@ -510,6 +530,37 @@ class WorkerClient:
             except OSError:
                 pass
 
+    def _authenticate_on_sock(self, sock: socket.socket) -> None:
+        """Authenticate a newly opened worker socket using frame-0 ``AUTH``.
+
+        Args:
+            sock: Newly opened TCP socket targeting the worker.
+
+        Raises:
+            WorkerError: If the worker rejects the token or authentication handshake.
+        """
+        if self.auth_token is None:
+            return
+        auth_req: dict[str, Any] = {
+            "cmd": RpcCommand.AUTH,
+            "token": self.auth_token,
+        }
+        tx_bytes = send_frame_counted(sock, auth_req, b"")
+        resp, _resp_payload, rx_bytes = recv_frame_counted(sock)
+        with self._state_lock:
+            self.tx_bytes_total += tx_bytes
+            self.rx_bytes_total += rx_bytes
+            self.rpc_count += 1
+            self.commands_sent += 1
+        if resp.get("ok", False):
+            return
+        raise WorkerError(
+            self.name,
+            str(resp.get("error", "Authentication failed")),
+            str(resp.get("traceback", "")),
+            op_name="densor::auth",
+        )
+
     def _register_session_on_sock(self, sock: socket.socket) -> None:
         """Register the active controller session lease on a newly opened socket.
 
@@ -578,6 +629,13 @@ class WorkerClient:
             self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
             _ = len(resp_payload)
         caps = resp.get("wire_capabilities")
+        if not resp.get("ok", False):
+            raise WorkerError(
+                self.name,
+                str(resp.get("error", "PING failed")),
+                str(resp.get("traceback", "")),
+                op_name="densor::ping",
+            )
         if not isinstance(caps, dict):
             return
         compressions = caps.get("compression", [])
@@ -631,6 +689,7 @@ class WorkerClient:
                     new_sock = self._connect()
                     self._session_registered = False
                     try:
+                        self._authenticate_on_sock(new_sock)
                         if (
                             self.session_id is not None
                             and self._session_supported
@@ -831,6 +890,7 @@ class WorkerClient:
                 try:
                     new_sock = self._connect()
                     self._session_registered = False
+                    self._authenticate_on_sock(new_sock)
                     if (
                         self.session_id is not None
                         and self._session_supported
@@ -1517,6 +1577,7 @@ class ClusterClient:
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
         staging_pool_bytes: int | str | None = None,
+        auth_token: str | None = None,
     ) -> None:
         """Initialize a cluster fan-out client across all worker endpoints.
 
@@ -1532,6 +1593,8 @@ class ClusterClient:
             wire_compress: Optional wire compression mode forwarded to worker clients.
             wire_dtype: Optional wire dtype mode forwarded to worker clients.
             staging_pool_bytes: Optional native staging pool budget override.
+            auth_token: Optional default shared secret for worker RPC authentication
+                (overridden by per-endpoint ``"auth_token"`` when present).
 
         Raises:
             ValueError: If ``endpoints`` is empty.
@@ -1561,6 +1624,7 @@ class ClusterClient:
                 staging_pool_bytes=staging_pool_bytes,
                 p2p_host=str(ep["p2p_host"]) if ep.get("p2p_host") is not None else None,
                 p2p_port=int(ep["p2p_port"]) if ep.get("p2p_port") is not None else None,
+                auth_token=str(ep["auth_token"]) if ep.get("auth_token") is not None else auth_token,
             )
             for ep in endpoints
         ]
