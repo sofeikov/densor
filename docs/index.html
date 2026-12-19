@@ -184,10 +184,10 @@ densor.prefetch(tensors)  # optional async Tier-2 -> Tier-1 read-ahead
           <p>413-symbol Linux <code>nvidia-smi</code> proxy, zero-SIP macOS <code>densor-smi</code> CLI, and modular FastAPI + React/SSE debug dashboard (<code>densor-dashboard</code>) with OpenAPI <code>/docs</code>.</p>
           <span class="more">Telemetry &amp; Web UI →</span>
         </a>
-        <a class="card" href="quickstart.html#judge">
-          <h3>Verification &amp; Developer Experience</h3>
-          <p><code>densor.judge</code> differential fuzzer/eviction/leak verifier, corner-only <code>print()</code>, <code>densor.profile()</code>, and <code>DENSOR_DEBUG=1</code> mid-<code>BATCH</code> call-site tracebacks.</p>
-          <span class="more">Testing &amp; debugging →</span>
+        <a class="card" href="quickstart.html#doctor">
+          <h3>Verification, Diagnostics &amp; DX</h3>
+          <p><code>densor doctor</code> (<code>&lt; 3s</code> GPU, ABI, RTT/bandwidth, mTLS/auth &amp; NVML checks), <code>densor.judge</code> differential fuzzer/eviction/leak verifier, corner-only <code>print()</code>, <code>densor.profile()</code>, and <code>DENSOR_DEBUG=1</code> mid-<code>BATCH</code> call-site tracebacks.</p>
+          <span class="more">Diagnostics &amp; testing →</span>
         </a>
       </div>
     </section>
@@ -212,7 +212,7 @@ densor.prefetch(tensors)  # optional async Tier-2 -> Tier-1 read-ahead
         </a>
         <a class="card" href="quickstart.html">
           <h3>Get Started &amp; API</h3>
-          <p>Build <code>densor._C</code> on macOS + Ubuntu, compile <code>libnvidia-ml.so.1</code>, launch the cluster, use <code>densor-smi</code> / <code>densor-dashboard</code> / <code>densor-judge</code>, and tune every Python &amp; env knob.</p>
+          <p>Build <code>densor._C</code> on macOS + Ubuntu, compile <code>libnvidia-ml.so.1</code>, launch the cluster, use <code>densor doctor</code> / <code>densor-smi</code> / <code>densor-dashboard</code> / <code>densor-judge</code>, and tune every Python &amp; env knob.</p>
           <span class="more">Setup guide →</span>
         </a>
       </div>

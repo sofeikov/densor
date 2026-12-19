@@ -77,6 +77,123 @@ class DensorWorker(
             return True
         return isinstance(token, str) and hmac.compare_digest(token, self.auth_token)
 
+    def _bench_dma(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Measure temporary Host-RAM to device DMA bandwidth without touching ``self.store``.
+
+        Args:
+            req: RPC header dict with optional ``nbytes`` and ``iters`` fields.
+
+        Returns:
+            Telemetry dictionary containing ``h2d_gb_s``, ``d2h_gb_s``, ``pinned``,
+            ``backend``, ``device_name``, ``nbytes``, ``iters``, and ``tier1_enabled``.
+        """
+        raw_nbytes = int(req.get("nbytes", 4 * 1024 * 1024))
+        raw_iters = int(req.get("iters", 3))
+        iters = max(1, min(10, raw_iters))
+        min_bytes = 65536
+        max_bytes = 16 * 1024 * 1024
+
+        with self.lock:
+            tier1_enabled = bool(self.store.tier1_enabled)
+            vram_budget = self.store.vram_budget
+            if self.backend == Backend.CUDA:
+                free_b, _total_b = torch.cuda.mem_get_info(self.device)
+                avail_bytes = int(free_b)
+            elif self.backend == Backend.MPS:
+                avail_bytes = max(
+                    0,
+                    int(torch.mps.recommended_max_memory()) - int(torch.mps.current_allocated_memory()),
+                )
+            else:
+                avail_bytes = 16 * 1024 * 1024
+            if vram_budget is not None and vram_budget > 0:
+                avail_bytes = min(avail_bytes, int(vram_budget))
+
+        cap_bytes = max(min_bytes, avail_bytes // 8)
+        nbytes = max(min_bytes, min(raw_nbytes, max_bytes, cap_bytes))
+        if self.backend == Backend.CPU:
+            nbytes = min(nbytes, 2 * 1024 * 1024)
+
+        pinned = False
+        host_t: torch.Tensor | None = None
+        dev_t: torch.Tensor | None = None
+        try:
+            with self.lock:
+                if self.backend == Backend.CUDA:
+                    try:
+                        host_t = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+                        pinned = True
+                    except Exception:
+                        host_t = torch.empty((nbytes,), dtype=torch.uint8)
+                        pinned = False
+                    dev_t = torch.empty((nbytes,), dtype=torch.uint8, device=self.device)
+                    dev_t.copy_(host_t, non_blocking=pinned)
+                    host_t.copy_(dev_t, non_blocking=pinned)
+                    self._sync_device()
+
+                    t0 = time.perf_counter()
+                    for _ in range(iters):
+                        dev_t.copy_(host_t, non_blocking=pinned)
+                    self._sync_device()
+                    h2d_s = max(time.perf_counter() - t0, 1e-9)
+
+                    t1 = time.perf_counter()
+                    for _ in range(iters):
+                        host_t.copy_(dev_t, non_blocking=pinned)
+                    self._sync_device()
+                    d2h_s = max(time.perf_counter() - t1, 1e-9)
+                elif self.backend == Backend.MPS:
+                    host_t = torch.empty((nbytes,), dtype=torch.uint8)
+                    dev_t = torch.empty((nbytes,), dtype=torch.uint8, device=self.device)
+                    dev_t.copy_(host_t)
+                    host_t.copy_(dev_t)
+                    self._sync_device()
+
+                    t0 = time.perf_counter()
+                    for _ in range(iters):
+                        dev_t.copy_(host_t)
+                    self._sync_device()
+                    h2d_s = max(time.perf_counter() - t0, 1e-9)
+
+                    t1 = time.perf_counter()
+                    for _ in range(iters):
+                        host_t.copy_(dev_t)
+                    self._sync_device()
+                    d2h_s = max(time.perf_counter() - t1, 1e-9)
+                else:
+                    host_t = torch.empty((nbytes,), dtype=torch.uint8)
+                    dev_t = torch.empty((nbytes,), dtype=torch.uint8)
+                    dev_t.copy_(host_t)
+                    host_t.copy_(dev_t)
+
+                    t0 = time.perf_counter()
+                    for _ in range(iters):
+                        dev_t.copy_(host_t)
+                    h2d_s = max(time.perf_counter() - t0, 1e-9)
+
+                    t1 = time.perf_counter()
+                    for _ in range(iters):
+                        host_t.copy_(dev_t)
+                    d2h_s = max(time.perf_counter() - t1, 1e-9)
+        finally:
+            del dev_t, host_t
+
+        total_bytes = float(nbytes * iters)
+        h2d_gb_s = (total_bytes / h2d_s) / 1e9
+        d2h_gb_s = (total_bytes / d2h_s) / 1e9
+        return {
+            "ok": True,
+            "name": self.name,
+            "backend": self.backend,
+            "device_name": self.device_name,
+            "nbytes": nbytes,
+            "iters": iters,
+            "pinned": pinned,
+            "h2d_gb_s": round(h2d_gb_s, 3),
+            "d2h_gb_s": round(d2h_gb_s, 3),
+            "tier1_enabled": tier1_enabled,
+        }
+
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Dispatch a single decoded RPC request and return response header and payload.
 
@@ -113,6 +230,9 @@ class DensorWorker(
 
         if cmd == RpcCommand.INFO:
             return self._info(), b""
+
+        if cmd == RpcCommand.BENCH_DMA:
+            return self._bench_dma(req), b""
 
         if cmd == RpcCommand.LOAD_SHARDS:
             return self._load_shards_locked(req), b""
@@ -370,7 +490,11 @@ class DensorWorker(
                 cpu_t = unpack_tensor(payload, shape, req["dtype"])
                 self._remove_shard_locked(sid)
                 need_bytes = self._nbytes(cpu_t)
-                from_wire_payload = isinstance(payload, transport.WirePayload) and len(payload) > 0
+                from_wire_payload = (
+                    transport.WirePayload is not None
+                    and isinstance(payload, transport.WirePayload)
+                    and len(payload) > 0
+                )
                 oversized_cpu = need_bytes > 0 and cpu_t.untyped_storage().nbytes() > need_bytes
                 detach_cpu = from_wire_payload or oversized_cpu
                 stats = TierMoveStats()

@@ -13,9 +13,9 @@ This design adds a single fast diagnostic command (`densor doctor`) and Python A
 The diagnostics command is exposed through four entrypoints backed by one shared Typer command:
 
 - `densor doctor` (top-level console script via `densor.cli:main`)
-- `densor-doctor` (standalone console script via `densor.doctor:main`)
+- `densor-doctor` (standalone console script via `densor.diagnostics:main`)
 - `python -m densor doctor` (via `densor/__main__.py`)
-- `python -m densor.doctor` (via `densor/doctor.py`)
+- `python -m densor.diagnostics` (via `densor/diagnostics.py`)
 
 Supported flags:
 

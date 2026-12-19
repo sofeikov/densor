@@ -150,6 +150,31 @@ ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allo
           <li>Fallback to <code>127.0.0.1:7701</code>.</li>
         </ol>
 
+        <h2 id="doctor"><code>densor doctor</code> diagnostics CLI</h2>
+        <p>
+          Run <code>densor doctor</code> (also installed as <code>densor-doctor</code>, <code>python -m densor doctor</code>, and <code>python -m densor.diagnostics</code>) to verify the local GPU, PyTorch build, <code>densor._C</code> PrivateUse1 ABI and git-aware staleness, <code>densor._net</code> LZ4 codec, mTLS certificates and RPC auth posture, concurrent worker reachability, <code>PING</code> RTT, TCP <code>PUT</code>/<code>GET</code> throughput, local and remote Tier-1 DMA bandwidth (<code>BENCH_DMA</code> RPC), and Linux <code>nvml_shim</code> symbol parity plus <code>densor-smi -L</code> in under 3 seconds. Exit code is <code>0</code> when no check fails (or <code>1</code> on any warning under <code>--strict</code>).
+        </p>
+        <pre class="code"><code>.venv/bin/densor doctor
+.venv/bin/densor doctor --skip-network --json
+.venv/bin/densor doctor --workers rtx=100.68.165.35:7701 --strict
+.venv/bin/densor-doctor --skip-bandwidth --timeout 1.5</code></pre>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Flag</th><th>Behavior</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">--workers &lt;spec&gt;</td><td>Override worker endpoints (<code>[name=]host:port,...</code> or JSON array).</td></tr>
+              <tr><td class="mono">--timeout &lt;sec&gt;</td><td>Per-worker TCP/RPC timeout in seconds (default <code>1.0</code>).</td></tr>
+              <tr><td class="mono">--probe-bytes / --dma-bytes</td><td>TCP <code>PUT</code>/<code>GET</code> payload size (default <code>512 KiB</code>) and Tier-1 DMA buffer size (default <code>4 MiB</code>).</td></tr>
+              <tr><td class="mono">--ping-samples &lt;n&gt;</td><td>Number of <code>PING</code> RTT samples per worker (default <code>5</code>).</td></tr>
+              <tr><td class="mono">--certs-dir &lt;path&gt; / --auth-token &lt;tok&gt;</td><td>Override mTLS certificate directory (default <code>~/.densor/certs</code>) or RPC auth token (never logged or returned).</td></tr>
+              <tr><td class="mono">--skip-network / --skip-bandwidth / --skip-nvml</td><td>Skip remote worker/mTLS probes, throughput + DMA benchmarks, or Linux NVML shim checks.</td></tr>
+              <tr><td class="mono">--json / --strict / --no-color</td><td>Emit JSON report, exit <code>1</code> on warnings, or disable ANSI status colors.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
         <h2 id="cli"><code>densor-smi</code> CLI reference</h2>
         <p>
           Installed as a console script in <code>.venv/bin/densor-smi</code> (and wrapped by <code>nvml_shim/densor-smi</code>). On Ubuntu with NVIDIA drivers and the built shim, it delegates directly to unmodified <code>/usr/bin/nvidia-smi</code>; on macOS (zero SIP changes) or nodes without NVIDIA drivers, it renders a matching 91-column table combining local Apple Silicon <code>IOAccelerator</code>/<code>torch.mps</code>, remote CUDA, Tier-1 RAM, and unified <code>densor:0</code> totals.
@@ -339,6 +364,8 @@ with densor.profile() as prof:
               <tr><td class="mono">DENSOR_BATCH_MAX_SIZE / DENSOR_BATCH_LINGER_US / DENSOR_ASYNC_MAX_INFLIGHT / DENSOR_ASYNC_MAX_INFLIGHT_BYTES</td><td>Tune TCP <code>BATCH</code> coalescing size (default <code>64</code>), flush-aware micro-linger window in &micro;s (default <code>200</code>), max in-flight async commands (default <code>4096</code>), and max in-flight payload bytes (default <code>64MiB</code>).</td></tr>
               <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and async queues, then synchronizes CUDA + MPS.</td></tr>
               <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached driver memory back to CUDA and Metal.</td></tr>
+              <tr><td class="mono">densor.doctor(workers=None, timeout=1.0, probe_bytes=524288, dma_bytes=4194304, ping_samples=5, certs_dir=None, auth_token=None, skip_network=False, skip_bandwidth=False, skip_nvml=False)</td><td>Runs local and cluster diagnostics and returns a <code>DoctorReport</code> (<code>.ok</code>, <code>.status</code>, <code>.counts</code>, <code>.checks</code>, <code>.to_dict()</code>, <code>.format_text()</code>, <code>.exit_code(strict=False)</code>) without mutating <code>densor.RUNTIME._cluster</code> or leaking probe shards.</td></tr>
+              <tr><td class="mono">densor.enums.{DoctorStatus, DoctorCategory}</td><td>Canonical <code>StrEnum</code> types exported from <code>densor</code> for diagnostic check outcomes (<code>pass</code>/<code>warn</code>/<code>fail</code>/<code>skip</code>) and categories.</td></tr>
               <tr><td class="mono">densor.serve_dashboard(port=7700)</td><td>Starts the embedded HTTP debug dashboard (Web UI + JSON API) in a background thread.</td></tr>
               <tr><td class="mono">torch.densor.*</td><td>Registered PyTorch device module (<code>is_available</code>, <code>device_count</code>, <code>memory_allocated</code>, <code>synchronize</code>).</td></tr>
             </tbody>
@@ -359,6 +386,7 @@ with densor.profile() as prof:
         <li><a href="#nvml">Build NVML shim</a></li>
         <li><a href="#cluster">Launch cluster &amp; proof</a></li>
         <li><a href="#discovery">Worker discovery</a></li>
+        <li><a href="#doctor">densor doctor CLI</a></li>
         <li><a href="#cli">densor-smi CLI</a></li>
         <li><a href="#dashboard">Debug dashboard</a></li>
         <li><a href="#safetensors">Direct safetensors &amp; Tier-2 NVMe</a></li>

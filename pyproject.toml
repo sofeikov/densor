@@ -25,6 +25,8 @@ dev = [
 ]
 
 [project.scripts]
+densor = "densor.cli:main"
+densor-doctor = "densor.diagnostics:main"
 densor-smi = "densor.smi:main"
 densor-dashboard = "densor.dashboard:main"
 densor-judge = "densor.judge:main"

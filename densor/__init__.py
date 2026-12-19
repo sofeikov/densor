@@ -12,12 +12,15 @@ import torch
 from . import _C, collectives, device_module
 from .autograd_cotenant import install_cotenant_autograd_hook
 from .client import WorkerError
+from .diagnostics import DoctorCheck, DoctorReport, doctor
 from .enums import (
     Backend,
     BinaryOp,
     CheckpointFormat,
     ClusterMode,
     DeviceTargetKind,
+    DoctorCategory,
+    DoctorStatus,
     IndexSelectMode,
     InplaceInitOp,
     MatmulOp,
@@ -254,6 +257,10 @@ __all__ = [
     "CheckpointFormat",
     "ClusterMode",
     "DeviceTargetKind",
+    "DoctorCategory",
+    "DoctorCheck",
+    "DoctorReport",
+    "DoctorStatus",
     "IndexSelectMode",
     "InplaceInitOp",
     "MatmulOp",
@@ -288,6 +295,7 @@ __all__ = [
     "collectives",
     "connect",
     "cluster_info",
+    "doctor",
     "synchronize",
     "empty_cache",
     "print_status",
