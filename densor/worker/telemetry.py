@@ -165,6 +165,8 @@ class _WorkerTelemetryMixin(_WorkerCore):
             "device_name": self.device_name,
             "auth_enabled": self.auth_token is not None,
             "require_allowed_load_roots": bool(self.require_allowed_load_roots),
+            "http_range_requests": int(self.http_range_requests),
+            "http_range_bytes": int(self.http_range_bytes),
             "total_vram": total_b,
             "used_vram": used_vram,
             "tier0_total": tier0_total,

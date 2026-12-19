@@ -107,9 +107,12 @@ with densor.strict("error"), densor.profile() as prof:
       <pre class="code"><code>import torch, densor
 from transformers import AutoModelForCausalLM
 
-# Controller reads only the tiny JSON header; workers stream assigned safe_open row slices
-# directly into Tier-0 VRAM / Tier-1 pinned RAM / Tier-2 NVMe mmap arenas.
+# Controller reads only the tiny JSON header (locally or via HTTP Range); workers fetch
+# only their assigned dim-0 row slices into Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe arenas.
 tensors = densor.load_safetensors("Qwen/Qwen2.5-0.5B")
+# Also supported: HTTP/HTTPS URLs, s3:// URIs (lazy boto3), and local-only P2P scatter:
+# densor.load_safetensors("https://models.example.com/qwen/model.safetensors.index.json")
+# densor.load_safetensors("./finetuned_ckpt", scatter="p2p", scatter_seed_worker=0)
 
 # Unmodified HuggingFace code: enable_hf() installs idempotent transformers +
 # accelerate hooks so device_map="densor:0" streams directly via LOAD_SHARDS.

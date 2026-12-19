@@ -738,7 +738,17 @@ def _execute_send_shard(worker: DensorWorker, req: dict[str, Any], job: P2PJob) 
             elem_count,
             chunk_elems,
         )
-        return {"ok": True, "job_id": job.job_id, "local": True, "bytes_sent": 0, "bytes_received": 0, "chunks": 0}
+        with worker.lock:
+            out_tier = str(worker.store.tier_of(int(out_id)))
+        return {
+            "ok": True,
+            "job_id": job.job_id,
+            "local": True,
+            "tier": out_tier,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "chunks": 0,
+        }
     peer_id = int(peer_raw)
     _send_stream(
         table,
@@ -792,10 +802,13 @@ def _execute_recv_shard(worker: DensorWorker, req: dict[str, Any], job: P2PJob) 
         elem_count,
         chunk_elems,
     )
+    with worker.lock:
+        out_tier = str(worker.store.tier_of(out_id))
     return {
         "ok": True,
         "job_id": job.job_id,
         "peer_id": peer_id,
+        "tier": out_tier,
         "bytes_sent": job.bytes_sent,
         "bytes_received": job.bytes_received,
         "chunks": job.chunks_received,
