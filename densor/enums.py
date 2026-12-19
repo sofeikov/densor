@@ -449,17 +449,55 @@ class WireDtype(StrEnum):
     FP8_E5M2 = "fp8_e5m2"
 
 
+class QuantMethod(StrEnum):
+    """Supported HuggingFace quantization formats for direct Densor loading."""
+
+    FP8 = "fp8"
+    FBGEMM_FP8 = "fbgemm_fp8"
+    COMPRESSED_TENSORS = "compressed-tensors"
+    BITS_AND_BYTES = "bitsandbytes"
+    GPTQ = "gptq"
+    AWQ = "awq"
+
+
+class DeviceTargetKind(StrEnum):
+    """Placement target classifications for heterogeneous ``device_map`` entries."""
+
+    DENSOR = "densor"
+    DENSOR_WORKER = "densor_worker"
+    CPU = "cpu"
+    DISK = "disk"
+    OTHER = "other"
+
+
+class PeftType(StrEnum):
+    """Supported PEFT adapter types for Densor checkpoint loading."""
+
+    LORA = "LORA"
+
+
+class CheckpointFormat(StrEnum):
+    """Recognized checkpoint serialization formats for HuggingFace loading."""
+
+    SAFETENSORS = "safetensors"
+    LEGACY_BIN = "legacy_bin"
+
+
 __all__ = [
     "Backend",
     "BinaryOp",
     "CONTROL_NO_DELAY_COMMANDS",
+    "CheckpointFormat",
     "ClusterMode",
+    "DeviceTargetKind",
     "IndexSelectMode",
     "InplaceInitOp",
     "MatmulOp",
     "MemoryTier",
     "OpPath",
     "ProbeAction",
+    "QuantMethod",
+    "PeftType",
     "ReduceOp",
     "NON_BATCHABLE_COMMANDS",
     "P2PAlgorithm",

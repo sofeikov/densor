@@ -567,17 +567,34 @@ class _RuntimeCore:
             self._storages.clear()
 
 
-    def _plan_shards(self, shape: tuple[int, ...]) -> list[ShardSpec]:
+    def _plan_shards(self, shape: tuple[int, ...], *, worker_idx: int | None = None) -> list[ShardSpec]:
         """Partition a tensor shape along dimension 0 across available workers.
 
         Args:
             shape: Logical tensor shape dimensions.
+            worker_idx: Optional explicit worker index to pin the entire tensor as a single shard.
 
         Returns:
             List of :class:`ShardSpec` descriptors assigned to workers.
+
+        Raises:
+            ValueError: If ``worker_idx`` is outside ``[0, len(cluster.workers))``.
         """
         cluster = self._get_cluster()
         n_workers = len(cluster.workers)
+        if worker_idx is not None:
+            if isinstance(worker_idx, bool) or worker_idx < 0 or worker_idx >= n_workers:
+                raise ValueError(
+                    f"worker_idx {worker_idx!r} out of range for {n_workers} connected worker(s)"
+                )
+            return [
+                ShardSpec(
+                    worker_idx=int(worker_idx),
+                    shard_id=next(self._shard_counter),
+                    start=0,
+                    end=int(shape[0]) if len(shape) >= 1 else 0,
+                )
+            ]
         if len(shape) >= 1 and shape[0] >= n_workers and n_workers > 1:
             total = int(shape[0])
             base = total // n_workers
@@ -607,7 +624,15 @@ class _RuntimeCore:
         ]
 
 
-    def _register_entry(self, storage_id: int, shape: tuple[int, ...], dtype_name: str, shards: list[ShardSpec]) -> StorageEntry:
+    def _register_entry(
+        self,
+        storage_id: int,
+        shape: tuple[int, ...],
+        dtype_name: str,
+        shards: list[ShardSpec],
+        *,
+        placement: str | None = None,
+    ) -> StorageEntry:
         """Register or replace a :class:`StorageEntry`, freeing any previous shards.
 
         Args:
@@ -615,19 +640,20 @@ class _RuntimeCore:
             shape: Base tensor shape.
             dtype_name: Wire dtype name string.
             shards: Planned list of worker shards.
+            placement: Optional explicit placement label (for example ``"Worker(w0)"``).
 
         Returns:
             Registered :class:`StorageEntry` record.
         """
         nbytes = _num_elements(shape) * _dtype_nbytes(dtype_name)
-        placement = "Shard(dim=0)" if len(shards) > 1 else "Single"
+        resolved_placement = placement if placement is not None else ("Shard(dim=0)" if len(shards) > 1 else "Single")
         entry = StorageEntry(
             storage_id=storage_id,
             base_shape=shape,
             dtype_name=dtype_name,
             shards=shards,
             nbytes=nbytes,
-            placement=placement,
+            placement=resolved_placement,
             session_id=self.session_id,
             created_at=time.time(),
         )
@@ -1098,21 +1124,53 @@ class _RuntimeCore:
         self._dispatch_rpc(items, fire_and_forget=True)
 
 
-    def _wrap_shards(self, shape: tuple[int, ...], dtype: torch.dtype, shards: list[ShardSpec]) -> torch.Tensor:
+    def _wrap_shards(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        shards: list[ShardSpec],
+        *,
+        placement: str | None = None,
+    ) -> torch.Tensor:
         """Create a Python densor tensor bound to existing worker ``shards``.
 
         Args:
             shape: Logical tensor shape.
             dtype: Tensor scalar dtype.
             shards: Worker shard descriptors backing the new tensor.
+            placement: Optional explicit placement label (for example ``"Worker(w0)"``).
 
         Returns:
             Newly created ``densor`` tensor.
         """
         t = self._c_mod.make_empty_unmaterialized(list(shape), dtype)
         sid = int(self._c_mod.storage_id(t))
-        self._register_entry(sid, shape, dtype_to_name(dtype), shards)
+        self._register_entry(sid, shape, dtype_to_name(dtype), shards, placement=placement)
         return t
+
+
+    def get_tensor_worker_idx(self, tensor: torch.Tensor) -> int | None:
+        """Return the pinned worker index for a single-worker-pinned densor tensor.
+
+        Args:
+            tensor: Target tensor to inspect.
+
+        Returns:
+            Integer worker index when ``tensor`` is pinned to one worker, otherwise ``None``.
+        """
+        if tensor.device.type != Backend.DENSOR or self._c_mod is None:
+            return None
+        try:
+            sid = int(self._c_mod.storage_id(tensor))
+        except Exception:
+            return None
+        with self._lock:
+            entry = self._storages.get(sid)
+        if entry is None or len(entry.shards) != 1:
+            return None
+        if entry.placement.startswith("Worker("):
+            return int(entry.shards[0].worker_idx)
+        return None
 
 
     def _wrap_cpu_tensor(self, cpu_tensor: torch.Tensor) -> torch.Tensor:
