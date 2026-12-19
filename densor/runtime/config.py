@@ -354,7 +354,17 @@ def discover_endpoints() -> list[dict[str, Any]]:
     if env_val:
         if env_val.startswith("["):
             data = json.loads(env_val)
-            return [{"name": e.get("name", f"{e['host']}:{e['port']}"), "host": e["host"], "port": int(e["port"])} for e in data]
+            out: list[dict[str, Any]] = []
+            for e in data:
+                ep: dict[str, Any] = {
+                    "name": e.get("name", f"{e['host']}:{e['port']}"),
+                    "host": e["host"],
+                    "port": int(e["port"]),
+                }
+                if e.get("auth_token") is not None:
+                    ep["auth_token"] = str(e["auth_token"])
+                out.append(ep)
+            return out
         endpoints: list[dict[str, Any]] = []
         for item in env_val.split(","):
             item = item.strip()
@@ -374,10 +384,17 @@ def discover_endpoints() -> list[dict[str, Any]]:
         raw = json.loads(cfg_path.read_text())
         workers = raw["workers"] if isinstance(raw, dict) else raw
         if workers:
-            return [
-                {"name": w.get("name", f"{w['host']}:{w['port']}"), "host": w["host"], "port": int(w["port"])}
-                for w in workers
-            ]
+            out_cfg: list[dict[str, Any]] = []
+            for w in workers:
+                ep_cfg: dict[str, Any] = {
+                    "name": w.get("name", f"{w['host']}:{w['port']}"),
+                    "host": w["host"],
+                    "port": int(w["port"]),
+                }
+                if w.get("auth_token") is not None:
+                    ep_cfg["auth_token"] = str(w["auth_token"])
+                out_cfg.append(ep_cfg)
+            return out_cfg
 
     return [{"name": "local-worker", "host": "127.0.0.1", "port": 7701}]
 

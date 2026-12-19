@@ -783,6 +783,11 @@ export interface components {
          * @description Per-worker GPU/CPU memory, tiering, and network link telemetry.
          */
         WorkerInfo: {
+            /**
+             * Auth Enabled
+             * @default false
+             */
+            auth_enabled: boolean;
             backend: components["schemas"]["Backend"];
             /**
              * Bandwidth Mb S

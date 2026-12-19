@@ -54,15 +54,22 @@ class _WorkerSafetensorsMixin(_WorkerCore):
 
 
     def _check_allowed_load_roots(self, candidate: Path) -> None:
-        """Enforce ``self.allowed_load_roots`` when configured on the worker.
+        """Enforce ``self.allowed_load_roots`` and non-loopback load guards.
 
         Args:
             candidate: Resolved path to validate.
 
         Raises:
-            PermissionError: If ``allowed_load_roots`` is set and ``candidate`` escapes all roots.
+            PermissionError: If non-loopback reads are blocked without an allowlist
+                or if ``candidate`` escapes all configured roots.
         """
         if self.allowed_load_roots is None:
+            if self.require_allowed_load_roots:
+                raise PermissionError(
+                    "Filesystem LOAD_SHARDS reads are disabled on non-loopback workers without "
+                    "--allowed-load-roots (pass --allowed-load-roots <dirs> or "
+                    "--allow-unrestricted-load-roots to allow)."
+                )
             return
         if not any(candidate.is_relative_to(root) for root in self.allowed_load_roots):
             raise PermissionError(f"Safetensors path {candidate} is outside allowed_load_roots")
@@ -84,6 +91,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         """
         raw_path = str(desc["path"])
         cand = Path(raw_path).expanduser()
+        if self.allowed_load_roots is None and self.require_allowed_load_roots:
+            self._check_allowed_load_roots(cand)
         if cand.exists():
             resolved = cand.resolve()
             self._check_allowed_load_roots(resolved)

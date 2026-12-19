@@ -23,6 +23,7 @@ class RpcCommand(StrEnum):
     """TCP RPC command identifiers exchanged between the controller and Densor workers."""
 
     PING = "PING"
+    AUTH = "AUTH"
     INFO = "INFO"
     BATCH = "BATCH"
     REGISTER_SESSION = "REGISTER_SESSION"
@@ -106,6 +107,7 @@ SESSION_LIFECYCLE_COMMANDS: frozenset[RpcCommand] = frozenset(
 )
 CONTROL_NO_DELAY_COMMANDS: frozenset[RpcCommand] = SESSION_COMMANDS | frozenset(
     {
+        RpcCommand.AUTH,
         RpcCommand.INFO,
         RpcCommand.P2P_CONFIGURE,
         RpcCommand.P2P_STATUS,
@@ -129,6 +131,7 @@ P2P_JOB_COMMANDS: frozenset[RpcCommand] = frozenset(
 )
 NON_BATCHABLE_COMMANDS: frozenset[RpcCommand] = frozenset(
     {
+        RpcCommand.AUTH,
         RpcCommand.P2P_CONFIGURE,
         RpcCommand.P2P_STATUS,
         RpcCommand.P2P_WAIT,

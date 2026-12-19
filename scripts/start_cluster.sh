@@ -57,6 +57,16 @@ fi
 if [[ -n "${CUDA_NVME_BUDGET}" ]]; then
     CUDA_BUDGET_FLAGS+=" --nvme-budget $(printf '%q' "${CUDA_NVME_BUDGET}")"
 fi
+if [[ -n "${DENSOR_ALLOWED_LOAD_ROOTS:-}" ]]; then
+    CUDA_BUDGET_FLAGS+=" --allowed-load-roots $(printf '%q' "${DENSOR_ALLOWED_LOAD_ROOTS}")"
+fi
+if [[ "${DENSOR_ALLOW_UNRESTRICTED_LOAD_ROOTS:-0}" == "1" ]]; then
+    CUDA_BUDGET_FLAGS+=" --allow-unrestricted-load-roots"
+fi
+REMOTE_AUTH_ENV=""
+if [[ -n "${DENSOR_AUTH_TOKEN:-}" ]]; then
+    REMOTE_AUTH_ENV="DENSOR_AUTH_TOKEN=$(printf '%q' "${DENSOR_AUTH_TOKEN}") "
+fi
 ssh "$REMOTE_HOST" "bash -lc '
     cd ~/densor
     mkdir -p ~/.densor
@@ -66,13 +76,13 @@ ssh "$REMOTE_HOST" "bash -lc '
   {\"name\": \"mac-mps\", \"host\": \"127.0.0.1\", \"port\": ${MAC_PORT}}
 ]}
 EOF
-    PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python -m densor.worker \
+    ${REMOTE_AUTH_ENV}PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python -m densor.worker \
         --host 0.0.0.0 --port ${CUDA_PORT} --device cuda:0 --name ubuntu-rtx5070ti \
         ${CUDA_BUDGET_FLAGS} \
         </dev/null >/tmp/densor_cuda_worker.log 2>&1 &
     echo \$! > ~/.densor/cuda_worker.pid
 
-    PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python ~/densor/nvml_shim/state_updater.py \
+    ${REMOTE_AUTH_ENV}PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python ~/densor/nvml_shim/state_updater.py \
         --interval 0.35 </dev/null >/tmp/densor_state_updater.log 2>&1 &
     echo \$! > ~/.densor/state_updater.pid
 '"

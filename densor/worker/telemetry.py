@@ -163,6 +163,8 @@ class _WorkerTelemetryMixin(_WorkerCore):
             "name": self.name,
             "backend": self.backend,
             "device_name": self.device_name,
+            "auth_enabled": self.auth_token is not None,
+            "require_allowed_load_roots": bool(self.require_allowed_load_roots),
             "total_vram": total_b,
             "used_vram": used_vram,
             "tier0_total": tier0_total,

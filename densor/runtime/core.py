@@ -258,6 +258,7 @@ class _RuntimeCore:
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
         staging_pool_bytes: int | str | None = None,
+        auth_token: str | None = None,
     ) -> ClusterClient:
         """Connect to worker endpoints, register session lease, and start the GC sweeper.
 
@@ -269,6 +270,7 @@ class _RuntimeCore:
             wire_compress: Optional wire compression mode for new worker clients.
             wire_dtype: Optional lossy wire dtype mode for new worker clients.
             staging_pool_bytes: Optional native staging buffer pool budget override.
+            auth_token: Optional shared secret for worker RPC authentication.
 
         Returns:
             Active :class:`ClusterClient` bound to the runtime.
@@ -311,6 +313,7 @@ class _RuntimeCore:
                     wire_compress=wire_compress,
                     wire_dtype=wire_dtype,
                     staging_pool_bytes=staging_pool_bytes,
+                    auth_token=auth_token,
                 )
             elif self._cluster is None:
                 self._endpoints = discover_endpoints()
@@ -326,6 +329,7 @@ class _RuntimeCore:
                     wire_compress=wire_compress,
                     wire_dtype=wire_dtype,
                     staging_pool_bytes=staging_pool_bytes,
+                    auth_token=auth_token,
                 )
             elif lease_ttl_s is not None or heartbeat_interval_s is not None or ephemeral is not None:
                 self._cluster.lease_ttl_s = self.lease_ttl_s
@@ -351,6 +355,12 @@ class _RuntimeCore:
                         logger.warning(
                             "Ignoring wire_dtype=%s on existing cluster connection; pass endpoints to reconnect",
                             req_dtype.value,
+                        )
+                if auth_token is not None:
+                    req_auth = auth_token.strip() or None
+                    if any(w.auth_token != req_auth for w in self._cluster.workers):
+                        logger.warning(
+                            "Ignoring auth_token change on existing cluster connection; pass endpoints to reconnect",
                         )
 
             self._last_heartbeat_mono = time.monotonic()

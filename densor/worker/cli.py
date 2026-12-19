@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import signal
 import socket
@@ -31,6 +32,28 @@ from .hardware import (
 from .rpc import DensorWorker, _serve_client
 
 logger = get_logger(__name__)
+
+def _is_loopback_host(host: str) -> bool:
+    """Return whether ``host`` resolves syntactically to a loopback interface.
+
+    Args:
+        host: Bind address or hostname string.
+
+    Returns:
+        ``True`` for ``localhost``, ``127.0.0.0/8``, ``::1``, or ``[::1]``; ``False`` otherwise.
+    """
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
 
 def _parse_allowed_load_roots(spec: str | None) -> list[str] | None:
     """Parse a comma- or colon-separated ``--allowed-load-roots`` specification.
@@ -197,6 +220,23 @@ def run_worker(
             help="Optional comma- or colon-separated directory allowlist restricting LOAD_SHARDS file paths.",
         ),
     ] = None,
+    allow_unrestricted_load_roots: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unrestricted-load-roots",
+            envvar="DENSOR_ALLOW_UNRESTRICTED_LOAD_ROOTS",
+            help="Allow LOAD_SHARDS filesystem reads without --allowed-load-roots even on non-loopback binds.",
+        ),
+    ] = False,
+    auth_token: Annotated[
+        str | None,
+        typer.Option(
+            "--auth-token",
+            envvar="DENSOR_AUTH_TOKEN",
+            show_default=False,
+            help="Optional shared secret required from controller RPC clients via frame-0 AUTH.",
+        ),
+    ] = None,
     default_lease_ttl: Annotated[
         float,
         typer.Option(
@@ -299,6 +339,8 @@ def run_worker(
         nvme_budget: Optional Tier-2 NVMe capacity cap string (for example ``"256GiB"``).
         nvme_arena_bytes: Optional Tier-2 shared arena file size string (for example ``"256MiB"``).
         allowed_load_roots: Optional comma/colon-separated root directory allowlist for ``LOAD_SHARDS``.
+        allow_unrestricted_load_roots: Explicitly permit unrestricted ``LOAD_SHARDS`` reads on non-loopback binds.
+        auth_token: Optional shared secret required from controller RPC clients.
         default_lease_ttl: Default controller session lease TTL in seconds.
         reap_interval: Background session-reaper polling interval in seconds.
         compress: Optional response wire compression codec (``off`` or ``lz4``).
@@ -335,6 +377,34 @@ def run_worker(
     cleaned_adv_host = advertise_host.strip() if advertise_host is not None else ""
     effective_advertise_host = cleaned_adv_host if cleaned_adv_host not in wildcard_hosts else None
     effective_advertise_port = advertise_port if (advertise_port is not None and advertise_port > 0) else bound_port
+    parsed_allowed_roots = _parse_allowed_load_roots(allowed_load_roots)
+    cleaned_auth = auth_token.strip() if auth_token is not None else ""
+    normalized_auth_token: str | None = cleaned_auth if cleaned_auth else None
+    is_loopback = _is_loopback_host(host)
+    require_allowed_load_roots = (not is_loopback) and (parsed_allowed_roots is None) and (not allow_unrestricted_load_roots)
+    if not is_loopback:
+        if normalized_auth_token is None:
+            logger.warning(
+                "Worker %s is binding to non-loopback host %s without --auth-token / DENSOR_AUTH_TOKEN; "
+                "controller RPCs are unauthenticated until densord mTLS (#15).",
+                resolved_name,
+                host,
+            )
+        if require_allowed_load_roots:
+            logger.warning(
+                "Worker %s is binding to non-loopback host %s without --allowed-load-roots; "
+                "filesystem LOAD_SHARDS reads are disabled (pass --allowed-load-roots <dirs> or "
+                "--allow-unrestricted-load-roots to allow).",
+                resolved_name,
+                host,
+            )
+        elif parsed_allowed_roots is None and allow_unrestricted_load_roots:
+            logger.warning(
+                "Worker %s is binding to non-loopback host %s with --allow-unrestricted-load-roots; "
+                "any reachable client can request arbitrary .safetensors file reads.",
+                resolved_name,
+                host,
+            )
     try:
         worker = DensorWorker(
             name=resolved_name,
@@ -354,14 +424,16 @@ def run_worker(
             p2p_chunk_bytes=parsed_p2p_chunk,
             p2p_timeout_s=p2p_timeout_s,
             p2p_algo=p2p_algo,
-            allowed_load_roots=_parse_allowed_load_roots(allowed_load_roots),
+            allowed_load_roots=parsed_allowed_roots,
+            auth_token=normalized_auth_token,
+            require_allowed_load_roots=require_allowed_load_roots,
         )
     except Exception:
         srv.close()
         raise
 
     logger.info(
-        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, nvme_arena=%s, compress=%s, wire_dtype=%s)",
+        "Worker %s (%s: %s) listening on %s:%d (lease_ttl=%.1fs, tier1=%s, tier2=%s, vram_budget=%s, ram_budget=%s, nvme_budget=%s, nvme_arena=%s, compress=%s, wire_dtype=%s, auth=%s)",
         worker.name,
         worker.device,
         worker.device_name,
@@ -380,6 +452,7 @@ def run_worker(
         else (f"{worker.store.nvme_arena_bytes}B" if worker.store.tier2_enabled else "disabled"),
         worker.wire_compress.value,
         worker.wire_dtype.value,
+        "enabled" if worker.auth_token is not None else "disabled",
     )
 
     is_main = threading.current_thread() is threading.main_thread()

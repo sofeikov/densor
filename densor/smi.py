@@ -109,14 +109,17 @@ def parse_workers_spec(spec: str) -> list[dict[str, Any]]:
         return []
     if raw.startswith("["):
         data = json.loads(raw)
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for e in data:
+            ep: dict[str, Any] = {
                 "name": e.get("name", f"{e['host']}:{e['port']}"),
                 "host": e["host"],
                 "port": int(e["port"]),
             }
-            for e in data
-        ]
+            if e.get("auth_token") is not None:
+                ep["auth_token"] = str(e["auth_token"])
+            out.append(ep)
+        return out
     endpoints: list[dict[str, Any]] = []
     for item in raw.split(","):
         item = item.strip()
@@ -182,6 +185,7 @@ def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str,
         "status": WorkerStatus.ONLINE,
         "backend": backend,
         "device_name": str(raw.get("device_name") or raw.get("backend") or "Unknown"),
+        "auth_enabled": bool(raw.get("auth_enabled", False)),
         "pid": raw.get("pid"),
         "total_vram_bytes": total_vram,
         "used_vram_bytes": used_vram,
@@ -252,6 +256,7 @@ def _offline_worker_info(ep: dict[str, Any], error: str) -> dict[str, Any]:
         "status": WorkerStatus.OFFLINE,
         "backend": Backend.OFFLINE,
         "device_name": "Worker Offline",
+        "auth_enabled": False,
         "pid": None,
         "total_vram_bytes": 0,
         "used_vram_bytes": 0,
@@ -321,8 +326,9 @@ class ClusterPoller:
                 int(ep["port"]),
                 name=str(ep["name"]) if ep.get("name") is not None else None,
                 timeout=self.timeout,
+                auth_token=str(ep["auth_token"]) if ep.get("auth_token") is not None else None,
             )
-            for ep in self.endpoints
+            for ep in endpoints
         ]
         self._pool: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=max(1, len(self.clients)),
@@ -755,6 +761,7 @@ def collect_snapshot(
             "status": WorkerStatus.LOCAL,
             "backend": Backend.MPS,
             "device_name": dev_name,
+            "auth_enabled": False,
             "pid": None,
             "total_vram_bytes": tier0_total,
             "used_vram_bytes": tier0_used,
