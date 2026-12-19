@@ -91,7 +91,7 @@ def _write_tiny_safetensors(path: Path, tensors: dict[str, torch.Tensor]) -> Non
         path: Output file path.
         tensors: Mapping from tensor name to contiguous CPU tensor.
     """
-    dtype_map = {torch.float32: SafetensorsDtype.F32.value}
+    dtype_map = {torch.float32: "F32"}
     header: dict[str, Any] = {}
     chunks: list[bytes] = []
     offset = 0
