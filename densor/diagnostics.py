@@ -481,7 +481,13 @@ def _inspect_shared_lib_deps(so_path: Path) -> tuple[list[str], list[str]]:
             return missing, mismatched
         lines = proc.stdout.splitlines()[1:]
     elif sys.platform.startswith("linux"):
-        proc = _run_cmd(["ldd", str(so_path)], timeout=1.0)
+        ldd_env: dict[str, str] | None = None
+        torch_lib = torch_root / "lib"
+        if torch_lib.is_dir():
+            ldd_env = dict(os.environ)
+            prev_ld = ldd_env.get("LD_LIBRARY_PATH", "")
+            ldd_env["LD_LIBRARY_PATH"] = f"{torch_lib}:{prev_ld}" if prev_ld else str(torch_lib)
+        proc = _run_cmd(["ldd", str(so_path)], timeout=1.0, env=ldd_env)
         if proc is None or proc.returncode != 0:
             return missing, mismatched
         lines = proc.stdout.splitlines()
