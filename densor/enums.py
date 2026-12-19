@@ -158,6 +158,23 @@ class SafetensorsDtype(StrEnum):
     F8_E5M2 = "float8_e5m2"
 
 
+class SafetensorsSourceKind(StrEnum):
+    """Origin kind for a resolved ``safetensors`` checkpoint shard."""
+
+    LOCAL = "local"
+    HTTP = "http"
+    S3 = "s3"
+    HF = "hf"
+
+
+class SafetensorsScatterMode(StrEnum):
+    """Fallback transfer strategy when workers lack local checkpoint shard files."""
+
+    AUTO = "auto"
+    P2P = "p2p"
+    CONTROLLER = "controller"
+
+
 class InplaceInitOp(StrEnum):
     """Supported worker ``INPLACE_INIT`` operation names."""
 
@@ -453,6 +470,8 @@ __all__ = [
     "SESSION_COMMANDS",
     "SESSION_LIFECYCLE_COMMANDS",
     "SafetensorsDtype",
+    "SafetensorsScatterMode",
+    "SafetensorsSourceKind",
     "SessionStatus",
     "ShardSource",
     "ShardTierSummary",

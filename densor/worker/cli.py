@@ -70,6 +70,21 @@ def _parse_allowed_load_roots(spec: str | None) -> list[str] | None:
     return roots or None
 
 
+def _parse_allowed_http_hosts(spec: str | None) -> list[str] | None:
+    """Parse a comma-separated ``--allowed-http-hosts`` specification.
+
+    Args:
+        spec: Raw CLI or environment variable string.
+
+    Returns:
+        List of non-empty lowercase host patterns, or ``None`` when unset.
+    """
+    if spec is None or not spec.strip():
+        return None
+    hosts = [part.strip().lower() for part in spec.split(",") if part.strip()]
+    return hosts or None
+
+
 _DEFAULT_NOFILE_TARGET: int = 65536
 _NOFILE_WARN_THRESHOLD: int = 4096
 _MACOS_NOFILE_FALLBACK: int = 10240
@@ -228,6 +243,14 @@ def run_worker(
             help="Allow LOAD_SHARDS filesystem reads without --allowed-load-roots even on non-loopback binds.",
         ),
     ] = False,
+    allowed_http_hosts: Annotated[
+        str | None,
+        typer.Option(
+            "--allowed-http-hosts",
+            envvar="DENSOR_ALLOWED_HTTP_HOSTS",
+            help="Optional comma-separated exact or *.suffix host allowlist for HTTP Range LOAD_SHARDS reads.",
+        ),
+    ] = None,
     auth_token: Annotated[
         str | None,
         typer.Option(
@@ -340,6 +363,7 @@ def run_worker(
         nvme_arena_bytes: Optional Tier-2 shared arena file size string (for example ``"256MiB"``).
         allowed_load_roots: Optional comma/colon-separated root directory allowlist for ``LOAD_SHARDS``.
         allow_unrestricted_load_roots: Explicitly permit unrestricted ``LOAD_SHARDS`` reads on non-loopback binds.
+        allowed_http_hosts: Optional comma-separated exact or ``*.suffix`` host allowlist for HTTP Range reads.
         auth_token: Optional shared secret required from controller RPC clients.
         default_lease_ttl: Default controller session lease TTL in seconds.
         reap_interval: Background session-reaper polling interval in seconds.
@@ -378,6 +402,7 @@ def run_worker(
     effective_advertise_host = cleaned_adv_host if cleaned_adv_host not in wildcard_hosts else None
     effective_advertise_port = advertise_port if (advertise_port is not None and advertise_port > 0) else bound_port
     parsed_allowed_roots = _parse_allowed_load_roots(allowed_load_roots)
+    parsed_allowed_http_hosts = _parse_allowed_http_hosts(allowed_http_hosts)
     cleaned_auth = auth_token.strip() if auth_token is not None else ""
     normalized_auth_token: str | None = cleaned_auth if cleaned_auth else None
     is_loopback = _is_loopback_host(host)
@@ -425,6 +450,7 @@ def run_worker(
             p2p_timeout_s=p2p_timeout_s,
             p2p_algo=p2p_algo,
             allowed_load_roots=parsed_allowed_roots,
+            allowed_http_hosts=parsed_allowed_http_hosts,
             auth_token=normalized_auth_token,
             require_allowed_load_roots=require_allowed_load_roots,
         )

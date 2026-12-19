@@ -56,7 +56,7 @@ function mountDispatchTracer(root) {
         "densor.enable_hf() idempotently patches transformers/accelerate so device_map='densor:0' is recognized; non-densor calls pass through untouched.",
         "Controller reads config + only each .safetensors JSON header/metadata (or subfolder/variant/index; no full-file mmap), plans dim-0 row slices, and instantiates a meta-device skeleton.",
         "Bounded LOAD_SHARDS RPCs (metadata only, no tensor payloads) are dispatched in parallel per worker.",
-        "Each worker slices only its assigned dim-0 rows via safetensors.safe_open and copies in 64 MiB chunks directly into Tier-0/Tier-1/Tier-2; missing non-persistent buffers migrate to densor:0.",
+        "Each worker reads only its assigned dim-0 rows via safetensors.safe_open (or coalesced parallel HTTP Range requests for HTTP/S3/HF URLs) directly into Tier-0/Tier-1/Tier-2; local-only files missing on remote workers fan out via donor/seed P2P scatter.",
         "Optional densor.prefetch() / PREFETCH RPC reads Tier-2 shards ahead into Tier-1 pinned RAM; unmodified Qwen2.5-0.5B loads in 1.097 s with +1.1 MiB controller RSS, 0 fallbacks, and exact token parity."
       ]
     },

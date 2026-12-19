@@ -30,6 +30,10 @@ from ..protocol import (
     name_to_dtype,
     unpack_tensor,
 )
+from ..safetensors_http import (
+    HttpRangeClient,
+    parse_allowed_http_hosts,
+)
 from .hardware import (
     _MPS_UNSUPPORTED_DTYPES,
     _is_oom_error,
@@ -91,6 +95,7 @@ class _WorkerCore:
         p2p_timeout_s: float | None = None,
         p2p_algo: P2PAlgorithm | str | None = None,
         allowed_load_roots: Sequence[str | Path] | None = None,
+        allowed_http_hosts: Sequence[str] | None = None,
         auth_token: str | None = None,
         require_allowed_load_roots: bool = False,
     ) -> None:
@@ -119,6 +124,8 @@ class _WorkerCore:
             p2p_algo: Optional collective algorithm override (``"ring"`` or ``"tree"``).
             allowed_load_roots: Optional sequence of root directories permitted for
                 ``LOAD_SHARDS`` safetensors files.
+            allowed_http_hosts: Optional exact or ``*.suffix`` host patterns allowed for
+                HTTP Range ``LOAD_SHARDS`` reads.
             auth_token: Optional shared secret required from controller RPC clients
                 via frame-0 ``AUTH`` handshake before issuing commands.
             require_allowed_load_roots: When ``True`` and ``allowed_load_roots`` is
@@ -156,6 +163,10 @@ class _WorkerCore:
             if allowed_load_roots is not None
             else None
         )
+        self.allowed_http_hosts: tuple[str, ...] | None = parse_allowed_http_hosts(allowed_http_hosts)
+        self._http_range_client: HttpRangeClient = HttpRangeClient()
+        self.http_range_requests: int = 0
+        self.http_range_bytes: int = 0
         cleaned_auth = auth_token.strip() if auth_token is not None else ""
         self.auth_token: str | None = cleaned_auth if cleaned_auth else None
         self.require_allowed_load_roots: bool = bool(require_allowed_load_roots)
@@ -437,6 +448,7 @@ class _WorkerCore:
         p2p.abort_all_p2p_jobs(cast("DensorWorker", self), "worker closing")
         self.peer_table.close_all()
         p2p.join_p2p_jobs(cast("DensorWorker", self), timeout_s=2.0)
+        self._http_range_client.close()
         with self.lock:
             self.store.close()
 

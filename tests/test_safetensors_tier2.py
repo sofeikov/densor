@@ -32,6 +32,7 @@ from densor.enums import (
     MemoryTier,
     RpcCommand,
     SafetensorsDtype,
+    SafetensorsScatterMode,
     TernaryOp,
     UnaryOp,
 )
@@ -1152,6 +1153,7 @@ class AuditRegressionTests(unittest.TestCase):
                     loaded = load_safetensors(
                         src_file,
                         worker_path_map={1: (str(src_dir), str(root / "missing_dir"))},
+                        scatter=SafetensorsScatterMode.CONTROLLER,
                     )
                 self.assertEqual(stream_calls, ["1"])
                 self.assertTrue(torch.equal(loaded["w"].cpu(), w_tensor))

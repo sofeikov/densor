@@ -16,16 +16,28 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
-from .enums import Backend, MemoryTier, RpcCommand, SafetensorsDtype
+from .enums import Backend, MemoryTier, RpcCommand, SafetensorsDtype, SafetensorsScatterMode, SafetensorsSourceKind
 from .logging_utils import get_logger
 from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor
 from .runtime import RUNTIME
+from .safetensors_http import (
+    DEFAULT_HTTP_INITIAL_HEADER_PROBE_BYTES,
+    HttpRangeClient,
+    is_http_url,
+    is_s3_url,
+    redact_url,
+    resolve_http_index_urls,
+    resolve_s3_safetensors_urls,
+    validate_http_url,
+)
 
 logger = get_logger(__name__)
 
 _SAFETENSORS_HEADER_PREFIX = struct.Struct("<Q")
 _SAFETENSORS_HEADER_PREFIX_BYTES = _SAFETENSORS_HEADER_PREFIX.size
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+_DEFAULT_SCATTER_BATCH_BYTES = 64 * 1024 * 1024
+_SCATTER_MAX_JOBS = 32
 
 
 def _compute_nbytes(shape: Sequence[int], dtype: torch.dtype) -> int:
@@ -49,30 +61,36 @@ class SafetensorsTensorInfo:
     """Metadata for one tensor parsed from a ``safetensors`` header."""
 
     name: str
-    path: Path
+    path: Path | None
     dtype_name: str
     shape: tuple[int, ...]
     data_offset: int
+    byte_length: int = 0
+    url: str | None = None
 
 
 @dataclass(frozen=True)
 class _ResolvedSafetensorsFile:
-    """Resolved safetensors shard path with optional HuggingFace Hub coordinates."""
+    """Resolved safetensors shard path or remote URL with optional HF coordinates."""
 
-    path: Path
+    path: Path | None
     source_root: Path | None = None
+    source_kind: SafetensorsSourceKind = SafetensorsSourceKind.LOCAL
+    url: str | None = None
+    http_headers: dict[str, str] | None = None
+    display_path: str = ""
     hf_repo_id: str | None = None
     hf_revision: str | None = None
     hf_filename: str | None = None
     hf_local_files_only: bool = False
 
 
-def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str:
+def _wire_dtype_from_safetensors(name: str, source_label: str | Path, tensor_name: str) -> str:
     """Map a ``safetensors`` JSON dtype name onto a densor wire dtype name.
 
     Args:
         name: Raw safetensors dtype token (for example ``"BF16"``).
-        path: Source checkpoint file path for error messages.
+        source_label: Source checkpoint file path or URL for error messages.
         tensor_name: Tensor key for error messages.
 
     Returns:
@@ -84,12 +102,92 @@ def _wire_dtype_from_safetensors(name: str, path: Path, tensor_name: str) -> str
     try:
         wire = SafetensorsDtype[name.upper()].value
     except KeyError as exc:
-        raise ValueError(f"Unsupported safetensors dtype {name!r} for {tensor_name!r} in {path}") from exc
+        raise ValueError(f"Unsupported safetensors dtype {name!r} for {tensor_name!r} in {source_label}") from exc
     try:
         name_to_dtype(wire)
     except ValueError as exc:
-        raise ValueError(f"Unsupported torch dtype for safetensors {name!r} in {path}") from exc
+        raise ValueError(f"Unsupported torch dtype for safetensors {name!r} in {source_label}") from exc
     return wire
+
+
+def _parse_safetensors_header_bytes(
+    header_bytes: bytes,
+    *,
+    file_size: int | None,
+    data_base: int,
+    source_label: str,
+    path: Path | None,
+    url: str | None = None,
+) -> list[SafetensorsTensorInfo]:
+    """Parse and validate a raw ``safetensors`` JSON header payload.
+
+    Args:
+        header_bytes: Raw UTF-8 JSON header bytes (excluding the 8-byte length prefix).
+        file_size: Total file size in bytes when known, or ``None``.
+        data_base: Byte offset where tensor data begins (``8 + len(header_bytes)``).
+        source_label: Human-readable path or redacted URL for error messages.
+        path: Local file path, or ``None`` for remote HTTP/S3/HF headers.
+        url: Optional remote HTTP/HTTPS URL associated with the shard.
+
+    Returns:
+        List of validated :class:`SafetensorsTensorInfo` records sorted by data offset.
+
+    Raises:
+        ValueError: If the JSON header or any tensor metadata entry is invalid or out of range.
+    """
+    try:
+        header = json.loads(header_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header in {source_label}: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"Malformed safetensors header in {source_label}: expected JSON object")
+    infos: list[SafetensorsTensorInfo] = []
+    for tensor_name, meta in header.items():
+        if tensor_name == "__metadata__":
+            continue
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid safetensors tensor entry {tensor_name!r} in {source_label}")
+        raw_dtype = meta.get("dtype")
+        raw_shape = meta.get("shape")
+        raw_offsets = meta.get("data_offsets")
+        if not isinstance(raw_dtype, str) or not isinstance(raw_shape, list) or not isinstance(raw_offsets, list):
+            raise ValueError(f"Invalid safetensors tensor metadata for {tensor_name!r} in {source_label}")
+        if len(raw_offsets) != 2:
+            raise ValueError(f"Invalid data_offsets for {tensor_name!r} in {source_label}")
+        for dim_val in raw_shape:
+            if not isinstance(dim_val, int) or isinstance(dim_val, bool) or dim_val < 0:
+                raise ValueError(f"Invalid safetensors shape dimension {dim_val!r} for {tensor_name!r} in {source_label}")
+        for off_val in raw_offsets:
+            if not isinstance(off_val, int) or isinstance(off_val, bool) or off_val < 0:
+                raise ValueError(f"Invalid safetensors data offset {off_val!r} for {tensor_name!r} in {source_label}")
+        dtype_name = _wire_dtype_from_safetensors(raw_dtype, source_label, str(tensor_name))
+        dtype = name_to_dtype(dtype_name)
+        shape = tuple(int(d) for d in raw_shape)
+        start = int(raw_offsets[0])
+        end = int(raw_offsets[1])
+        expected = _compute_nbytes(shape, dtype)
+        if start < 0 or end < start or (file_size is not None and end > file_size - data_base):
+            raise ValueError(
+                f"Out-of-range safetensors data offsets [{start}, {end}) for {tensor_name!r} in {source_label}"
+            )
+        if end - start != expected:
+            raise ValueError(
+                f"Safetensors byte length mismatch for {tensor_name!r} in {source_label}: "
+                f"offsets span {end - start} bytes, expected {expected}"
+            )
+        infos.append(
+            SafetensorsTensorInfo(
+                name=str(tensor_name),
+                path=path,
+                dtype_name=dtype_name,
+                shape=shape,
+                data_offset=data_base + start,
+                byte_length=expected,
+                url=url,
+            )
+        )
+    infos.sort(key=lambda info: info.data_offset)
+    return infos
 
 
 def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTensorInfo]]:
@@ -129,56 +227,99 @@ def parse_safetensors_header(path: str | Path) -> tuple[Path, list[SafetensorsTe
                 f"(max {_MAX_SAFETENSORS_HEADER_BYTES}, file size {file_size})"
             )
         header_bytes = fh.read(header_len)
-    try:
-        header = json.loads(header_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Malformed safetensors JSON header in {p}: {exc}") from exc
-    if not isinstance(header, dict):
-        raise ValueError(f"Malformed safetensors header in {p}: expected JSON object")
     data_base = _SAFETENSORS_HEADER_PREFIX_BYTES + header_len
-    infos: list[SafetensorsTensorInfo] = []
-    for tensor_name, meta in header.items():
-        if tensor_name == "__metadata__":
-            continue
-        if not isinstance(meta, dict):
-            raise ValueError(f"Invalid safetensors tensor entry {tensor_name!r} in {p}")
-        raw_dtype = meta.get("dtype")
-        raw_shape = meta.get("shape")
-        raw_offsets = meta.get("data_offsets")
-        if not isinstance(raw_dtype, str) or not isinstance(raw_shape, list) or not isinstance(raw_offsets, list):
-            raise ValueError(f"Invalid safetensors tensor metadata for {tensor_name!r} in {p}")
-        if len(raw_offsets) != 2:
-            raise ValueError(f"Invalid data_offsets for {tensor_name!r} in {p}")
-        for dim_val in raw_shape:
-            if not isinstance(dim_val, int) or isinstance(dim_val, bool) or dim_val < 0:
-                raise ValueError(f"Invalid safetensors shape dimension {dim_val!r} for {tensor_name!r} in {p}")
-        for off_val in raw_offsets:
-            if not isinstance(off_val, int) or isinstance(off_val, bool) or off_val < 0:
-                raise ValueError(f"Invalid safetensors data offset {off_val!r} for {tensor_name!r} in {p}")
-        dtype_name = _wire_dtype_from_safetensors(raw_dtype, p, str(tensor_name))
-        dtype = name_to_dtype(dtype_name)
-        shape = tuple(int(d) for d in raw_shape)
-        start = int(raw_offsets[0])
-        end = int(raw_offsets[1])
-        expected = _compute_nbytes(shape, dtype)
-        if start < 0 or end < start or end > file_size - data_base:
-            raise ValueError(f"Out-of-range safetensors data offsets [{start}, {end}) for {tensor_name!r} in {p}")
-        if end - start != expected:
-            raise ValueError(
-                f"Safetensors byte length mismatch for {tensor_name!r} in {p}: "
-                f"offsets span {end - start} bytes, expected {expected}"
-            )
-        infos.append(
-            SafetensorsTensorInfo(
-                name=str(tensor_name),
-                path=p,
-                dtype_name=dtype_name,
-                shape=shape,
-                data_offset=data_base + start,
-            )
-        )
-    infos.sort(key=lambda info: info.data_offset)
+    infos = _parse_safetensors_header_bytes(
+        header_bytes,
+        file_size=file_size,
+        data_base=data_base,
+        source_label=str(p),
+        path=p,
+    )
     return p, infos
+
+
+def parse_safetensors_header_http(
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    client: HttpRangeClient | None = None,
+    allowed_http_hosts: Sequence[str] | None = None,
+) -> tuple[str, list[SafetensorsTensorInfo], int | None]:
+    """Read only a remote ``safetensors`` JSON header using HTTP ``Range`` requests.
+
+    Fetches an initial 64 KiB probe (clamped at EOF) and issues at most one additional
+    Range request when the JSON header extends past the probe.
+
+    Args:
+        url: Remote HTTP/HTTPS URL of a ``.safetensors`` file.
+        headers: Optional extra HTTP request headers.
+        client: Optional reusable :class:`HttpRangeClient` instance.
+        allowed_http_hosts: Optional host allowlist checked on initial URL and redirects.
+
+    Returns:
+        Tuple of ``(url, tensor_infos, total_file_size_or_none)``.
+
+    Raises:
+        ValueError: If the header is truncated, oversized, malformed, or out of range.
+        PermissionError: If URL validation fails.
+    """
+    validate_http_url(url, allowed_http_hosts=allowed_http_hosts)
+    owns_client = client is None
+    http_client = client if client is not None else HttpRangeClient()
+    source_label = redact_url(url)
+    try:
+        probe_bytes, total_size = http_client.fetch_range(
+            url,
+            0,
+            DEFAULT_HTTP_INITIAL_HEADER_PROBE_BYTES,
+            headers=headers,
+            allowed_http_hosts=allowed_http_hosts,
+            allow_clamp=True,
+        )
+        if len(probe_bytes) < _SAFETENSORS_HEADER_PREFIX_BYTES:
+            raise ValueError(f"Invalid remote safetensors file (too small): {source_label}")
+        header_len = int(_SAFETENSORS_HEADER_PREFIX.unpack(probe_bytes[:_SAFETENSORS_HEADER_PREFIX_BYTES])[0])
+        header_end = _SAFETENSORS_HEADER_PREFIX_BYTES + header_len
+        if (
+            header_len == 0
+            or header_len > _MAX_SAFETENSORS_HEADER_BYTES
+            or (total_size is not None and header_end > total_size)
+        ):
+            raise ValueError(
+                f"Invalid safetensors header length {header_len} for {source_label} "
+                f"(max {_MAX_SAFETENSORS_HEADER_BYTES}, file size {total_size})"
+            )
+        if header_end <= len(probe_bytes):
+            header_bytes = probe_bytes[_SAFETENSORS_HEADER_PREFIX_BYTES:header_end]
+        else:
+            extra_bytes, total_extra = http_client.fetch_range(
+                url,
+                len(probe_bytes),
+                header_end,
+                headers=headers,
+                allowed_http_hosts=allowed_http_hosts,
+            )
+            if total_size is None and total_extra is not None:
+                total_size = total_extra
+            if total_size is not None and header_end > total_size:
+                raise ValueError(
+                    f"Invalid safetensors header length {header_len} for {source_label} "
+                    f"(file size {total_size})"
+                )
+            header_bytes = probe_bytes[_SAFETENSORS_HEADER_PREFIX_BYTES:] + extra_bytes
+    finally:
+        if owns_client:
+            http_client.close()
+
+    infos = _parse_safetensors_header_bytes(
+        header_bytes,
+        file_size=total_size,
+        data_base=_SAFETENSORS_HEADER_PREFIX_BYTES + header_len,
+        source_label=source_label,
+        path=None,
+        url=url,
+    )
+    return url, infos, total_size
 
 
 def _files_from_index(index_path: Path) -> list[Path]:
@@ -285,6 +426,86 @@ def _resolve_directory_safetensors(
     return files
 
 
+def _resolve_hf_auth_headers(token: str | bool | None, base_headers: Mapping[str, str] | None) -> dict[str, str] | None:
+    """Build merged HTTP headers including a Bearer token for HuggingFace Hub requests.
+
+    Args:
+        token: Optional HuggingFace token string or boolean.
+        base_headers: Optional caller-supplied headers.
+
+    Returns:
+        Merged header dictionary, or ``None`` when no headers are required.
+    """
+    merged: dict[str, str] = {str(k): str(v) for k, v in base_headers.items()} if base_headers else {}
+    has_auth = any(k.lower() == "authorization" for k in merged)
+    if not has_auth:
+        token_str: str | None = None
+        if isinstance(token, str) and token.strip():
+            token_str = token.strip()
+        elif token is True:
+            try:
+                hf_hub: Any = importlib.import_module("huggingface_hub")
+                get_tok = getattr(hf_hub, "get_token", None)
+                if callable(get_tok):
+                    resolved = get_tok()
+                    if isinstance(resolved, str) and resolved.strip():
+                        token_str = resolved.strip()
+            except Exception:
+                token_str = None
+        if token_str is not None:
+            merged["Authorization"] = f"Bearer {token_str}"
+    return merged or None
+
+
+def _select_hf_repo_filenames(
+    all_files: Sequence[str],
+    *,
+    subfolder: str,
+    variant: str | None,
+) -> tuple[str | None, list[str]]:
+    """Select an index JSON or direct shard filenames from a HuggingFace repo file listing.
+
+    Args:
+        all_files: Relative POSIX paths reported by ``HfApi.list_repo_files``.
+        subfolder: Optional subfolder prefix inside the repository.
+        variant: Optional HuggingFace checkpoint variant name.
+
+    Returns:
+        Tuple of ``(index_filename_or_none, direct_shard_filenames)``.
+    """
+    prefix = f"{subfolder.strip('/')}/" if subfolder else ""
+    direct_files = [
+        f for f in all_files
+        if f.startswith(prefix) and "/" not in f[len(prefix) :]
+    ]
+    file_set = set(direct_files)
+    if variant:
+        for idx_name in (
+            f"{prefix}model.safetensors.index.{variant}.json",
+            f"{prefix}model.{variant}.safetensors.index.json",
+        ):
+            if idx_name in file_set:
+                return idx_name, []
+        for direct_name in (
+            f"{prefix}model.{variant}.safetensors",
+            f"{prefix}model-{variant}.safetensors",
+        ):
+            if direct_name in file_set:
+                return None, [direct_name]
+        matched = sorted(
+            f for f in direct_files
+            if f.endswith(".safetensors") and (f".{variant}." in f or f.endswith(f".{variant}.safetensors"))
+        )
+        return None, matched
+    default_idx = f"{prefix}model.safetensors.index.json"
+    if default_idx in file_set:
+        return default_idx, []
+    default_direct = f"{prefix}model.safetensors"
+    if default_direct in file_set:
+        return None, [default_direct]
+    return None, sorted(f for f in direct_files if f.endswith(".safetensors"))
+
+
 def _resolve_safetensors_entries(
     source: str | Path | os.PathLike[str] | Sequence[str | Path | os.PathLike[str]],
     *,
@@ -294,17 +515,24 @@ def _resolve_safetensors_entries(
     token: str | bool | None = None,
     subfolder: str = "",
     variant: str | None = None,
+    http_range: bool = True,
+    http_headers: Mapping[str, str] | None = None,
+    allow_remote_http: bool = True,
 ) -> list[_ResolvedSafetensorsFile]:
-    """Resolve local files, directories, indexes, or an HF repo id with HF coordinates.
+    """Resolve local files, directories, indexes, HTTP/S3 URLs, or an HF repo id.
 
     Args:
-        source: Single file, directory, index file, sequence of files, or HuggingFace repo id.
+        source: Single file, directory, index file, HTTP/HTTPS URL, ``s3://`` URI,
+            sequence of sources, or HuggingFace repo id.
         revision: Optional HuggingFace revision.
         cache_dir: Optional HuggingFace cache directory.
         local_files_only: Restrict HuggingFace resolution to already-cached files.
         token: Optional HuggingFace auth token.
-        subfolder: Optional checkpoint subfolder inside a local directory or HF repo.
+        subfolder: Optional checkpoint subfolder inside a local directory, S3 prefix, or HF repo.
         variant: Optional HuggingFace checkpoint variant name.
+        http_range: Enable HTTP Range resolution for HTTP, S3, and HF sources.
+        http_headers: Optional extra HTTP request headers.
+        allow_remote_http: When ``False``, restrict resolution to local filesystem paths.
 
     Returns:
         Ordered list of :class:`_ResolvedSafetensorsFile` entries.
@@ -312,26 +540,84 @@ def _resolve_safetensors_entries(
     Raises:
         FileNotFoundError: If no safetensors files can be resolved.
         ValueError: If a local file is not a safetensors file or an index is invalid.
-        RuntimeError: If a non-existent repo id requires ``huggingface_hub`` and it is missing.
+        RuntimeError: If a remote source requires an optional dependency that is missing.
         TypeError: If ``source`` has an unsupported type.
     """
+    hdrs_copy: dict[str, str] | None = (
+        {str(k): str(v) for k, v in http_headers.items()} if http_headers else None
+    )
     if isinstance(source, (str, Path, os.PathLike)):
-        raw = str(os.fspath(source))
+        raw = str(os.fspath(source)).strip()
+        if is_http_url(raw):
+            if not allow_remote_http:
+                raise ValueError(f"Remote HTTP URL cannot be resolved to a local Path: {redact_url(raw)}")
+            if not http_range:
+                raise ValueError(
+                    f"Loading from HTTP/HTTPS URL requires http_range=True: {redact_url(raw)}"
+                )
+            parsed_path = raw.split("?", 1)[0].split("#", 1)[0].lower()
+            if parsed_path.endswith(".json"):
+                http_client = HttpRangeClient()
+                try:
+                    shard_urls = resolve_http_index_urls(raw, client=http_client, headers=hdrs_copy)
+                finally:
+                    http_client.close()
+                return [
+                    _ResolvedSafetensorsFile(
+                        path=None,
+                        source_kind=SafetensorsSourceKind.HTTP,
+                        url=s_url,
+                        http_headers=hdrs_copy,
+                        display_path=redact_url(s_url),
+                    )
+                    for s_url in shard_urls
+                ]
+            validate_http_url(raw)
+            return [
+                _ResolvedSafetensorsFile(
+                    path=None,
+                    source_kind=SafetensorsSourceKind.HTTP,
+                    url=raw,
+                    http_headers=hdrs_copy,
+                    display_path=redact_url(raw),
+                )
+            ]
+
+        if is_s3_url(raw):
+            if not allow_remote_http:
+                raise ValueError(f"Remote S3 URI cannot be resolved to a local Path: {raw}")
+            if not http_range:
+                raise ValueError(f"Loading from s3:// URI requires http_range=True: {raw}")
+            s3_pairs = resolve_s3_safetensors_urls(raw, subfolder=subfolder, variant=variant)
+            return [
+                _ResolvedSafetensorsFile(
+                    path=None,
+                    source_kind=SafetensorsSourceKind.S3,
+                    url=presigned_url,
+                    http_headers=hdrs_copy,
+                    display_path=display_uri,
+                )
+                for display_uri, presigned_url in s3_pairs
+            ]
+
+        if "://" in raw and not isinstance(source, os.PathLike):
+            raise PermissionError(f"Unsupported checkpoint URI scheme: {raw.split('://', 1)[0]!r}")
+
         p = Path(raw).expanduser()
         if p.exists():
             abs_p = Path(os.path.abspath(str(p)))
             if abs_p.is_dir():
                 dir_files = _resolve_directory_safetensors(abs_p, subfolder=subfolder, variant=variant)
-                return [_ResolvedSafetensorsFile(path=f, source_root=abs_p) for f in dir_files]
+                return [_ResolvedSafetensorsFile(path=f, source_root=abs_p, display_path=str(f)) for f in dir_files]
             if abs_p.suffix.lower() == ".json":
                 return [
-                    _ResolvedSafetensorsFile(path=f, source_root=abs_p.parent)
+                    _ResolvedSafetensorsFile(path=f, source_root=abs_p.parent, display_path=str(f))
                     for f in _files_from_index(abs_p)
                 ]
             if abs_p.is_file():
                 if abs_p.suffix.lower() != ".safetensors":
                     raise ValueError(f"Not a safetensors file: {p}")
-                return [_ResolvedSafetensorsFile(path=abs_p, source_root=abs_p.parent)]
+                return [_ResolvedSafetensorsFile(path=abs_p, source_root=abs_p.parent, display_path=str(abs_p))]
         looks_local = (
             isinstance(source, os.PathLike)
             or raw.startswith(("/", "./", "../", "~", "\\"))
@@ -347,6 +633,7 @@ def _resolve_safetensors_entries(
             raise RuntimeError(
                 f"Path {raw!r} does not exist locally and huggingface_hub is required to resolve repo ids"
             ) from exc
+
         prefix = f"{subfolder.strip('/')}/" if subfolder else ""
         if variant:
             patterns = [
@@ -359,6 +646,115 @@ def _resolve_safetensors_entries(
                 f"{prefix}*.safetensors",
                 f"{prefix}*.safetensors.index.json",
             ]
+        hf_hub_url_fn = getattr(huggingface_hub, "hf_hub_url", None)
+        hf_headers = _resolve_hf_auth_headers(token, hdrs_copy)
+
+        def _make_hf_url(rel_name: str) -> str | None:
+            if not (http_range and allow_remote_http and callable(hf_hub_url_fn)):
+                return None
+            try:
+                return str(hf_hub_url_fn(repo_id=raw, filename=rel_name, revision=revision))
+            except TypeError:
+                return str(hf_hub_url_fn(raw, rel_name))
+
+        # 1. Prefer already-cached local HF snapshot when available (and attach hf_hub_url for remote workers).
+        try:
+            cached_snap = Path(
+                huggingface_hub.snapshot_download(
+                    repo_id=raw,
+                    revision=revision,
+                    cache_dir=str(cache_dir) if cache_dir is not None else None,
+                    allow_patterns=patterns,
+                    local_files_only=True,
+                    token=token,
+                )
+            )
+            cached_files = _resolve_directory_safetensors(cached_snap, subfolder=subfolder, variant=variant)
+            entries: list[_ResolvedSafetensorsFile] = []
+            for f in cached_files:
+                try:
+                    rel_name = f.relative_to(cached_snap).as_posix()
+                except ValueError:
+                    rel_name = f.name
+                entries.append(
+                    _ResolvedSafetensorsFile(
+                        path=f,
+                        source_root=cached_snap,
+                        source_kind=SafetensorsSourceKind.HF if http_range else SafetensorsSourceKind.LOCAL,
+                        url=_make_hf_url(rel_name),
+                        http_headers=hf_headers if http_range else None,
+                        display_path=str(f),
+                        hf_repo_id=raw,
+                        hf_revision=revision,
+                        hf_filename=rel_name,
+                        hf_local_files_only=local_files_only,
+                    )
+                )
+            return entries
+        except Exception as cache_exc:
+            if local_files_only:
+                raise cache_exc
+
+        # 2. Not cached locally: list repo files via HfApi and resolve shards over HTTP Range.
+        hf_api_cls = getattr(huggingface_hub, "HfApi", None)
+        if http_range and allow_remote_http and callable(hf_api_cls) and callable(hf_hub_url_fn):
+            try:
+                api_client = hf_api_cls(token=token) if token is not None else hf_api_cls()
+                repo_files = list(api_client.list_repo_files(repo_id=raw, revision=revision))
+                idx_name, direct_names = _select_hf_repo_filenames(
+                    repo_files,
+                    subfolder=subfolder,
+                    variant=variant,
+                )
+                selected_names: list[str]
+                if idx_name is not None:
+                    idx_url = _make_hf_url(idx_name)
+                    if idx_url is None:
+                        raise RuntimeError(f"Failed to construct HuggingFace URL for {idx_name}")
+                    http_client = HttpRangeClient()
+                    try:
+                        raw_idx = http_client.fetch_json(idx_url, headers=hf_headers)
+                    finally:
+                        http_client.close()
+                    weight_map = raw_idx.get("weight_map") if isinstance(raw_idx, dict) else None
+                    if not isinstance(weight_map, dict) or not weight_map:
+                        raise ValueError(f"Invalid HF safetensors index (missing weight_map): {raw}/{idx_name}")
+                    idx_parent = idx_name.rsplit("/", 1)[0] + "/" if "/" in idx_name else ""
+                    selected_names = []
+                    for shard_name in sorted({str(v) for v in weight_map.values()}):
+                        if not shard_name or shard_name.startswith("/") or ".." in shard_name.split("/") or "\\" in shard_name:
+                            raise ValueError(f"Invalid HF index shard filename: {shard_name!r}")
+                        selected_names.append(f"{idx_parent}{shard_name}")
+                else:
+                    selected_names = direct_names
+                if selected_names:
+                    remote_entries: list[_ResolvedSafetensorsFile] = []
+                    for rel_name in selected_names:
+                        shard_url = _make_hf_url(rel_name)
+                        if shard_url is None:
+                            raise RuntimeError(f"Failed to construct HuggingFace URL for {rel_name}")
+                        remote_entries.append(
+                            _ResolvedSafetensorsFile(
+                                path=None,
+                                source_kind=SafetensorsSourceKind.HF,
+                                url=shard_url,
+                                http_headers=hf_headers,
+                                display_path=f"{raw}/{rel_name}",
+                                hf_repo_id=raw,
+                                hf_revision=revision,
+                                hf_filename=rel_name,
+                                hf_local_files_only=False,
+                            )
+                        )
+                    return remote_entries
+            except Exception as api_exc:
+                logger.debug(
+                    "HF HTTP Range discovery unavailable for %s (%s); falling back to snapshot_download",
+                    raw,
+                    api_exc,
+                )
+
+        # 3. Fallback: full snapshot_download when HfApi/HTTP Range discovery is disabled or unavailable.
         snapshot = Path(
             huggingface_hub.snapshot_download(
                 repo_id=raw,
@@ -370,7 +766,7 @@ def _resolve_safetensors_entries(
             )
         )
         hf_files = _resolve_directory_safetensors(snapshot, subfolder=subfolder, variant=variant)
-        entries: list[_ResolvedSafetensorsFile] = []
+        entries = []
         for f in hf_files:
             try:
                 rel_name = f.relative_to(snapshot).as_posix()
@@ -380,6 +776,10 @@ def _resolve_safetensors_entries(
                 _ResolvedSafetensorsFile(
                     path=f,
                     source_root=snapshot,
+                    source_kind=SafetensorsSourceKind.HF,
+                    url=_make_hf_url(rel_name),
+                    http_headers=hf_headers if http_range else None,
+                    display_path=str(f),
                     hf_repo_id=raw,
                     hf_revision=revision,
                     hf_filename=rel_name,
@@ -400,6 +800,9 @@ def _resolve_safetensors_entries(
                     token=token,
                     subfolder=subfolder,
                     variant=variant,
+                    http_range=http_range,
+                    http_headers=hdrs_copy,
+                    allow_remote_http=allow_remote_http,
                 )
             )
         return resolved_entries
@@ -432,20 +835,26 @@ def resolve_safetensors_paths(
 
     Raises:
         FileNotFoundError: If no safetensors files can be resolved.
-        ValueError: If a local file is not a safetensors file or an index is invalid.
+        ValueError: If a local file is not a safetensors file, an index is invalid,
+            or a remote HTTP/S3 URI is passed.
     """
-    return [
-        entry.path
-        for entry in _resolve_safetensors_entries(
-            source,
-            revision=revision,
-            cache_dir=cache_dir,
-            local_files_only=local_files_only,
-            token=token,
-            subfolder=subfolder,
-            variant=variant,
-        )
-    ]
+    entries = _resolve_safetensors_entries(
+        source,
+        revision=revision,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+        token=token,
+        subfolder=subfolder,
+        variant=variant,
+        http_range=False,
+        allow_remote_http=False,
+    )
+    out: list[Path] = []
+    for entry in entries:
+        if entry.path is None:
+            raise ValueError(f"Remote safetensors entry has no local path: {entry.display_path}")
+        out.append(entry.path)
+    return out
 
 
 def _map_worker_path(
@@ -463,8 +872,10 @@ def _map_worker_path(
         worker_path_map: Optional per-worker path or prefix remapping table.
 
     Returns:
-        Path string sent to the worker in ``LOAD_SHARDS``.
+        Path string sent to the worker in ``LOAD_SHARDS`` (empty for remote-only URLs).
     """
+    if file_entry.path is None:
+        return ""
     if worker_path_map is not None:
         spec = worker_path_map.get(w_idx)
         if spec is None:
@@ -579,33 +990,590 @@ def _stream_missing_shards(
                     tier2_sids.setdefault(w_idx, []).append(sid)
 
 
+def _resolve_scatter_batch_bytes() -> int:
+    """Resolve the staging batch size cap for local-only P2P scatter waves.
+
+    Returns:
+        Maximum staging bytes per P2P scatter wave (defaults to 64 MiB).
+    """
+    raw = os.environ.get("DENSOR_SCATTER_BATCH_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_SCATTER_BATCH_BYTES
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return _DEFAULT_SCATTER_BATCH_BYTES
+    return max(64 * 1024, parsed)
+
+
+def _resolve_scatter_seed_worker(
+    cluster: Any,
+    scatter_seed_worker: int | str | None,
+    candidate_workers: Collection[int],
+) -> int:
+    """Resolve the seed worker index used when no worker has a local copy of a shard file.
+
+    Args:
+        cluster: Active cluster client.
+        scatter_seed_worker: Optional explicit worker index or worker name.
+        candidate_workers: Worker indices missing shards for this file.
+
+    Returns:
+        Validated worker index inside ``[0, len(cluster.workers))``.
+
+    Raises:
+        ValueError: If ``scatter_seed_worker`` is out of range or unknown.
+    """
+    n_workers = len(cluster.workers)
+    if scatter_seed_worker is not None:
+        if isinstance(scatter_seed_worker, bool):
+            raise ValueError(f"Invalid scatter_seed_worker: {scatter_seed_worker!r}")
+        if isinstance(scatter_seed_worker, int):
+            if 0 <= scatter_seed_worker < n_workers:
+                return int(scatter_seed_worker)
+            raise ValueError(
+                f"scatter_seed_worker index {scatter_seed_worker} out of range for {n_workers} worker(s)"
+            )
+        target_name = str(scatter_seed_worker)
+        for idx, w in enumerate(cluster.workers):
+            if str(w.name) == target_name:
+                return idx
+        raise ValueError(f"Unknown scatter_seed_worker name: {scatter_seed_worker!r}")
+    if 0 in candidate_workers:
+        return 0
+    return min(candidate_workers) if candidate_workers else 0
+
+
+def _free_worker_shards_best_effort(cluster: Any, by_worker: Mapping[int, list[int]]) -> None:
+    """Best-effort ``FREE`` RPC cleanup for temporary scatter shards.
+
+    Args:
+        cluster: Active cluster client.
+        by_worker: Mapping from worker index to temporary shard IDs.
+    """
+    n_workers = len(cluster.workers)
+    items = [
+        (w_idx, {"cmd": RpcCommand.FREE, "shard_ids": sids}, b"")
+        for w_idx, sids in by_worker.items()
+        if sids and 0 <= w_idx < n_workers
+    ]
+    if not items:
+        return
+    try:
+        cluster.call_rpc(items, op_name="densor::load_scatter_free")
+    except Exception:
+        pass
+
+
+def _compute_desc_nbytes(desc: Mapping[str, Any]) -> int:
+    """Compute contiguous output byte size for a shard descriptor.
+
+    Args:
+        desc: Shard descriptor dictionary containing ``shape`` and ``dtype``.
+
+    Returns:
+        Byte count of the shard tensor.
+    """
+    dtype = name_to_dtype(str(desc["dtype"]))
+    shape = [int(d) for d in desc["shape"]]
+    return _compute_nbytes(shape, dtype)
+
+
+def _scatter_donor_file_p2p(
+    cluster: Any,
+    controller: Any,
+    donor_w: int,
+    donor_path: str,
+    items_for_file: list[tuple[int, dict[str, Any]]],
+    tier2_sids: dict[int, list[int]],
+    *,
+    batch_bytes: int,
+) -> None:
+    """Scatter missing shard slices from a donor worker that has the file locally.
+
+    The controller sends zero tensor payload bytes: the donor worker reads missing
+    slices from local disk into temporary shards and streams them via P2P
+    ``SEND_SHARD`` / ``RECV_SHARD`` jobs in bounded parallel waves.
+
+    Args:
+        cluster: Active cluster client.
+        controller: Active ``ControllerP2P`` instance.
+        donor_w: Worker index owning the local file.
+        donor_path: Worker-local path on ``donor_w``.
+        items_for_file: Missing ``(dst_worker_idx, desc)`` pairs for this file.
+        tier2_sids: Mapping accumulating Tier-2 shard IDs per worker for optional prefetch.
+        batch_bytes: Maximum staged byte volume per wave.
+    """
+    owner_pid = os.getpid()
+    chunk_bytes = int(getattr(controller, "chunk_bytes", 4 * 1024 * 1024))
+    waves: list[list[tuple[int, dict[str, Any]]]] = []
+    cur_wave: list[tuple[int, dict[str, Any]]] = []
+    cur_bytes = 0
+    for item in items_for_file:
+        nbytes = _compute_desc_nbytes(item[1])
+        if cur_wave and (cur_bytes + nbytes > batch_bytes or len(cur_wave) * 2 >= _SCATTER_MAX_JOBS):
+            waves.append(cur_wave)
+            cur_wave = []
+            cur_bytes = 0
+        cur_wave.append(item)
+        cur_bytes += nbytes
+    if cur_wave:
+        waves.append(cur_wave)
+
+    for wave in waves:
+        temp_sids: list[int] = []
+        donor_descs: list[dict[str, Any]] = []
+        wave_meta: list[tuple[int, dict[str, Any], int, int, int]] = []
+        for dst_w, desc in wave:
+            temp_sid = next(RUNTIME._shard_counter)
+            temp_sids.append(temp_sid)
+            dtype = name_to_dtype(str(desc["dtype"]))
+            shape = [int(d) for d in desc["shape"]]
+            numel = 1
+            for d in shape:
+                numel *= d
+            itemsize = torch.empty((), dtype=dtype).element_size()
+            chunk_elems = max(1, chunk_bytes // max(1, itemsize))
+            donor_desc: dict[str, Any] = {
+                "shard_id": temp_sid,
+                "path": donor_path,
+                "name": str(desc["name"]),
+                "start": int(desc.get("start", 0)),
+                "end": int(desc.get("end", 0)),
+                "shape": shape,
+                "dtype": str(desc["dtype"]),
+                "storage_id": desc.get("storage_id"),
+                "session_id": desc.get("session_id", RUNTIME.session_id),
+                "owner_pid": desc.get("owner_pid", owner_pid),
+            }
+            if "tier" in desc:
+                donor_desc["tier"] = desc["tier"]
+            donor_descs.append(donor_desc)
+            wave_meta.append((dst_w, desc, temp_sid, numel, chunk_elems))
+
+        try:
+            cluster.call_rpc(
+                [(donor_w, {"cmd": RpcCommand.LOAD_SHARDS, "shards": donor_descs}, b"")],
+                op_name="densor::load_safetensors_donor",
+            )
+            jobs: list[tuple[int, dict[str, Any]]] = []
+            recv_job_targets: list[tuple[int, int, int]] = []
+            for dst_w, desc, temp_sid, numel, chunk_elems in wave_meta:
+                dst_sid = int(desc["shard_id"])
+                storage_id = int(desc["storage_id"])
+                common_meta: dict[str, Any] = {
+                    "storage_id": storage_id,
+                    "session_id": desc.get("session_id", RUNTIME.session_id),
+                    "owner_pid": desc.get("owner_pid", owner_pid),
+                    "start": int(desc.get("start", 0)),
+                    "end": int(desc.get("end", 0)),
+                }
+                if "tier" in desc:
+                    common_meta["tier"] = desc["tier"]
+                job_id = controller.new_job_id("scatter")
+                if dst_w == donor_w:
+                    jobs.append(
+                        (
+                            donor_w,
+                            {
+                                **common_meta,
+                                "cmd": RpcCommand.SEND_SHARD,
+                                "job_id": job_id,
+                                "peer_id": None,
+                                "src_id": temp_sid,
+                                "src_view": None,
+                                "src_elem_start": 0,
+                                "out_id": dst_sid,
+                                "out_view": None,
+                                "dest_elem_start": 0,
+                                "elem_count": numel,
+                                "chunk_elems": chunk_elems,
+                                "dtype": str(desc["dtype"]),
+                                "out_dtype": str(desc["dtype"]),
+                                "out_shape": [int(d) for d in desc["shape"]],
+                            },
+                        )
+                    )
+                    recv_job_targets.append((len(jobs) - 1, dst_w, dst_sid))
+                else:
+                    jobs.append(
+                        (
+                            donor_w,
+                            {
+                                **common_meta,
+                                "cmd": RpcCommand.SEND_SHARD,
+                                "job_id": job_id,
+                                "peer_id": dst_w,
+                                "src_id": temp_sid,
+                                "src_view": None,
+                                "src_elem_start": 0,
+                                "elem_count": numel,
+                                "chunk_elems": chunk_elems,
+                                "dtype": str(desc["dtype"]),
+                            },
+                        )
+                    )
+                    jobs.append(
+                        (
+                            dst_w,
+                            {
+                                **common_meta,
+                                "cmd": RpcCommand.RECV_SHARD,
+                                "job_id": job_id,
+                                "peer_id": donor_w,
+                                "out_id": dst_sid,
+                                "out_view": None,
+                                "dest_elem_start": 0,
+                                "elem_count": numel,
+                                "chunk_elems": chunk_elems,
+                                "dtype": str(desc["dtype"]),
+                                "out_dtype": str(desc["dtype"]),
+                                "out_shape": [int(d) for d in desc["shape"]],
+                            },
+                        )
+                    )
+                    recv_job_targets.append((len(jobs) - 1, dst_w, dst_sid))
+
+            results = RUNTIME._p2p_safe_dispatch(jobs)
+            for job_idx, dst_w, dst_sid in recv_job_targets:
+                res = results[job_idx]
+                desc = next(d for w_i, d in wave if w_i == dst_w and int(d["shard_id"]) == dst_sid)
+                res_tier = MemoryTier(str(res.get("tier", MemoryTier.TIER0)))
+                _update_shard_tier(int(desc["storage_id"]), dst_sid, res_tier)
+                if res_tier == MemoryTier.TIER2:
+                    tier2_sids.setdefault(dst_w, []).append(dst_sid)
+        finally:
+            _free_worker_shards_best_effort(cluster, {donor_w: temp_sids})
+
+
+def _scatter_seed_file_p2p(
+    cluster: Any,
+    controller: Any,
+    resolved_path: Path,
+    seed_w: int,
+    items_for_file: list[tuple[int, dict[str, Any]]],
+    tier2_sids: dict[int, list[int]],
+    *,
+    batch_bytes: int,
+) -> None:
+    """Upload bounded tensor staging batches to one seed worker and scatter via P2P.
+
+    Args:
+        cluster: Active cluster client.
+        controller: Active ``ControllerP2P`` instance.
+        resolved_path: Local safetensors file path on the controller.
+        seed_w: Selected seed worker index.
+        items_for_file: Missing ``(dst_worker_idx, desc)`` pairs for this file.
+        tier2_sids: Mapping accumulating Tier-2 shard IDs per worker for optional prefetch.
+        batch_bytes: Maximum staged tensor byte volume per ``PUT`` wave.
+    """
+    owner_pid = os.getpid()
+    chunk_bytes = int(getattr(controller, "chunk_bytes", 4 * 1024 * 1024))
+    by_tensor: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for item in items_for_file:
+        by_tensor.setdefault(str(item[1]["name"]), []).append(item)
+
+    with safe_open(str(resolved_path), framework="pt", device=str(Backend.CPU)) as fh:
+        for tensor_name, t_items in by_tensor.items():
+            t_items.sort(key=lambda pair: (int(pair[1].get("start", 0)), int(pair[1].get("end", 0))))
+            first_shape = tuple(int(d) for d in t_items[0][1]["shape"])
+
+            # Single slice owned only by the seed worker: direct PUT to final destination shard.
+            if len(t_items) == 1 and t_items[0][0] == seed_w:
+                w_idx, desc = t_items[0]
+                sid = int(desc["shard_id"])
+                shape = tuple(int(d) for d in desc["shape"])
+                start = int(desc.get("start", 0))
+                end = int(desc.get("end", 0))
+                target_dtype = name_to_dtype(str(desc["dtype"]))
+                src_slice = fh.get_tensor(tensor_name) if len(shape) == 0 else fh.get_slice(tensor_name)[start:end]
+                if src_slice.dtype != target_dtype:
+                    src_slice = src_slice.to(dtype=target_dtype)
+                raw = pack_tensor(src_slice)
+                del src_slice
+                put_req: dict[str, Any] = {
+                    "cmd": RpcCommand.PUT,
+                    "shard_id": sid,
+                    "shape": list(shape),
+                    "dtype": desc["dtype"],
+                    "storage_id": desc["storage_id"],
+                    "session_id": desc.get("session_id", RUNTIME.session_id),
+                    "owner_pid": desc.get("owner_pid", owner_pid),
+                }
+                if "tier" in desc:
+                    put_req["tier"] = desc["tier"]
+                resps = cluster.call_rpc([(seed_w, put_req, raw)], op_name="densor::load_safetensors_seed_put")
+                del raw
+                resp = resps[0][0]
+                res_tier = MemoryTier(str(resp.get("tier", MemoryTier.TIER0)))
+                _update_shard_tier(int(desc["storage_id"]), sid, res_tier)
+                if res_tier == MemoryTier.TIER2:
+                    tier2_sids.setdefault(w_idx, []).append(sid)
+                continue
+
+            # Group contiguous row slices into bounded staging waves on seed_w.
+            waves: list[list[tuple[int, dict[str, Any]]]] = []
+            cur_wave: list[tuple[int, dict[str, Any]]] = []
+            cur_bytes = 0
+            for pair in t_items:
+                nbytes = _compute_desc_nbytes(pair[1])
+                contiguous = (
+                    not cur_wave
+                    or (
+                        len(first_shape) > 0
+                        and int(pair[1].get("start", 0)) == int(cur_wave[-1][1].get("end", 0))
+                    )
+                )
+                est_jobs = len(cur_wave) * 2
+                if cur_wave and (
+                    not contiguous
+                    or cur_bytes + nbytes > batch_bytes
+                    or est_jobs >= _SCATTER_MAX_JOBS
+                ):
+                    waves.append(cur_wave)
+                    cur_wave = []
+                    cur_bytes = 0
+                cur_wave.append(pair)
+                cur_bytes += nbytes
+            if cur_wave:
+                waves.append(cur_wave)
+
+            for wave in waves:
+                wave_dtype_name = str(wave[0][1]["dtype"])
+                target_dtype = name_to_dtype(wave_dtype_name)
+                if len(first_shape) == 0:
+                    stage_tensor = fh.get_tensor(tensor_name)
+                    if stage_tensor.dtype != target_dtype:
+                        stage_tensor = stage_tensor.to(dtype=target_dtype)
+                    stage_shape = tuple(int(d) for d in stage_tensor.shape)
+                    row_elems = 1
+                    wave_start = 0
+                else:
+                    wave_start = int(wave[0][1].get("start", 0))
+                    wave_end = int(wave[-1][1].get("end", 0))
+                    stage_tensor = fh.get_slice(tensor_name)[wave_start:wave_end]
+                    if stage_tensor.dtype != target_dtype:
+                        stage_tensor = stage_tensor.to(dtype=target_dtype)
+                    stage_shape = tuple(int(d) for d in stage_tensor.shape)
+                    row_elems = 1
+                    for d in stage_shape[1:]:
+                        row_elems *= d
+                itemsize = torch.empty((), dtype=target_dtype).element_size()
+                chunk_elems = max(1, chunk_bytes // max(1, itemsize))
+                stage_sid = next(RUNTIME._shard_counter)
+                raw = pack_tensor(stage_tensor)
+                del stage_tensor
+                stage_req: dict[str, Any] = {
+                    "cmd": RpcCommand.PUT,
+                    "shard_id": stage_sid,
+                    "shape": list(stage_shape),
+                    "dtype": wave_dtype_name,
+                    "storage_id": wave[0][1].get("storage_id"),
+                    "session_id": wave[0][1].get("session_id", RUNTIME.session_id),
+                    "owner_pid": wave[0][1].get("owner_pid", owner_pid),
+                }
+                if "tier" in wave[0][1]:
+                    stage_req["tier"] = wave[0][1]["tier"]
+                try:
+                    cluster.call_rpc([(seed_w, stage_req, raw)], op_name="densor::load_safetensors_seed_put")
+                    del raw
+                    jobs: list[tuple[int, dict[str, Any]]] = []
+                    recv_job_targets: list[tuple[int, int, int, int]] = []
+                    for dst_w, desc in wave:
+                        dst_sid = int(desc["shard_id"])
+                        storage_id = int(desc["storage_id"])
+                        if len(first_shape) == 0:
+                            src_elem_start = 0
+                            elem_count = 1
+                        else:
+                            d_start = int(desc.get("start", 0))
+                            d_end = int(desc.get("end", 0))
+                            src_elem_start = (d_start - wave_start) * row_elems
+                            elem_count = (d_end - d_start) * row_elems
+                        common_meta: dict[str, Any] = {
+                            "storage_id": storage_id,
+                            "session_id": desc.get("session_id", RUNTIME.session_id),
+                            "owner_pid": desc.get("owner_pid", owner_pid),
+                            "start": int(desc.get("start", 0)),
+                            "end": int(desc.get("end", 0)),
+                        }
+                        if "tier" in desc:
+                            common_meta["tier"] = desc["tier"]
+                        job_id = controller.new_job_id("scatter")
+                        if dst_w == seed_w:
+                            jobs.append(
+                                (
+                                    seed_w,
+                                    {
+                                        **common_meta,
+                                        "cmd": RpcCommand.SEND_SHARD,
+                                        "job_id": job_id,
+                                        "peer_id": None,
+                                        "src_id": stage_sid,
+                                        "src_view": None,
+                                        "src_elem_start": src_elem_start,
+                                        "out_id": dst_sid,
+                                        "out_view": None,
+                                        "dest_elem_start": 0,
+                                        "elem_count": elem_count,
+                                        "chunk_elems": chunk_elems,
+                                        "dtype": str(desc["dtype"]),
+                                        "out_dtype": str(desc["dtype"]),
+                                        "out_shape": [int(d) for d in desc["shape"]],
+                                    },
+                                )
+                            )
+                            recv_job_targets.append((len(jobs) - 1, dst_w, dst_sid, storage_id))
+                        else:
+                            jobs.append(
+                                (
+                                    seed_w,
+                                    {
+                                        **common_meta,
+                                        "cmd": RpcCommand.SEND_SHARD,
+                                        "job_id": job_id,
+                                        "peer_id": dst_w,
+                                        "src_id": stage_sid,
+                                        "src_view": None,
+                                        "src_elem_start": src_elem_start,
+                                        "elem_count": elem_count,
+                                        "chunk_elems": chunk_elems,
+                                        "dtype": str(desc["dtype"]),
+                                    },
+                                )
+                            )
+                            jobs.append(
+                                (
+                                    dst_w,
+                                    {
+                                        **common_meta,
+                                        "cmd": RpcCommand.RECV_SHARD,
+                                        "job_id": job_id,
+                                        "peer_id": seed_w,
+                                        "out_id": dst_sid,
+                                        "out_view": None,
+                                        "dest_elem_start": 0,
+                                        "elem_count": elem_count,
+                                        "chunk_elems": chunk_elems,
+                                        "dtype": str(desc["dtype"]),
+                                        "out_dtype": str(desc["dtype"]),
+                                        "out_shape": [int(d) for d in desc["shape"]],
+                                    },
+                                )
+                            )
+                            recv_job_targets.append((len(jobs) - 1, dst_w, dst_sid, storage_id))
+                    results = RUNTIME._p2p_safe_dispatch(jobs)
+                    for job_idx, dst_w, dst_sid, storage_id in recv_job_targets:
+                        res = results[job_idx]
+                        res_tier = MemoryTier(str(res.get("tier", MemoryTier.TIER0)))
+                        _update_shard_tier(storage_id, dst_sid, res_tier)
+                        if res_tier == MemoryTier.TIER2:
+                            tier2_sids.setdefault(dst_w, []).append(dst_sid)
+                finally:
+                    _free_worker_shards_best_effort(cluster, {seed_w: [stage_sid]})
+
+
+def _scatter_missing_shards_p2p(
+    cluster: Any,
+    missing_shards: list[tuple[int, dict[str, Any], Path]],
+    file_donors: Mapping[Path, tuple[int, str]],
+    tier2_sids: dict[int, list[int]],
+    *,
+    scatter_mode: SafetensorsScatterMode,
+    scatter_seed_worker: int | str | None,
+) -> None:
+    """Distribute missing local checkpoint slices using donor-worker or seed-worker P2P scatter.
+
+    Args:
+        cluster: Active cluster client.
+        missing_shards: List of ``(worker_idx, descriptor, controller_local_path)``.
+        file_donors: Mapping from resolved controller file path to ``(donor_worker_idx, donor_path)``.
+        tier2_sids: Mapping accumulating Tier-2 shard IDs per worker for optional prefetch.
+        scatter_mode: Resolved :class:`SafetensorsScatterMode` (``P2P`` or ``AUTO``).
+        scatter_seed_worker: Optional explicit seed worker index or name for controller-only files.
+
+    Raises:
+        RuntimeError: If ``scatter_mode == P2P`` and P2P is unavailable or fewer than 2 workers exist.
+    """
+    controller = RUNTIME._p2p_ready()
+    if controller is None or len(cluster.workers) < 2:
+        raise RuntimeError("P2P scatter requires an active P2P mesh with at least 2 workers")
+    batch_bytes = _resolve_scatter_batch_bytes()
+    by_path: dict[Path, list[tuple[int, dict[str, Any]]]] = {}
+    for w_idx, desc, local_path in missing_shards:
+        by_path.setdefault(local_path.resolve(), []).append((w_idx, desc))
+
+    single_worker_fallback: list[tuple[int, dict[str, Any], Path]] = []
+    for resolved_path, items_for_file in by_path.items():
+        donor = file_donors.get(resolved_path)
+        if donor is not None:
+            donor_w, donor_path = donor
+            _scatter_donor_file_p2p(
+                cluster,
+                controller,
+                donor_w,
+                donor_path,
+                items_for_file,
+                tier2_sids,
+                batch_bytes=batch_bytes,
+            )
+            continue
+
+        distinct_workers = {w_idx for w_idx, _ in items_for_file}
+        if scatter_mode == SafetensorsScatterMode.AUTO and len(distinct_workers) <= 1:
+            for w_idx, desc in items_for_file:
+                single_worker_fallback.append((w_idx, desc, resolved_path))
+            continue
+
+        seed_w = _resolve_scatter_seed_worker(cluster, scatter_seed_worker, distinct_workers)
+        _scatter_seed_file_p2p(
+            cluster,
+            controller,
+            resolved_path,
+            seed_w,
+            items_for_file,
+            tier2_sids,
+            batch_bytes=batch_bytes,
+        )
+
+    if single_worker_fallback:
+        _stream_missing_shards(cluster, single_worker_fallback, tier2_sids)
+
+
 def _dispatch_load_chunks(
     cluster: Any,
-    pending: list[tuple[int, int, dict[str, Any], Path]],
+    pending: list[tuple[int, int, dict[str, Any], Path | None]],
     chunk_size: int,
     tier2_sids: dict[int, list[int]],
+    *,
+    scatter: SafetensorsScatterMode = SafetensorsScatterMode.AUTO,
+    scatter_seed_worker: int | str | None = None,
 ) -> None:
     """Dispatch queued shard load descriptors in bounded per-worker RPC chunks.
 
     Args:
         cluster: Active cluster client.
-        pending: List of ``(worker_idx, shard_id, descriptor, controller_local_path)``.
+        pending: List of ``(worker_idx, shard_id, descriptor, controller_local_path_or_none)``.
         chunk_size: Maximum shard descriptors per ``LOAD_SHARDS`` RPC.
         tier2_sids: Mapping accumulating Tier-2 shard IDs per worker for optional prefetch.
+        scatter: Fallback strategy for local shards missing on remote workers.
+        scatter_seed_worker: Optional explicit seed worker for controller-only P2P scatter.
 
     Raises:
-        RuntimeError: If a worker returns an unexpected ``LOAD_SHARDS`` result count.
+        RuntimeError: If a worker returns an unexpected ``LOAD_SHARDS`` result count,
+            or if ``scatter=P2P`` is requested without an active multi-worker P2P mesh.
     """
-    by_worker: dict[int, list[tuple[int, dict[str, Any], Path]]] = {}
+    by_worker: dict[int, list[tuple[int, dict[str, Any], Path | None]]] = {}
     for w_idx, sid, desc, local_path in pending:
         by_worker.setdefault(w_idx, []).append((sid, desc, local_path))
     step = max(1, int(chunk_size))
     max_len = max((len(v) for v in by_worker.values()), default=0)
     missing_shards: list[tuple[int, dict[str, Any], Path]] = []
+    file_donors: dict[Path, tuple[int, str]] = {}
 
     for offset in range(0, max_len, step):
         items: list[tuple[int, dict[str, Any], bytes]] = []
-        chunk_entries: dict[int, list[tuple[int, dict[str, Any], Path]]] = {}
+        chunk_entries: dict[int, list[tuple[int, dict[str, Any], Path | None]]] = {}
         for w_idx, entries in by_worker.items():
             sub = entries[offset : offset + step]
             if not sub:
@@ -622,7 +1590,7 @@ def _dispatch_load_chunks(
             err_msg = str(exc)
             if "FileNotFoundError" not in err_msg and "No such file" not in err_msg:
                 raise
-            # Fall back per-worker so workers with missing files stream slices while others succeed.
+            # Fall back per-worker so workers with missing files scatter/stream while others succeed.
             responses = []
             for item in items:
                 w_idx_single = item[0]
@@ -646,15 +1614,53 @@ def _dispatch_load_chunks(
             for (_, desc, local_path), res in zip(chunk_entries[w_idx], results, strict=True):
                 sid = int(res["shard_id"])
                 if res.get("missing_file"):
+                    if local_path is None:
+                        raise FileNotFoundError(
+                            f"Remote safetensors shard {sid} has no local fallback path: {desc.get('path')!r}"
+                        )
                     missing_shards.append((w_idx, desc, local_path))
                     continue
+                if local_path is not None and desc.get("path"):
+                    file_donors.setdefault(local_path.resolve(), (w_idx, str(desc["path"])))
                 res_tier = MemoryTier(str(res["tier"]))
                 _update_shard_tier(int(desc["storage_id"]), sid, res_tier)
                 if res_tier == MemoryTier.TIER2:
                     tier2_sids.setdefault(w_idx, []).append(sid)
 
-    if missing_shards:
+    if not missing_shards:
+        return
+    if scatter == SafetensorsScatterMode.CONTROLLER:
         _stream_missing_shards(cluster, missing_shards, tier2_sids)
+        return
+    if scatter == SafetensorsScatterMode.P2P:
+        _scatter_missing_shards_p2p(
+            cluster,
+            missing_shards,
+            file_donors,
+            tier2_sids,
+            scatter_mode=SafetensorsScatterMode.P2P,
+            scatter_seed_worker=scatter_seed_worker,
+        )
+        return
+    # AUTO mode: prefer P2P scatter when mesh is ready with >= 2 workers; fall back cleanly on failure.
+    if RUNTIME._p2p_ready() is not None and len(cluster.workers) >= 2:
+        try:
+            _scatter_missing_shards_p2p(
+                cluster,
+                missing_shards,
+                file_donors,
+                tier2_sids,
+                scatter_mode=SafetensorsScatterMode.AUTO,
+                scatter_seed_worker=scatter_seed_worker,
+            )
+            return
+        except Exception as exc:
+            RUNTIME._p2p_fallback_count += 1
+            logger.warning(
+                "P2P safetensors scatter failed (%s); falling back to controller PUT streaming",
+                exc,
+            )
+    _stream_missing_shards(cluster, missing_shards, tier2_sids)
 
 
 def load_safetensors(
@@ -674,17 +1680,22 @@ def load_safetensors(
     keys: Collection[str] | None = None,
     keep_dtype_patterns: Collection[str] | None = None,
     worker_path_map: Mapping[int | str, str | tuple[str, str]] | None = None,
+    http_range: bool = True,
+    http_headers: Mapping[str, str] | None = None,
+    scatter: SafetensorsScatterMode | str = SafetensorsScatterMode.AUTO,
+    scatter_seed_worker: int | str | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Load ``safetensors`` weights directly from worker-local files into densor shards.
+    """Load ``safetensors`` weights directly from worker-local files or HTTP Range into shards.
 
-    The controller reads only each file's JSON header and dispatches byte-range
-    descriptors to workers; no tensor payload bytes traverse controller RAM. When a
-    remote worker lacks local access to a file (and has no HuggingFace coordinates or
-    ``worker_path_map`` match), the controller falls back to streaming only that
-    worker's assigned tensor slices via ``PUT`` one slice at a time.
+    The controller reads only each file's JSON header (locally or via HTTP Range) and
+    dispatches byte-range descriptors to workers. For remote HTTP, S3, and HuggingFace
+    sources, each worker fetches only its assigned dim-0 row slice. When a remote worker
+    lacks access to a local-only file, ``scatter`` controls whether slices fan out via
+    direct P2P (donor-worker or seed-worker scatter) or single-slice controller ``PUT``.
 
     Args:
-        source: Local safetensors file, directory, index JSON, sequence of files, or HF repo id.
+        source: Local safetensors file, directory, index JSON, HTTP/HTTPS URL, ``s3://`` URI,
+            sequence of sources, or HF repo id.
         device: Target device string or ``torch.device`` (must be a ``densor`` device).
         dtype: Optional target dtype conversion for floating-point (non-FP8) tensors.
         tier: Optional target memory tier (``"tier0"``, ``"tier1"``, ``"tier2"``, or ``"auto"``).
@@ -693,7 +1704,7 @@ def load_safetensors(
         cache_dir: Optional HuggingFace cache directory.
         local_files_only: Restrict HuggingFace resolution to cached files.
         token: Optional HuggingFace auth token.
-        subfolder: Optional checkpoint subfolder inside a directory or HF repo.
+        subfolder: Optional checkpoint subfolder inside a local directory, S3 prefix, or HF repo.
         variant: Optional HuggingFace checkpoint variant name.
         chunk_size: Maximum shard descriptors per ``LOAD_SHARDS`` RPC.
         keys: Optional collection of tensor names to load; all other tensors are skipped.
@@ -701,12 +1712,19 @@ def load_safetensors(
             ``dtype`` conversion so matched tensors retain their checkpoint dtype.
         worker_path_map: Optional per-worker path or prefix remapping table keyed by worker
             index or worker name (values may be ``dst_path`` or ``(src_prefix, dst_prefix)``).
+        http_range: Enable HTTP Range header parsing and worker byte-range reads for
+            HTTP, S3, and HuggingFace sources.
+        http_headers: Optional extra HTTP headers forwarded for remote HTTP Range requests.
+        scatter: Fallback strategy when workers lack local shard files (``"auto"``, ``"p2p"``,
+            or ``"controller"``).
+        scatter_seed_worker: Optional seed worker index or name for controller-only P2P scatter.
 
     Returns:
         Ordered dictionary mapping tensor names to newly provisioned ``densor`` tensors.
 
     Raises:
-        ValueError: If ``device`` is not a densor device, ``tier`` is invalid, or headers are malformed.
+        ValueError: If ``device`` is not a densor device, ``tier``/``scatter`` is invalid,
+            or headers are malformed.
     """
     try:
         dev_obj = torch.device(device)
@@ -717,6 +1735,7 @@ def load_safetensors(
     tier_req: MemoryTier | None = None
     if tier is not None and str(tier).lower() != Backend.AUTO:
         tier_req = MemoryTier(str(tier).lower())
+    scatter_mode = SafetensorsScatterMode(str(scatter).lower())
     target_dtype = normalize_dtype(dtype) if dtype is not None else None
     key_filter = set(keys) if keys is not None else None
     keep_patterns = [str(p) for p in keep_dtype_patterns if p] if keep_dtype_patterns is not None else []
@@ -728,6 +1747,8 @@ def load_safetensors(
         token=token,
         subfolder=subfolder,
         variant=variant,
+        http_range=http_range,
+        http_headers=http_headers,
     )
     cluster = RUNTIME._get_cluster()
     if cluster is None:
@@ -739,11 +1760,23 @@ def load_safetensors(
     created_shards: list[tuple[int, int]] = []
     created_storage_workers: dict[int, set[int]] = {}
     tier2_sids: dict[int, list[int]] = {}
+    header_http_client: HttpRangeClient | None = None
 
     try:
         for file_entry in file_entries:
-            _, infos = parse_safetensors_header(file_entry.path)
-            pending: list[tuple[int, int, dict[str, Any], Path]] = []
+            if file_entry.path is not None:
+                _, infos = parse_safetensors_header(file_entry.path)
+            else:
+                if file_entry.url is None:
+                    raise ValueError(f"Safetensors entry lacks both local path and URL: {file_entry.display_path}")
+                if header_http_client is None:
+                    header_http_client = HttpRangeClient()
+                _, infos, _ = parse_safetensors_header_http(
+                    file_entry.url,
+                    headers=file_entry.http_headers,
+                    client=header_http_client,
+                )
+            pending: list[tuple[int, int, dict[str, Any], Path | None]] = []
             for info in infos:
                 if info.name in seen_names:
                     raise ValueError(f"Duplicate tensor name {info.name!r} across safetensors shards")
@@ -751,6 +1784,7 @@ def load_safetensors(
                 if key_filter is not None and info.name not in key_filter:
                     continue
                 src_dtype = name_to_dtype(info.dtype_name)
+                elem_size = torch.empty((), dtype=src_dtype).element_size()
                 keep_src_dtype = bool(keep_patterns) and any(pat in info.name for pat in keep_patterns)
                 if (
                     target_dtype is not None
@@ -763,6 +1797,10 @@ def load_safetensors(
                     final_dtype = src_dtype
                 final_wire = dtype_to_name(final_dtype)
                 shape = info.shape
+                row_elems = 1
+                if len(shape) >= 1:
+                    for d in shape[1:]:
+                        row_elems *= int(d)
                 shards = RUNTIME._plan_shards(shape)
                 tensor = RUNTIME._wrap_shards(shape, final_dtype, shards)
                 entry = RUNTIME._get_entry(tensor)
@@ -789,6 +1827,19 @@ def load_safetensors(
                         "session_id": RUNTIME.session_id,
                         "owner_pid": owner_pid,
                     }
+                    if file_entry.url is not None and http_range:
+                        if len(shape) == 0:
+                            b_start = int(info.data_offset)
+                            b_end = b_start + elem_size
+                        else:
+                            b_start = int(info.data_offset) + int(sh.start) * row_elems * elem_size
+                            b_end = int(info.data_offset) + int(sh.end) * row_elems * elem_size
+                        desc["http_url"] = file_entry.url
+                        desc["byte_start"] = b_start
+                        desc["byte_end"] = b_end
+                        desc["src_dtype"] = info.dtype_name
+                        if file_entry.http_headers:
+                            desc["http_headers"] = dict(file_entry.http_headers)
                     if file_entry.hf_repo_id is not None and file_entry.hf_filename is not None:
                         desc["hf_repo_id"] = file_entry.hf_repo_id
                         desc["hf_filename"] = file_entry.hf_filename
@@ -800,7 +1851,14 @@ def load_safetensors(
                     pending.append((sh.worker_idx, sh.shard_id, desc, file_entry.path))
                 loaded[info.name] = tensor
             if pending:
-                _dispatch_load_chunks(cluster, pending, chunk_size, tier2_sids)
+                _dispatch_load_chunks(
+                    cluster,
+                    pending,
+                    chunk_size,
+                    tier2_sids,
+                    scatter=scatter_mode,
+                    scatter_seed_worker=scatter_seed_worker,
+                )
         if prefetch and tier2_sids:
             prefetch_items = [
                 (w_idx, {"cmd": RpcCommand.PREFETCH, "shard_ids": sids}, b"")
@@ -832,6 +1890,9 @@ def load_safetensors(
                 if w_idxs and w_idxs.issubset(freed_workers):
                     RUNTIME._storages.pop(storage_id, None)
         raise
+    finally:
+        if header_http_client is not None:
+            header_http_client.close()
     return loaded
 
 
@@ -959,17 +2020,21 @@ def _inspect_checkpoint_keys(
     token: str | bool | None = None,
     subfolder: str = "",
     variant: str | None = None,
+    http_range: bool = True,
+    http_headers: Mapping[str, str] | None = None,
 ) -> tuple[list[_ResolvedSafetensorsFile], list[str]]:
-    """Resolve checkpoint files and collect tensor names from headers only.
+    """Resolve checkpoint files or URLs and collect tensor names from headers only.
 
     Args:
-        source: Local file(s), directory, index JSON, or HuggingFace repo id.
+        source: Local file(s), directory, index JSON, HTTP/S3 URL, or HuggingFace repo id.
         revision: Optional HuggingFace revision.
         cache_dir: Optional HuggingFace cache directory.
         local_files_only: Restrict HuggingFace resolution to cached files.
         token: Optional HuggingFace auth token.
         subfolder: Optional checkpoint subfolder.
         variant: Optional HuggingFace checkpoint variant name.
+        http_range: Enable HTTP Range header inspection for remote checkpoints.
+        http_headers: Optional extra HTTP request headers.
 
     Returns:
         Tuple of ``(resolved_entries, ordered_tensor_names)``.
@@ -985,16 +2050,34 @@ def _inspect_checkpoint_keys(
         token=token,
         subfolder=subfolder,
         variant=variant,
+        http_range=http_range,
+        http_headers=http_headers,
     )
     keys: list[str] = []
     seen: set[str] = set()
-    for entry in entries:
-        _, infos = parse_safetensors_header(entry.path)
-        for info in infos:
-            if info.name in seen:
-                raise ValueError(f"Duplicate tensor name {info.name!r} across safetensors shards")
-            seen.add(info.name)
-            keys.append(info.name)
+    http_client: HttpRangeClient | None = None
+    try:
+        for entry in entries:
+            if entry.path is not None:
+                _, infos = parse_safetensors_header(entry.path)
+            else:
+                if entry.url is None:
+                    raise ValueError(f"Safetensors entry lacks both local path and URL: {entry.display_path}")
+                if http_client is None:
+                    http_client = HttpRangeClient()
+                _, infos, _ = parse_safetensors_header_http(
+                    entry.url,
+                    headers=entry.http_headers,
+                    client=http_client,
+                )
+            for info in infos:
+                if info.name in seen:
+                    raise ValueError(f"Duplicate tensor name {info.name!r} across safetensors shards")
+                seen.add(info.name)
+                keys.append(info.name)
+    finally:
+        if http_client is not None:
+            http_client.close()
     return entries, keys
 
 
@@ -1563,7 +2646,7 @@ def _from_pretrained_direct(
         variant=variant_str,
     )
     for entry in resolved_entries:
-        if (entry.path.parent / "adapter_config.json").is_file() or (
+        if (entry.path is not None and (entry.path.parent / "adapter_config.json").is_file()) or (
             entry.source_root is not None and (entry.source_root / "adapter_config.json").is_file()
         ):
             raise ValueError(
@@ -1646,12 +2729,16 @@ def load_and_assign_into_model(
     variant: str | None = None,
     strict: bool = False,
     finalize: bool = False,
+    http_range: bool = True,
+    http_headers: Mapping[str, str] | None = None,
+    scatter: SafetensorsScatterMode | str = SafetensorsScatterMode.AUTO,
+    scatter_seed_worker: int | str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Load safetensors directly into worker shards and assign them onto an existing model.
 
     Args:
         model: Model whose parameter/buffer keys should be populated (typically meta-initialized).
-        source: Local file(s), directory, index, or HF repo id.
+        source: Local file(s), directory, index, HTTP/S3 URL, or HF repo id.
         dtype: Optional dtype conversion.
         prefetch: Schedule Tier-2 read-ahead when ``True``.
         revision: Optional HuggingFace revision.
@@ -1662,6 +2749,10 @@ def load_and_assign_into_model(
         variant: Optional HuggingFace checkpoint variant.
         strict: Raise on missing/unexpected checkpoint keys when ``True``.
         finalize: Materialize missing buffers and ensure all tensors live on densor when ``True``.
+        http_range: Enable HTTP Range header parsing and worker byte-range reads.
+        http_headers: Optional extra HTTP request headers.
+        scatter: Fallback strategy for missing local shard files (``"auto"``, ``"p2p"``, or ``"controller"``).
+        scatter_seed_worker: Optional seed worker index or name for controller-only P2P scatter.
 
     Returns:
         Tuple of ``(missing_keys, unexpected_keys)`` returned by ``load_state_dict``.
@@ -1678,6 +2769,8 @@ def load_and_assign_into_model(
         token=token,
         subfolder=subfolder,
         variant=variant,
+        http_range=http_range,
+        http_headers=http_headers,
     )
     ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(model, ckpt_keys)
     needed_ckpt_keys = set(ckpt_to_model.keys())
@@ -1703,6 +2796,10 @@ def load_and_assign_into_model(
         variant=variant,
         keys=needed_ckpt_keys,
         keep_dtype_patterns=keep_patterns or None,
+        http_range=http_range,
+        http_headers=http_headers,
+        scatter=scatter,
+        scatter_seed_worker=scatter_seed_worker,
     )
     try:
         missing, assign_unexpected, _mismatched = _assign_state_to_model(model, state)
@@ -1731,6 +2828,7 @@ __all__ = [
     "load_and_assign_into_model",
     "load_safetensors",
     "parse_safetensors_header",
+    "parse_safetensors_header_http",
     "prefetch_tensors",
     "resolve_safetensors_paths",
 ]
