@@ -176,7 +176,7 @@ densor.prefetch(tensors)  # optional async Tier-2 -> Tier-1 read-ahead
         </a>
         <a class="card" href="architecture.html#tiered-memory">
           <h3>Tier-0/Tier-1/Tier-2 Memory, Direct Load &amp; Lease GC</h3>
-          <p>Worker VRAM-to-host-RAM-to-NVMe-<code>mmap</code> LRU eviction (<code>--vram-budget</code>, <code>--ram-budget</code>, <code>--nvme-cache-dir</code>, <code>--nvme-budget</code>), header-only parallel <code>safetensors</code> <code>LOAD_SHARDS</code>/<code>PREFETCH</code> streaming via <code>safetensors.safe_open</code>, unmodified HuggingFace <code>device_map="densor:0"</code> + <code>accelerate</code> via <code>densor.enable_hf()</code>, and 3-second <code>HEARTBEAT</code> leases for automatic <code>SIGKILL</code> orphan shard reaping.</p>
+          <p>Worker VRAM-to-host-RAM-to-NVMe-<code>mmap</code> LRU eviction (<code>--vram-budget</code>, <code>--ram-budget</code>, <code>--nvme-cache-dir</code>, <code>--nvme-budget</code>), header-only parallel <code>safetensors</code> <code>LOAD_SHARDS</code>/<code>PREFETCH</code> streaming, quantized FP8/BNB/GPTQ/AWQ checkpoints, PEFT/LoRA &amp; QLoRA adapters, heterogeneous <code>device_map</code> (<code>densor:0</code>, <code>densor:worker:*</code>, <code>cpu</code>, <code>disk</code>), streamed legacy <code>.bin</code> loading, and 3-second <code>HEARTBEAT</code> leases for automatic <code>SIGKILL</code> orphan shard reaping.</p>
           <span class="more">Memory, loaders &amp; crash GC →</span>
         </a>
         <a class="card" href="nvml-shim.html">

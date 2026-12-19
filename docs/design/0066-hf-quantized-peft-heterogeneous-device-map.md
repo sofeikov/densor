@@ -180,3 +180,17 @@ Each tensor routes immediately to its target (`DENSOR`, `DENSOR_WORKER`, `CPU`, 
 2. Static checks and test suites: `ruff check`, `ty check`, and `pytest -n 3` (local) plus full GitHub Actions CI (`lint`, `linux-unit`, `linux-judge`, `macos-unit`, `macos-judge`).
 3. Optional remote x86 check with `transformers 5.27.1` and `accelerate 1.16.0` on a temporary 2-worker cluster for tiny synthetic `Qwen2ForCausalLM` checkpoints across FP8, LoRA, heterogeneous `device_map`, and `use_safetensors=False`.
 4. Full README and GitHub Pages audit (`README.md`, `docs/index.html`, `docs/architecture.html`, `docs/proof.html`, `docs/quickstart.html`, `docs/slides.html`, `slides.html`, and `docs/assets/widgets.js`).
+
+## 10. Measured Verification
+
+Verified on `sofeikov@100.68.165.35` (`PyTorch 2.9.1+cu128`, `transformers 5.27.1`, `accelerate 1.16.0`, 2-worker `LocalCluster`, `~/.densor/cluster.json` untouched) using a synthetic tiny `Qwen2ForCausalLM` (`vocab_size=32`, `hidden_size=8`, `intermediate_size=16`, 1 layer):
+
+- Pre-quantized block-wise FP8 (`weight_block_size=[4, 4]`, `modules_to_not_convert=["lm_head"]`) via `AutoModelForCausalLM.from_pretrained(..., device_map="densor:0")`: `cosine_similarity = 0.999988` vs unquantized reference.
+- PEFT/LoRA adapter (`r=2`, `lora_alpha=4`, `target_modules=["q_proj"]`) via `Qwen2ForCausalLM.from_pretrained(adapter_dir, device_map="densor:0")`: `DensorLoraLinear` attached with `max_delta = 0.000015`.
+- Heterogeneous `device_map` (`model.embed_tokens: "cpu"`, `model.layers.0: "densor:worker:0"`, `model.rotary_emb: "densor:0"`, `model.norm: "densor:0"`, `lm_head: "disk"`): `max_diff = 0.000000` vs reference, `lm_head.weight` returned to `meta` after forward, and worker pinning verified.
+- Legacy `.bin` checkpoint (`use_safetensors=False`) via `AutoModelForCausalLM.from_pretrained(..., device_map="densor:0", use_safetensors=False)`: `max_diff = 0.000000` vs reference.
+- Teardown: `leaked_shards = 0` across both workers.
+
+Note: `transformers.AutoModelForCausalLM.from_pretrained` resolves `AutoConfig` before calling `PreTrainedModel.from_pretrained`, so adapter directories without `config.json` should be loaded through the concrete model class (`Qwen2ForCausalLM.from_pretrained`), `densor.load_lora_adapter(base_model, adapter_dir)`, `PeftModel.from_pretrained`, or `AutoPeftModelForCausalLM.from_pretrained`.
+
+In CI, `densor/runtime/ops_llm.py` sums multi-worker `VOCAB_PARTIAL` FP8 embedding results in `float32` before casting back to the FP8 dtype to avoid PyTorch's missing `add_stub` kernel for `Float8_e4m3fn`.
