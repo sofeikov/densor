@@ -145,7 +145,7 @@ class WorkerRpcAuthTests(unittest.TestCase):
                         data.numpy().tobytes(),
                     )
                     _, out_bytes = client.call({"cmd": RpcCommand.GET, "shard_id": 1})
-                    self.assertEqual(out_bytes, data.numpy().tobytes())
+                    self.assertEqual(bytes(out_bytes), data.numpy().tobytes())
 
                     batch_resp, _ = client.call(
                         {
