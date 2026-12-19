@@ -139,6 +139,8 @@ class WorkerInfo(_ExtensibleModel):
     tier2_used_bytes: int = 0
     tier2_shards: int = 0
     tier2_enabled: bool = False
+    tier2_arenas: int = 0
+    tier2_arena_bytes: int = 0
     tier2_spills: int = 0
     tier2_promotions: int = 0
     tier2_prefetches: int = 0

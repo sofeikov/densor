@@ -316,6 +316,8 @@ class DashboardState:
                         "tier2_used_bytes": int(w.get("tier2_used_bytes") or 0),
                         "tier2_total_bytes": int(w.get("tier2_total_bytes") or 0),
                         "tier2_enabled": bool(w.get("tier2_enabled") or False),
+                        "tier2_arenas": int(w.get("tier2_arenas") or 0),
+                        "tier2_arena_bytes": int(w.get("tier2_arena_bytes") or 0),
                         "tier2_shards": int(w.get("tier2_shards") or 0),
                         "tier2_spills": int(w.get("tier2_spills") or 0),
                         "tier2_promotions": int(w.get("tier2_promotions") or 0),

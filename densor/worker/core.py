@@ -81,6 +81,7 @@ class _WorkerCore:
         reap_interval_s: float = 0.5,
         nvme_cache_dir: str | Path | None = None,
         nvme_budget: int | None = None,
+        nvme_arena_bytes: int | None = None,
         wire_compress: WireCompression | str | None = None,
         wire_dtype: WireDtype | str | None = None,
         staging_pool_bytes: int | str | None = None,
@@ -104,6 +105,8 @@ class _WorkerCore:
             reap_interval_s: Background reaper polling interval in seconds.
             nvme_cache_dir: Optional NVMe cache directory enabling Tier-2 mmap spill.
             nvme_budget: Optional Tier-2 NVMe capacity cap in bytes.
+            nvme_arena_bytes: Optional Tier-2 NVMe arena file size in bytes (defaults
+                to 256 MiB, capped by ``nvme_budget`` when smaller).
             wire_compress: Optional response compression mode (defaults to env/off).
             wire_dtype: Optional response wire dtype casting mode (defaults to env/off).
             staging_pool_bytes: Optional native staging buffer pool budget override.
@@ -179,6 +182,7 @@ class _WorkerCore:
             on_tier_change=self._on_shard_tier_change_locked,
             nvme_cache_dir=nvme_cache_dir,
             nvme_budget=nvme_budget,
+            nvme_arena_bytes=nvme_arena_bytes,
         )
         self.shards: ShardStore = self.store
         self.sessions: dict[str, SessionLease] = {}
@@ -1216,7 +1220,7 @@ class _WorkerCore:
         """
         self._p2p_scratch_sids.discard(sid)
         try:
-            self.store.remove(sid)
+            self.store.discard(sid)
         except Exception:
             pass
 

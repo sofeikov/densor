@@ -82,6 +82,8 @@ class _WorkerTelemetryMixin(_WorkerCore):
             direct_tier2_allocs = int(self.store.direct_tier2_allocs)
             tier1_enabled = bool(self.store.tier1_enabled)
             tier2_enabled = bool(self.store.tier2_enabled)
+            tier2_arenas = self.store.tier2_arena_count()
+            tier2_arena_bytes = self.store.tier2_arena_bytes()
             explicit_vram_budget = bool(self.store.explicit_vram_budget)
             vram_budget = self.store.vram_budget
             ram_budget = self.store.ram_budget
@@ -176,6 +178,8 @@ class _WorkerTelemetryMixin(_WorkerCore):
             "tier2_used": tier2_used,
             "tier2_shards": tier2_shards,
             "tier2_enabled": tier2_enabled,
+            "tier2_arenas": tier2_arenas,
+            "tier2_arena_bytes": tier2_arena_bytes,
             "nvme_cache_dir": nvme_cache_dir,
             "nvme_budget": nvme_budget,
             "tier2_spills": tier2_spills,

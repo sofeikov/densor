@@ -108,7 +108,7 @@ with densor.strict("error"), densor.profile() as prof:
 from transformers import AutoModelForCausalLM
 
 # Controller reads only the tiny JSON header; workers stream assigned safe_open row slices
-# directly into Tier-0 VRAM / Tier-1 pinned RAM / Tier-2 NVMe mmap files.
+# directly into Tier-0 VRAM / Tier-1 pinned RAM / Tier-2 NVMe mmap arenas.
 tensors = densor.load_safetensors("Qwen/Qwen2.5-0.5B")
 
 # Unmodified HuggingFace code: enable_hf() installs idempotent transformers +
