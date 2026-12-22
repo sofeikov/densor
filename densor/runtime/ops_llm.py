@@ -71,9 +71,9 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         idx_flat = idx_cpu.reshape(-1)
         _check_index_range(idx_flat, int(weight.shape[0]))
         idx_raw = pack_tensor(idx_flat)
-        n_workers = len(self._get_cluster().workers)
 
-        if len(w_views) == 1 and n_workers == 1:
+        # The result stays with the weight, so a table on one worker needs no transfer.
+        if len(w_views) == 1:
             sh = w_views[0]["shard"]
             out_shards = [
                 ShardSpec(

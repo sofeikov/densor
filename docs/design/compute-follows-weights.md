@@ -84,6 +84,8 @@ A tensor that is split by default stays split. The allocation callback cannot te
 
 An output that is much larger than each operand stays split when nothing is pinned. *Example:* `torch.cat` of 3,072 rows of 16 KB gives 48 MB. Each row is on worker 0, but the result is split evenly.
 
+The rows that a lookup reads from a table on one worker stay on this worker. *Example:* the token embedding of a prompt with 1,000 tokens and a hidden size of 3,584 has 7 MB. If the first layer is on the same worker, nothing moves. Before, only a cluster with one worker did this. Otherwise the rows went to the controller and back, which took about 0.3 s of the prompt on a link with 50 MB/s. A table that is split over several workers still uses the controller, which adds the parts.
+
 ### 4.5 Input of the next stage
 
 The rules of section 4.1 look at one operation at a time. The first operations of a layer often have no weight. *Example:* many models calculate the RMS norm with `pow`, `mean`, `rsqrt` and `mul`, and only the last `mul` uses the weight. The first ones then run on the previous worker. Their result moves to the new worker, and later the residual `add` moves the input too. So two tensors with the size of the hidden state cross the link.

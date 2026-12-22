@@ -439,6 +439,29 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         self.assertEqual(densor.RUNTIME._get_entry(td).replicas, {})
         torch.testing.assert_close(got.cpu(), table[[3, 40]][None])
 
+    def test_lookup_in_a_pinned_table_stays_on_its_worker(self) -> None:
+        """Check that the rows of a table on one worker do not pass through the controller."""
+        cluster = densor.RUNTIME._get_cluster()
+        moved: list[int] = []
+        cluster.set_rpc_observer(lambda _name, _cmd, sent, received, _resp: moved.append(sent + received))
+        for dtype in (torch.float32, torch.bfloat16, torch.float8_e4m3fn):
+            table = torch.randn(50, 256).to(dtype)
+            td = _pin(table, 1)
+            for idx in (torch.tensor([[3, 40, 0], [7, 7, 49]]), torch.tensor([5]), torch.tensor(11), torch.zeros(2, 0, dtype=torch.long)):
+                with self.subTest(dtype=dtype, shape=tuple(idx.shape)):
+                    placed = idx.to("densor:0")
+                    densor.synchronize()
+                    moved.clear()
+                    got = F.embedding(placed, td)
+                    densor.synchronize()
+                    self.assertLessEqual(sum(moved), 4 * 8 * max(1, idx.numel()))
+                    self.assertEqual(_worker_of(got), 1)
+                    self.assertEqual(got.dtype, dtype)
+                    self.assertTrue(torch.equal(got.cpu().float(), table.float()[idx]))
+        for bad in (50, -1):
+            with self.assertRaises(IndexError):
+                F.embedding(torch.tensor([bad]).to("densor:0"), td)
+
     def test_replicas_are_freed(self) -> None:
         """Check that copies go away with the source, and at the end of a stage."""
         xd, wd = torch.randn(1, 4).to("densor:0"), _pin(torch.randn(4, 4), 1)
