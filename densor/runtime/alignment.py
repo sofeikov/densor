@@ -87,7 +87,23 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             with self._lock:
                 entry = self._storages.get(int(self._c_mod.storage_id(t)))
             if entry is not None:
-                entry.replicas.clear()
+                self._note_write(entry)
+
+    def _finish_writes(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> None:
+        """Drop the replicas of written storages after the write is queued.
+
+        Another thread can copy a storage just before the write is queued. The second drop makes
+        sure that this old copy is not used later.
+
+        Args:
+            op_name: Qualified ATen operator name.
+            overload_name: Overload name string.
+            args: Boxed operator arguments.
+        """
+        if self._has_pinned:
+            self._drop_replicas(args, _written_args(op_name, overload_name or "default"))
+        if getattr(self._tls, "dispatch_depth", 0) <= 1:
+            self._tls.new_storages = set()
 
     def _choose_home_worker(
         self,
@@ -109,21 +125,27 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         if pinned:
             self._set_stage(max(pinned, key=lambda e: e.nbytes).shards[0].worker_idx)
         if targets:
+            goal = sum(t.numel() * t.element_size() for t in targets)
+            if any(len(e.shards) > 1 and t.numel() * t.element_size() > goal for t, e in zip(tensors, entries, strict=True)):
+                # Each worker reduces its part of a large split tensor, and only the results move.
+                return None
             shards = [sh for t in targets for sh in self._get_entry(t).shards]
             workers = {int(sh.worker_idx) for sh in shards}
             return workers.pop() if len(workers) == 1 and len(shards) == len(targets) else None
         stage = self._stage_worker()
         if pinned:
             return stage
-        if len(tensors) < 2:
-            return None
         sizes = [min(t.numel() * t.element_size(), e.nbytes) for t, e in zip(tensors, entries, strict=True)]
         homes = [int(e.shards[0].worker_idx) if len(e.shards) == 1 else None for e in entries]
+        if len(tensors) == 1:
+            return homes[0]
         if None in homes:
             # Do not collect a large split tensor, such as an embedding table, on one worker.
             split = max(n for n, home in zip(sizes, homes, strict=True) if home is None)
-            on_stage = max((n for n, home in zip(sizes, homes, strict=True) if home == stage), default=-1)
-            return stage if stage is not None and split <= on_stage else None
+            whole = [(n, home == stage, home) for n, home in zip(sizes, homes, strict=True) if home is not None]
+            candidates = [item for item in whole if item[0] >= split]
+            # The autograd thread has no stage, so the largest operand decides there.
+            return max(candidates, key=lambda item: (item[1], item[0]))[2] if candidates else None
 
         def _bytes_to_move(worker: int) -> int:
             """Return the operand bytes that ``worker`` does not hold yet."""
@@ -150,27 +172,70 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             reads: Tensors that the operation reads.
 
         Returns:
-            ``True`` when ``out`` is pinned, is a partial view, or shares storage with a read operand.
+            ``True`` when ``out`` is pinned, is a partial view, shares storage with a read operand, or
+            is a view with another layout of a storage that already has values.
         """
         try:
             entry = self._get_entry(out)
             return (
                 entry.pinned
                 or out.numel() < _num_elements(entry.base_shape)
+                or not (self._is_new(entry) or self._is_base_view(out, entry))
                 or any(self._get_entry(t) is entry for t in reads)
             )
         except KeyError:
             return False
 
-    def _remember_replica(self, entry: StorageEntry, key: ReplicaKey, replica: torch.Tensor) -> None:
+    def _is_new(self, entry: StorageEntry) -> bool:
+        """Return whether a storage was allocated after the last operation of this thread.
+
+        Args:
+            entry: Storage entry to check.
+
+        Returns:
+            ``True`` for a storage without values, such as the output buffer of the current operation.
+        """
+        return entry.storage_id in getattr(self._tls, "new_storages", ())
+
+    def _place_output(self, out: torch.Tensor, worker_idx: int) -> None:
+        """Allocate a new output buffer again on the worker that runs the operation.
+
+        Some handlers cannot do this. For example, PyTorch gives the result of an operation on a
+        transposed tensor a transposed buffer, and most handlers replace only the default layout.
+
+        Args:
+            out: New tensor passed as ``out=``.
+            worker_idx: Worker that runs the operation.
+        """
+        entry = self._get_entry(out)
+        on_worker = len(entry.shards) == 1 and int(entry.shards[0].worker_idx) == worker_idx
+        if on_worker or not self._is_new(entry):
+            return
+        shards = self._plan_shards(entry.base_shape, worker_idx=worker_idx)
+        self._register_entry(entry.storage_id, entry.base_shape, entry.dtype_name, shards)
+        self._alloc_shards(entry.storage_id, entry.base_shape, entry.dtype_name, shards)
+
+    def _remember_replica(
+        self, entry: StorageEntry, key: ReplicaKey, replica: torch.Tensor, state: tuple[int, int]
+    ) -> None:
         """Cache a replica on its source until the stage ends.
+
+        The replica is not cached when the source was written, or the stage ended, during the copy.
 
         Args:
             entry: Storage entry of the source.
             key: Replica cache key.
             replica: Copy on another worker.
+            state: Stage epoch and write count of the source before the copy started.
         """
         with self._replica_lock:
+            if state != (self._stage_epoch, entry.writes):
+                return
+            if key[1] is not None:
+                # A long-lived table can be sliced at a new offset for each token.
+                slices = [k for k in entry.replicas if k[1] is not None]
+                for old_key in slices[: max(0, len(slices) - _MAX_SLICE_REPLICAS + 1)]:
+                    del entry.replicas[old_key]
             if not entry.replicas:
                 if len(self._replicated) >= _REPLICATED_PRUNE_LEN:
                     self._replicated = [r for r in self._replicated if (live := r()) is not None and live.replicas]
@@ -191,6 +256,7 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         cluster = self._cluster
         if not self._has_pinned or cluster is None or len(cluster.workers) < 2:
             return args
+        self._check_async_failures()
         written = _written_args(op_name, overload_name or "default")
         if written:
             self._drop_replicas(args, written)
@@ -200,11 +266,13 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             if idx not in written_idx:
                 _collect_densor_tensors(arg, reads)
         targets: list[torch.Tensor] = []
+        outputs: list[torch.Tensor] = []
         for idx, is_out in written:
             if idx < len(args):
                 outs: list[torch.Tensor] = []
                 _collect_densor_tensors(args[idx], outs)
-                targets.extend(t for t in outs if not is_out or self._is_fixed_out(t, reads))
+                for t in outs:
+                    (targets if not is_out or self._is_fixed_out(t, reads) else outputs).append(t)
         tensors = reads + targets
         if not tensors:
             return args
@@ -215,6 +283,8 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         home = self._choose_home_worker(tensors, entries, targets)
         if home is None:
             return args
+        for t in outputs:
+            self._place_output(t, home)
         moved: dict[int, torch.Tensor] = {}
         for t in reads:
             shards = self._get_entry(t).shards
@@ -227,7 +297,8 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         if op_name in _COPY_OPS:
             # An explicit copy already keeps the values on the destination worker.
             for t in reads:
-                self._get_entry(t).replicas.clear()
+                with self._replica_lock:
+                    self._get_entry(t).replicas.clear()
         return tuple(
             arg if idx in written_idx else _map_nested(arg, lambda t: moved.get(id(t), t))
             for idx, arg in enumerate(args)
@@ -246,25 +317,24 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         entry = self._rebind_if_resized(t, self._get_entry(t))
         if dtype_to_name(t.dtype) != entry.dtype_name:
             return t
+        state = (self._stage_epoch, entry.writes)
         size, stride, offset = tuple(t.size()), tuple(t.stride()), int(t.storage_offset())
         base_key: ReplicaKey = (worker_idx, None)
         base = entry.replicas.get(base_key)
-        if base is None and t.numel() >= _num_elements(entry.base_shape):
+        # An expanded view repeats elements, so its size alone does not show what it covers.
+        part_size = tuple(1 if st == 0 else n for n, st in zip(size, stride, strict=True))
+        if base is None and _num_elements(part_size) >= _num_elements(entry.base_shape):
             base_stride = [_num_elements(entry.base_shape[dim + 1 :]) for dim in range(len(entry.base_shape))]
             base = self._copy_to_worker(t.detach().as_strided(entry.base_shape, base_stride, 0), worker_idx)
-            self._remember_replica(entry, base_key, base)
+            self._remember_replica(entry, base_key, base, state)
         if base is not None:
             return base if self._is_base_view(t, entry) else base.as_strided(size, stride, offset)
-        key: ReplicaKey = (worker_idx, (size, stride, offset))
+        key: ReplicaKey = (worker_idx, (part_size, stride, offset))
         part = entry.replicas.get(key)
         if part is None:
-            part = self._copy_to_worker(t, worker_idx)
-            # A long-lived table can be sliced at a new offset for each token.
-            slices = [k for k in list(entry.replicas) if k[1] is not None]
-            for old_key in slices[: max(0, len(slices) - _MAX_SLICE_REPLICAS + 1)]:
-                entry.replicas.pop(old_key, None)
-            self._remember_replica(entry, key, part)
-        return part
+            part = self._copy_to_worker(t.detach().as_strided(part_size, stride, offset), worker_idx)
+            self._remember_replica(entry, key, part, state)
+        return part if part_size == size else part.expand(size)
 
     def _copy_to_worker(self, src: torch.Tensor, worker_idx: int) -> torch.Tensor:
         """Copy a densor tensor or view to one worker, directly between workers if possible.

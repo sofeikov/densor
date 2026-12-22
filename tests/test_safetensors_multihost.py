@@ -692,6 +692,7 @@ class SafetensorsP2PScatterTests(unittest.TestCase):
                     *,
                     op_name: str | None = None,
                     call_site: Any = None,
+                    flush_first: bool = True,
                 ) -> list[tuple[dict[str, Any], bytes]]:
                     nonlocal p2p_launch_count
                     if op_name == "densor::p2p_launch":
@@ -699,7 +700,7 @@ class SafetensorsP2PScatterTests(unittest.TestCase):
                     for w_idx, req, payload in items:
                         if req.get("cmd") == RpcCommand.PUT:
                             put_calls.append((w_idx, len(payload)))
-                    return orig_call(items, op_name=op_name, call_site=call_site)
+                    return orig_call(items, op_name=op_name, call_site=call_site, flush_first=flush_first)
 
                 with mock.patch.object(cluster, "call_rpc", side_effect=_spy):
                     loaded = load_safetensors(
@@ -747,6 +748,7 @@ class SafetensorsP2PScatterTests(unittest.TestCase):
                     *,
                     op_name: str | None = None,
                     call_site: Any = None,
+                    flush_first: bool = True,
                 ) -> list[tuple[dict[str, Any], bytes]]:
                     nonlocal p2p_launches
                     if op_name == "densor::p2p_launch":
@@ -754,7 +756,7 @@ class SafetensorsP2PScatterTests(unittest.TestCase):
                     for w_idx, req, _payload in items:
                         if req.get("cmd") == RpcCommand.PUT:
                             put_workers.append(w_idx)
-                    return orig_call(items, op_name=op_name, call_site=call_site)
+                    return orig_call(items, op_name=op_name, call_site=call_site, flush_first=flush_first)
 
                 missing_map: dict[int | str, str | tuple[str, str]] = {
                     0: (str(src_dir), str(root / "missing")),

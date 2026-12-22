@@ -509,6 +509,7 @@ class WorkerClient:
         self._pending_cmd_count: int = 0
         self._pending_payload_bytes: int = 0
         self._async_error: Exception | None = None
+        self.async_failures: int = 0
         self._pipeline_started: bool = False
         self._closed: bool = False
         self._writer_thread: threading.Thread | None = None
@@ -1273,6 +1274,8 @@ class WorkerClient:
         self._pending_cmd_count = max(0, self._pending_cmd_count - len(cmds))
         payload_sum = sum(len(c.payload) for c in cmds)
         self._pending_payload_bytes = max(0, self._pending_payload_bytes - payload_sum)
+        if any(c.done_event is None for c in cmds):
+            self.async_failures += 1
         for c in cmds:
             if c.cmd_seq > 0 and c.cmd_seq > self._completed_cmd_seq:
                 self._completed_cmd_seq = c.cmd_seq
@@ -2034,14 +2037,17 @@ class WorkerClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
+        flush_first: bool = True,
     ) -> tuple[dict[str, Any], bytes]:
-        """Flush queued async RPCs and execute a synchronous RPC.
+        """Execute a synchronous RPC after all queued async RPCs.
 
         Args:
             req: Command header dictionary.
             payload: Optional binary payload bytes.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
+            flush_first: Raise a deferred error of an earlier async RPC first. When ``False``, such
+                an error stays recorded for the next ``flush()``. The command order is the same.
 
         Returns:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
@@ -2052,7 +2058,7 @@ class WorkerClient:
             payload,
             op_name=op_name,
             call_site=resolved_site,
-            flush_first=True,
+            flush_first=flush_first,
         )
 
     def _augment_online_info(self, resp: dict[str, Any]) -> dict[str, Any]:
@@ -2743,6 +2749,7 @@ class ClusterClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
+        flush_first: bool = True,
     ) -> list[tuple[dict[str, Any], bytes]]:
         """Execute synchronous RPCs across targeted workers in parallel.
 
@@ -2750,6 +2757,7 @@ class ClusterClient:
             items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
+            flush_first: Raise deferred errors of earlier async RPCs first.
 
         Returns:
             Ordered list of ``(resp_header, resp_payload)`` tuples.
@@ -2763,6 +2771,7 @@ class ClusterClient:
                     payload,
                     op_name=op_name,
                     call_site=resolved_site,
+                    flush_first=flush_first,
                 )
             ]
         futures = [
@@ -2772,6 +2781,7 @@ class ClusterClient:
                 payload,
                 op_name=op_name,
                 call_site=resolved_site,
+                flush_first=flush_first,
             )
             for w_idx, req, payload in items
         ]

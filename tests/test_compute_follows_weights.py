@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import itertools
 import threading
+import time
 import unittest
 from typing import Any
 from unittest import mock
@@ -14,9 +15,10 @@ import torch.nn.functional as F
 
 import densor
 from densor.client import WorkerError
-from densor.enums import RpcCommand
+from densor.enums import NodeEventKind, RpcCommand
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
+from densor.p2p import is_link_failure
 
 _CONTROL_COMMANDS = {RpcCommand.ALLOC_EMPTY, RpcCommand.FREE, RpcCommand.SEND_SHARD, RpcCommand.RECV_SHARD}
 
@@ -348,12 +350,12 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         self.assertEqual([e for e in densor.RUNTIME._storages.values() if e.replicas], [])
 
     def test_failed_move_does_not_stay_cached(self) -> None:
-        """Check that an operation works again after one failed upload of an operand."""
+        """Check that an operation works again after one failed upload, wherever the error appears."""
         x, w = torch.randn(1, 4), torch.randn(4, 4)
-        xd, wd = x.to("densor:0"), _pin(w, 1)
-        densor.synchronize()
+        wd = _pin(w, 1)
         worker = self.cluster.workers[1]
-        handle, failed = worker._handle_command, []
+        handle = worker._handle_command
+        failed: list[bool] = []
 
         def _fail_once(req: dict[str, Any], payload: Any) -> Any:
             """Raise an out-of-memory error for the first upload."""
@@ -362,11 +364,15 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
                 raise RuntimeError("injected out of memory")
             return handle(req, payload)
 
-        with mock.patch.object(densor.RUNTIME, "_p2p_reshard_copy", return_value=False):
-            with mock.patch.object(worker, "_handle_command", _fail_once), self.assertRaises(WorkerError):
-                torch.mm(xd, wd).cpu()
-            self.assertTrue(failed)
-            torch.testing.assert_close(torch.mm(xd, wd).cpu(), x @ w)
+        for surface in (torch.Tensor.cpu, lambda _: densor.empty_cache(), lambda _: densor.cluster_info()):
+            xd = x.to("densor:0")
+            densor.synchronize()
+            failed.clear()
+            with mock.patch.object(densor.RUNTIME, "_p2p_reshard_copy", return_value=False):
+                with mock.patch.object(worker, "_handle_command", _fail_once), self.assertRaises(WorkerError):
+                    surface(torch.mm(xd, wd))
+                self.assertTrue(failed)
+                torch.testing.assert_close(torch.mm(xd, wd).cpu(), x @ w)
 
     def test_failed_direct_transfer_pauses_p2p(self) -> None:
         """Check that workers that cannot reach each other cost one failed attempt, not one per move."""
@@ -422,6 +428,113 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
             torch.topk(xd, 2, dim=1, out=(v, i[:4, :2]))
             torch.testing.assert_close((v.cpu(), i[:4, :2].cpu()), (want_v, want_i))
             self.assertEqual(int(i.cpu()[4].abs().sum()), 0)
+
+    def test_batched_model_runs_without_fallbacks(self) -> None:
+        """Check prefill, decode, and training in strict mode when the batch is split by default."""
+        ref = _TinyLM()
+        model = _pipeline(ref)
+        for batch in (2, 3):
+            ids = torch.randint(0, 50, (batch, 5))
+            with densor.strict("error"):
+                logits, past = model(ids[:, :4].to("densor:0"))
+                step, _ = model(ids[:, 4:].to("densor:0"), past)
+                loss = F.cross_entropy(model(ids.to("densor:0"))[0].reshape(-1, 50), ids.reshape(-1).to("densor:0"))
+                loss.backward()
+            want, want_past = ref(ids[:, :4])
+            torch.testing.assert_close(logits.cpu(), want)
+            torch.testing.assert_close(step.cpu(), ref(ids[:, 4:], want_past)[0])
+            F.cross_entropy(ref(ids)[0].reshape(-1, 50), ids.reshape(-1)).backward()
+            for got, exp in zip(model.parameters(), ref.parameters(), strict=True):
+                assert got.grad is not None and exp.grad is not None
+                torch.testing.assert_close(got.grad.cpu(), exp.grad, atol=1e-4, rtol=1e-4)
+
+    def test_out_with_another_layout_stays_in_place(self) -> None:
+        """Check ``out=`` views that cover a whole buffer which already has values."""
+        x, w = torch.randn(2, 4), torch.randn(4, 4)
+        xd, wd = x.to("densor:0"), _pin(w, 1)
+        flat = torch.zeros(1, 8).to("densor:0")
+        with densor.strict("error"):
+            torch.mm(xd, wd, out=flat.view(4, 2).t())
+        self.assertEqual(_worker_of(flat), 0)
+        torch.testing.assert_close(flat.cpu().view(4, 2).t(), x @ w)
+
+    def test_large_split_tensor_is_reduced_where_it_is(self) -> None:
+        """Check that a reduction into a small pinned tensor does not collect its input."""
+        x, cov = torch.randn(64, 4), torch.randn(4, 4)
+        xd, covd, total = x.to("densor:0"), _pin(cov, 1), _pin(torch.zeros(4), 1)
+        with densor.strict("error"):
+            covd.addmm_(xd.t(), xd)
+            torch.sum(xd, 0, out=total)
+        self.assertEqual(densor.RUNTIME._get_entry(xd).replicas, {})
+        torch.testing.assert_close(covd.cpu(), cov.addmm(x.t(), x))
+        torch.testing.assert_close(total.cpu(), x.sum(0))
+
+    def test_write_during_a_copy_is_not_lost(self) -> None:
+        """Check that a copy that another thread makes out of date is not used again."""
+        rt = densor.RUNTIME
+        x, w = torch.randn(8, 4), torch.randn(4, 4)
+        wd, xd = _pin(w, 0), _pin(x, 1)
+        orig = rt._copy_to_worker
+
+        def _copy_then_write(src: torch.Tensor, worker_idx: int) -> torch.Tensor:
+            """Copy ``src`` and change the weight in another thread before the copy is cached."""
+            copied = orig(src, worker_idx)
+            thread = threading.Thread(target=lambda: wd.add_(1.0))
+            thread.start()
+            thread.join()
+            return copied
+
+        with mock.patch.object(rt, "_copy_to_worker", side_effect=_copy_then_write):
+            rt._tensor_on_worker(wd, 1)
+        self.assertEqual(rt._get_entry(wd).replicas, {})
+        torch.testing.assert_close(torch.mm(xd, wd).cpu(), x @ (w + 1.0))
+
+    def test_worker_transition_drops_replicas(self) -> None:
+        """Check that replicas on a worker that restarted are not used."""
+        x = torch.randn(1, 4)
+        for kind in (NodeEventKind.DEGRADED, NodeEventKind.REJOINED):
+            xd = x.to("densor:0")
+            torch.mm(xd, _pin(torch.randn(4, 4), 1))
+            self.assertEqual(len(densor.RUNTIME._get_entry(xd).replicas), 1)
+            with mock.patch.object(densor.RUNTIME, "_schedule_p2p_reconfigure"):
+                densor.RUNTIME._on_node_event(mock.Mock(kind=kind))
+            self.assertEqual(densor.RUNTIME._get_entry(xd).replicas, {})
+
+    def test_deferred_error_is_not_a_failed_transfer(self) -> None:
+        """Check that a direct transfer keeps an earlier deferred error for the next flush."""
+        rt = densor.RUNTIME
+        controller = rt._p2p_ready()
+        assert controller is not None
+        src, dst = _pin(torch.randn(4, 4), 0), _pin(torch.zeros(4, 4), 1)
+        rt._flush_cluster()
+        fallbacks = rt._p2p_fallback_count
+        rt._dispatch_rpc([(0, {"cmd": RpcCommand.COPY_SHARD, "src_id": -1, "dst_id": -2}, b"")], fire_and_forget=True)
+        with mock.patch.object(rt, "_flush_cluster"):
+            dst.copy_(src)
+        self.assertEqual(rt._p2p_fallback_count, fallbacks)
+        self.assertTrue(controller.group_usable(frozenset({0, 1})))
+        with self.assertRaises(WorkerError):
+            densor.synchronize()
+        torch.testing.assert_close(dst.cpu(), src.cpu())
+
+    def test_only_link_failures_pause_p2p(self) -> None:
+        """Check the error types, and that failures at the same time count once."""
+        controller = densor.RUNTIME._p2p_ready()
+        assert controller is not None
+        for text, link in (
+            ("TimeoutError: P2P job x: timed out waiting for chunk from peer 1", True),
+            ("RuntimeError: Peer 1 aborted job: ConnectionRefusedError: [Errno 61] refused", True),
+            ("RuntimeError: Peer 1 aborted job: OutOfMemoryError: CUDA out of memory", False),
+            ("KeyError: 17", False),
+        ):
+            self.assertEqual(is_link_failure(WorkerError("w", text)), link, text)
+        group = frozenset({0, 1})
+        started_at = time.monotonic()
+        for _ in range(4):
+            controller.pause_group(group, started_at)
+        self.assertEqual(controller._paused[group][1], 30.0)
+        controller.pause_group(group, started_at + 60.0)
+        self.assertEqual(controller._paused[group][1], 60.0)
 
     def test_stage_is_local_to_a_thread_and_ends_with_a_read(self) -> None:
         """Check where new tensors go during a stage and after it."""

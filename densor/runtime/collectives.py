@@ -230,7 +230,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
         Returns:
             Newly wrapped result densor tensor (or ``out``), or ``None`` on fallback.
         """
-        controller = self._p2p_ready()
+        controller = self._p2p_ready(range(len(self._get_cluster().workers)))
         if controller is None or dtype_norm is not None:
             return None
         if op == ReduceOp.MEAN and not (t.is_floating_point() or t.is_complex()):
@@ -434,7 +434,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
                 return None
             rank_rows.append(end - start)
             cursor = end
-        if cursor != total_rows:
+        if cursor != total_rows or not controller.group_usable(frozenset(group)):
             return None
         self._flush_cluster()
         src_dtype_name = dtype_to_name(b.dtype)
@@ -494,7 +494,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
         Returns:
             Newly wrapped row-sharded result densor tensor (or ``out``), or ``None`` on fallback.
         """
-        controller = self._p2p_ready()
+        controller = self._p2p_ready(range(len(self._get_cluster().workers)))
         if controller is None or a.ndim != 2:
             return None
         cluster = self._get_cluster()

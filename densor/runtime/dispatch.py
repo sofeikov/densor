@@ -128,6 +128,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            self._finish_writes(op_name, overload_name, args)
             self._tls.dispatch_depth = prev_depth
             self._tls.current_op = prev_op
             self._tls.current_call_site = prev_site
@@ -224,6 +225,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            self._finish_writes(op_name, overload_name, args)
             self._tls.dispatch_depth = prev_depth
             self._tls.current_op = prev_op
             self._tls.current_call_site = prev_site

@@ -38,7 +38,7 @@ def _parallel_send_worker(
         send_fn()
     except BaseException as exc:  # pragma: no cover - defensive propagation
         send_errors.append(exc)
-        msg = f"P2P send failed: {exc}"
+        msg = f"P2P send failed: {type(exc).__name__}: {exc}"
         job.abort(msg)
         table.abort_job(job.job_id, msg)
 

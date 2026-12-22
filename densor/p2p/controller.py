@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import itertools
 import os
+import re
+import threading
 import time
 import uuid
 from concurrent.futures import Future, as_completed
@@ -51,7 +53,24 @@ def _non_wildcard_host(value: Any) -> str | None:
 logger = get_logger(__name__)
 
 _PAUSE_INITIAL_S = 30.0
+_LINK_ERROR_RE = re.compile(r"\b(?:Timeout|Connection\w*|BrokenPipe|OS|EOF|gai)[Ee]rror\b|P2P handshake|\bdisconnected:")
 _PAUSE_MAX_S = 600.0
+
+
+def is_link_failure(exc: BaseException) -> bool:
+    """Return whether a failed transfer means that workers cannot reach each other.
+
+    Other errors, such as a full memory or a missing shard, say nothing about the link.
+
+    Args:
+        exc: Exception raised by :meth:`ControllerP2P.dispatch_jobs`.
+
+    Returns:
+        ``True`` for connection errors and timeouts, on the controller or reported by a worker.
+    """
+    if isinstance(exc, (OSError, EOFError)):
+        return True
+    return _LINK_ERROR_RE.search(str(getattr(exc, "remote_error", exc))) is not None
 
 
 class ControllerP2P:
@@ -81,6 +100,7 @@ class ControllerP2P:
         }
         self.last_error: str | None = None
         self._paused: dict[frozenset[int], tuple[float, float]] = {}
+        self._pause_lock: threading.Lock = threading.Lock()
 
     def group_usable(self, workers: frozenset[int]) -> bool:
         """Return whether direct transfers in a group of workers may be tried now.
@@ -94,18 +114,24 @@ class ControllerP2P:
         paused = self._paused.get(workers)
         return paused is None or time.monotonic() >= paused[0]
 
-    def pause_group(self, workers: frozenset[int]) -> None:
+    def pause_group(self, workers: frozenset[int], started_at: float) -> None:
         """Stop direct transfers in a group for some time after a failure.
 
         Workers that cannot reach each other make every transfer wait for a timeout. The pause
-        starts at 30 seconds and doubles with each failure, up to 10 minutes.
+        starts at 30 seconds and doubles with each failure, up to 10 minutes. Several transfers can
+        fail for the same reason, so a transfer that started before the end of a pause does not
+        change it.
 
         Args:
             workers: Indices of the workers that took part in the failed transfer.
+            started_at: ``time.monotonic()`` value from the start of the failed transfer.
         """
-        paused = self._paused.get(workers)
-        delay = _PAUSE_INITIAL_S if paused is None else min(_PAUSE_MAX_S, paused[1] * 2.0)
-        self._paused[workers] = (time.monotonic() + delay, delay)
+        with self._pause_lock:
+            paused = self._paused.get(workers)
+            if paused is not None and started_at < paused[0]:
+                return
+            delay = _PAUSE_INITIAL_S if paused is None else min(_PAUSE_MAX_S, paused[1] * 2.0)
+            self._paused[workers] = (time.monotonic() + delay, delay)
         logger.warning(
             "Direct transfer between workers %s failed; the controller relays the data for %.0f s", sorted(workers), delay
         )
@@ -268,6 +294,9 @@ class ControllerP2P:
     def dispatch_jobs(self, jobs: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
         """Launch P2P jobs in parallel and poll bounded wait slices with fail-fast abort.
 
+        A deferred error of an earlier operation is not raised here. It stays recorded for the
+        next synchronization point, so that it is not mistaken for a failed transfer.
+
         Args:
             jobs: List of ``(worker_idx, request_dict)`` pairs. Requests must include
                 ``cmd`` and may include a shared ``job_id`` across workers.
@@ -317,7 +346,7 @@ class ControllerP2P:
         self.stats["jobs_launched"] += len(launch_items)
         self.stats["controller_payload_bytes"] += sum(len(payload) for _, _, payload in launch_items)
         try:
-            self.cluster.call_rpc(launch_items, op_name="densor::p2p_launch")
+            self.cluster.call_rpc(launch_items, op_name="densor::p2p_launch", flush_first=False)
         except Exception:
             self.abort_jobs(launched_ids)
             raise
@@ -346,7 +375,9 @@ class ControllerP2P:
                         "job_ids": ids,
                         "poll_s": poll_slice_s,
                     }
-                    resp, payload = self.cluster.workers[idx].call(wait_req, b"", op_name="densor::p2p_wait")
+                    resp, payload = self.cluster.workers[idx].call(
+                        wait_req, b"", op_name="densor::p2p_wait", flush_first=False
+                    )
                     self.stats["controller_payload_bytes"] += len(payload)
                     self._apply_wait_response(idx, ids, resp, pending_by_worker, prep_by_worker_job, out)
                     continue
@@ -364,6 +395,7 @@ class ControllerP2P:
                         wait_req,
                         b"",
                         op_name="densor::p2p_wait",
+                        flush_first=False,
                     )
                     future_to_req[fut] = (idx, ids)
 
@@ -429,6 +461,7 @@ class ControllerP2P:
                     for idx in range(len(self.cluster.workers))
                 ],
                 op_name="densor::p2p_abort",
+                flush_first=False,
             )
         except Exception:
             pass
