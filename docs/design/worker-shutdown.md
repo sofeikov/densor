@@ -6,7 +6,7 @@ A worker must stop cleanly when it receives `SIGTERM`. A CUDA worker often abort
 
 Each client connection has a daemon thread that runs `_serve_client`. The old `DensorWorker.close()` did not stop these threads. After `close()`, `main()` returned and Python started to shut down while client threads still ran torch code.
 
-This is the probable cause of the abort:
+This is the cause that the source code shows:
 
 1. torch releases the GIL while it runs an operation. A C++ guard object takes the GIL again at the end.
 2. In Python 3.12, a daemon thread that asks for the GIL during shutdown is ended with `pthread_exit()`.
@@ -122,4 +122,11 @@ There are no changes to the wire format and no new options. `close()` had no res
 - A new P2P epoch shuts down the old inbound sockets, and the thread that serves a socket closes it.
 - An error from `accept()` closes the worker and gives exit code 1. A live thread selects `os._exit`.
 
-On a CUDA machine: stop the worker 50 times during replay, `BENCH_DMA`, and `LOAD_SHARDS`, before and after this change. Record the exit codes, the core dumps, and the GPU memory after each stop.
+Measured on an RTX 5070 Ti with Linux. Each run starts a CUDA worker, keeps it busy with step trace replay or with matrix products, and sends one `SIGTERM` at a random time. Five workers run at the same time:
+
+| Version | Runs | Exit code 0 | Aborted (`terminate called without an active exception`) |
+|---|---|---|---|
+| Before | 30 | 22 | 8 |
+| After | 50 | 50 | 0 |
+
+The test did not cover `BENCH_DMA` and `LOAD_SHARDS`, and did not record the GPU memory after each stop.

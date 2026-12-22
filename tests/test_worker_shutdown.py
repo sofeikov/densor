@@ -322,6 +322,8 @@ def test_pending_signals_do_not_skip_the_cleanup(sig: signal.Signals, accept_fai
         accept_fails: Whether an ``accept()`` error starts the cleanup, and not a signal.
     """
     set_handler = signal.signal
+    # A background job of a shell starts with SIGINT ignored, and the worker keeps that.
+    previous = set_handler(signal.SIGINT, signal.default_int_handler)
     handlers = [signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)]
     pending = 3
 
@@ -370,6 +372,7 @@ def test_pending_signals_do_not_skip_the_cleanup(sig: signal.Signals, accept_fai
     finally:
         for signum, handler in zip((signal.SIGTERM, signal.SIGINT), handlers, strict=True):
             set_handler(signum, handler)
+        set_handler(signal.SIGINT, previous)
     fake_sock.close.assert_called_once_with()
     assert not [t for t in threading.enumerate() if "pending-signal" in t.name]
 
