@@ -14,6 +14,7 @@ import torch
 from ..enums import Backend, BinaryOp, MatmulOp, RpcCommand, UnaryOp
 from ..protocol import name_to_dtype
 from .hardware import _is_oom_error
+from .matmul import matrix_product
 
 if TYPE_CHECKING:
     from .rpc import DensorWorker
@@ -135,7 +136,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
             return None
         a, b = _operand("a_id", "a_view"), _operand("b_id", "b_view")
         if mm_op == MatmulOp.MM:
-            return lambda load: torch.mm(a(load), b(load))
+            return lambda load: matrix_product(a(load), b(load))
         if req.get("bias_id") is None:
             return None
         bias = _operand("bias_id", "bias_view")
@@ -144,7 +145,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
         def _addmm(load: Load) -> torch.Tensor:
             """Run a matrix product with a bias."""
             lhs = a(load)
-            return torch.addmm(bias(load).to(dtype=lhs.dtype), lhs, b(load), beta=beta, alpha=alpha)
+            return matrix_product(lhs, b(load), bias(load).to(dtype=lhs.dtype), beta=beta, alpha=alpha)
 
         return _addmm
     if cmd == RpcCommand.CAT:

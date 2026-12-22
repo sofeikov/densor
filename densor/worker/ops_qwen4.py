@@ -20,6 +20,7 @@ from .core import _WorkerCore
 from .hardware import (
     _is_oom_error,
 )
+from .matmul import matrix_product
 
 logger = get_logger(__name__)
 
@@ -63,7 +64,7 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
             start = 0
             for exp_idx, end in enumerate(local_offs):
                 if end > start:
-                    prod = torch.mm(a_cur[start:end].to(b_cur.dtype), b_cur[exp_idx])
+                    prod = matrix_product(a_cur[start:end].to(b_cur.dtype), b_cur[exp_idx])
                     if bias_cur is not None:
                         prod = prod + bias_cur[exp_idx]
                     if prod.dtype != out_dtype:

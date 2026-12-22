@@ -28,7 +28,7 @@ A timer around each command of the Mac worker (`Qwen/Qwen2.5-7B`, `bfloat16`, 1,
 
 ### 3.2 Matrix products in blocks
 
-`matrix_product(a, b)` in `densor/worker/ops_llm.py` replaces `torch.mm` and `torch.addmm` in the `MM` command and in replay. For `bfloat16` operands on MPS with 256 rows or more, it does this:
+`matrix_product(a, b)` in `densor/worker/matmul.py` replaces `torch.mm` and `torch.addmm` in the `MM` command, in replay, and in the loop over the experts of a mixture-of-experts model. For `bfloat16` operands on MPS with 256 rows or more, it does this:
 
 1. Divide the product into blocks of at most 2,048 rows, 3,584 inputs, and 4,096 outputs.
 2. Convert the two parts of a block to `float32` and multiply them.

@@ -23,6 +23,7 @@ from .core import _WorkerCore
 from .hardware import (
     _is_oom_error,
 )
+from .matmul import matrix_product
 from .store import (
     TierMoveStats,
 )
@@ -52,7 +53,7 @@ def attention_with_matmul(
 
     Args:
         q: Query tensor ``[..., H, L, D]``.
-        k: Key tensor ``[..., H or fewer, S, D]``. Fewer heads are repeated.
+        k: Key tensor ``[..., H or fewer, S, D]``. With fewer heads, several query heads share one.
         v: Value tensor with the heads of ``k``.
         mask: Optional additive or boolean attention mask.
         is_causal: Whether query ``i`` uses only the keys up to ``i``.
@@ -60,17 +61,30 @@ def attention_with_matmul(
 
     Returns:
         Attention output ``[..., H, L, D]``.
+
+    Raises:
+        ValueError: If the number of key heads does not divide the number of query heads.
     """
-    if q.ndim >= 3 and k.shape[-3] != q.shape[-3]:
-        repeats = q.shape[-3] // k.shape[-3]
-        k, v = k.repeat_interleave(repeats, dim=-3), v.repeat_interleave(repeats, dim=-3)
+    shared = q.ndim >= 3 and k.shape[-3] != q.shape[-3]
+    if shared:
+        heads, groups, count = q.shape[-3], k.shape[-3], q.shape[-2]
+        if heads % groups:
+            raise ValueError(f"{heads} query heads cannot share {groups} key heads")
+        # All query heads of one key head become one head with more queries, so no key is copied.
+        q = q.reshape(*q.shape[:-3], groups, -1, q.shape[-1])
     factor = scale if scale is not None else 1.0 / math.sqrt(q.shape[-1])
     scores = torch.matmul(q.float() * factor, k.float().transpose(-2, -1))
+    if shared:
+        scores = scores.reshape(*scores.shape[:-3], heads, count, scores.shape[-1])
     if is_causal:
         mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
     if mask is not None:
         scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask
-    return torch.matmul(torch.softmax(scores, dim=-1).to(v.dtype), v)
+    weights = torch.softmax(scores, dim=-1).to(v.dtype)
+    if not shared:
+        return torch.matmul(weights, v)
+    found = torch.matmul(weights.reshape(*weights.shape[:-3], groups, -1, weights.shape[-1]), v)
+    return found.reshape(*found.shape[:-3], heads, count, found.shape[-1])
 
 
 class _WorkerLlmOpsMixin(_WorkerCore):
@@ -214,8 +228,9 @@ class _WorkerLlmOpsMixin(_WorkerCore):
         """
         def _invoke() -> torch.Tensor:
             """Invoke SDPA with a ``repeat_interleave`` GQA fallback if unsupported."""
-            few_queries = q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS
-            if q.device.type == Backend.MPS and few_queries and dropout_p == 0.0:
+            shared_heads = enable_gqa and q.ndim >= 3 and k.shape[-3] != q.shape[-3]
+            with_matmul = q.shape[-2] <= _MPS_VECTOR_QUERIES and (k.shape[-2] >= _MPS_VECTOR_KEYS or shared_heads)
+            if q.device.type == Backend.MPS and with_matmul and dropout_p == 0.0:
                 return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
             try:
                 return torch.nn.functional.scaled_dot_product_attention(
@@ -477,7 +492,7 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                 a = a.transpose(0, 1)
             if b.device != a.device:
                 b = b.to(a.device)
-            out = torch.mm(a, b)
+            out = matrix_product(a, b)
             out_id = req.get("out_id")
             if out_id is not None:
                 return self._store_and_resp_locked(
