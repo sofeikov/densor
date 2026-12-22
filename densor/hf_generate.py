@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import functools
 import importlib
+import weakref
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import torch
 
 from .logging_utils import get_logger
-from .replay import StepReplay
+from .replay import StepReplay, TraceCache
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
 
 _MAX_RECORD: int = 32
 _MAX_STEPS: int = 1 << 20
+# Traces of earlier calls, for each model.
+_TRACES: weakref.WeakKeyDictionary[Any, TraceCache] = weakref.WeakKeyDictionary()
 _KNOWN_LAYERS: frozenset[str] = frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
 
 
@@ -225,7 +228,8 @@ def replay_generate(
     model_step = _ModelStep(model, ids, model_kwargs, worker_argmax)
     result = model_step.prefill(config)
     steps = max(1, limit - ids.shape[1]) if limit is not None else _MAX_STEPS
-    with StepReplay(model_step, max_record=_MAX_RECORD, max_steps=steps, max_calls=calls) as step:
+    traces = _TRACES.setdefault(model, TraceCache())
+    with StepReplay(model_step, max_record=_MAX_RECORD, max_steps=steps, max_calls=calls, trace_cache=traces) as step:
         while True:
             if worker_argmax:
                 tokens = result
