@@ -68,7 +68,7 @@ The first rule that applies is used:
 
 Replicas are stored on the `StorageEntry` of the source. The residual connection, the rotary `cos` and `sin`, and the attention mask are used by several operations of a stage, but each one moves once.
 
-- A replica is freed with its source, or when the stage ends (section 4.5). A long-lived tensor does not hold extra memory on other workers.
+- A replica is freed with its source, or when the stage ends (section 4.6). A long-lived tensor does not hold extra memory on other workers.
 - A source has at most 8 cached slices. The oldest one is dropped first.
 - An explicit copy between workers does not leave a replica.
 - An operation that writes into a storage drops its replicas before and after the write is queued. A write count on the `StorageEntry` shows whether another thread wrote the source during a copy. Such a copy is used once and is not cached.
@@ -84,7 +84,35 @@ A tensor that is split by default stays split. The allocation callback cannot te
 
 An output that is much larger than each operand stays split when nothing is pinned. *Example:* `torch.cat` of 3,072 rows of 16 KB gives 48 MB. Each row is on worker 0, but the result is split evenly.
 
-### 4.5 End of a stage
+### 4.5 Input of the next stage
+
+The rules of section 4.1 look at one operation at a time. The first operations of a layer often have no weight. *Example:* many models calculate the RMS norm with `pow`, `mean`, `rsqrt` and `mul`, and only the last `mul` uses the weight. The first ones then run on the previous worker. Their result moves to the new worker, and later the residual `add` moves the input too. So two tensors with the size of the hidden state cross the link.
+
+`apply_heterogeneous_dispatch` therefore adds a pre-hook to each module that has its own `densor:worker:N` entry in the `device_map` and has weights. The hook makes this worker the stage worker and marks the first positional argument as the input of the stage. An operation that reads only this input, and reads all of it, then runs on the stage worker. *Example:* `x.pow(2)` in the first norm of layer 26 moves `x` to the Mac. The residual `add` uses the same replica.
+
+- The mark moves nothing by itself. *Example:* a pooler reads only `x[:, 0]`, so only this part moves.
+- The module gets the original tensor. A write to it changes the original and drops the replica, as for all other tensors (section 4.3), and gradients work as before.
+- A module without weights gets no hook. *Example:* a rotary embedding uses only the type of the hidden state.
+- An explicit copy of the marked input, such as `x.float()`, keeps the replica, because the residual still needs it.
+
+A first version gave the module a private copy. It was wrong for a module that writes to its input, because the caller kept the old values.
+
+Measured with Qwen2.5-7B, 26 layers on the RTX 5070 Ti and 2 layers on the Mac (M1 Pro), over Tailscale, without replay. Each prompt has a new length:
+
+| Prompt | Prompt before | Prompt after | Per token before | Per token after |
+|---|---|---|---|---|
+| 1,000 tokens | 1,049 ms | 1,042 ms | 294 ms | 257 ms |
+| 1,100 tokens | 1,469 ms | 1,005 ms | 294 ms | 232 ms |
+| 1,500 tokens | 1,475 ms | 1,915 ms | 276 ms | 247 ms |
+| 1,900 tokens | 1,793 ms | 1,730 ms | 275 ms | 247 ms |
+| 1,980 tokens | 2,188 ms | 1,751 ms | 297 ms | 251 ms |
+| Mean | 1,595 ms | 1,489 ms | 287 ms | 247 ms |
+
+Each value is one run. The time of a run varies by some hundred milliseconds, because the link and the first run of a new length on the Mac vary, so one length got slower. The hidden state always crossed the link once in place of twice. One copy for 1,980 tokens has 14 MB and takes 250 to 500 ms.
+
+Faster matrix products on the Mac were also tested, with 32-bit pieces in place of `bfloat16`. They are up to 23% faster for 2,000 rows after the first run. The first run of each new length is about 140 ms slower for each shape, and the down projection is two times slower. So this was not built.
+
+### 4.6 End of a stage
 
 A stage ends for all threads, and all replicas are dropped, when:
 

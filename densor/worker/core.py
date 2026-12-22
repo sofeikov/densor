@@ -41,6 +41,7 @@ from .hardware import (
     _MPS_UNSUPPORTED_DTYPES,
     _is_oom_error,
 )
+from .host_memory import HostMemoryError
 from .replay import ReplayTrace
 from .store import (
     ShardStore,
@@ -88,6 +89,7 @@ class _WorkerCore:
         *,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
+        ram_reserve: int | None = None,
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.5,
         idle_release_s: float = 1.0,
@@ -116,6 +118,8 @@ class _WorkerCore:
                 default; ``0`` disables Tier-1 offloading).
             ram_budget: Optional Tier-1 host RAM cap in bytes (``None`` uses backend
                 default; ``0`` disables Tier-1 offloading).
+            ram_reserve: Host RAM in bytes that a CUDA worker leaves free for other programs
+                (``None`` uses 2 GiB, or 10% of the RAM if that is less; ``0`` turns the check off).
             default_lease_ttl_s: Default controller session lease TTL in seconds.
             reap_interval_s: Background reaper polling interval in seconds.
             idle_release_s: Idle time in seconds before freed memory returns to the driver.
@@ -214,6 +218,7 @@ class _WorkerCore:
             free_vram=int(free_vram),
             vram_budget=vram_budget,
             ram_budget=ram_budget,
+            ram_reserve=ram_reserve,
             sync_fn=self._sync_device,
             empty_cache_fn=self._empty_cache,
             target_device_fn=self._target_device,
@@ -663,9 +668,15 @@ class _WorkerCore:
         """
         t = self.store.tier0[sid]
         nbytes = self._nbytes(t)
+        cpu_t: torch.Tensor | None = None
         if self.store.tier1_enabled and self.store.fits_in_tier1(nbytes):
             self.store._make_ram_room(nbytes, protect={sid})
-            cpu_t, _ = self.store._to_tier1_tensor(t)
+            try:
+                cpu_t, _ = self.store._to_tier1_tensor(t, protect={sid})
+            except HostMemoryError:
+                if not self.store.tier2_enabled:
+                    raise
+        if cpu_t is not None:
             self.store.tier0.pop(sid, None)
             self.store._discard_tier2_entry(sid)
             self.store.tier1[sid] = cpu_t
@@ -861,7 +872,7 @@ class _WorkerCore:
                 self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER2)
             else:
                 self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-                self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+                self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
             return TierMoveStats()
         target = self._choose_target_tier_locked(nbytes, explicit_tier)
         if target == MemoryTier.TIER2:
@@ -870,7 +881,7 @@ class _WorkerCore:
             return TierMoveStats()
         if target == MemoryTier.TIER1:
             self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-            self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+            self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
             return TierMoveStats()
 
         try:
@@ -887,7 +898,7 @@ class _WorkerCore:
             if self.store.host_tier_enabled and _is_oom_error(exc):
                 if self.store.tier1_enabled and self.store.fits_in_tier1(nbytes):
                     self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-                    self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+                    self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
                 elif self.store.tier2_enabled:
                     self.store.put_tier2(sid, tensor)
                     self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER2)
@@ -1349,11 +1360,12 @@ class _WorkerCore:
 
 
     def _release_gpu_memory_locked(self) -> None:
-        """Run Python GC, synchronize, and flush backend driver allocator caches."""
+        """Run Python GC, synchronize, and flush the caches of the backend driver and of the host memory pool."""
         self._unreleased_bytes = 0
         gc.collect()
         self._sync_device()
         self._empty_cache()
+        self.store.release_host_cache()
         self._sync_device()
 
 
@@ -1375,13 +1387,13 @@ class _WorkerCore:
 
 
     def _release_idle_memory(self) -> bool:
-        """Return freed memory to the driver when the worker is idle.
+        """Return freed memory to the driver and the system when the worker is idle.
 
         Returns:
             ``True`` when a release ran.
         """
         with self.lock:
-            if self._unreleased_bytes < IDLE_RELEASE_MIN_BYTES:
+            if self._unreleased_bytes + self.store.host_idle_bytes() < IDLE_RELEASE_MIN_BYTES:
                 return False
             if time.monotonic() - self._last_activity_mono < self.idle_release_s:
                 return False
