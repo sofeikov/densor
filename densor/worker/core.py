@@ -1632,7 +1632,7 @@ class _WorkerCore:
         Args:
             payload: Raw binary RPC payload buffer.
             offset: Byte offset at which this slice begins.
-            nbytes: Byte length of this slice (``0`` when absent).
+            nbytes: Byte length of this slice (``0`` when absent, or when the tensor has no elements).
             shape: Target tensor shape dimensions when present.
             dtype_name: Canonical wire dtype name when present.
             device: Target PyTorch device to move the unpacked tensor onto.
@@ -1640,7 +1640,7 @@ class _WorkerCore:
         Returns:
             Tuple of ``(tensor_or_none, next_offset)``.
         """
-        if nbytes <= 0 or shape is None or dtype_name is None:
+        if shape is None or dtype_name is None or (nbytes <= 0 and 0 not in shape):
             return None, offset
         chunk = payload[offset : offset + nbytes]
         tensor = unpack_tensor(chunk, list(shape), dtype_name).to(device=device)
