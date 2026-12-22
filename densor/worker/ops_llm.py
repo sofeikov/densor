@@ -89,6 +89,65 @@ def attention_with_matmul(
     return found.reshape(*found.shape[:-3], heads, count, found.shape[-1])
 
 
+def _with_normal_strides(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a tensor with the strides of a new tensor of this shape, with a copy only if it is needed.
+
+    Attention of PyTorch 2.8 on MPS reads wrong numbers from some other layouts. ``contiguous`` alone is
+    not enough, because it ignores the stride of a dimension of size 1.
+
+    Args:
+        tensor: Any tensor.
+
+    Returns:
+        Tensor with the same values.
+    """
+    return tensor.contiguous().view(tensor.shape)
+
+
+def _has_gaps(tensor: torch.Tensor) -> bool:
+    """Tell if the numbers of a tensor do not fill one block of memory, as in a slice or an expanded tensor.
+
+    Args:
+        tensor: Any tensor.
+
+    Returns:
+        ``True`` for a layout with gaps or with shared numbers.
+    """
+    span = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True))
+    return span != tensor.numel()
+
+
+def prepare_for_mps_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, scale: float | None, enable_gqa: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Change the inputs so that the attention kernels of PyTorch 2.8 on MPS give the right values.
+
+    Without an error, these kernels ignore a batch size that differs between the inputs, some strides,
+    and a ``scale`` that differs from an earlier call with the same shapes.
+
+    Args:
+        q: Query tensor.
+        k: Key tensor.
+        v: Value tensor.
+        scale: Optional factor for the scores. It moves into the queries.
+        enable_gqa: Whether query heads can share key heads.
+
+    Returns:
+        Queries, keys, and values for a call without ``scale``.
+    """
+    own = 3 if enable_gqa and min(q.ndim, k.ndim, v.ndim) >= 3 else 2
+    if not q.shape[:-own] == k.shape[:-own] == v.shape[:-own]:
+        batch = torch.broadcast_shapes(*(t.shape[:-own] for t in (q, k, v)))
+        q, k, v = (t.expand(*batch, *t.shape[-own:]) for t in (q, k, v))
+    # The kernel for many queries also reads a transposed tensor correctly, so a prompt needs no copy.
+    few = q.shape[-2] <= _MPS_VECTOR_QUERIES
+    q, k, v = (_with_normal_strides(t) if few or _has_gaps(t) else t for t in (q, k, v))
+    factor = 1.0 if scale is None else scale * math.sqrt(q.shape[-1])
+    if not math.isclose(factor, 1.0, rel_tol=1e-6):
+        q = (q.float() * factor).to(q.dtype)
+    return q, k, v
+
+
 def attention_with_joined_heads(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -96,7 +155,6 @@ def attention_with_joined_heads(
     mask: torch.Tensor | None = None,
     *,
     is_causal: bool = False,
-    scale: float | None = None,
 ) -> torch.Tensor:
     """Run the PyTorch kernel for query heads that share key heads, without copies of the keys.
 
@@ -109,7 +167,6 @@ def attention_with_joined_heads(
         v: Value tensor with the heads of ``k``.
         mask: Optional additive or boolean attention mask.
         is_causal: Whether query ``i`` uses only the keys up to ``i``.
-        scale: Optional factor for the scores.
 
     Returns:
         Attention output ``[..., H, L, D]``.
@@ -122,7 +179,10 @@ def attention_with_joined_heads(
         mask = mask.expand(*mask.shape[:-3], heads, count, keys)
         mask = mask.reshape(*mask.shape[:-3], groups, joined, keys)
     found = torch.nn.functional.scaled_dot_product_attention(
-        q.reshape(*q.shape[:-3], groups, joined, q.shape[-1]), k, v, attn_mask=mask, scale=scale
+        _with_normal_strides(q.reshape(*q.shape[:-3], groups, joined, q.shape[-1])),
+        _with_normal_strides(k),
+        _with_normal_strides(v),
+        attn_mask=mask,
     )
     return found.reshape(*found.shape[:-3], heads, count, found.shape[-1])
 
@@ -268,50 +328,55 @@ class _WorkerLlmOpsMixin(_WorkerCore):
         """
         def _invoke() -> torch.Tensor:
             """Invoke SDPA with a ``repeat_interleave`` GQA fallback if unsupported."""
-            additive = mask
-            share = q.shape[-3] // max(k.shape[-3], 1) if enable_gqa and q.ndim >= 3 and k.ndim >= 3 else 1
+            queries, keys, values, additive, factor = q, k, v, mask, scale
             if q.device.type == Backend.MPS:
                 if mask is not None and (is_causal or not (mask.dtype == torch.bool or mask.is_floating_point())):
                     raise ValueError("Attention needs a boolean or floating-point mask, and no mask with is_causal")
                 if q.numel() == 0:
                     return q.new_zeros(*q.shape[:-1], v.shape[-1])
-                if q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS and dropout_p == 0.0:
-                    found = metal_attention(q, k, v, scale=scale) if mask is None and not is_causal else None
-                    if found is not None:
-                        return found
-                    return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
+                if dropout_p == 0.0:
+                    many_keys = q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS
+                    if many_keys and mask is None and not is_causal:
+                        found = metal_attention(q, k, v, scale=scale)
+                        if found is not None:
+                            return found
+                    # The kernel of PyTorch gives a result with the width of the queries.
+                    if many_keys or v.shape[-1] != q.shape[-1]:
+                        return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
+                queries, keys, values = prepare_for_mps_attention(q, k, v, scale=scale, enable_gqa=enable_gqa)
+                factor = None
                 if mask is not None and mask.dtype != torch.bool:
                     # The kernel stops the process if the mask has another type than the queries.
                     additive = mask.to(q.dtype)
+            shares = enable_gqa and queries.ndim >= 3 and queries.shape[-3] != keys.shape[-3]
             try:
                 # More joined queries would use another kernel, which is less exact in 16 bits.
-                fits = share > 1 and share * k.shape[-3] == q.shape[-3] and share * q.shape[-2] <= _MPS_VECTOR_QUERIES
-                if q.device.type == Backend.MPS and fits and dropout_p == 0.0:
-                    return attention_with_joined_heads(q, k, v, additive, is_causal=is_causal, scale=scale)
+                if q.device.type == Backend.MPS and shares and dropout_p == 0.0:
+                    share, rest = divmod(queries.shape[-3], keys.shape[-3])
+                    if rest == 0 and share * queries.shape[-2] <= _MPS_VECTOR_QUERIES:
+                        return attention_with_joined_heads(queries, keys, values, additive, is_causal=is_causal)
                 return torch.nn.functional.scaled_dot_product_attention(
-                    q,
-                    k,
-                    v,
+                    queries,
+                    keys,
+                    values,
                     attn_mask=additive,
                     dropout_p=dropout_p,
                     is_causal=is_causal,
-                    scale=scale,
+                    scale=factor,
                     enable_gqa=enable_gqa,
                 )
             except (NotImplementedError, RuntimeError):
-                if not enable_gqa or q.ndim < 3 or k.shape[-3] == q.shape[-3]:
+                if not shares:
                     raise
-                rep = q.shape[-3] // k.shape[-3]
-                k_rep = k.repeat_interleave(rep, dim=-3)
-                v_rep = v.repeat_interleave(rep, dim=-3)
+                copies = queries.shape[-3] // keys.shape[-3]
                 return torch.nn.functional.scaled_dot_product_attention(
-                    q,
-                    k_rep,
-                    v_rep,
+                    queries,
+                    keys.repeat_interleave(copies, dim=-3),
+                    values.repeat_interleave(copies, dim=-3),
                     attn_mask=additive,
                     dropout_p=dropout_p,
                     is_causal=is_causal,
-                    scale=scale,
+                    scale=factor,
                 )
 
         if dropout_p > 0.0 and seed is not None:

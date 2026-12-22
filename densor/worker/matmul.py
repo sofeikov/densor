@@ -10,7 +10,8 @@ from ..enums import Backend
 # number is for a weight with contiguous outputs, as in ``Linear``, and the second for other weights.
 _MPS_BLOCK_MIN_ROWS: tuple[int, int] = (512, 1024)
 # In a narrow product, the conversion takes longer than the faster product saves.
-_MPS_BLOCK_MIN_SIDE: int = 512
+# The second number is for a transposed left matrix, as in the gradient of a weight.
+_MPS_BLOCK_MIN_SIDE: tuple[int, int] = (512, 1024)
 _MPS_BLOCK_MIN_WEIGHT: int = 1024 * 1024
 # The product becomes slow for wider blocks, and the number of outputs limits the memory of a block.
 _MPS_BLOCK_ROWS: int = 2048
@@ -35,7 +36,7 @@ def _uses_float32_blocks(a: torch.Tensor, b: torch.Tensor) -> bool:
         and a.ndim == b.ndim == 2
         and a.shape[0] >= _MPS_BLOCK_MIN_ROWS[b.stride(0) > b.stride(1)]
         and a.shape[1] == b.shape[0]
-        and min(b.shape) >= _MPS_BLOCK_MIN_SIDE
+        and min(b.shape) >= _MPS_BLOCK_MIN_SIDE[a.stride(0) < a.stride(1)]
         and b.numel() >= _MPS_BLOCK_MIN_WEIGHT
     )
 

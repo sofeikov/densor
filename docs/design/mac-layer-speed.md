@@ -99,14 +99,16 @@ MPS already calculates a `bfloat16` product with `float32` sums. One `float32` b
 
 ## 6. Results
 
-An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. Real weights in `bfloat16`, greedy decoding with replay. Medians or ranges of the second and third call.
+An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. Real weights in `bfloat16`, greedy decoding with replay. The values are ranges of the later calls. The first call of each run is not in the table.
 
 | Model | Prompt + new tokens | Prompt, before | Prompt, after | Token, before | Token, after | Call, before | Call, after |
 |---|---|---|---|---|---|---|---|
-| 40 layers, 20.8 GB, does not fit on one device (Mac 10, RTX 30) | 1,000 + 64 | 3.7-3.8 s | 3.1 s | 106-107 ms | 89 ms | 10.6-10.8 s | 9.1 s |
-| 7B (RTX 24, Mac 4 and the head) | 1,000 + 40 | 1.45-1.49 s | 1.2-1.3 s | 91-92 ms | 82-86 ms | 5.2-5.3 s | 4.8-4.9 s |
+| 40 layers, 20.8 GB, does not fit on one device (Mac 10, RTX 30) | 1,000 + 64 | 3.7-3.8 s | 3.2 s | 106-107 ms | 81 ms | 10.6-10.8 s | 8.7 s |
+| 7B (RTX 24, Mac 4 and the head) | 1,000 + 60 | 1.4-1.8 s | 1.2-1.3 s | 91-95 ms | 70-93 ms | 7.2-7.5 s | 5.9-6.8 s |
 
-Five of the six calls gave the same tokens as before. The other call differs from token 5. The worker before this change gave two tokens the same score there (8.9375), and before that token no best score changed by more than one rounding step (0.0625).
+- The 7B rows are two runs for each version, in alternation. The time per token of the new version changes from call to call, and I do not know the reason.
+- With a prompt of 30 tokens, the 7B model needs 66-78 ms per token, and 66-67 ms before. Short prompts do not profit.
+- **Tokens.** The four calls of the 7B model gave the same tokens as before. Of three calls of the 20.8 GB model, one is equal, and two differ from token 5. In both, the old worker gave two tokens the same score there (10.0 and 8.9375). Before that token, no best score changed by more than 0.125.
 
 ## 7. Limits
 

@@ -106,6 +106,20 @@ class LongAttentionTests(unittest.TestCase):
                     one = metal_attention.metal_attention(q[0].to("mps"), k_view[0], v_view[0], scale=0.2)
                     assert one is not None
                     self.assertTrue(torch.equal(one, found[0]))
+        # Scores that grow from 0 to 400 need the running maximum, and exact thirds need correct rounding.
+        q, k = torch.full((1, 1, 1, 1), 20.0), torch.arange(41.0).view(1, 1, 41, 1) / 2
+        v = torch.linspace(1, 2, 41 * 200).view(1, 1, 41, 200)
+        expected = F.scaled_dot_product_attention(q.double(), k.double(), v.bfloat16().double(), scale=1.0)
+        found = metal_attention.metal_attention(
+            q.to("mps", torch.bfloat16), k.to("mps", torch.bfloat16), v.to("mps", torch.bfloat16), scale=1.0
+        )
+        assert found is not None
+        torch.testing.assert_close(found.cpu().double(), expected, rtol=0, atol=2**-8 + 1e-6)
+        # The average of large values is finite, although their sum is not.
+        large = torch.full((1, 1, 1100, 32), 1e36).to("mps", torch.bfloat16)
+        found = metal_attention.metal_attention(torch.zeros(1, 1, 1, 32).to(large), torch.zeros_like(large), large)
+        assert found is not None
+        torch.testing.assert_close(found.cpu(), large[:, :, :1].cpu())
         q, k = torch.ones(1, 1, 1, 32).to("mps", torch.bfloat16), torch.ones(1, 1, 50, 32).to("mps", torch.bfloat16)
         for number, expected in ((float("nan"), float("nan")), (float("-inf"), 1.0)):
             keys_with_number = k.clone()
@@ -136,6 +150,9 @@ class LongAttentionTests(unittest.TestCase):
         self.assertTrue(_refused(wide[0], wide[1], wide[1]))
         long = k.repeat(1, 1, 206, 1)
         self.assertTrue(_refused(q, long, long))
+        many, long = q.repeat(1, 1, 8, 1), k.repeat(1, 1, 52, 1)
+        self.assertFalse(_refused(many, long[:, :, :2048], long[:, :, :2048]))
+        self.assertTrue(_refused(many, long[:, :, :2049], long[:, :, :2049]))
 
 
 if __name__ == "__main__":

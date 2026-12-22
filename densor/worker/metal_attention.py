@@ -16,8 +16,10 @@ logger = get_logger(__name__)
 # The kernel keeps one row of values for each SIMD group in the memory of a threadgroup.
 _MAX_WIDTH: int = 256
 _THREADS: int = 256
-# For more keys, the matrix products are faster, although MPS compiles them for each new number of keys.
+# For more keys, or for more scores of one head, the matrix products are faster, although MPS compiles
+# them for each new number of keys.
 _MAX_KEYS: int = 8192
+_MAX_SCORES: int = 16384
 
 _LOAD_AND_STORE: dict[torch.dtype, str] = {
     torch.bfloat16: """
@@ -44,6 +46,9 @@ using namespace metal;
 #define MAX_WIDTH 256
 #define MAX_GROUPS 32
 #define MAX_PART 64
+// The sum of 8192 values must fit into 32 bits, so each value gets this factor.
+#define DOWN 0x1p-13f
+#define UP 0x1p13f
 LOAD_AND_STORE
 kernel void attention(
     device ushort* out [[buffer(0)]],
@@ -87,8 +92,8 @@ kernel void attention(
     float next = max(top, score), before = exp(top - next), now = exp(score - next);
     top = next;
     sum = sum * before + now;
-    if (four) sum4 = sum4 * before + now * load4(ushort4(*(device const packed_ushort4*)value));
-    else for (uint i = 0; i < widths; i++) sum_of[i] = sum_of[i] * before + now * load(value[i]);
+    if (four) sum4 = sum4 * before + now * (DOWN * load4(ushort4(*(device const packed_ushort4*)value)));
+    else for (uint i = 0; i < widths; i++) sum_of[i] = sum_of[i] * before + now * (DOWN * load(value[i]));
   }
   if (four) for (uint i = 0; i < 4; i++) sum_of[i] = sum4[i];
 
@@ -105,7 +110,7 @@ kernel void attention(
   for (uint d = group * lanes + lane; d < width; d += groups * lanes) {
     float found = 0;
     for (uint g = 0; g < groups; g++) found += parts[g * MAX_WIDTH + d] * weights[g];
-    out[ulong(row) * width + d] = store(found / total);
+    out[ulong(row) * width + d] = store(found / total * UP);
   }
 }
 """
@@ -167,6 +172,7 @@ def metal_attention(
         and heads % groups == 0
         and max(dim, width) <= _MAX_WIDTH
         and keys <= _MAX_KEYS
+        and count * keys <= _MAX_SCORES
     )
     library = _library(q.dtype) if fits else None
     if library is None:

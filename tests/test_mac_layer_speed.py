@@ -17,8 +17,8 @@ from densor.worker.rpc import DensorWorker
 
 def _small_blocks() -> mock._patch_dict:
     """Return a patch that makes the blocks small, so that small matrices need several."""
-    sizes = {"_MPS_BLOCK_ROWS": 40, "_MPS_BLOCK_INPUTS": 32, "_MPS_BLOCK_OUTPUTS": 24}
-    sizes |= {"_MPS_BLOCK_MIN_SIDE": 25, "_MPS_BLOCK_MIN_WEIGHT": 1000}
+    sizes: dict[str, int | tuple[int, int]] = {"_MPS_BLOCK_ROWS": 40, "_MPS_BLOCK_INPUTS": 32, "_MPS_BLOCK_OUTPUTS": 24}
+    sizes |= {"_MPS_BLOCK_MIN_SIDE": (25, 25), "_MPS_BLOCK_MIN_WEIGHT": 1000}
     return mock.patch.dict(vars(matmul), sizes)
 
 
@@ -124,7 +124,9 @@ class BlockProductTests(unittest.TestCase):
         """Small adapters and gradients of short sequences do not use blocks."""
         device = mock.Mock(type=Backend.MPS)
 
-        def _uses(rows: int, inputs: int, outputs: int, *, contiguous_outputs: bool = True) -> bool:
+        def _uses(
+            rows: int, inputs: int, outputs: int, *, contiguous_outputs: bool = True, transposed: bool = False
+        ) -> bool:
             """Ask for a product on MPS without an MPS device."""
             stride = (1, inputs) if contiguous_outputs else (outputs, 1)
             sides = [
@@ -133,6 +135,7 @@ class BlockProductTests(unittest.TestCase):
             ]
             sides[1].numel.return_value = inputs * outputs
             sides[1].stride.side_effect = lambda dim: stride[dim]
+            sides[0].stride.side_effect = lambda dim: ((1, rows) if transposed else (inputs, 1))[dim]
             return matmul._uses_float32_blocks(sides[0], sides[1])
 
         self.assertTrue(_uses(512, 3584, 18944))
@@ -142,6 +145,10 @@ class BlockProductTests(unittest.TestCase):
         self.assertTrue(_uses(1024, 3584, 18944, contiguous_outputs=False))
         for inputs, outputs in ((4096, 8), (8, 4096), (128, 16000), (16000, 256), (512, 1024), (1, 9000), (9000, 1)):
             self.assertFalse(_uses(8192, inputs, outputs), (inputs, outputs))
+        # The gradient of a weight has a transposed left matrix, and few inputs are then slower in blocks.
+        for inputs, expected in ((1023, False), (1024, True)):
+            found = _uses(2100, 4000, inputs, contiguous_outputs=False, transposed=True)
+            self.assertEqual(found, expected)
 
     def test_commands_replay_and_experts_use_blocks(self) -> None:
         """The normal command, the replayed command, and the loop over the experts use blocks and give the right values."""
@@ -237,6 +244,77 @@ class SharedHeadsTests(unittest.TestCase):
                         # A step with a mask uses the products in place of the Metal kernel.
                         self.assertEqual((products.call_count + metal.call_count, joined.call_count), calls)
                         self.assertEqual(metal.call_count, calls[0] if mask is None else 0)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_mps_worker_uses_all_arguments(self) -> None:
+        """Scale and causal order reach each kernel, also after a call with the same shapes and another scale."""
+        torch.manual_seed(0)
+        with LocalCluster(num_workers=1, device=Backend.MPS):
+            for heads, queries, keys in ((8, 1, 30), (8, 2, 30), (2, 2, 30), (8, 9, 30), (8, 1, 1100), (8, 2, 1100)):
+                q, k, v = (torch.randn(2, h, n, 64) for h, n in ((heads, queries), (2, keys), (2, keys)))
+                copies = [t.repeat_interleave(heads // 2, 1) for t in (k, v)]
+                for dtype, scale, causal in (
+                    (torch.float32, 1.0, False),
+                    (torch.float32, None, False),
+                    (torch.float32, 0.3, True),
+                    (torch.bfloat16, 0.3, False),
+                    (torch.bfloat16, 0.3, True),
+                ):
+                    with self.subTest(heads=heads, queries=queries, keys=keys, dtype=dtype, scale=scale, causal=causal):
+                        placed = [t.to("densor:0", dtype) for t in (q, k, v)]
+                        found = F.scaled_dot_product_attention(
+                            placed[0], placed[1], placed[2], is_causal=causal, scale=scale, enable_gqa=True
+                        ).cpu()
+                        expected = F.scaled_dot_product_attention(q, copies[0], copies[1], is_causal=causal, scale=scale)
+                        exact = 1e-3 if dtype == torch.float32 else 0.06
+                        torch.testing.assert_close(found.float(), expected, rtol=exact, atol=exact)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_layouts_on_mps(self) -> None:
+        """Transposed inputs, gaps between rows, other batch sizes, and wider values give the right result."""
+        torch.manual_seed(0)
+
+        def _heads(batch: int, heads: int, count: int, width: int = 64) -> torch.Tensor:
+            """Return the layout of a projection: the heads come after the sequence in memory."""
+            return torch.randn(batch, count, heads, width).to("mps").transpose(1, 2)
+
+        gap = torch.randn(1, 1, 30, 133).to("mps", torch.bfloat16)[..., :128]
+        cases = {
+            "one key head": (_heads(2, 8, 1), _heads(2, 1, 30), _heads(2, 1, 30), None),
+            "equal heads": (_heads(2, 4, 3), _heads(2, 4, 30), _heads(2, 4, 30), None),
+            "one batch of keys": (_heads(3, 4, 1), _heads(1, 4, 30), _heads(1, 4, 30), None),
+            "one batch of queries": (_heads(1, 4, 1), _heads(3, 4, 30), _heads(3, 4, 30), None),
+            "wider values": (_heads(2, 4, 1), _heads(2, 2, 30), _heads(2, 2, 30, 80), None),
+            "gap between rows": (torch.randn(1, 4, 1, 128).to("mps", torch.bfloat16), gap, gap, 1.0),
+        }
+        for name, (q, k, v, scale) in cases.items():
+            with self.subTest(name):
+                found = DensorWorker._run_sdpa_core(
+                    mock.Mock(), q, k, v, None, dropout_p=0.0, is_causal=False, scale=scale, enable_gqa=True, seed=None
+                )
+                copies = [t.cpu().double().repeat_interleave(q.shape[1] // k.shape[1], 1) for t in (k, v)]
+                scores = q.cpu().double() @ copies[0].transpose(-1, -2) * (scale or q.shape[-1] ** -0.5)
+                exact = 0.05 if q.dtype == torch.bfloat16 else 1e-4
+                torch.testing.assert_close(found.cpu().double(), scores.softmax(-1) @ copies[1], rtol=exact, atol=exact)
+
+    def test_dropout_uses_the_pytorch_kernel(self) -> None:
+        """The kernels without dropout do not run when the caller asks for dropout."""
+        device = mock.Mock(type=Backend.MPS)
+        for keys in (30, 1100):
+            with (
+                mock.patch.object(torch.Tensor, "device", device),
+                mock.patch.object(ops_llm, "attention_with_matmul") as products,
+                mock.patch.object(ops_llm, "attention_with_joined_heads") as joined,
+                mock.patch.object(ops_llm, "metal_attention") as metal,
+                mock.patch.object(F, "scaled_dot_product_attention") as kernel,
+            ):
+                q, k = torch.ones(1, 8, 1, 16), torch.ones(1, 2, keys, 16)
+                DensorWorker._run_sdpa_core(
+                    mock.Mock(), q, k, k, None, dropout_p=0.5, is_causal=False, scale=None, enable_gqa=True, seed=None
+                )
+                for other in (products, joined, metal):
+                    other.assert_not_called()
+                self.assertEqual(kernel.call_args.kwargs["dropout_p"], 0.5)
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
     def test_unusual_arguments_on_mps(self) -> None:
