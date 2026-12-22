@@ -82,9 +82,9 @@ A response that Python reads but that no command uses can control a branch, for 
 
 ### 4.3 Constant bytes stay on the workers
 
-`REPLAY_DEFINE` carries each constant payload and each expected response once. The worker uses its copy of the payload, and compares the response itself. A replayed step does not send them. *Example:* a window of 4,096 tokens has a mask of 4 KB. With 20 layers on the second worker, each step would send 80 KB in each direction. Now it sends none of this. `REPLAY_DEFINE` is about 220 KB longer, because JSON needs Base64 text.
+`REPLAY_DEFINE` carries each constant payload and each expected response once. The worker uses its copy of the payload, and compares the response itself. A replayed step does not send them. *Example:* small models on two workers, with a full window of 512 tokens. Without this rule, each step would send these bytes in each direction: 512 for Mistral and Gemma 3, and 2,064 for Gemma 2. The size grows with the window, so a window of 4,096 tokens saves about 4 KB or 16 KB. `REPLAY_DEFINE` becomes longer by the same bytes as Base64 text, once.
 
-The first worker still reads the mask from its device once for each of these layers, and the second worker still copies it to its device.
+In each step, the first worker still reads the mask from its device, and the second worker still copies it to its device.
 
 ## 5. Trace on the workers
 

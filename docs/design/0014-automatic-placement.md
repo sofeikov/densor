@@ -72,7 +72,7 @@ A layer with a sliding window of `W` tokens runs other operations when the windo
 
 - The test uses a layer without a window when the model has one of the most common size.
 - Otherwise the long cache ends before the window is full. *Example:* 32 steps follow, so a window of 512 tokens allows a cache of 464 tokens, in groups of 16.
-- For a window of 48 tokens or fewer, the prompt fills the window before the first step, and there is no long cache.
+- A window of fewer than 97 tokens has no space for a long cache. For a window of 48 tokens or fewer, the prompt fills the window before the first step.
 
 Each sample has the real number of tokens in the cache, and the bytes of the cache are divided by this number.
 
@@ -141,6 +141,11 @@ The planner must become generic. It has no rule for one model family: it reads t
 |---|---|
 | Same tokens | Llama, Mistral, Mistral with a window, Gemma 2, Gemma 3, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba |
 | Error in the planner, normal loop in `densor.generate`: replay does not follow the choice of experts | Mixtral, Qwen3-MoE |
+
+Before, the planner gave an error for the three models with a window, on two workers. The errors had two causes, and replay reported the same text for both:
+
+- **Mistral:** the mask of a full window is the same in each step, and it moves from the first worker to the second one. Replay did not accept such a payload ([step trace replay](0009-step-trace-replay.md), section 4.2).
+- **Gemma 2 and Gemma 3:** the test model had a zero in the buffer that multiplies the embeddings, so all hidden states were zero. This error did not depend on the size of the window.
 
 These assumptions remain:
 

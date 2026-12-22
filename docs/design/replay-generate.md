@@ -127,3 +127,15 @@ The model does not fit on one device: 40 layers in `bfloat16`, 20.8 GB, on a 16 
 - Without replay, a batch of 2 is split over both workers in each layer. With replay it stays whole (section 4.1), so this row shows both changes.
 - Replay gives bit-equal logits to the same loop and placement without replay. This was checked with Qwen2.5-0.5B on the RTX and the Mac: greedy, and a sampled batch of 2, with 40 tokens each.
 - Plain `model.generate()` splits the rows of a batch over both devices. Its logits differ by up to 0.4 from the replay loop, because the devices round differently. A sampled batch can therefore give other tokens.
+
+### 8.1 Sliding windows
+
+The table is from `transformers` 5.27.1 on local CPU workers. The models are small, with random weights and a window of 32 tokens. Each case ran twice: greedy with one row, and sampling with two rows. All tokens are equal to the plain CPU model.
+
+| Case | Prompt + new tokens | Gemma 2 | Gemma 3 | Mistral |
+|---|---|---|---|---|
+| Never full, 1 and 2 workers | 8 + 24 | replay | replay | replay |
+| Full from the start, 1 and 2 workers | 40 + 30 | replay | replay | replay |
+| Full during the call, 1 and 2 workers | 12 + 40 | normal loop | normal loop | normal loop |
+
+The limits are exact. A result of 32 tokens replays, and a result of 33 tokens does not. A prompt of 31, 32, or 33 tokens replays, and a prompt of 30 tokens with 24 new tokens does not. When a test skips this check, `max_calls` stops the call before the first step with other operations.
