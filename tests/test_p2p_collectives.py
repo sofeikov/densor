@@ -22,7 +22,7 @@ from densor.client import ClusterClient, WorkerError
 from densor.enums import MemoryTier, P2PCollectiveOp, PeerFrameKind, RpcCommand
 from densor.p2p import ControllerP2P
 from densor.protocol import recv_frame, send_frame, unpack_tensor
-from densor.worker import DensorWorker, _serve_client
+from densor.worker import DensorWorker, _serve_client, ops_llm
 
 
 def _start_worker(
@@ -406,8 +406,10 @@ class P2PCollectiveTests(unittest.TestCase):
             bd = b_cpu.to("densor:0")
             densor.synchronize()
             captured.clear()
-            mt_d = ad.t() @ bd
-            densor.synchronize()
+            with patch.object(ops_llm, "matrix_product", side_effect=ops_llm.matrix_product) as products:
+                mt_d = ad.t() @ bd
+                densor.synchronize()
+            self.assertEqual(products.call_count, 2)
             self.assertEqual(sum(tx + rx for _cmd, tx, rx in captured), 0, captured)
             torch.testing.assert_close(mt_d.cpu(), a_cpu.t() @ b_cpu, atol=1e-5, rtol=1e-4)
 

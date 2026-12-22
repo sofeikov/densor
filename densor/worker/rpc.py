@@ -45,6 +45,7 @@ from .core import _CONN_COUNTER
 from .hardware import (
     _is_oom_error,
 )
+from .matmul import matrix_product
 from .ops_core import _WorkerCoreOpsMixin
 from .ops_llm import _WorkerLlmOpsMixin
 from .ops_qwen4 import _WorkerQwen4OpsMixin
@@ -1407,12 +1408,12 @@ class DensorWorker(
 
                 def _run_mm_on(a_cur: torch.Tensor, b_cur: torch.Tensor, target_dev: torch.device) -> torch.Tensor:
                     if mm_op == MatmulOp.MM:
-                        return torch.mm(a_cur, b_cur)
+                        return matrix_product(a_cur, b_cur)
                     if mm_op == MatmulOp.ADDMM:
                         bias = _resolve_bias(target_dev, a_cur.dtype)
                         beta = req.get("beta", 1)
                         alpha = req.get("alpha", 1)
-                        return torch.addmm(bias, a_cur, b_cur, beta=beta, alpha=alpha)
+                        return matrix_product(a_cur, b_cur, bias, beta=beta, alpha=alpha)
                     raise ValueError(f"Unknown MM op: {mm_op}")
 
                 if any_tier1 or (out_view is None and self.store.host_tier_enabled and not self.store.fits_in_tier0(est_out_bytes)):

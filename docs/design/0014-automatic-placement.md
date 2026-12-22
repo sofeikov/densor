@@ -168,6 +168,8 @@ Plans with `new_tokens=64`. The time of the prompt is the time to the first toke
 
 No weights moved between VRAM and RAM in the two chosen splits.
 
+These runs are older than the [faster layers on a Mac worker](mac-layer-speed.md). With them, the planner chooses the same split for the first row, and the measured times are 3.2 s for the prompt and 80 ms per step. The planner predicts 2.2 s and 78 ms. The prompt still needs about 1 s that the planner does not count.
+
 - **CPU offload** of the 20.8 GB model needs about 800 ms for the prompt and 597 ms per token. The 64 tokens then need about 38 s, and the plan needs 11.4 s. For an answer of fewer than about 9 tokens, CPU offload is faster, because the Mac is slow with a prompt.
 - **Error of the prompt.** The prediction is within 1% for 6 layers on the Mac, 7% too low on the RTX alone, and 18% too low for 10 layers on the Mac. The last value is above the goal of 15%. The Mac needs more time for each layer when the stage is longer than in the test models, and I do not know the reason.
 - **Error of the total.** The measured total is 0.9 to 3.2 s higher. At the time of this test, the first five steps of each call ran from Python, because replay recorded them. They need 0.13 to 0.3 s each on the RTX and 0.3 to 0.5 s on both workers. The planner does not count this. Now a later call for the same model records one step, and its additional time is 0.14 to 0.32 s ([Start of a call](0009-step-trace-replay.md#91-start-of-a-call)). The first call still needs 0.6 to 1.25 s more.
