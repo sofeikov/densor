@@ -657,6 +657,7 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
                 thread.join(5.0)
                 self.assertFalse(thread.is_alive())
                 self.assertLess(time.monotonic() - started, 5.0)
+                self.assertTrue(link.degraded)
 
     def test_heartbeat_replaces_a_dead_idle_compute_socket(self) -> None:
         """After a restart, a heartbeat drops the dead compute socket before the next operation."""

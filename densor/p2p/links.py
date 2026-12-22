@@ -164,6 +164,9 @@ class PeerLink:
             self._reconnect_attempts = 0
             self._next_retry_mono = 0.0
             return sock
+        except EOFError as exc:
+            _close_socket_quietly(sock)
+            raise ConnectionError(f"Peer {self.peer_id} closed the connection during the handshake") from exc
         except Exception:
             _close_socket_quietly(sock)
             raise
