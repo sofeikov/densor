@@ -65,11 +65,14 @@ def _start_cpu_worker(name: str) -> tuple[DensorWorker, socket.socket, int, thre
     return worker, srv, port, thread, stop_evt
 
 
-def _stop_cpu_worker(stop_evt: threading.Event, srv: socket.socket, thread: threading.Thread) -> None:
-    """Signal a test CPU worker loop to stop and close its listening socket."""
+def _stop_cpu_worker(
+    worker: DensorWorker, stop_evt: threading.Event, srv: socket.socket, thread: threading.Thread
+) -> None:
+    """Signal a test CPU worker loop to stop, close its listening socket, and close the worker."""
     stop_evt.set()
     srv.close()
     thread.join(timeout=1.0)
+    worker.close()
 
 
 def _http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
@@ -121,8 +124,8 @@ class DashboardIntegrationTests(unittest.TestCase):
             densor.RUNTIME._cluster.close()
             densor.RUNTIME._cluster = None
         densor.RUNTIME._endpoints = None
-        _stop_cpu_worker(cls.stop0, cls.srv0, cls.t0)
-        _stop_cpu_worker(cls.stop1, cls.srv1, cls.t1)
+        _stop_cpu_worker(cls.w0, cls.stop0, cls.srv0, cls.t0)
+        _stop_cpu_worker(cls.w1, cls.stop1, cls.srv1, cls.t1)
 
     def tearDown(self) -> None:
         """Sweep freed tensors and reset simulated eviction counters."""
@@ -401,9 +404,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                     self.assertTrue(gc_res["ok"])
                     self.assertTrue(gc_res["workers"][0]["ok"])
         finally:
-            stop_evt.set()
-            srv_sock.close()
-            thr.join(timeout=1.0)
+            _stop_cpu_worker(legacy_worker, stop_evt, srv_sock, thr)
 
     def test_create_app_factory_and_sse_shutdown_fast(self) -> None:
         """Verify ``create_app`` routes and prompt server shutdown while an SSE client is connected."""

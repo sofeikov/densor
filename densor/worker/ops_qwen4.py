@@ -97,7 +97,7 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
             except (NotImplementedError, RuntimeError):
                 if x.is_floating_point():
                     raise
-        x_cpu = x.detach().to(device=Backend.CPU, dtype=torch.float64)
+        x_cpu = x.detach().to(Backend.CPU).to(torch.float64)
         hist_cpu = torch.histc(x_cpu, bins=bins, min=float(min_val), max=float(max_val))
         target_dev = self._target_device(x.dtype)
         return hist_cpu.to(dtype=x.dtype, device=target_dev)

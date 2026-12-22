@@ -178,10 +178,14 @@ class JudgeSuiteTests(unittest.TestCase):
         finally:
             for p in procs:
                 p.terminate()
+            codes: list[int | None] = []
+            for p in procs:
                 try:
-                    p.wait(timeout=5)
+                    codes.append(p.wait(timeout=8))
                 except subprocess.TimeoutExpired:
                     p.kill()
+                    codes.append(None)
+        self.assertEqual(codes, [0, 0])
 
     def test_fails_loudly_on_numerical_mismatch(self) -> None:
         """Verify judge flags numerical output mismatches as ``WRONG_RESULT``."""

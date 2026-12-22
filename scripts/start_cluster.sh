@@ -52,6 +52,9 @@ fi
 if [[ -n "${DENSOR_CUDA_RAM_BUDGET:-}" ]]; then
     CUDA_BUDGET_FLAGS+=" --ram-budget $(printf '%q' "${DENSOR_CUDA_RAM_BUDGET}")"
 fi
+if [[ -n "${DENSOR_CUDA_RAM_RESERVE:-}" ]]; then
+    CUDA_BUDGET_FLAGS+=" --ram-reserve $(printf '%q' "${DENSOR_CUDA_RAM_RESERVE}")"
+fi
 CUDA_NVME_DIR="${DENSOR_CUDA_NVME_CACHE_DIR:-${DENSOR_NVME_CACHE_DIR:-}}"
 CUDA_NVME_BUDGET="${DENSOR_CUDA_NVME_BUDGET:-${DENSOR_NVME_BUDGET:-}}"
 if [[ -n "${CUDA_NVME_DIR}" ]]; then

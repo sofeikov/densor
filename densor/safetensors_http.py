@@ -8,9 +8,9 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import ssl
 import threading
-import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -498,7 +498,8 @@ class HttpRangeClient:
         self._ssl_context: ssl.SSLContext | None = None
         self._pool_lock: threading.Lock = threading.Lock()
         self._pool: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
-        self._closed: bool = False
+        self._borrowed: dict[http.client.HTTPConnection, socket.socket] = {}
+        self._closed: threading.Event = threading.Event()
 
     def _get_ssl_context(self) -> ssl.SSLContext:
         """Lazily initialize and return the shared TLS context.
@@ -519,8 +520,13 @@ class HttpRangeClient:
 
         Returns:
             Open or newly constructed HTTP(S) connection.
+
+        Raises:
+            HttpRangeError: If the client is closed.
         """
         with self._pool_lock:
+            if self._closed.is_set():
+                raise HttpRangeError("HTTP Range client is closed")
             bucket = self._pool.get(origin)
             if bucket:
                 conn = bucket.pop()
@@ -531,6 +537,21 @@ class HttpRangeClient:
             return http.client.HTTPSConnection(host, port, timeout=self.timeout_s, context=self._get_ssl_context())
         return http.client.HTTPConnection(host, port, timeout=self.timeout_s)
 
+    def _track_conn(self, conn: http.client.HTTPConnection) -> None:
+        """Remember the socket of a connection in use, so that :meth:`close` can wake its thread.
+
+        Args:
+            conn: Connection that sent a request.
+
+        Raises:
+            HttpRangeError: If the client is closed.
+        """
+        with self._pool_lock:
+            if self._closed.is_set():
+                raise HttpRangeError("HTTP Range client is closed")
+            if conn.sock is not None:
+                self._borrowed[conn] = conn.sock
+
     def _release_conn(self, origin: tuple[str, str, int], conn: http.client.HTTPConnection, *, reusable: bool) -> None:
         """Return a healthy connection to the pool or close it immediately.
 
@@ -539,6 +560,8 @@ class HttpRangeClient:
             conn: Connection instance to release.
             reusable: Whether the connection is clean and safe to keep alive.
         """
+        with self._pool_lock:
+            self._borrowed.pop(conn, None)
         if not reusable:
             try:
                 conn.close()
@@ -546,7 +569,7 @@ class HttpRangeClient:
                 pass
             return
         with self._pool_lock:
-            if self._closed:
+            if self._closed.is_set():
                 try:
                     conn.close()
                 except Exception:
@@ -562,9 +585,14 @@ class HttpRangeClient:
             pass
 
     def close(self) -> None:
-        """Close all pooled keep-alive HTTP/HTTPS connections."""
+        """Close all pooled connections, wake the threads that use a connection, and stop retries."""
         with self._pool_lock:
-            self._closed = True
+            self._closed.set()
+            for sock in self._borrowed.values():
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             buckets = list(self._pool.values())
             self._pool.clear()
         for bucket in buckets:
@@ -615,6 +643,7 @@ class HttpRangeClient:
             conn = self._acquire_conn(origin)
             try:
                 conn.request("GET", _request_target(parsed), headers=headers)
+                self._track_conn(conn)
                 resp = conn.getresponse()
             except Exception:
                 self._release_conn(origin, conn, reusable=False)
@@ -695,7 +724,7 @@ class HttpRangeClient:
                     reusable = not resp.will_close
                     self._release_conn(origin, conn, reusable=reusable)
                     conn = None
-                    time.sleep(delay)
+                    self._closed.wait(delay)
                     continue
 
                 if status == 416 and allow_clamp and start == 0:
@@ -773,7 +802,7 @@ class HttpRangeClient:
                     raise HttpRangeError(
                         f"HTTP Range request failed for {redact_url(url)} after {_MAX_RETRIES} attempts: {exc}"
                     ) from exc
-                time.sleep(_RETRY_BACKOFF_S[attempt])
+                self._closed.wait(_RETRY_BACKOFF_S[attempt])
             finally:
                 if conn is not None and origin is not None:
                     self._release_conn(origin, conn, reusable=reusable)

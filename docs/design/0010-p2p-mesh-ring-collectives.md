@@ -77,7 +77,7 @@ Each worker keeps a `PeerTable` / `PeerLink` layer:
 
 - One persistent directional TCP stream per ordered pair (`self -> peer`), dialed lazily and warmed in the background.
 - On connect, sender sends `PEER_HELLO {epoch, from_id, from_name, token, capabilities}` on frame 0; unconfigured workers (`epoch <= 0` or empty token) or invalid handshakes receive `PEER_HELLO_ACK {ok: false, error}` and are closed. Valid peers receive `PEER_HELLO_ACK {ok: true, epoch, self_id, self_name, capabilities}`.
-- Inbound sockets are tracked per `(peer_id, conn_epoch)`; old-epoch inbound sockets are closed on reconfiguration, and stale-epoch frames or disconnects never abort new-epoch jobs.
+- Inbound sockets are tracked per `(peer_id, conn_epoch)`; old-epoch inbound sockets are shut down on reconfiguration and closed by the thread that serves them, and stale-epoch frames or disconnects never abort new-epoch jobs.
 - `PeerTable.deliver()` / `P2PJob.put_frame()` never block the inbound socket reader: `ABORT` frames are processed immediately, late frames for already-aborted jobs are silently dropped without closing the shared peer link, and queue overflows fast-abort only the affected job.
 - Peer links are independent of controller connections: workers continue serving controller RPCs on their existing listener using a frame-0 peer handshake on the same port, avoiding a second firewall port.
 

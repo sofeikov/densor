@@ -312,6 +312,16 @@ class TestQwen4NativeOps(unittest.TestCase):
                 out = torch.ops.aten._grouped_mm.default(a_d, w_d, offs_d, None, None)
                 torch.testing.assert_close(out.cpu(), torch.cat([a[:2] @ w[used], a[2:] @ w[used + 1]]))
 
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_histc_of_integers_on_metal(self) -> None:
+        """Count experts on Metal, which has no ``float64``, so the data must reach the CPU first."""
+        worker = DensorWorker("w", torch.device(Backend.MPS))
+        try:
+            counts = worker._exec_histc_kernel(torch.tensor([0, 2, 2, 3], device=Backend.MPS), 4, 0, 3)
+        finally:
+            worker.close()
+        self.assertEqual((counts.tolist(), counts.dtype), ([1, 0, 2, 1], torch.int64))
+
     def test_topk_sort_histc_and_indexing_strict(self) -> None:
         """Verify ``topk``, ``sort`` (``values_stable``), ``histc``, ``index``, and ``_index_put_impl_``."""
         logits_c = torch.randn(6, 4, dtype=torch.float32)

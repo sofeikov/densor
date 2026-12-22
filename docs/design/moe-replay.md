@@ -104,4 +104,8 @@ Small versions of eight other families with the same experts code ran in the sam
 
 In the second group, the controller no longer reads indexes or offsets. Other parts of these models cause the reads: `view_as_complex` for the positions in DeepSeek-V3, a scalar in `where` in gpt-oss, and the weights of `layer_norm` in Phi-MoE.
 
-No GPU was used for these runs, so there is no time for a large model, and the native CUDA kernel with `offs_id` was not run.
+No GPU was used for the runs above.
+
+I also ran a Mixtral and a Qwen3-MoE model with random weights (four layers, six experts, `float32`, two sequences, 52 tokens) on an RTX 5070 Ti, on an M1 Pro, and with two layers on each. All six runs replayed and gave the same tokens as the CPU, and the planner returned a plan for both models. This run found one error: a Metal worker converted the counts of the experts to `float64` before it copied them to the CPU, and Metal has no `float64`. The worker now copies them first.
+
+There is no time for a large model with experts yet.
