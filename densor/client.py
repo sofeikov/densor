@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import linecache
 import os
 import socket
@@ -332,13 +333,82 @@ def reply_timeout(req: dict[str, Any], base: float) -> float:
     return base + float(req.get("read_bytes", 0)) / _MIN_READ_BYTES_PER_S
 
 
+class PendingPayload:
+    """Payload with a known size that gets its bytes from the response of another command."""
+
+    def __init__(self, nbytes: int) -> None:
+        """Create a payload without bytes.
+
+        Args:
+            nbytes: Number of bytes that the response will have.
+        """
+        self._nbytes: int = int(nbytes)
+        self._ready: threading.Event = threading.Event()
+        self._data: bytes = b""
+        self._error: Exception | None = None
+
+    def __len__(self) -> int:
+        """Return the number of bytes.
+
+        Returns:
+            Size of the payload, also before the bytes are there.
+        """
+        return self._nbytes
+
+    def set_result(self, data: bytes) -> None:
+        """Give the bytes to the waiting threads.
+
+        Args:
+            data: Response payload.
+        """
+        if len(data) != self._nbytes:
+            self.set_error(ValueError(f"Expected a response of {self._nbytes} bytes, got {len(data)}"))
+            return
+        self._data = data
+        self._ready.set()
+
+    def set_error(self, error: Exception) -> None:
+        """Give an error to the waiting threads.
+
+        Args:
+            error: Reason why there are no bytes.
+        """
+        self._error = error
+        self._ready.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait for the bytes or an error.
+
+        Args:
+            timeout: Longest time to wait in seconds.
+
+        Returns:
+            Whether the bytes or an error are there.
+        """
+        return self._ready.wait(timeout)
+
+    def result(self) -> bytes:
+        """Wait for the bytes and return them.
+
+        Returns:
+            Response payload.
+
+        Raises:
+            Exception: Error of the command that had to give the bytes.
+        """
+        self._ready.wait()
+        if self._error is not None:
+            raise self._error
+        return self._data
+
+
 @dataclass
 class _QueuedCommand:
     """Internal queued RPC awaiting serialization onto a worker socket."""
 
     cmd_seq: int
     req: dict[str, Any]
-    payload: bytes
+    payload: bytes | PendingPayload
     op_name: str | None
     call_site: CallSite | None
     batchable: bool
@@ -347,6 +417,7 @@ class _QueuedCommand:
     done_event: threading.Event | None = None
     result: tuple[dict[str, Any], bytes] | None = None
     error: Exception | None = None
+    sink: PendingPayload | None = None
 
 
 @dataclass
@@ -533,6 +604,7 @@ class WorkerClient:
         self._writer_thread: threading.Thread | None = None
         self._reader_thread: threading.Thread | None = None
         self.last_rtt_ms: float | None = None
+        self.same_machine: bool = False
         self.last_bandwidth_mb_s: float | None = None
         self.tx_bytes_total: int = 0
         self.rx_bytes_total: int = 0
@@ -934,6 +1006,8 @@ class WorkerClient:
         enable_tcp_keepalive(sock, self.keepalive)
         io_timeout = float(timeout_override) if timeout_override is not None else self.timeout
         sock.settimeout(max(0.05, io_timeout))
+        with contextlib.suppress(OSError, IndexError):
+            self.same_machine = sock.getsockname()[0] == sock.getpeername()[0]
         return sock
 
     def _ensure_pipeline(self) -> None:
@@ -1294,6 +1368,8 @@ class WorkerClient:
         for c in cmds:
             if c.cmd_seq > 0 and c.cmd_seq > self._completed_cmd_seq:
                 self._completed_cmd_seq = c.cmd_seq
+            if c.sink is not None:
+                c.sink.set_result(resp_payload)
             if c.done_event is not None:
                 c.result = (resp, resp_payload)
                 c.done_event.set()
@@ -1322,6 +1398,8 @@ class WorkerClient:
         for c in cmds:
             if c.cmd_seq > 0 and c.cmd_seq > self._completed_cmd_seq:
                 self._completed_cmd_seq = c.cmd_seq
+            if c.sink is not None:
+                c.sink.set_error(exc)
             if c.done_event is not None:
                 c.error = exc
                 c.done_event.set()
@@ -1382,7 +1460,8 @@ class WorkerClient:
                     return False
 
             head = self._send_queue[0]
-            if head.batchable and self._batch_supported and self.batch_max_size > 1:
+            pending = head.payload if isinstance(head.payload, PendingPayload) else None
+            if pending is None and head.batchable and self._batch_supported and self.batch_max_size > 1:
                 while self._send_queue and self._send_queue[0].batchable and len(cmds) < self.batch_max_size:
                     cmds.append(self._send_queue.popleft())
             else:
@@ -1400,6 +1479,9 @@ class WorkerClient:
                         record_async=False,
                     )
                     return False
+
+        if pending is not None and not self._receive_pending(cmds[0], pending):
+            return not self._closed
 
         if sock is None:
             first_cmd = cmds[0]
@@ -1495,6 +1577,7 @@ class WorkerClient:
                 wire_req["seq"] = wire_seq
                 if accept is not None:
                     wire_req["accept_wire"] = accept
+                assert not isinstance(cmds[0].payload, PendingPayload)
                 wire_payload = cmds[0].payload
                 if wire_payload:
                     wire_req, wire_payload = transport.encode_frame_payload(
@@ -1565,6 +1648,30 @@ class WorkerClient:
             self._sending_sock = None
             self._inflight.append(frame)
             self._reader_cond.notify()
+        return True
+
+    def _receive_pending(self, cmd: _QueuedCommand, pending: PendingPayload) -> bool:
+        """Wait for the payload of a command that comes from another command.
+
+        Args:
+            cmd: Command that is next to send.
+            pending: Payload of the command.
+
+        Returns:
+            Whether the command has its bytes. If not, the command has ended with an error.
+        """
+        while not pending.wait(0.2):
+            if self._closed:
+                with self._state_lock:
+                    error = ConnectionError(f"WorkerClient {self.name} closed")
+                    self._settle_cmds_error_locked([cmd], error, record_async=False)
+                return False
+        try:
+            cmd.payload = pending.result()
+        except Exception as exc:
+            with self._state_lock:
+                self._settle_cmds_error_locked([cmd], exc)
+            return False
         return True
 
     def _reader_loop(self) -> None:
@@ -1985,16 +2092,18 @@ class WorkerClient:
     def enqueue(
         self,
         req: dict[str, Any],
-        payload: bytes = b"",
+        payload: bytes | PendingPayload = b"",
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
+        sink: PendingPayload | None = None,
     ) -> None:
         """Enqueue an RPC onto this worker's FIFO async pipeline without blocking.
 
         Args:
             req: Command header dictionary.
-            payload: Optional binary payload bytes.
+            payload: Optional binary payload bytes. The writer thread waits for a pending payload.
+            sink: Receiver of the response payload. Without it, the response payload is dropped.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
 
@@ -2004,6 +2113,7 @@ class WorkerClient:
         resolved_site = call_site if call_site is not None else capture_call_site()
         self._ensure_pipeline()
         payload_len = len(payload)
+        alone = payload_len > 0 or sink is not None or isinstance(payload, PendingPayload)
         with self._state_lock:
             while not self._closed and (
                 self._pending_cmd_count >= self.max_inflight
@@ -2032,7 +2142,8 @@ class WorkerClient:
                 payload=payload,
                 op_name=op_name,
                 call_site=resolved_site,
-                batchable=(payload_len == 0 and cmd_enum not in NON_BATCHABLE_COMMANDS),
+                batchable=(not alone and cmd_enum not in NON_BATCHABLE_COMMANDS),
+                sink=sink,
             )
             self._send_queue.append(cmd)
             self._pending_cmd_count += 1
@@ -2354,8 +2465,8 @@ class RpcRecorder(Protocol):
 
     def record(
         self,
-        items: list[tuple[int, dict[str, Any], bytes]],
-        responses: list[tuple[dict[str, Any], bytes]] | None = None,
+        items: Sequence[tuple[int, dict[str, Any], bytes | PendingPayload]],
+        responses: Sequence[tuple[dict[str, Any], bytes | PendingPayload]] | None = None,
     ) -> None:
         """Record commands in the order of the calls.
 
@@ -2803,6 +2914,33 @@ class ClusterClient:
                 op_name=op_name,
                 call_site=resolved_site,
             )
+
+    def relay(
+        self,
+        source: tuple[int, dict[str, Any]],
+        target: tuple[int, dict[str, Any]],
+        nbytes: int,
+        *,
+        op_name: str | None = None,
+        call_site: CallSite | None = None,
+    ) -> None:
+        """Send the response of one worker to another worker without waiting for it.
+
+        Args:
+            source: Worker index and request that reads the bytes.
+            target: Worker index and request that gets the bytes as its payload.
+            nbytes: Number of bytes.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Optional originating Python call site.
+        """
+        site = call_site if call_site is not None else capture_call_site()
+        payload = PendingPayload(nbytes)
+        recorder = self.recorder
+        if recorder is not None and recorder.thread_id == threading.get_ident():
+            recorder.record([(*source, b""), (*target, payload)], [({}, payload), ({}, b"")])
+        # The read is first in the queue, so that no worker can wait for a command behind its own.
+        self.workers[source[0]].enqueue(source[1], op_name=op_name, call_site=site, sink=payload)
+        self.workers[target[0]].enqueue(target[1], payload, op_name=op_name, call_site=site)
 
     def call_rpc(
         self,

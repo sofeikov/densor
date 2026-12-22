@@ -533,6 +533,8 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         """Check that workers that cannot reach each other cost one failed attempt, not one per move."""
         controller = densor.RUNTIME._p2p_ready()
         assert controller is not None
+        for worker in densor.RUNTIME._get_cluster().workers:
+            worker.same_machine = False  # Otherwise the controller relays the tensors.
         w, wd = (t := torch.randn(4, 4)), _pin(t, 1)
         with mock.patch.object(controller, "dispatch_jobs", side_effect=TimeoutError("no route")) as jobs:
             for _ in range(3):

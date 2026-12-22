@@ -9,7 +9,7 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from types import TracebackType
@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from .client import ClusterClient, WorkerError, fold_redundant_alloc
+from .client import ClusterClient, PendingPayload, WorkerError, fold_redundant_alloc
 from .enums import RpcCommand
 from .logging_utils import get_logger
 from .protocol import dtype_to_name, pack_tensor
@@ -87,11 +87,12 @@ class RecordedStep:
     result_bytes: bytes = b""
     thread_id: int = field(default_factory=threading.get_ident)
     data_dependent_ops: list[str] = field(default_factory=list)
+    pending: list[tuple[RecordedCommand, str, PendingPayload]] = field(default_factory=list)
 
     def record(
         self,
-        items: list[tuple[int, dict[str, Any], bytes]],
-        responses: list[tuple[dict[str, Any], bytes]] | None = None,
+        items: Sequence[tuple[int, dict[str, Any], bytes | PendingPayload]],
+        responses: Sequence[tuple[dict[str, Any], bytes | PendingPayload]] | None = None,
     ) -> None:
         """Add commands to the step.
 
@@ -100,8 +101,19 @@ class RecordedStep:
             responses: Response of each item, or ``None`` for queued commands.
         """
         for pos, (worker, req, payload) in enumerate(items):
-            raw = bytes(responses[pos][1]) if responses is not None else b""
-            self.commands.append(RecordedCommand(worker, req, bytes(payload), raw))
+            command = RecordedCommand(worker, req)
+            self.commands.append(command)
+            for name, data in (("payload", payload), ("response", responses[pos][1] if responses is not None else b"")):
+                if isinstance(data, PendingPayload):
+                    self.pending.append((command, name, data))
+                else:
+                    setattr(command, name, bytes(data))
+
+    def finish(self) -> None:
+        """Wait for the bytes of all relayed tensors. Call this before the commands are compared."""
+        for command, name, data in self.pending:
+            setattr(command, name, bytes(data.result()))
+        self.pending.clear()
 
     @cached_property
     def folded(self) -> list[RecordedCommand]:
@@ -1144,6 +1156,7 @@ class StepReplay:
             result = self.step_fn(*args)
             RUNTIME.sweep_freed()
             cluster.recorder = None
+            step.finish()
             # The check creates many small objects, so the garbage collector stays off.
             self._find_trace(cluster, step, result)
         finally:
