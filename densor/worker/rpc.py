@@ -15,6 +15,7 @@ from .. import p2p, transport
 from ..enums import (
     NON_BATCHABLE_COMMANDS,
     P2P_JOB_COMMANDS,
+    PASSIVE_COMMANDS,
     Backend,
     BinaryOp,
     InplaceInitOp,
@@ -195,6 +196,25 @@ class DensorWorker(
         }
 
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+        """Execute one RPC request and record worker activity for the idle memory release.
+
+        Args:
+            req: Parsed JSON command dictionary containing ``"cmd"`` and arguments.
+            payload: Optional binary tensor payload accompanying ``req``.
+
+        Returns:
+            Tuple of ``(response_header_dict, response_payload_bytes)``.
+
+        Raises:
+            ValueError: If the command or any required argument is invalid.
+        """
+        try:
+            return self._handle_command(req, payload)
+        finally:
+            if req.get("cmd") not in PASSIVE_COMMANDS:
+                self._last_activity_mono = time.monotonic()
+
+    def _handle_command(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Dispatch a single decoded RPC request and return response header and payload.
 
         Args:
@@ -594,14 +614,13 @@ class DensorWorker(
 
             if cmd == RpcCommand.FREE:
                 freed = 0
-                freed_bytes = 0
                 shard_ids = req.get("shard_ids", [])
                 for sid in shard_ids:
-                    nbytes = self._remove_shard_locked(int(sid))
-                    if nbytes is not None:
+                    if self._remove_shard_locked(int(sid)) is not None:
                         freed += 1
-                        freed_bytes += nbytes
-                if len(shard_ids) == 0 or req.get("empty_cache") or freed_bytes >= 1024 * 1024:
+                # Freed blocks stay in the allocator for reuse. The reaper thread returns them
+                # to the driver once the worker is idle (see _release_idle_memory).
+                if len(shard_ids) == 0 or req.get("empty_cache"):
                     self._release_gpu_memory_locked()
                 return {"ok": True, "freed": freed}, b""
 
@@ -798,8 +817,10 @@ class DensorWorker(
                 else:
                     assert b_id is not None
                     src_sid = int(b_id)
-                ref_tensor = a_mat if a_mat is not None else b_mat
-                assert ref_tensor is not None
+                ref_tensor = max(
+                    (m for m in (a_mat, b_mat) if m is not None),
+                    key=lambda m: m.numel(),
+                )
                 est_out_bytes = 0 if ((inplace and a_id is not None and out_id == int(a_id)) or out_view is not None) else self._nbytes(ref_tensor)
                 est_need = est_out_bytes + (len(payload) if (a_id is None or b_id is None) else 0)
 

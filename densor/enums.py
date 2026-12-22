@@ -131,6 +131,14 @@ P2P_JOB_COMMANDS: frozenset[RpcCommand] = frozenset(
         RpcCommand.REDUCE_SCATTER,
     }
 )
+PASSIVE_COMMANDS: frozenset[RpcCommand] = SESSION_COMMANDS | frozenset(
+    {
+        RpcCommand.AUTH,
+        RpcCommand.PING,
+        RpcCommand.INFO,
+        RpcCommand.P2P_STATUS,
+    }
+)
 NON_BATCHABLE_COMMANDS: frozenset[RpcCommand] = frozenset(
     {
         RpcCommand.AUTH,
@@ -519,6 +527,7 @@ __all__ = [
     "MatmulOp",
     "MemoryTier",
     "OpPath",
+    "PASSIVE_COMMANDS",
     "ProbeAction",
     "QuantMethod",
     "PeftType",

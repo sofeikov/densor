@@ -332,6 +332,45 @@ class _InflightFrame:
     sent_at: float
 
 
+_OVERWRITE_TARGET_KEYS: dict[RpcCommand, str] = {
+    RpcCommand.UNARY: "out_id",
+    RpcCommand.BINARY: "out_id",
+    RpcCommand.MM: "out_id",
+    RpcCommand.CAT: "out_id",
+    RpcCommand.REDUCE_TO_SHARD: "out_id",
+    RpcCommand.COPY_VIEW: "dst_id",
+}
+_SHARD_INPUT_KEYS: tuple[str, ...] = ("in_id", "a_id", "b_id", "bias_id", "src_id")
+_ALLOC_META_KEYS: tuple[str, ...] = ("storage_id", "session_id", "owner_pid", "start", "end")
+
+
+def fold_redundant_alloc(alloc_req: dict[str, Any], req: dict[str, Any]) -> dict[str, Any] | None:
+    """Merge an ``ALLOC_EMPTY`` into the next command when that command replaces the shard.
+
+    PyTorch allocates an output tensor before each ``out=`` kernel. The worker stores the
+    kernel result as a new tensor, so it never uses the empty one.
+
+    Args:
+        alloc_req: Queued ``ALLOC_EMPTY`` request that has not been sent.
+        req: Request that directly follows ``alloc_req`` in the same worker queue.
+
+    Returns:
+        Copy of ``req`` that carries the shard metadata of ``alloc_req``, or ``None`` when
+        the allocation is still needed.
+    """
+    if alloc_req.get("cmd") != RpcCommand.ALLOC_EMPTY or alloc_req.get("tier") is not None:
+        return None
+    target_key = _OVERWRITE_TARGET_KEYS.get(req.get("cmd", ""))
+    sid = alloc_req.get("shard_id")
+    if target_key is None or sid is None or req.get(target_key) != sid:
+        return None
+    if req.get("inplace") or req.get("out_view") is not None:
+        return None
+    if any(req.get(key) == sid for key in _SHARD_INPUT_KEYS) or sid in req.get("in_ids", ()):
+        return None
+    return {**{key: alloc_req[key] for key in _ALLOC_META_KEYS if key in alloc_req}, **req}
+
+
 class WorkerClient:
     """Thread-safe persistent TCP client with full-duplex async pipelining and ``BATCH`` coalescing."""
 
@@ -1472,6 +1511,12 @@ class WorkerClient:
                 self._caller_cond.wait(timeout=0.05)
             if self._closed:
                 raise ConnectionError(f"WorkerClient {self.name} is closed")
+            if self._send_queue and not self._send_queue[-1].sync:
+                folded = fold_redundant_alloc(self._send_queue[-1].req, req)
+                if folded is not None:
+                    req = folded
+                    self._send_queue.pop()
+                    self._pending_cmd_count -= 1
             self._cmd_seq_counter += 1
             try:
                 cmd_enum = RpcCommand(req.get("cmd", ""))

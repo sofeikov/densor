@@ -7,16 +7,17 @@
 
 A placement planner chooses between layouts by comparing their run time. Today, worker bookkeeping hides that difference. `Qwen/Qwen2.5-0.5B` needs about 620-680 ms per cached token on one RTX 5070 Ti worker with no network in the path. Native CUDA needs 6.4 ms.
 
-Per-command timing on the worker found three causes:
+Per-command timing on the worker found these causes:
 
 1. **Flush on free.** A `FREE` of 1 MiB or more runs `gc.collect()`, two device syncs, and `empty_cache()`. A 512-token prefill frees many such buffers. This took 7.3 s of an 8.1 s prefill.
 2. **Byte totals by full scan.** `ShardStore.tier0_bytes()` adds up every live shard. Each `ALLOC_EMPTY` calls it twice. The free-VRAM check also builds the full `torch.cuda` statistics dictionary twice. `ALLOC_EMPTY` costs about 0.35 ms, and one token needs about 970 of them.
 3. **Small operands travel through the controller.** `weight * x` in an RMSNorm gathers `weight` to the controller and sends it back, even when `weight` and `x` are on the same worker. This blocks for a flush and a `GET`, 49 times per token on a 24-layer model.
+4. **An allocation before almost every op.** The worker allocates an output tensor that the next command replaces.
 
 Two gaps also stop us from measuring the right thing:
 
-4. **Cached decode fails on a one-worker cluster.** `torch.cat([empty(0), k], dim=-2)` returns shape `(1,)`. HuggingFace `DynamicCache` makes this call on the first update.
-5. **No cached-decode benchmark.** `scripts/diagnose_qwen.py` uses `use_cache=False`, so its decode numbers are full forward passes.
+5. **Cached decode fails on a one-worker cluster.** `torch.cat([empty(0), k], dim=-2)` returns shape `(1,)`. HuggingFace `DynamicCache` makes this call on the first update.
+6. **No cached-decode benchmark.** `scripts/diagnose_qwen.py` uses `use_cache=False`, so its decode numbers are full forward passes.
 
 ## 2. Design
 
@@ -62,16 +63,26 @@ The worker now sizes the output from the larger operand. Before, it used `a`, wh
 
 `aten::rms_norm` and `aten::native_layer_norm` still gather their weights. They need a new request field, and an older worker would ignore it and skip the weight. HuggingFace Llama and Qwen models use the `weight * x` form.
 
-### 2.5 `cat` with empty 1-D tensors
+### 2.5 No allocation for replaced outputs
+
+PyTorch allocates the output tensor before each `out=` kernel. densor sent an `ALLOC_EMPTY` for it, and the worker then stored the kernel result as a new tensor. The empty tensor was never used. These allocations were about 40% of all commands in a decode step.
+
+`WorkerClient.enqueue` now looks at the last command in the queue. If it is an unsent `ALLOC_EMPTY` and the new command replaces the whole shard, the client drops the allocation and copies its shard metadata into the new command.
+
+For example, `ALLOC_EMPTY(7)` followed by `UNARY(neg, in=1, out=7)` becomes one `UNARY` command.
+
+The rule applies to `UNARY`, `BINARY`, `MM`, `CAT`, `REDUCE_TO_SHARD`, and `COPY_VIEW`. The allocation stays when the command writes through a view, works in place, or reads the same shard. It also stays when the writer thread already sent it, so folding never delays a command.
+
+### 2.6 `cat` with empty 1-D tensors
 
 PyTorch ignores 1-D tensors of size 0 in `cat`, whatever the other shapes are. `_handle_cat` now removes them before it reads the rank and the split, if at least one other tensor remains. The dtype check still covers every input.
 
-### 2.6 Benchmark
+### 2.7 Benchmark
 
 `scripts/benchmark_decode.py` loads a HuggingFace causal LM and reports prefill time and cached time per token.
 
 - **Placements:** `native`, `even`, `single`, and `pipeline`.
-- **Per case:** median and p90 ms per token, wire bytes, RPC count, and fallback ops, all per token, plus the token IDs.
+- **Per case:** median and p90 ms per token, wire bytes, RPC count, and fallback ops, all per token, plus the token IDs. One extra token runs under the profiler for the counts, so the timings have no profiler cost.
 - **Check:** all placements of the same prompt must produce the same tokens. A mismatch gives exit code 1.
 - **Isolation:** the native case runs in a subprocess without `import densor`.
 
@@ -79,6 +90,8 @@ PyTorch ignores 1-D tensors of size 0 in `cat`, whatever the other shapes are. `
 
 - `ByteCountedTier` has no lock. `DensorWorker.lock` guards every write, as before.
 - The idle release takes `DensorWorker.lock` and checks the idle time again under it. A command that arrives during a release waits for it, once per idle period.
+- Folding runs under the client's queue lock. A dropped `ALLOC_EMPTY` has a lower sequence number than the command that replaces it, so `flush()` still waits for the right point.
+- If a folded command fails, its output shard does not exist on the worker. The next `flush()` raises the original error, as before.
 - An error in the idle release does not stop the reaper thread. It is logged.
 - `BINARY` with two shard IDs protects both shards from eviction. This is existing behavior.
 
@@ -87,7 +100,7 @@ PyTorch ignores 1-D tensors of size 0 in `cat`, whatever the other shapes are. `
 - **In-place tensors.** Shards do not change size in place, so the size stored at insert stays correct.
 - **Another process needs the GPU.** Cached blocks stay reserved during active work. `densor.empty_cache()` releases them at once.
 - **0-D operands.** They pass by reference like other small operands, and PyTorch promotion rules apply on the worker.
-- **`x -= x[0]`.** The small operand shares storage with the target, so the gather path runs and the result does not change.
+- **In-place op whose small operand shares storage with the target.** The gather path runs. PyTorch already rejects most of these calls.
 - **All `cat` inputs are empty.** The current path runs.
 
 ## 5. Compatibility
@@ -98,6 +111,7 @@ No wire change and no public API change. The visible difference is that `nvidia-
 
 1. **Accounting:** random insert, replace, pop, evict, and promote operations keep each total equal to a full scan.
 2. **Free path:** a large `FREE` runs no release. Idle time runs exactly one. `densor.empty_cache()` runs one at once. `INFO` polling does not delay it.
-3. **Broadcast:** colocated `weight * x` sends no `GET` and matches CPU, for both operand orders, views, 0-D, `out=`, in-place, and `masked_fill`. An aliasing in-place op still matches CPU.
+3. **Broadcast:** colocated `weight * x` sends no `GET` and matches CPU, for both operand orders, views, 0-D, `out=`, in-place, and `masked_fill`. An operand that shares storage with the in-place target is not passed by reference.
 4. **`cat`:** an empty first tensor matches CPU on one and two workers, with no `GET` when pinned.
-5. **Real model:** `scripts/benchmark_decode.py` on the RTX 5070 Ti, before and after, and on the RTX and Mac pair. Target: at most 110 ms per cached token on one RTX worker, with tokens equal to native.
+5. **Folding:** a chain of ops sends fewer allocations and keeps the shard metadata. `torch.empty` alone still allocates.
+6. **Real model:** `scripts/benchmark_decode.py` on the RTX 5070 Ti, before and after, and on the RTX and Mac pair. Target: at most 110 ms per cached token on one RTX worker, with tokens equal to native.

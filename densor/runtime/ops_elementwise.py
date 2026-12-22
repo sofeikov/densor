@@ -163,6 +163,41 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         return self._wrap_shards(shape_t, out_dtype, [ov["shard"] for ov in out_views])
 
 
+    def _colocated_small_view(
+        self,
+        ref: torch.Tensor,
+        ref_views: list[dict[str, Any]],
+        small: torch.Tensor,
+        small_views: list[dict[str, Any]] | None,
+        op: BinaryOp,
+        *,
+        inplace: bool,
+    ) -> dict[str, Any] | None:
+        """Return the shard view of a broadcast operand that the worker can read by shard ID.
+
+        Args:
+            ref: Large operand that defines the output layout.
+            ref_views: Resolved shard views of ``ref``.
+            small: Broadcast operand.
+            small_views: Resolved shard views of ``small``, or ``None`` for a CPU tensor.
+            op: Worker ``BINARY`` operation enum.
+            inplace: Whether the op writes into ``ref``.
+
+        Returns:
+            Single shard view of ``small`` on the worker of ``ref``, or ``None`` when the
+            value must travel in the request payload.
+        """
+        if small_views is None or len(small_views) != 1 or len(ref_views) != 1:
+            return None
+        if small_views[0]["shard"].worker_idx != ref_views[0]["shard"].worker_idx:
+            return None
+        if small.dtype != ref.dtype and op != BinaryOp.MASKED_FILL_SCALAR:
+            return None
+        if inplace and self._get_entry(ref).storage_id == self._get_entry(small).storage_id:
+            return None
+        return small_views[0]
+
+
     def _handle_binary(
         self,
         a: Any,
@@ -476,13 +511,19 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                     out_shards = self._make_shards_from_views(a_views)
                     out_views = self._shards_to_views(out_shards)
 
-                b_cpu = self._gather_cpu_tensor(b) if b_is_d else b.detach().to(Backend.CPU)
-                if len(b_shape) == len(a_shape) > 0 and b_shape[0] != 1 and b.stride()[0] == 0:
-                    b_cpu = b_cpu[:1].contiguous()
-                if b_cpu.dtype != a_dtype and op in _BINARY_DTYPE_ALIGN_OPS and res_dtype == a_dtype:
-                    if b_cpu.numel() == 1 or b_cpu.dtype == a_dtype or torch.result_type(a, b_cpu) == a_dtype:
-                        b_cpu = b_cpu.to(dtype=a_dtype)
-                b_raw = pack_tensor(b_cpu)
+                b_raw = b""
+                b_ref = self._colocated_small_view(a, a_views, b, b_views, op, inplace=inplace)
+                if b_ref is not None:
+                    b_fields: dict[str, Any] = {"b_id": b_ref["shard"].shard_id, "b_view": b_ref["view"]}
+                else:
+                    b_cpu = self._gather_cpu_tensor(b) if b_is_d else b.detach().to(Backend.CPU)
+                    if len(b_shape) == len(a_shape) > 0 and b_shape[0] != 1 and b.stride()[0] == 0:
+                        b_cpu = b_cpu[:1].contiguous()
+                    if b_cpu.dtype != a_dtype and op in _BINARY_DTYPE_ALIGN_OPS and res_dtype == a_dtype:
+                        if b_cpu.numel() == 1 or b_cpu.dtype == a_dtype or torch.result_type(a, b_cpu) == a_dtype:
+                            b_cpu = b_cpu.to(dtype=a_dtype)
+                    b_raw = pack_tensor(b_cpu)
+                    b_fields = {"b_id": None, "b_shape": list(b_cpu.shape), "b_dtype": dtype_to_name(b_cpu.dtype)}
                 extra_fields = _extra_bin_fields()
                 items = [
                     (
@@ -490,15 +531,13 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                         {
                             "cmd": RpcCommand.BINARY,
                             "a_id": va["shard"].shard_id,
-                            "b_id": None,
                             "a_view": va["view"],
+                            **b_fields,
                             "out_id": vo["shard"].shard_id,
                             "out_view": vo["view"],
                             "op": op,
                             "inplace": inplace,
                             **extra_fields,
-                            "b_shape": list(b_cpu.shape),
-                            "b_dtype": dtype_to_name(b_cpu.dtype),
                             "session_id": self.session_id,
                             "owner_pid": owner_pid,
                             "start": vo["start"],
@@ -538,20 +577,26 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                     out_shards = self._make_shards_from_views(b_views)
                     out_views = self._shards_to_views(out_shards)
 
-                a_cpu = self._gather_cpu_tensor(a) if a_is_d else a.detach().to(Backend.CPU)
-                if len(a_shape) == len(b_shape) > 0 and a_shape[0] != 1 and a.stride()[0] == 0:
-                    a_cpu = a_cpu[:1].contiguous()
-                if a_cpu.dtype != b_dtype and op in _BINARY_DTYPE_ALIGN_OPS and res_dtype == b_dtype:
-                    if a_cpu.numel() == 1 or torch.result_type(a_cpu, b) == b_dtype:
-                        a_cpu = a_cpu.to(dtype=b_dtype)
-                a_raw = pack_tensor(a_cpu)
+                a_raw = b""
+                a_ref = self._colocated_small_view(b, b_views, a, a_views, op, inplace=False)
+                if a_ref is not None:
+                    a_fields: dict[str, Any] = {"a_id": a_ref["shard"].shard_id, "a_view": a_ref["view"]}
+                else:
+                    a_cpu = self._gather_cpu_tensor(a) if a_is_d else a.detach().to(Backend.CPU)
+                    if len(a_shape) == len(b_shape) > 0 and a_shape[0] != 1 and a.stride()[0] == 0:
+                        a_cpu = a_cpu[:1].contiguous()
+                    if a_cpu.dtype != b_dtype and op in _BINARY_DTYPE_ALIGN_OPS and res_dtype == b_dtype:
+                        if a_cpu.numel() == 1 or torch.result_type(a_cpu, b) == b_dtype:
+                            a_cpu = a_cpu.to(dtype=b_dtype)
+                    a_raw = pack_tensor(a_cpu)
+                    a_fields = {"a_id": None, "a_shape": list(a_cpu.shape), "a_dtype": dtype_to_name(a_cpu.dtype)}
                 extra_fields = _extra_bin_fields()
                 items = [
                     (
                         vb["shard"].worker_idx,
                         {
                             "cmd": RpcCommand.BINARY,
-                            "a_id": None,
+                            **a_fields,
                             "b_id": vb["shard"].shard_id,
                             "b_view": vb["view"],
                             "out_id": vo["shard"].shard_id,
@@ -559,8 +604,6 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                             "op": op,
                             "inplace": False,
                             **extra_fields,
-                            "a_shape": list(a_cpu.shape),
-                            "a_dtype": dtype_to_name(a_cpu.dtype),
                             "session_id": self.session_id,
                             "owner_pid": owner_pid,
                             "start": vo["start"],
@@ -1406,13 +1449,15 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         """
         if not tensors or not all(_is_densor(t) for t in tensors):
             return None
+        out_dtype = tensors[0].dtype
+        if any(t.dtype != out_dtype for t in tensors):
+            return None
+        # PyTorch ignores 1-D tensors of size 0 here, whatever the rank of the other tensors.
+        tensors = [t for t in tensors if t.ndim != 1 or int(t.shape[0]) != 0] or tensors
         first = tensors[0]
         if first.ndim == 0:
             return None
         norm_dim = dim % first.ndim
-        out_dtype = first.dtype
-        if any(t.dtype != out_dtype for t in tensors):
-            return None
 
         resolved_list = [self._resolve_shard_views(t) for t in tensors]
         if norm_dim != 0 and all(v is not None for v in resolved_list):

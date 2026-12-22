@@ -50,6 +50,8 @@ logger = get_logger(__name__)
 
 _T = TypeVar("_T")
 
+IDLE_RELEASE_MIN_BYTES: int = 1024 * 1024
+
 
 _CONN_COUNTER = itertools.count(1)
 
@@ -83,6 +85,7 @@ class _WorkerCore:
         ram_budget: int | None = None,
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.5,
+        idle_release_s: float = 1.0,
         nvme_cache_dir: str | Path | None = None,
         nvme_budget: int | None = None,
         nvme_arena_bytes: int | None = None,
@@ -110,6 +113,7 @@ class _WorkerCore:
                 default; ``0`` disables Tier-1 offloading).
             default_lease_ttl_s: Default controller session lease TTL in seconds.
             reap_interval_s: Background reaper polling interval in seconds.
+            idle_release_s: Idle time in seconds before freed memory returns to the driver.
             nvme_cache_dir: Optional NVMe cache directory enabling Tier-2 mmap spill.
             nvme_budget: Optional Tier-2 NVMe capacity cap in bytes.
             nvme_arena_bytes: Optional Tier-2 NVMe arena file size in bytes (defaults
@@ -158,6 +162,9 @@ class _WorkerCore:
         self._p2p_scratch_sids: set[int] = set()
         self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
+        self.idle_release_s: float = max(0.0, float(idle_release_s))
+        self._last_activity_mono: float = time.monotonic()
+        self._unreleased_bytes: int = 0
         self.allowed_load_roots: tuple[Path, ...] | None = (
             tuple(Path(r).expanduser().resolve() for r in allowed_load_roots)
             if allowed_load_roots is not None
@@ -1248,6 +1255,7 @@ class _WorkerCore:
 
     def _release_gpu_memory_locked(self) -> None:
         """Run Python GC, synchronize, and flush backend driver allocator caches."""
+        self._unreleased_bytes = 0
         gc.collect()
         self._sync_device()
         self._empty_cache()
@@ -1266,7 +1274,24 @@ class _WorkerCore:
         nbytes = self.store.discard(sid)
         self.shard_meta.pop(sid, None)
         self.tier1_shards.discard(sid)
+        if nbytes is not None:
+            self._unreleased_bytes += nbytes
         return nbytes
+
+
+    def _release_idle_memory(self) -> bool:
+        """Return freed memory to the driver when the worker is idle.
+
+        Returns:
+            ``True`` when a release ran.
+        """
+        with self.lock:
+            if self._unreleased_bytes < IDLE_RELEASE_MIN_BYTES:
+                return False
+            if time.monotonic() - self._last_activity_mono < self.idle_release_s:
+                return False
+            self._release_gpu_memory_locked()
+            return True
 
 
     def _free_session_shards_locked(
@@ -1388,7 +1413,7 @@ class _WorkerCore:
 
 
     def _reaper_loop(self) -> None:
-        """Periodically wake up and reap expired controller session leases."""
+        """Periodically reap expired session leases and release idle memory."""
         while not self._stop_event.is_set():
             wait_s = self.reap_interval_s
             with self.lock:
@@ -1404,6 +1429,10 @@ class _WorkerCore:
                 self.reap_expired_sessions()
             except Exception:
                 pass
+            try:
+                self._release_idle_memory()
+            except Exception:
+                logger.exception("Worker %s failed to release idle memory", self.name)
 
 
     def _target_device(self, dtype: torch.dtype) -> torch.device:
