@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from ..enums import RpcCommand
@@ -485,18 +486,33 @@ def abort_all_p2p_jobs(worker: DensorWorker, error: str = "worker closing") -> i
     return len(items)
 
 
-def join_p2p_jobs(worker: DensorWorker, timeout_s: float = 2.0) -> None:
-    """Wait for active worker-side P2P job threads to finish before closing storage.
+def join_threads(threads: Iterable[threading.Thread], deadline: float) -> bool:
+    """Join threads against one shared deadline.
+
+    Args:
+        threads: Threads to join. The current thread is skipped.
+        deadline: ``time.monotonic()`` value after which this function does not wait.
+
+    Returns:
+        ``True`` if all threads stopped.
+    """
+    others = [t for t in threads if t is not threading.current_thread() and t.is_alive()]
+    for thread in others:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    return not any(t.is_alive() for t in others)
+
+
+def join_p2p_jobs(worker: DensorWorker, deadline: float) -> bool:
+    """Wait for the P2P job threads of a worker and for their helper threads.
 
     Args:
         worker: Owning :class:`DensorWorker`.
-        timeout_s: Total join budget in seconds.
+        deadline: ``time.monotonic()`` value after which this function does not wait.
+
+    Returns:
+        ``True`` if all threads stopped.
     """
-    deadline = time.monotonic() + max(0.05, float(timeout_s))
-    current = threading.current_thread()
     with worker._p2p_futures_lock:
-        threads = [t for t in worker._p2p_active_threads if t is not current]
-    for thread in threads:
-        remaining = max(0.01, deadline - time.monotonic())
-        if thread.is_alive():
-            thread.join(timeout=remaining)
+        jobs = list(worker._p2p_active_threads)
+    jobs_stopped = join_threads(jobs, deadline)
+    return join_threads(worker.peer_table.helper_threads(), deadline) and jobs_stopped

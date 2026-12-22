@@ -234,15 +234,18 @@ class LiveWorkerAndCliTests(unittest.TestCase):
         thread.start()
         return worker, srv, port, thread, stop_evt
 
-    def _stop_cpu_worker(self, stop_evt: threading.Event, srv: socket.socket, thread: threading.Thread) -> None:
-        """Signal the CPU worker loop to stop and join its accept thread."""
+    def _stop_cpu_worker(
+        self, worker: DensorWorker, stop_evt: threading.Event, srv: socket.socket, thread: threading.Thread
+    ) -> None:
+        """Signal the CPU worker loop to stop, join its accept thread, and close the worker."""
         stop_evt.set()
         srv.close()
         thread.join(timeout=1.0)
+        worker.close()
 
     def test_live_worker_alloc_and_free_updates_json_and_loop(self) -> None:
         """Verify live allocations and frees reflect in JSON snapshots and streaming loops."""
-        _worker, srv, port, thread, stop_evt = self._start_cpu_worker()
+        worker, srv, port, thread, stop_evt = self._start_cpu_worker()
         try:
             workers_arg = f"cpu-node=127.0.0.1:{port}"
             client = WorkerClient("127.0.0.1", port, name="cpu-node", timeout=2.0)
@@ -288,11 +291,11 @@ class LiveWorkerAndCliTests(unittest.TestCase):
 
             client.close()
         finally:
-            self._stop_cpu_worker(stop_evt, srv, thread)
+            self._stop_cpu_worker(worker, stop_evt, srv, thread)
 
     def test_watch_subcommand_variants(self) -> None:
         """Verify ``densor-smi watch`` interval and count flag combinations."""
-        _worker, srv, port, thread, stop_evt = self._start_cpu_worker()
+        worker, srv, port, thread, stop_evt = self._start_cpu_worker()
         try:
             workers_arg = f"cpu-node=127.0.0.1:{port}"
             for argv in [
@@ -315,7 +318,7 @@ class LiveWorkerAndCliTests(unittest.TestCase):
                 else:
                     self.assertIn("Densor Unified (densor:0)", out)
         finally:
-            self._stop_cpu_worker(stop_evt, srv, thread)
+            self._stop_cpu_worker(worker, stop_evt, srv, thread)
 
 
 class LinuxDelegationAndStateFileTests(unittest.TestCase):

@@ -6,7 +6,7 @@ import importlib
 import stat
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -639,13 +639,20 @@ class _WorkerSafetensorsMixin(_WorkerCore):
                             pool.submit(_fetch_one_span, sp.byte_start, sp.byte_end): sp
                             for sp in buffered_spans
                         }
-                        for fut in as_completed(fut_map):
-                            span_results.append((fut_map[fut], fut.result()))
+                        pending = set(fut_map)
+                        while pending:
+                            done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                            # The end of the ``with`` block waits only for spans that already run.
+                            if self._stop_event.is_set():
+                                pool.shutdown(wait=False, cancel_futures=True)
+                                self._raise_if_closing()
+                            span_results.extend((fut_map[fut], fut.result()) for fut in done)
 
                 for sp, payload in span_results:
                     req_count += 1
                     byte_count += len(payload)
                     for r_req in sp.items:
+                        self._raise_if_closing()
                         desc, shape, final_dtype, nbytes_out, b_start, b_end, src_dtype_name = by_idx[r_req.key]
                         rel_start = b_start - sp.byte_start
                         rel_end = b_end - sp.byte_start
@@ -729,6 +736,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         for resolved_path, group_items in groups.items():
             with safe_open(str(resolved_path), framework="pt", device=str(Backend.CPU)) as fh:
                 for idx, desc, shape, final_dtype, nbytes_out in group_items:
+                    self._raise_if_closing()
                     sid = int(desc["shard_id"])
                     tensor_name = str(desc["name"])
                     start = int(desc.get("start", 0))
