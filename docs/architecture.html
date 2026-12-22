@@ -139,6 +139,9 @@
           <code>densor.plan_placement(model)</code> chooses which worker runs which layers. It builds short test models with random weights on the workers and decodes some tokens with step trace replay. It does this with a short and with a long cache. The result is the time of a message, a stage, a layer, and the head for each worker, how these times grow with the cache, and the memory for the temporary tensors of a step. Then dynamic programming over the order of the workers and the cut points finds the split with the shortest step in which the weights, the KV cache, and the temporary tensors of each stage fit into Tier-0.
         </p>
         <p>
+          A sliding attention window changes the operations of a step when it becomes full, so the planner keeps its test on one side of this change. It reads the window of each layer from the cache that the model creates. Small versions of these families work: Llama, Mistral, Gemma 2, Gemma 3, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, and Mamba. Mixtral and Qwen3-MoE give an error, because replay does not follow the choice of experts.
+        </p>
+        <p>
           The free memory of a worker counts other programs. Each worker reports a <code>memory_id</code> in <code>INFO</code>, and a plan uses only one of the workers that share a memory, unless each one has its own limit and the memory has space for all of them.
         </p>
         <p>
@@ -152,10 +155,16 @@
           For example, a model with layers 0&ndash;23 on worker 0 and the rest on worker 1 has two segments, so one token needs two messages. Inside a segment, frequent commands call their kernel directly, and results that the segment also frees do not enter the shard store. Steps that do not fit a trace still run from Python. After each segment, the worker polls for the next message for up to 250 ms and does not sleep, because an idle CPU core lowers its clock and then launches GPU work up to three times slower. <code>REPLAY_DROP</code> frees the shards that replay created.
         </p>
         <p>
+          Data that is the same in each step goes to the workers once, with <code>REPLAY_DEFINE</code>. For example, all layers of a model use one attention mask for a full sliding window. If the original of such data changes on its worker, the worker reports it and the step raises <code>ReplayError</code>. Data that depends on the cache or on the last token is not taken as constant, also when it repeats in the recorded steps. A model that is split evenly over several workers does not fit a trace, because the half of the vocabulary with the token changes. Put each weight on one worker with a <code>device_map</code>.
+          </p>
+          <p>
           In a mixture-of-experts model, the chosen experts change with each token. They are data in a shard, so the commands stay the same. If a worker has the source and the index of an index operation, the request has the shard ID of the index. If it has all expert weights and the offsets of <code>_grouped_mm</code>, the request has the shard ID of the offsets. The controller reads neither. A CPU or MPS worker reads the offsets itself for its loop over the experts, and the CUDA kernel takes them as a tensor. Expert weights that are split over workers still need the offsets on the controller, so such a model runs from Python. A worker whose experts no token uses then returns an empty result. The same is true for <code>experts_implementation="eager"</code>, and <code>StepReplay.reason</code> then names the operation that depends on the data.
         </p>
         <p>
           The step function can take CPU tensors, such as the next token. <code>densor.generate(model, ...)</code> uses this for <code>model.generate()</code> of <code>transformers</code>: the controller chooses each token with the usual sampling and processors, and the workers run the model. During this call, the new tensors of a pinned model stay whole on the worker of the current layer, so a batch needs no extra messages.
+        </p>
+        <p>
+          With a sliding attention window of <code>W</code> tokens, <code>densor.generate</code> decides before the first token. Replay runs when the prompt and the new tokens are at most <code>W</code> tokens, or when the prompt has <code>W - 1</code> tokens or more. In all other cases the window becomes full during the call, and the normal loop of <code>transformers</code> runs, with a warning.
         </p>
 
         <h2 id="fallback">4. Native LLM kernels + the 1,900-op cheat code + <code>densor.strict()</code></h2>

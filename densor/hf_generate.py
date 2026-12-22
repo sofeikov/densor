@@ -17,10 +17,35 @@ logger = get_logger(__name__)
 
 _MAX_RECORD: int = 32
 _MAX_STEPS: int = 1 << 20
+_KNOWN_LAYERS: frozenset[str] = frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
+
+
+def _calls_before_full(cache: Any, length: int) -> int | None:
+    """Count the calls with one token until a sliding window becomes full.
+
+    A layer with a window of ``W`` tokens keeps ``W - 1`` tokens. A step does other operations when
+    the layer has them.
+
+    Args:
+        cache: Empty cache of the call.
+        length: Length of the prompt.
+
+    Returns:
+        Number of calls, or ``None`` if each window is full after the prompt or if there is none.
+    """
+    windows = [getattr(layer, "sliding_window", None) for layer in cache.layers]
+    kept = [int(window) - 1 for window in windows if window is not None]
+    return min((count - length for count in kept if count > length), default=None)
 
 
 def _why_not_replay(
-    model: Any, input_ids: torch.Tensor, processors: Any, config: Any, synced_gpus: bool, kwargs: dict[str, Any]
+    model: Any,
+    input_ids: torch.Tensor,
+    processors: Any,
+    config: Any,
+    synced_gpus: bool,
+    kwargs: dict[str, Any],
+    max_length: int | None,
 ) -> str | None:
     """Find a reason why a generation call cannot use replay.
 
@@ -31,6 +56,7 @@ def _why_not_replay(
         config: Generation configuration.
         synced_gpus: Whether other processes must run the same number of steps.
         kwargs: Model arguments that ``generate`` prepared.
+        max_length: Longest result with the prompt, or ``None`` if it is not known.
 
     Returns:
         Reason, or ``None`` when replay can run.
@@ -53,10 +79,17 @@ def _why_not_replay(
     if not kwargs.get("use_cache") or cache is None:
         return "the call uses no cache"
     layers = getattr(cache, "layers", None)
-    if not layers or any(type(layer).__name__ != "DynamicLayer" for layer in layers):
-        return "the cache is not a plain growing cache"
+    if not layers or any(type(layer).__name__ not in _KNOWN_LAYERS or getattr(layer, "record_past", False) for layer in layers):
+        return "the cache has layers that are not plain growing or sliding layers"
     if getattr(cache, "_is_user_defined", False) or cache.get_seq_length() > 0:
         return "the caller passed a cache"
+    length = input_ids.shape[1]
+    calls = _calls_before_full(cache, length)
+    if calls is not None and (max_length is None or max_length - length - 1 > calls):
+        return (
+            f"a sliding window of the cache becomes full during the call. Replay needs a max_length of {length + calls + 1} "
+            "or less, or a prompt that fills the window"
+        )
     if input_ids.device.type != "cpu" and len(processors) > 0:
         return "the inputs are not on the CPU and the call uses logits processors"
     return None
@@ -164,7 +197,8 @@ def replay_generate(
         ReplayError: If a replayed step fails.
     """
     config = generation_config
-    reason = _why_not_replay(model, input_ids, logits_processor, config, synced_gpus, model_kwargs)
+    limit = getattr(stopping_criteria, "max_length", None)
+    reason = _why_not_replay(model, input_ids, logits_processor, config, synced_gpus, model_kwargs, limit)
     if reason is not None:
         logger.warning("Each token runs from Python, because %s", reason)
         loop = model._sample if getattr(config, "num_beams", 1) in (None, 1) else model._beam_search
@@ -187,11 +221,11 @@ def replay_generate(
 
     ids = input_ids.cpu()
     unfinished = torch.ones(ids.shape[0], dtype=torch.long)
+    calls = _calls_before_full(model_kwargs["cache"], ids.shape[1])
     model_step = _ModelStep(model, ids, model_kwargs, worker_argmax)
     result = model_step.prefill(config)
-    limit = getattr(stopping_criteria, "max_length", None)
     steps = max(1, limit - ids.shape[1]) if limit is not None else _MAX_STEPS
-    with StepReplay(model_step, max_record=_MAX_RECORD, max_steps=steps) as step:
+    with StepReplay(model_step, max_record=_MAX_RECORD, max_steps=steps, max_calls=calls) as step:
         while True:
             if worker_argmax:
                 tokens = result

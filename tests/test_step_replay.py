@@ -18,6 +18,7 @@ from densor.client import ClusterClient
 from densor.enums import Backend, RpcCommand
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
+from densor.protocol import pack_tensor
 from densor.replay import RecordedCommand, fold_step
 from densor.worker.rpc import _poll_until_readable
 
@@ -381,6 +382,90 @@ class StepReplayTests(unittest.TestCase):
                 step()
             with self.assertRaisesRegex(densor.ReplayError, "closed"):
                 step()
+
+    def test_equal_bytes_on_two_workers(self) -> None:
+        """A tensor that moves between workers and does not change is sent once, and a later change is an error."""
+        for limit in (100, 9):
+            with self.subTest(limit=limit), LocalCluster(num_workers=2, device=Backend.CPU):
+                with densor.RUNTIME.whole_tensors(1):
+                    total = torch.ones(3).to("densor:0")
+                count = 0
+
+                def _step(limit: int = limit) -> torch.Tensor:
+                    """Double a tensor on the second worker while the position on the first one is small."""
+                    nonlocal count, total
+                    count += 1
+                    with densor.RUNTIME.whole_tensors(0):
+                        mask = torch.arange(3, device="densor:0") + count < limit + 2
+                    total = total + total * mask
+                    return total.cpu()
+
+                with densor.StepReplay(_step) as step:
+                    value = 1.0
+                    for _ in range(8 if limit == 9 else 12):
+                        value *= 2
+                        self.assertEqual(step().tolist(), [value] * 3)
+                    assert step._trace is not None
+                    self.assertEqual([len(s.inputs) for s in step._trace.segments], [0, 0])
+                    self.assertEqual(sum(len(s.outputs) for s in step._trace.segments), 1)
+                    if limit == 9:
+                        with self.assertRaisesRegex(densor.ReplayError, "changed"):
+                            step()
+
+    def test_repeated_token_is_not_a_constant(self) -> None:
+        """A token that moves between workers and repeats by chance does not start a replay with an old value."""
+        tokens = [3] * 6 + [5, 7, 9, 2, 4, 8, 1, 6, 11, 0]
+        table = torch.randn(12, 12, generator=torch.Generator().manual_seed(0))
+        for in_place in (False, True):
+            with self.subTest(in_place=in_place), LocalCluster(num_workers=2, device=Backend.CPU):
+                with densor.RUNTIME.whole_tensors(0):
+                    embed, start = table.to("densor:0"), torch.tensor([[1]]).to("densor:0")
+                with densor.RUNTIME.whole_tensors(1):
+                    bias = (10.0 * F.one_hot(torch.tensor(tokens), 12)).to("densor:0")
+                    token = torch.tensor([[1]]).to("densor:0") if in_place else start
+                calls = 0
+
+                def _step(in_place: bool = in_place, embed: torch.Tensor = embed, bias: torch.Tensor = bias) -> torch.Tensor:
+                    """Look up the token on the first worker, and choose the next one on the second worker."""
+                    nonlocal token, calls
+                    x = F.embedding(token, embed)[:, 0]
+                    with densor.RUNTIME.whole_tensors(1):
+                        logits = F.embedding(torch.tensor([calls]).to("densor:0"), bias) + x * 0.01
+                    calls += 1
+                    new = logits.argmax(-1, keepdim=True)
+                    token = token.copy_(new) if in_place else new
+                    return logits.cpu()
+
+                with densor.StepReplay(_step) as step:
+                    last = 1
+                    for i, now in enumerate(tokens):
+                        want = table[last] * 0.01 + 10.0 * F.one_hot(torch.tensor(now), 12)
+                        torch.testing.assert_close(step()[0], want)
+                        self.assertFalse(step.replaying and i < 6)
+                        last = now
+                    self.assertTrue(step.replaying, step.reason)
+
+    def test_limit_counts_recorded_and_replayed_calls(self) -> None:
+        """The call after ``max_calls`` is an error, also when it is the first one that would be replayed."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            for max_calls in (4, 7):
+                state = {"x": torch.zeros(1).to("densor:0")}
+
+                def _count(state: dict[str, torch.Tensor] = state) -> torch.Tensor:
+                    """Count up."""
+                    state["x"] = state["x"] + 1
+                    return state["x"].cpu()
+
+                with self.subTest(max_calls=max_calls), densor.StepReplay(_count, max_calls=max_calls) as step:
+                    self.assertEqual([float(step()) for _ in range(max_calls)], [i + 1.0 for i in range(max_calls)])
+                    with self.assertRaisesRegex(densor.ReplayError, "max_calls"):
+                        step()
+
+    def test_one_element_with_a_stride(self) -> None:
+        """The bytes of one element do not depend on its stride."""
+        for tensor in (torch.arange(6)[1:3:2], torch.arange(6).view(3, 2)[1:2, 1], torch.tensor(1)):
+            self.assertEqual(pack_tensor(tensor), (int(tensor)).to_bytes(8, "little"))
+        self.assertEqual(pack_tensor(torch.arange(6).view(2, 3).t()), pack_tensor(torch.tensor([0, 3, 1, 4, 2, 5])))
 
     def test_uncertain_values_do_not_give_wrong_results(self) -> None:
         """Values that fit a rule only by chance in the recorded steps give the right result or an error."""
