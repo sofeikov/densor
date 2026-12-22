@@ -42,6 +42,7 @@ from densor.judge.cluster import LocalCluster
 from densor.protocol import unpack_tensor
 from densor.safetensors_loader import (
     _MAX_SAFETENSORS_HEADER_BYTES,
+    _split_load_chunks,
     load_safetensors,
     parse_safetensors_header,
 )
@@ -1206,6 +1207,36 @@ class AuditRegressionTests(unittest.TestCase):
                 self.assertEqual(float(worker.shards[107][0, 0]), 6.0)
             finally:
                 worker.close()
+
+    def test_client_waits_longer_for_a_request_that_reads_more(self) -> None:
+        """A load that takes longer than the base timeout succeeds, and other commands keep it."""
+        with tempfile.TemporaryDirectory() as td, LocalCluster(num_workers=1, device=Backend.CPU) as lc:
+            src = Path(td) / "weights.safetensors"
+            tensor = torch.arange(4096, dtype=torch.float32).reshape(64, 64)
+            write_safetensors(src, {"w": tensor})
+            cluster = densor.RUNTIME._cluster
+            assert cluster is not None
+            worker, original = lc.workers[0], lc.workers[0]._load_shards
+
+            def _slow(req: dict[str, Any]) -> dict[str, Any]:
+                """Take longer than the base timeout."""
+                time.sleep(0.6)
+                return original(req)
+
+            with (
+                mock.patch.object(worker, "_load_shards", side_effect=_slow) as load,
+                mock.patch.object(cluster.workers[0], "timeout", 0.3),
+                mock.patch("densor.client._MIN_READ_BYTES_PER_S", 16384 / 2.0),
+            ):
+                loaded = load_safetensors(src)
+                self.assertEqual(load.call_count, 1)
+            self.assertTrue(torch.equal(loaded["w"].cpu(), tensor))
+
+    def test_load_requests_count_source_bytes(self) -> None:
+        """A cast to a smaller type does not make the requests read more than the limit."""
+        entry = {"shape": [8, 4], "dtype": "bfloat16", "read_bytes": 128}
+        chunks = _split_load_chunks([(i, dict(entry), None) for i in range(4)], 512, 256)
+        self.assertEqual([len(c) for c in chunks], [2, 2])
 
     def test_load_requests_are_split_by_bytes(self) -> None:
         """A request never carries more than the byte limit, except for one larger shard."""

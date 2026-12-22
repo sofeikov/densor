@@ -6,6 +6,7 @@ import gc
 import importlib
 import inspect
 import json
+import math
 import os
 import struct
 from collections.abc import Collection, Mapping, Sequence
@@ -73,7 +74,7 @@ _SAFETENSORS_HEADER_PREFIX_BYTES = _SAFETENSORS_HEADER_PREFIX.size
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 _DEFAULT_SCATTER_BATCH_BYTES = 64 * 1024 * 1024
 _SCATTER_MAX_JOBS = 32
-# A request must finish within the 60 s RPC timeout, also from a slow disk.
+# Bytes that a worker reads for one request. The client waits longer for a request that reads more.
 _LOAD_CHUNK_BYTES = 1024 * 1024 * 1024
 
 
@@ -1580,12 +1581,12 @@ def _scatter_missing_shards_p2p(
 def _split_load_chunks(
     entries: list[tuple[int, dict[str, Any], Path | None]], max_items: int, max_bytes: int
 ) -> list[list[tuple[int, dict[str, Any], Path | None]]]:
-    """Split the shards of one worker into requests that finish well within the RPC timeout.
+    """Split the shards of one worker into requests of a limited size.
 
     Args:
         entries: ``(shard_id, descriptor, controller_local_path)`` of each shard.
         max_items: Maximum number of shards in a request.
-        max_bytes: Maximum shard bytes in a request. A larger shard gets its own request.
+        max_bytes: Maximum bytes that a request reads or stores. A larger shard gets its own request.
 
     Returns:
         Chunks in the order of ``entries``.
@@ -1593,7 +1594,7 @@ def _split_load_chunks(
     chunks: list[list[tuple[int, dict[str, Any], Path | None]]] = []
     size = 0
     for entry in entries:
-        nbytes = _compute_desc_nbytes(entry[1])
+        nbytes = max(_compute_desc_nbytes(entry[1]), int(entry[1].get("read_bytes", 0)))
         if not chunks or len(chunks[-1]) >= max_items or size + nbytes > max_bytes:
             chunks.append([])
             size = 0
@@ -1644,7 +1645,14 @@ def _dispatch_load_chunks(
                 continue
             sub = chunks[number]
             chunk_entries[w_idx] = sub
-            items.append((w_idx, {"cmd": RpcCommand.LOAD_SHARDS, "shards": [d for _, d, _ in sub]}, b""))
+            # A worker without the file can download the whole file from the HuggingFace Hub first.
+            downloads = {path for _, d, path in sub if path is not None and d.get("hf_repo_id") and not d.get("http_url") and not d.get("hf_local_files_only")}
+            req = {
+                "cmd": RpcCommand.LOAD_SHARDS,
+                "shards": [d for _, d, _ in sub],
+                "read_bytes": sum(int(d.get("read_bytes", 0)) for _, d, _ in sub) + sum(p.stat().st_size for p in downloads),
+            }
+            items.append((w_idx, req, b""))
         try:
             responses: list[tuple[dict[str, Any], bytes]] = cluster.call_rpc(
                 items, op_name="densor::load_safetensors"
@@ -1897,6 +1905,7 @@ def load_safetensors(
                         "end": int(sh.end),
                         "shape": [int(d) for d in local_shape],
                         "dtype": final_wire,
+                        "read_bytes": math.prod(local_shape) * elem_size,
                         "storage_id": entry.storage_id,
                         "session_id": RUNTIME.session_id,
                         "owner_pid": owner_pid,

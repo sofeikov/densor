@@ -56,7 +56,7 @@ New `RpcCommand` members:
 - The worker looks up each file once for each request, not once for each tensor. *Example:* macOS asks the automounter about every path below `/home`, which takes about 100 ms. A Mac worker that gets 146 tensors in four files under `/home/user/.cache` does four lookups.
 - `PREFETCH`: request body `{"cmd": "PREFETCH", "shard_ids": [...]}` deduplicates and bounds Tier-2 shard IDs against Tier-1 `ram_budget` in the worker's background prefetch queue and returns immediately.
 
-Loader dispatch groups specs per worker in bounded chunks (`chunk_size=512` shards and at most 1 GiB, so that a request from a slow disk also finishes within the 60 s RPC timeout) and issues them in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
+Loader dispatch groups specs per worker in bounded chunks (`chunk_size=512` shards, and at most 1 GiB to read from the source type or to store; a larger shard gets its own request). The request carries `read_bytes`, and the client waits 60 s plus the time to read these bytes at 4 MB/s. *Example:* a 1 GiB request can take 328 s. When a worker without the file can download it from the HuggingFace Hub, the size of the file is added. The dispatcher issues the requests in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
 
 ---
 
