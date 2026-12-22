@@ -47,7 +47,7 @@ Python can also use an argument without uploading it as it is, for example as a 
 
 1. The prompt runs from Python and is not recorded.
 2. The controller chooses the token from the logits, with the processors and the sampling of `transformers`.
-3. `StepReplay` runs the model for this token. The first four steps or more are recorded, and the later steps are replayed.
+3. `StepReplay` runs the model for this token. The first call for a model records four steps or more. A later call with the same kind of step records one step, because `densor.generate` keeps the traces of each model ([Fewer recorded steps](0009-step-trace-replay.md#44-fewer-recorded-steps)). The other steps are replayed.
 4. The stopping criteria run on the controller after each token.
 
 For greedy decoding without processors, the worker computes the `argmax`, and one token ID crosses the network. In all other cases the logits of the last position cross the network. *Example:* Qwen2.5 has 151,936 `bfloat16` logits, which are 304 KB for each token.
@@ -89,6 +89,7 @@ The normal loop of `transformers` runs, with one warning that tells the reason, 
 - beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
 - a batch with padding, because its attention mask grows in each step;
 - a sliding window that becomes full during the call (section 4.2);
+- a `longrope` or `dynamic` rotary embedding that changes its form during the call. *Example:* the border is 4,096 tokens, the prompt has 4,000 tokens, and the call can make 200 new tokens;
 - a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache, or a cache that the caller passed;
 - `output_attentions` or `output_hidden_states`;
 - `inputs_embeds`;
@@ -101,7 +102,9 @@ Another example is a mixture-of-experts model with `experts_implementation="eage
 ## 6. Limits
 
 - With `return_dict_in_generate=True`, the `cache` of the result is `None`, because the Python cache does not follow the replayed steps.
-- Each call records again. For a short answer, most steps are recorded, and replay gives little.
+- The first call for a model records four steps or more. For a short answer, most steps are then recorded, and replay gives little. Later calls record one step. A new batch size, another mode such as sampling after greedy decoding, or another kind of cache is a new kind of step. The last four kinds stay.
+- A call for a model with a forward hook of the user always records four steps or more, because the hook can start later.
+- The prompt of a call with a full sliding window leaves another view of the cache than a step does. Such a call records one step more.
 - A worker error during replay raises `ReplayError`. The call does not continue from Python.
 - Two equal best logits can give another token than the CPU `argmax`, because the devices choose differently. This is the same without replay when the inputs are on densor.
 
@@ -111,7 +114,8 @@ Another example is a mixture-of-experts model with `experts_implementation="eage
 2. Each case without replay calls the normal loop. A model with one mask for all layers gives the tokens of the CPU model on one and two workers, for a window that is never full, already full, and full during the call. A model that is split evenly over two workers also gives these tokens, without replay.
 3. Ambiguous arguments do not start a replay, and later steps with one answer do. A changed argument gives the correct result or `ReplayError`, never an old value.
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
-5. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
+5. A later call with a longer or shorter prompt runs the model from Python for one step only. A new batch size, sampling mode, window, or weight gives the tokens of the CPU model. If one number, text, or payload byte of a recorded step changes, the step does not fit the trace.
+6. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
 
 ## 8. Results
 

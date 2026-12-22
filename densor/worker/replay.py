@@ -240,7 +240,8 @@ class ReplayTrace:
                 commands.append(
                     ReplayCommand(
                         kernel=compile_kernel(worker, req, lambda key, moving=moving: key not in moving) if plain else None,
-                        temporary=out_key is not None and req[out_key] in freed,
+                        # A shard with a fixed ID stays. The IDs of step 0 can be equal to it by chance.
+                        temporary=out_key in moving and req[out_key] in freed,
                         req=req,
                         changes=changes,
                         source=(str(source[0]), int(source[1])) if source is not None and not fixed else None,

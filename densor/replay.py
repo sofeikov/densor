@@ -10,7 +10,8 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 from types import TracebackType
 from typing import Any
 
@@ -25,6 +26,7 @@ from .runtime import RUNTIME
 logger = get_logger(__name__)
 
 WINDOW_STEPS: int = 4
+_MAX_TRACES: int = 4
 _FREE_GROUP: int = 64
 _FREE_DELAY: int = 16
 _FIXED_KEYS: frozenset[str] = frozenset({"storage_id"})
@@ -101,6 +103,15 @@ class RecordedStep:
             raw = bytes(responses[pos][1]) if responses is not None else b""
             self.commands.append(RecordedCommand(worker, req, bytes(payload), raw))
 
+    @cached_property
+    def folded(self) -> list[RecordedCommand]:
+        """Return the shortened commands. Read this only after the step ends.
+
+        Returns:
+            Result of :func:`fold_step`.
+        """
+        return fold_step(self.commands)
+
 
 @dataclass(frozen=True)
 class DataSource:
@@ -156,13 +167,86 @@ class SegmentPlan:
 
 @dataclass
 class StepTrace:
-    """Trace of one step for all workers."""
+    """Trace of one step for all workers.
+
+    The fields after ``shards_per_step`` describe the step ``0`` of the trace, so that
+    :func:`rebase_trace` can move the trace to a step of another call.
+    """
 
     segments: list[SegmentPlan]
     result: int
     argument_guards: list[tuple[int, int, bytes]]
     last_responses: dict[int, bytes]
     shards_per_step: int
+    first_shard_id: int
+    commands: list[RecordedCommand]
+    changes: list[list[tuple[tuple[Any, ...], int]]]
+    sources: dict[int, DataSource]
+    guards: dict[int, bytes]
+    responding: frozenset[int]
+    argument_types: list[tuple[str, int]]
+    can_move: bool
+    checks_data: bool
+
+
+class TraceCache:
+    """Traces of earlier :class:`StepReplay` objects that ran the same step function.
+
+    With a trace that fits, a new :class:`StepReplay` records one step and not four or more. One step
+    does not show how the call goes on. So use one cache only for calls in which each number grows by
+    the same amount per step, and in which the same results become the input of the next step.
+    ``densor.generate`` checks this. For another step function, the caller must know it.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty cache."""
+        self.traces: tuple[StepTrace, ...] = ()
+
+    def add(self, trace: StepTrace) -> StepTrace | None:
+        """Keep a trace without the data that changes. The trace that was not used for the longest time leaves a full cache.
+
+        The constant payloads and the expected responses stay, because the comparison needs them.
+
+        Args:
+            trace: Trace that started a replay.
+
+        Returns:
+            Trace of this cache, or ``None`` if one step of another call cannot show that it fits.
+        """
+        # A value that Python reads or gets as an argument can be equal by chance in one step.
+        if not trace.can_move or trace.argument_guards or trace.checks_data:
+            return None
+        commands = [RecordedCommand(c.worker, c.req) for c in trace.commands]
+        kept = replace(trace, segments=[], last_responses={}, commands=commands)
+        self.traces = (kept, *self.traces[: _MAX_TRACES - 1])
+        return kept
+
+    def remove(self, trace: StepTrace) -> None:
+        """Remove a trace whose replay failed.
+
+        Args:
+            trace: Trace of this cache.
+        """
+        self.traces = tuple(t for t in self.traces if t is not trace)
+
+    def find(self, step: RecordedStep) -> tuple[StepTrace, StepTrace] | None:
+        """Find a trace that fits a recorded step.
+
+        Args:
+            step: Recorded step.
+
+        Returns:
+            Trace of this cache, and the same trace with ``step`` as step ``0``. ``None`` if no trace fits.
+        """
+        for trace in self.traces:
+            try:
+                moved = rebase_trace(trace, step)
+            except TraceMismatchError as exc:
+                logger.debug("A trace of an earlier call does not fit: %s", exc)
+                continue
+            self.traces = (trace, *(t for t in self.traces if t is not trace))
+            return trace, moved
+        return None
 
 
 def _as_int64(raw: bytes) -> list[int]:
@@ -526,10 +610,11 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     arguments = [s.arguments for s in steps]
     if any([(a.dtype, len(a.data)) for a in args] != [(a.dtype, len(a.data)) for a in arguments[0]] for args in arguments):
         raise TraceMismatchError("the arguments of the step function change their size or type")
-    rows = [fold_step(s.commands) for s in steps]
+    rows = [s.folded for s in steps]
     last = rows[-1]
     if any(len(r) != len(last) for r in rows):
         raise TraceMismatchError(f"the steps have different lengths: {[len(r) for r in rows]}")
+    recorded = len(last)
     rows = _drop_repeated_reads(rows)
     last = rows[-1]
     changes: list[list[tuple[tuple[Any, ...], int]]] = []
@@ -551,6 +636,9 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if old == new and key not in _INPUT_KEYS and c.req["cmd"] != RpcCommand.GET
     }
     stateful: set[int] = set()
+    # Commands and shards that depend on state, on a payload that changes, or on a position or a length.
+    varying: set[int] = set()
+    varying_shards = set(state)
     for pos in range(len(last)):
         if any(r[pos].payload for r in rows):
             sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes, stateful)
@@ -559,6 +647,12 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if reads_state or (src is not None and (src.argument is not None or src.previous_step or src.command in stateful)):
             stateful.add(pos)
             state.update((worker, new) for _, (key, new) in refs[pos] if key not in _INPUT_KEYS)
+        # A shard ID that changes has the step size ``stride`` and the name of an ID field.
+        numbers = sum(1 for (_, old), (_, new) in refs[pos] if old != new) != len(changes[pos])
+        moving = src is not None and not src.fixed and (src.command is None or src.previous_step or src.command in varying)
+        if pos in stateful or numbers or moving or any((worker, new) in varying_shards for _, (_, new) in refs[pos]):
+            varying.add(pos)
+            varying_shards.update((worker, new) for _, (key, new) in refs[pos] if key not in _INPUT_KEYS)
         shard = (last[pos].worker, last[pos].req.get("shard_id"))
         if last[pos].req["cmd"] == RpcCommand.GET:
             if shard in uploaded:
@@ -585,6 +679,41 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
                 raise TraceMismatchError(f"Python reads a value of command {pos} that depends on a changing payload")
             guards[pos] = c.response
 
+    # A shard that is two steps old or older. One step of another call does not show which shard has this role later.
+    older = any(
+        new != old and new < steps[-1].first_shard_id - stride for pairs in refs for (_, old), (_, new) in pairs
+    )
+    return _assemble(
+        StepTrace(
+            segments=[],
+            result=result,
+            argument_guards=_guard_arguments(arguments, sources.values()),
+            last_responses={},
+            shards_per_step=stride,
+            first_shard_id=steps[-1].first_shard_id,
+            commands=last,
+            changes=changes,
+            sources=sources,
+            guards=guards,
+            responding=frozenset(pos for pos, c in enumerate(last) if c.response),
+            argument_types=[(a.dtype, len(a.data)) for a in arguments[-1]],
+            can_move=len(last) == recorded and not older and not any(s.previous_step for s in sources.values()),
+            # A response that is equal to a constant payload, such as a mask, depends on the position only.
+            checks_data=not (guards.keys() & varying) <= {pos for s in sources.values() for pos in s.equal},
+        )
+    )
+
+
+def _assemble(trace: StepTrace) -> StepTrace:
+    """Divide the commands of a trace into segments.
+
+    Args:
+        trace: Trace without segments. Its commands have the responses of step ``0``.
+
+    Returns:
+        The same trace with its segments and with the responses that a later step can need.
+    """
+    last, sources = trace.commands, trace.sources
     levels: dict[int, int] = {}
     current: dict[int, int] = {}
     for pos, c in enumerate(last):
@@ -593,7 +722,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if src is not None and src.command is not None and not src.previous_step:
             level = max(level, levels[src.command] + (last[src.command].worker != c.worker))
         levels[pos] = current[c.worker] = level
-    sent = {result}
+    sent = {trace.result}
     for pos, src in sources.items():
         if src.command is not None and (src.previous_step or last[src.command].worker != last[pos].worker):
             sent.add(src.command)
@@ -601,7 +730,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     for pos, c in enumerate(last):
         key = (levels[pos], c.worker)
         plan = plans.setdefault(key, SegmentPlan(worker=c.worker, level=key[0]))
-        record: dict[str, Any] = {"req": c.req, "changes": changes[pos]}
+        record: dict[str, Any] = {"req": c.req, "changes": trace.changes[pos]}
         src = sources.get(pos)
         if src is not None:
             if src.fixed:
@@ -613,19 +742,263 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
                 plan.inputs.append(src)
         if c.response:
             record["keep"] = pos
-        if pos in guards:
-            record["guard"] = base64.b64encode(guards[pos]).decode()
+        if pos in trace.guards:
+            record["guard"] = base64.b64encode(trace.guards[pos]).decode()
         if pos in sent:
             record["send"] = True
             plan.outputs.append(pos)
         plan.records.append(record)
-    return StepTrace(
-        segments=[plans[key] for key in sorted(plans)],
-        result=result,
-        argument_guards=_guard_arguments(arguments, sources.values()),
-        last_responses={pos: last[pos].response for pos in sent},
-        shards_per_step=stride,
-    )
+    trace.segments = [plans[key] for key in sorted(plans)]
+    trace.last_responses = {pos: last[pos].response for pos in sent}
+    return trace
+
+
+def _is_free_group(req: dict[str, Any]) -> bool:
+    """Return whether a request only frees shards, as the groups of :func:`fold_step` do.
+
+    Args:
+        req: Command header.
+
+    Returns:
+        ``True`` for a ``FREE`` with shard IDs and no other action.
+    """
+    return req["cmd"] == RpcCommand.FREE and bool(req.get("shard_ids")) and not req.get("empty_cache")
+
+
+class _StepMatch:
+    """Comparison of one recorded step with a trace."""
+
+    def __init__(self, trace: StepTrace, step: RecordedStep) -> None:
+        """Create the comparison.
+
+        Args:
+            trace: Trace to compare with.
+            step: Recorded step.
+        """
+        self.trace: StepTrace = trace
+        self.step: RecordedStep = step
+        self.shift: int = step.first_shard_id - trace.first_shard_id
+        self.steps: int | None = None
+        # Older shards of the trace and of the step, in both directions.
+        self.new_ids: dict[tuple[int, int], int] = {}
+        self.old_ids: dict[tuple[int, int], int] = {}
+
+    def _count_steps(self, difference: int, step_size: int, where: str) -> None:
+        """Check that a changed integer has the same distance to the trace as all others.
+
+        Args:
+            difference: Recorded value minus the value in the trace.
+            step_size: Growth of the value in one step. It is not zero.
+            where: Text for the error.
+
+        Raises:
+            TraceMismatchError: If the distance is not the same whole number of steps.
+        """
+        steps, rest = divmod(difference, step_size)
+        if rest or (self.steps is not None and steps != self.steps):
+            raise TraceMismatchError(f"{where} is not on the line of the trace")
+        self.steps = steps
+
+    def _shard_id(self, worker: int, old: int, new: int, step_size: int) -> int:
+        """Compare one shard ID.
+
+        Args:
+            worker: Worker of the command.
+            old: ID in the trace.
+            new: ID in the recorded step.
+            step_size: Growth of the ID in one step.
+
+        Returns:
+            ID for step ``0`` of the new trace.
+
+        Raises:
+            TraceMismatchError: If the ID has another role.
+        """
+        moved = old + self.shift
+        if step_size and old >= self.trace.first_shard_id:
+            if new != moved:
+                raise TraceMismatchError(f"shard {new} has another position in the step")
+            return new
+        if new >= self.step.first_shard_id:
+            raise TraceMismatchError(f"shard {new} is from the step, but the trace uses an older shard")
+        if self.new_ids.setdefault((worker, old), new) != new or self.old_ids.setdefault((worker, new), old) != old:
+            raise TraceMismatchError(f"shard {new} has more than one role")
+        # The next step reads the shard that this step made, and not the one that this step read.
+        return moved if step_size else new
+
+    def _value(self, worker: int, old: Any, new: Any, path: tuple[Any, ...], sizes: dict[tuple[Any, ...], int]) -> Any:
+        """Compare one value of a request.
+
+        Args:
+            worker: Worker of the command.
+            old: Value in the trace.
+            new: Value in the recorded step.
+            path: Position of the value in the request.
+            sizes: Step size of each changing integer of the request.
+
+        Returns:
+            Value for step ``0`` of the new trace.
+
+        Raises:
+            TraceMismatchError: If the value does not fit.
+        """
+        if type(new) is not type(old):
+            raise TraceMismatchError(f"field {path} has another type")
+        if isinstance(old, dict):
+            if old.keys() != new.keys():
+                raise TraceMismatchError(f"field {path} has other keys")
+            return {
+                key: new[key] if key in _FIXED_KEYS else self._value(worker, old[key], new[key], (*path, key), sizes) for key in old
+            }
+        if isinstance(old, (list, tuple)):
+            if len(old) != len(new):
+                raise TraceMismatchError(f"field {path} has another length")
+            return [self._value(worker, a, b, (*path, pos), sizes) for pos, (a, b) in enumerate(zip(old, new, strict=True))]
+        if isinstance(old, int) and not isinstance(old, bool):
+            size = sizes.get(path, 0)
+            name = next((str(p) for p in reversed(path) if isinstance(p, str)), "")
+            if name.endswith(("id", "ids")) and name not in _NON_SHARD_ID_KEYS:
+                return self._shard_id(worker, old, new, size)
+            if size:
+                self._count_steps(new - old, size, f"field {path}")
+                return new
+        if new != old:
+            raise TraceMismatchError(f"field {path} has another value")
+        return new
+
+    def commands(self) -> list[RecordedCommand]:
+        """Compare all commands.
+
+        Returns:
+            Commands for step ``0`` of the new trace.
+
+        Raises:
+            TraceMismatchError: If a command does not fit.
+        """
+        trace, first = self.trace, self.step.first_shard_id
+        out: list[RecordedCommand] = []
+        folded = self.step.folded
+        others = [c for c in folded if not _is_free_group(c.req)]
+        if len(others) != sum(not _is_free_group(c.req) for c in trace.commands):
+            raise TraceMismatchError("the step has another number of commands")
+        recorded = iter(others)
+        expected: set[tuple[int, int]] = set()
+        for old, changes in zip(trace.commands, trace.changes, strict=True):
+            if _is_free_group(old.req):
+                # A shard can be freed once, so each ID in a group moves with the steps.
+                expected.update((old.worker, sid) for sid in old.req["shard_ids"])
+                out.append(RecordedCommand(old.worker, {**old.req, "shard_ids": [sid + self.shift for sid in old.req["shard_ids"]]}))
+                continue
+            new = next(recorded)
+            if new.worker != old.worker or new.req["cmd"] != old.req["cmd"]:
+                raise TraceMismatchError(f"the step has {new.req['cmd']} in place of {old.req['cmd']}")
+            req = self._value(old.worker, old.req, new.req, (), dict(changes))
+            out.append(RecordedCommand(new.worker, req, new.payload, new.response))
+        freed = {(c.worker, sid) for c in folded if _is_free_group(c.req) for sid in c.req["shard_ids"]}
+        own = {(worker, sid + self.shift) for worker, sid in expected if sid >= trace.first_shard_id}
+        if own != {(worker, sid) for worker, sid in freed if sid >= first}:
+            raise TraceMismatchError("the step frees other shards")
+        if any(((worker, old) in expected) != ((worker, new) in freed) for (worker, old), new in self.new_ids.items()):
+            raise TraceMismatchError("the step frees other older shards")
+        return out
+
+    def sources(self, commands: list[RecordedCommand]) -> dict[int, DataSource]:
+        """Compare all payloads, responses, and arguments, and the result.
+
+        Args:
+            commands: Result of :meth:`commands`.
+
+        Returns:
+            Sources for the new trace.
+
+        Raises:
+            TraceMismatchError: If a value does not come from its source.
+        """
+        trace, step = self.trace, self.step
+        data = [a.data for a in step.arguments]
+        found = dict(trace.sources)
+        for pos, c in enumerate(commands):
+            if bool(c.response) != (pos in trace.responding):
+                raise TraceMismatchError(f"command {pos} has another kind of response")
+            if pos in trace.guards and c.response != trace.guards[pos]:
+                raise TraceMismatchError(f"Python reads another value of command {pos}")
+            src = trace.sources.get(pos)
+            if src is None:
+                fits = not c.payload
+            elif src.argument is not None:
+                fits = c.payload == src.value(0, data)
+            elif src.command is not None:
+                fits = c.payload == commands[src.command].response
+            elif src.growth is not None:
+                fits = len(c.payload) == len(src.constant)
+                for old, new, size in zip(_as_int64(src.constant), _as_int64(c.payload), src.growth, strict=False):
+                    if size:
+                        self._count_steps(new - old, size, f"the payload of command {pos}")
+                    fits = fits and (size != 0 or new == old)
+                found[pos] = replace(src, constant=c.payload)
+            else:
+                fits = c.payload == src.constant and all(commands[e].response == src.constant for e in src.equal)
+            if not fits:
+                raise TraceMismatchError(f"the payload of command {pos} has another source")
+        if commands[trace.result].response != step.result_bytes:
+            raise TraceMismatchError("the result of the step has another source")
+        return found
+
+
+def rebase_trace(trace: StepTrace, step: RecordedStep, distance: int | None = None) -> StepTrace:
+    """Check that a recorded step fits a trace, and move the trace to this step.
+
+    Args:
+        trace: Trace that does not use data of the step before.
+        step: Recorded step of the same or of another call.
+        distance: Number of steps between ``trace`` and ``step``, if it is known.
+
+    Returns:
+        Trace with ``step`` as step ``0``.
+
+    Raises:
+        TraceMismatchError: If the step does not fit.
+    """
+    if not trace.can_move:
+        raise TraceMismatchError("the trace uses a response of the step before, or a shard that is older than one step")
+    if [(a.dtype, len(a.data)) for a in step.arguments] != trace.argument_types:
+        raise TraceMismatchError("the arguments of the step function have another size or type")
+    if any(step.arguments[n].data[start : start + len(raw)] != raw for n, start, raw in trace.argument_guards):
+        raise TraceMismatchError("a fixed argument has another value")
+    match = _StepMatch(trace, step)
+    if distance is not None:
+        match.steps = distance
+        if match.shift != distance * trace.shards_per_step:
+            raise TraceMismatchError("the steps use different numbers of shards")
+    commands = match.commands()
+    sources = match.sources(commands)
+    return _assemble(replace(trace, first_shard_id=step.first_shard_id, commands=commands, sources=sources))
+
+
+def _first_trace(steps: list[RecordedStep]) -> StepTrace:
+    """Build a trace from the first recorded steps of a call.
+
+    The first step reads shards that no step made, for example the key-value cache of the prompt. So it
+    can fit the trace of the later steps, but not one trace together with them.
+
+    Args:
+        steps: First recorded steps.
+
+    Returns:
+        Trace that gives the last step as step ``0``.
+
+    Raises:
+        TraceMismatchError: If the steps do not fit.
+    """
+    try:
+        return build_trace(steps)
+    except TraceMismatchError as exc:
+        try:
+            trace = build_trace(steps[1:])
+            rebase_trace(trace, steps[0], distance=1 - len(steps))
+        except TraceMismatchError:
+            raise exc from None
+        return trace
 
 
 class StepReplay:
@@ -650,6 +1023,7 @@ class StepReplay:
         max_record: int = 12,
         max_steps: int = 1 << 20,
         max_calls: int | None = None,
+        trace_cache: TraceCache | None = None,
     ) -> None:
         """Create the replay without running a step.
 
@@ -659,11 +1033,16 @@ class StepReplay:
             max_steps: Number of steps for which shard IDs are reserved.
             max_calls: Number of calls for which ``step_fn`` does the same operations. It counts recorded
                 and replayed calls together, and the next call is an error. ``None`` is no limit.
+            trace_cache: Traces of earlier objects with the same step function. If one of them fits the
+                first recorded step, replay starts with the second call. See :class:`TraceCache` for the
+                conditions.
         """
         self.step_fn: Callable[..., torch.Tensor] = step_fn
         self.max_record: int = max(WINDOW_STEPS, int(max_record))
         self.max_steps: int = max(1, int(max_steps))
         self.max_calls: int | None = max_calls
+        self.trace_cache: TraceCache | None = trace_cache
+        self._cached_trace: StepTrace | None = None
         self._calls: int = 0
         self.reason: str | None = None
         self._recorded: int = 0
@@ -764,18 +1143,43 @@ class StepReplay:
         try:
             result = self.step_fn(*args)
             RUNTIME.sweep_freed()
+            cluster.recorder = None
+            # The check creates many small objects, so the garbage collector stays off.
+            self._find_trace(cluster, step, result)
         finally:
             cluster.recorder = None
             if collect:
                 gc.enable()
+        return result
+
+    def _find_trace(self, cluster: ClusterClient, step: RecordedStep, result: torch.Tensor) -> None:
+        """Start replay if the last recorded steps fit.
+
+        Args:
+            cluster: Active cluster client.
+            step: Step that was recorded.
+            result: Result of the step.
+        """
         self._recorded += 1
         step.result = result.detach().clone()
         step.result_bytes = pack_tensor(step.result)
         self._window = [*self._window[-(WINDOW_STEPS - 1) :], step]
-        if len(self._window) == WINDOW_STEPS:
+        cache = self.trace_cache
+        known = cache.find(step) if cache is not None else None
+        if known is not None or len(self._window) == WINDOW_STEPS:
             try:
-                self._start(cluster, build_trace(self._window))
+                if known is not None:
+                    self._start(cluster, known[1])
+                    self._cached_trace = known[0]
+                else:
+                    trace = (_first_trace if self._recorded == WINDOW_STEPS else build_trace)(self._window)
+                    self._start(cluster, trace)
+                    if cache is not None:
+                        self._cached_trace = cache.add(trace)
             except (TraceMismatchError, WorkerError) as exc:
+                if cache is not None and known is not None:
+                    # The same trace would fit again and stop the normal way.
+                    cache.remove(known[0])
                 self.reason = str(exc)
                 if step.data_dependent_ops:
                     self.reason += (
@@ -786,7 +1190,6 @@ class StepReplay:
         if self._recorded >= self.max_record and self._trace is None:
             self._window = []
             logger.warning("StepReplay runs each step from Python: %s", self.reason)
-        return result
 
     def _start(self, cluster: ClusterClient, trace: StepTrace) -> None:
         """Send a trace to the workers and reserve its shard IDs.
@@ -870,6 +1273,8 @@ class StepReplay:
                         now[pos] = bytes(raw[offset : offset + size])
                         offset += size
         except Exception as exc:
+            if self.trace_cache is not None and self._cached_trace is not None:
+                self.trace_cache.remove(self._cached_trace)
             self.close()
             raise ReplayError(f"Replay step {self._step} failed: {exc}") from exc
         self._responses = now
@@ -896,4 +1301,4 @@ class StepReplay:
                 logger.warning("Could not free the replay shards on worker %d: %s", worker, exc)
 
 
-__all__ = ["ReplayError", "StepReplay", "TraceMismatchError", "build_trace", "fold_step"]
+__all__ = ["ReplayError", "StepReplay", "TraceCache", "TraceMismatchError", "build_trace", "fold_step", "rebase_trace"]

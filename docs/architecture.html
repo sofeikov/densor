@@ -152,6 +152,9 @@
           Two decode tokens send the same commands in the same order, and each integer that changes grows by a constant. <code>densor.StepReplay(step_fn)</code> records four steps, checks this rule for every field, and stores the trace on the workers with <code>REPLAY_DEFINE</code>. Later steps send one <code>REPLAY_RUN</code> for each segment. A segment is the longest command list of one worker that needs no new data from another worker.
         </p>
         <p>
+          A recorded step is slow, so <code>densor.generate</code> keeps the traces of each model. A later call records one step and compares every field with an earlier trace. For example, if the new prompt is 300 tokens shorter, each length must be 300 steps lower. If the step fits, the next step is a replay. If it does not fit, recording continues. A model with a forward hook of the user records four steps or more in each call, because the hook can start to change the output later.
+        </p>
+        <p>
           For example, a model with layers 0&ndash;23 on worker 0 and the rest on worker 1 has two segments, so one token needs two messages. Inside a segment, frequent commands call their kernel directly, and results that the segment also frees do not enter the shard store. Steps that do not fit a trace still run from Python. After each segment, the worker polls for the next message for up to 250 ms and does not sleep, because an idle CPU core lowers its clock and then launches GPU work up to three times slower. <code>REPLAY_DROP</code> frees the shards that replay created.
         </p>
         <p>

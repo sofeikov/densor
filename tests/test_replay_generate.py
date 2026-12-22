@@ -17,7 +17,7 @@ import densor
 from densor.enums import Backend
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
-from densor.replay import RecordedStep, StepTrace, build_trace
+from densor.replay import RecordedStep, StepTrace, TraceCache, TraceMismatchError, build_trace, rebase_trace
 
 _VOCAB = 61
 _HAS_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
@@ -41,8 +41,9 @@ class DynamicLayer:
         Returns:
             All keys and values.
         """
-        self.keys = k if self.keys is None else torch.cat([self.keys, k], dim=2)
-        self.values = v if self.values is None else torch.cat([self.values, v], dim=2)
+        # As in ``transformers``, the first update also makes a new tensor.
+        self.keys = torch.cat([k[:, :, :0] if self.keys is None else self.keys, k], dim=2)
+        self.values = torch.cat([v[:, :, :0] if self.values is None else self.values, v], dim=2)
         return self.keys, self.values
 
 
@@ -474,6 +475,87 @@ class ReplayGenerateTests(unittest.TestCase):
                         self.assertEqual(out.tolist(), _reference(model, prompt, new, **options).tolist())
                         self.assertLess(placed.calls, new - 1)
 
+    def test_later_calls_record_one_step(self) -> None:
+        """A second call with another prompt records one step, and a changed model or batch stays correct."""
+        model = _FakeLM()
+        other = copy.deepcopy(model)
+        torch.nn.init.normal_(other.head.weight, generator=torch.Generator().manual_seed(8))
+        ids = torch.randint(0, _VOCAB, (3, 40), generator=torch.Generator().manual_seed(4))
+        sample: dict[str, Any] = {"do_sample": True}
+        for workers in (1, 2):
+            with LocalCluster(num_workers=workers, device=Backend.CPU):
+                placed = _placed(model, workers)
+                # Name, prompt, options, and the model calls: the prompt and the recorded steps.
+                cases: list[tuple[str, torch.Tensor, dict[str, Any], int | None]] = [
+                    ("first", ids[:1, :9], sample, 5),
+                    ("same length", ids[1:2, :9], sample, 2),
+                    ("longer", ids[:1, :23], sample, 2),
+                    ("shorter", ids[:1, :2], sample, 2),
+                    ("greedy", ids[:1, :9], {}, None),
+                    ("batch", ids[:, :9], sample, 5),
+                    ("same batch", ids[:, :12], sample, 2),
+                    ("window not full", ids[:1, :5], {**sample, "windows": (20, 20)}, 2),
+                    ("full window", ids[:1, :20], {**sample, "windows": (16, 16)}, None),
+                    ("full window again", ids[:1, :25], {**sample, "windows": (16, 16)}, 3),
+                    ("no window again", ids[1:2, :7], sample, 2),
+                    ("new weight", ids[:1, :9], sample, 2),
+                ]
+                for name, prompt, options, calls in cases:
+                    with self.subTest(case=name, workers=workers):
+                        reference = model
+                        if name == "new weight":
+                            reference = other
+                            placed.head.weight = _placed(other, workers).head.weight
+                        placed.calls = 0
+                        out = _run(placed, prompt, 14, **options)
+                        self.assertEqual(out.tolist(), _reference(reference, prompt, 14, **options).tolist())
+                        if calls is not None:
+                            self.assertEqual(placed.calls, calls)
+
+    def test_changes_after_the_first_token(self) -> None:
+        """A hook of the user, a window that is just full, and a rotary embedding with two forms do not use an old trace."""
+        model = _FakeLM()
+        ids = torch.randint(0, _VOCAB, (1, 60), generator=torch.Generator().manual_seed(4))
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            placed: Any = _placed(model, 1)
+            _run(placed, ids[:, :9], 14, do_sample=True)
+
+            def _hook(module: torch.nn.Module, _args: Any, out: torch.Tensor) -> torch.Tensor:
+                """Change the logits from the third call on."""
+                count["n"] += 1
+                return out if count["n"] < 3 else out * 0.25
+
+            count = {"n": 0}
+            handle = placed.head.register_forward_hook(_hook)
+            out = _run(placed, ids[:, :9], 14, do_sample=True)
+            handle.remove()
+            count = {"n": 0}
+            handle = model.head.register_forward_hook(_hook)
+            expected = _reference(model, ids[:, :9], 14, do_sample=True)
+            handle.remove()
+            self.assertEqual(out.tolist(), expected.tolist())
+
+            original = DynamicSlidingWindowLayer.mask
+
+            def _no_mask(self: DynamicSlidingWindowLayer, count: int, device: torch.device) -> torch.Tensor | None:
+                """Use no mask for one token."""
+                return None if count == 1 else original(self, count, device)
+
+            for length, new in ((5, 11), (15, 20), (22, 20), (15, 20)):
+                with self.subTest(length=length), mock.patch.object(DynamicSlidingWindowLayer, "mask", _no_mask):
+                    out = _run(placed, ids[:, :length], new, do_sample=True, windows=(16, 16))
+                expected = _reference(model, ids[:, :length], new, do_sample=True, windows=(16, 16))
+                self.assertEqual(out.tolist(), expected.tolist())
+
+            placed._sample = mock.Mock(return_value="normal loop")
+            rope = {"rope_type": "longrope", "original_max_position_embeddings": 32}
+            for found in (rope, {"full_attention": rope, "sliding_attention": {"rope_type": "default"}}):
+                placed.config.rope_parameters = found
+                for length, new, replays in ((10, 23, True), (10, 24, False), (32, 2, False), (33, 20, True)):
+                    with self.subTest(rope=len(found), length=length, new=new):
+                        out = _run(placed, ids[:, :length], new, do_sample=True)
+                        self.assertEqual(isinstance(out, torch.Tensor), replays)
+
     def test_weights_that_are_split_over_the_workers(self) -> None:
         """Only one worker looks up a token. A run of tokens on one worker is not a rule for later tokens."""
         model = _FakeLM()
@@ -606,6 +688,231 @@ class StepArgumentTests(unittest.TestCase):
                                 self.assertEqual(step(value).tolist(), wanted)
                             except densor.ReplayError as exc:
                                 self.assertIn("changed", str(exc))
+
+    def test_each_changed_field_is_found(self) -> None:
+        """A recorded step with one changed value does not fit a trace, so the trace is not used."""
+        cache, steps = TraceCache(), []
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            weight = torch.arange(12.0).view(3, 4).to("densor:0")
+            state: dict[str, torch.Tensor] = {}
+
+            def _step(token: torch.Tensor) -> torch.Tensor:
+                """Append a row to a cache and read it."""
+                pos = torch.tensor([state["rows"].shape[0]])
+                row = F.embedding(token.to("densor:0"), weight) + pos.to("densor:0").to(torch.float32)
+                state["rows"] = torch.cat([state["rows"], row], dim=0)
+                return (state["rows"][-1:] * 2).cpu()
+
+            original = TraceCache.find
+
+            def _find(self: TraceCache, step: RecordedStep) -> tuple[StepTrace, StepTrace] | None:
+                """Keep each recorded step."""
+                steps.append(step)
+                return original(self, step)
+
+            with mock.patch.object(TraceCache, "find", _find):
+                for length in (3, 8):
+                    state["rows"] = torch.ones(length, 4).to("densor:0")
+                    with densor.StepReplay(_step, trace_cache=cache) as step:
+                        for i, token in enumerate((2, 0, 1, 1, 2, 0, 2)):
+                            out = step(torch.tensor([token]))
+                            self.assertEqual(out[0, 0].item(), 2 * (4 * token + length + i))
+            self.assertEqual(len(steps), 5)
+            trace, step = cache.traces[0], steps[-1]
+            self.assertEqual(len(rebase_trace(trace, step).commands), len(step.folded))
+
+            def _leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+                """List the position of each number and each text in a request."""
+                items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, (list, tuple)) else None
+                return [path] if items is None else [leaf for key, v in items for leaf in _leaves(v, (*path, key))]
+
+            changed = 0
+            for pos, command in enumerate(step.folded):
+                for path in _leaves(command.req):
+                    if path[-1] == "storage_id" or path[0] == "session_id":
+                        continue
+                    bad = copy.deepcopy(step)
+                    owner: Any = bad.folded[pos].req
+                    for key in path[:-1]:
+                        owner[key] = list(owner[key]) if isinstance(owner[key], tuple) else owner[key]
+                        owner = owner[key]
+                    value = owner[path[-1]]
+                    if value is None:
+                        continue
+                    # A shard ID of this step in place of another one. For all other fields, a new value.
+                    owner[path[-1]] = (not value) if isinstance(value, bool) else value + 1 if isinstance(value, (int, float)) else f"{value}x"
+                    # An older shard can have a new ID, for example a weight that was replaced.
+                    if str(next(k for k in reversed(path) if isinstance(k, str))).endswith(("id", "ids")) and value < step.first_shard_id:
+                        continue
+                    with self.subTest(command=str(command.req["cmd"]), path=path), self.assertRaises(TraceMismatchError):
+                        rebase_trace(trace, bad)
+                    changed += 1
+                if command.payload:
+                    bad = copy.deepcopy(step)
+                    bad.folded[pos].payload = bytes([command.payload[0] ^ 1]) + command.payload[1:]
+                    with self.subTest(command=str(command.req["cmd"]), part="payload"), self.assertRaises(TraceMismatchError):
+                        rebase_trace(trace, bad)
+            self.assertGreater(changed, 20)
+            bad = copy.deepcopy(step)
+            bad.result_bytes = bytes([bad.result_bytes[0] ^ 1]) + bad.result_bytes[1:]
+            with self.assertRaisesRegex(TraceMismatchError, "result"):
+                rebase_trace(trace, bad)
+
+    def test_traces_that_one_step_cannot_check(self) -> None:
+        """Later calls stay correct when a step uses old results, reads a value in Python, or changes a shard in place."""
+        data = torch.arange(4.0)
+
+        def _fibonacci(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Use the results of two steps."""
+            old = [data.to(device) + start, data.to(device) * start]
+
+            def _step() -> torch.Tensor:
+                old[:] = [old[1], (old[0] + old[1]) * 0.5]
+                return old[1].cpu()
+
+            return _step
+
+        def _unread(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Hold the last three results and read only the last one."""
+            old = [data.to(device) + start]
+
+            def _step() -> torch.Tensor:
+                old[:] = [*old[-2:], old[-1] * 1.5]
+                return old[-1].cpu()
+
+            return _step
+
+        def _branch(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Choose the operation in Python. Only later calls change it, in step 3 or 2."""
+            old = [data.to(device) + {3: -20, 5: 9, 8: 10}[start]]
+
+            def _step() -> torch.Tensor:
+                old[0] = old[0] + 1
+                return (old[0] * 2 if bool((old[0][0] < 12).item()) else old[0]).cpu()
+
+            return _step
+
+        def _constants(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Read a weight and a new constant in Python."""
+            weight, old = data.to(device), [data.to(device) * start]
+
+            def _step() -> torch.Tensor:
+                if float(weight[1]) == 1.0 and float(torch.zeros((), device=device)) == 0.0:
+                    old[0] = old[0] + weight
+                return old[0].cpu()
+
+            return _step
+
+        def _position(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Choose the operation from the position. Only later calls change it, in step 3 or 2."""
+            old, count = [data.to(device)], [{3: -20, 5: 8, 8: 9}[start]]
+
+            def _step() -> torch.Tensor:
+                count[0] += 1
+                small = torch.arange(count[0], count[0] + 1, device=device) < 11
+                old[0] = old[0] + 1 if bool(small[0].item()) else old[0] * 2
+                return old[0].cpu()
+
+            return _step
+
+        def _in_place(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Count in place next to a cache that grows."""
+            count, rows = torch.zeros(1, 4).to(device), [torch.ones(start, 4).to(device)]
+
+            def _step() -> torch.Tensor:
+                count.add_(1.0)
+                rows[0] = torch.cat([rows[0], rows[0][-1:] * 0.5 + count])
+                return (rows[0][-1:] * 2).cpu()
+
+            return _step
+
+        def _tail(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Make one more unused tensor in each step of a later call."""
+            old = [data.to(device)]
+
+            def _step() -> torch.Tensor:
+                old[0] = old[0] + 1
+                out = old[0].cpu()
+                if start > 3:
+                    torch.empty(3, device=device)
+                return out
+
+            return _step
+
+        # The most recorded steps of each call, or ``None`` if each step can run from Python.
+        kinds: list[tuple[str, Callable[[int, str], Callable[[], torch.Tensor]], tuple[int | None, ...]]] = [
+            ("two results", _fibonacci, (6, 6, 6)),
+            ("unread results", _unread, (7, 7, 7)),
+            ("branch", _branch, (4, None, None)),
+            ("constants", _constants, (4, 1, 1)),
+            ("position", _position, (4, None, None)),
+            ("in place", _in_place, (4, 1, 1)),
+            ("unused tensor", _tail, (4, 7, 1)),
+        ]
+        with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+            for name, make, limits in kinds:
+                cache = TraceCache()
+                for start, limit in zip((3, 5, 8), limits, strict=True):
+                    with self.subTest(step=name, start=start):
+                        others = [torch.full((2,), float(i)).to("densor:0") for i in range(8)]
+                        fn = mock.Mock(side_effect=make(start, "densor:0"))
+                        reference = make(start, "cpu")
+                        with densor.StepReplay(fn, trace_cache=cache) as step:
+                            for _ in range(10):
+                                torch.testing.assert_close(step(), reference())
+                            count = len(cluster.workers[0].shards)
+                            step()
+                            self.assertLessEqual(len(cluster.workers[0].shards), count)
+                        if limit is not None:
+                            self.assertLessEqual(fn.call_count, limit)
+                        self.assertEqual([float(t.cpu()[1]) for t in others], [float(i) for i in range(8)])
+
+    def test_first_step_with_another_constant(self) -> None:
+        """The first step counts only if it has the constants of the later steps."""
+        for factor, recorded in ((2.0, 4), (3.0, 5)):
+            with self.subTest(factor=factor), LocalCluster(num_workers=1, device=Backend.CPU):
+                state = {"x": torch.ones(3).to("densor:0"), "n": torch.zeros(1)}
+
+                def _step(state: dict[str, torch.Tensor] = state, factor: float = factor) -> torch.Tensor:
+                    """Add an uploaded constant."""
+                    state["n"] += 1
+                    state["x"] = state["x"] + torch.full((3,), factor if state["n"] == 1 else 2.0).to("densor:0")
+                    return state["x"].cpu()
+
+                with densor.StepReplay(_step) as step:
+                    values = [float(step()[0]) for _ in range(9)]
+                self.assertEqual(values, [1 + factor + 2 * i for i in range(9)])
+                self.assertEqual(int(state["n"]), recorded)
+
+    def test_cache_keeps_the_last_used_traces(self) -> None:
+        """The cache has at most four traces, and a worker error removes the trace that it used."""
+        cache = TraceCache()
+
+        def _run_size(size: int, steps: int = 7) -> int:
+            """Run one kind of step and count the recorded steps."""
+            state = {"x": torch.ones(size).to("densor:0"), "n": torch.zeros(1)}
+
+            def _step() -> torch.Tensor:
+                state["n"] += 1
+                state["x"] = state["x"] * 2
+                return state["x"].cpu()
+
+            with densor.StepReplay(_step, trace_cache=cache) as step:
+                for i in range(steps):
+                    self.assertEqual(step().tolist(), [2.0 ** (i + 1)] * size)
+            return int(state["n"])
+
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            self.assertEqual([_run_size(n) for n in (1, 2, 3, 4)], [4] * 4)
+            self.assertEqual(_run_size(1), 1)
+            self.assertEqual(_run_size(5), 4)
+            self.assertEqual(len(cache.traces), 4)
+            self.assertFalse(any(c.payload or c.response for t in cache.traces for c in t.commands))
+            self.assertEqual(_run_size(1), 1)
+            with mock.patch("densor.worker.replay.ReplayTrace.run", side_effect=ValueError("broken")), self.assertRaises(densor.ReplayError):
+                _run_size(1)
+            self.assertEqual(len(cache.traces), 3)
+            self.assertEqual([_run_size(1), _run_size(2)], [4, 4])
 
     def test_new_tensors_avoid_an_offline_worker(self) -> None:
         """During generation, a new tensor does not go to a worker that is offline."""
