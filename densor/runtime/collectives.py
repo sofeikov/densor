@@ -628,6 +628,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
         if src_is_d and not dst_is_d:
             self._flush_cluster()
             cpu_val = self._gather_cpu_tensor(src)
+            self._end_stage()
             dst.copy_(cpu_val)
             return dst
 
@@ -732,6 +733,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
         if target_dev.type != "densor":
             self._flush_cluster()
             cpu_val = self._gather_cpu_tensor(self_t)
+            self._end_stage()
             return cpu_val.to(dtype=target_dt, device=target_dev)
 
         views = self._resolve_shard_views(self_t)
@@ -787,7 +789,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
             return None
         if tuple(int(d) for d in out_t.shape) != res_shape:
             out_t.resize_(list(res_shape))
-            new_shards = self._plan_shards(res_shape)
+            new_shards = self._plan_new_tensor(res_shape)
             out_entry = self._register_entry(
                 out_entry.storage_id,
                 res_shape,

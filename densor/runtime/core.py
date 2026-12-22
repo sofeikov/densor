@@ -100,6 +100,7 @@ class _RuntimeCore:
         self._profilers: list[Any] = []
         self._tls: threading.local = threading.local()
         self._strict_mode: StrictMode = _resolve_strict_mode()
+        self._has_pinned: bool = False
 
 
     def get_strict_mode(self) -> StrictMode:
@@ -323,6 +324,7 @@ class _RuntimeCore:
                     self._cluster.close()
                 self._endpoints = endpoints
                 cluster_changed = True
+                self._has_pinned = False
                 self._cluster = ClusterClient(
                     endpoints,
                     rpc_observer=self._on_rpc_complete,
@@ -343,6 +345,7 @@ class _RuntimeCore:
             elif self._cluster is None:
                 self._endpoints = discover_endpoints()
                 cluster_changed = True
+                self._has_pinned = False
                 self._cluster = ClusterClient(
                     self._endpoints,
                     rpc_observer=self._on_rpc_complete,
@@ -638,13 +641,15 @@ class _RuntimeCore:
             return 0
 
         by_worker: dict[int, list[int]] = {}
-        with self._lock:
-            for sid in freed_ids:
-                entry = self._storages.pop(int(sid), None)
-                if entry is None:
-                    continue
-                for sh in entry.shards:
+        while freed_ids:
+            with self._lock:
+                entries = [self._storages.pop(int(sid), None) for sid in freed_ids]
+            for shards in [e.shards for e in entries if e is not None]:
+                for sh in shards:
                     by_worker.setdefault(sh.worker_idx, []).append(sh.shard_id)
+            # Dropping an entry also drops its replicas, so drain again.
+            entries.clear()
+            freed_ids = self._c_mod.drain_freed_storage_ids()
 
         if not by_worker:
             return 0
@@ -692,6 +697,7 @@ class _RuntimeCore:
             self._cluster = None
             self._p2p_controller = None
             self._storages.clear()
+            self._has_pinned = False
 
 
     def _plan_shards(self, shape: tuple[int, ...], *, worker_idx: int | None = None) -> list[ShardSpec]:
@@ -773,6 +779,40 @@ class _RuntimeCore:
         ]
 
 
+    def _stage_worker(self) -> int | None:
+        """Return the worker of the last pinned operation in this thread.
+
+        Returns:
+            Worker index, or ``None`` when no stage is active or its worker is unreachable.
+        """
+        stage = getattr(self._tls, "stage_worker", None)
+        cluster = self._cluster
+        if stage is None or cluster is None or stage >= len(cluster.workers) or cluster.workers[stage].is_degraded():
+            return None
+        return int(stage)
+
+
+    def _end_stage(self) -> None:
+        """Clear the stage worker and its replicas after the controller reads a tensor value."""
+        self._tls.stage_worker = None
+        for ref in self._tls.__dict__.pop("replicated", ()):
+            entry = ref()
+            if entry is not None:
+                entry.replicas.clear()
+
+
+    def _plan_new_tensor(self, shape: tuple[int, ...]) -> list[ShardSpec]:
+        """Plan the shards of a new tensor, on the stage worker when a stage is active.
+
+        Args:
+            shape: Logical tensor shape.
+
+        Returns:
+            Planned shard descriptors.
+        """
+        return self._plan_shards(shape, worker_idx=self._stage_worker())
+
+
     def _register_entry(
         self,
         storage_id: int,
@@ -806,6 +846,8 @@ class _RuntimeCore:
             session_id=self.session_id,
             created_at=time.time(),
         )
+        if entry.pinned:
+            self._has_pinned = True
         old_entry: StorageEntry | None = None
         with self._lock:
             old_entry = self._storages.get(storage_id)
@@ -945,7 +987,7 @@ class _RuntimeCore:
         shape_t = tuple(int(d) for d in shape)
         try:
             self.sweep_freed()
-            shards = self._plan_shards(shape_t)
+            shards = self._plan_new_tensor(shape_t)
             self._register_entry(int(storage_id), shape_t, dtype_name, shards)
 
             call_site = getattr(self._tls, "current_call_site", None)
@@ -1222,6 +1264,7 @@ class _RuntimeCore:
             entry: Destination :class:`StorageEntry`.
             cpu_tensor: Source CPU tensor matching ``entry.base_shape``.
         """
+        entry.replicas.clear()
         src = cpu_tensor.detach().to(Backend.CPU).contiguous()
         owner_pid = os.getpid()
         if len(entry.shards) == 1:
@@ -1333,7 +1376,7 @@ class _RuntimeCore:
         """
         src = cpu_tensor.detach().to(Backend.CPU).contiguous()
         shape_t = tuple(int(d) for d in src.shape)
-        shards = self._plan_shards(shape_t)
+        shards = self._plan_new_tensor(shape_t)
         t = self._wrap_shards(shape_t, src.dtype, shards)
         entry = self._get_entry(t)
         self._scatter_base_cpu(entry, src)
@@ -1666,7 +1709,7 @@ class _RuntimeCore:
             and (t.numel() * t.element_size() > entry.nbytes or _num_elements(entry.base_shape) == 0)
         ):
             shape_t = tuple(int(d) for d in t.shape)
-            new_shards = self._plan_shards(shape_t)
+            new_shards = self._plan_new_tensor(shape_t)
             return self._register_entry(entry.storage_id, shape_t, dtype_to_name(t.dtype), new_shards)
         return entry
 
@@ -1782,7 +1825,7 @@ class _RuntimeCore:
             if not self._is_base_view(out, out_entry):
                 return None
             out.resize_(list(expected_shape))
-            new_shards = self._make_shards_from_views(ref_views) if can_rebind else self._plan_shards(expected_shape)
+            new_shards = self._make_shards_from_views(ref_views) if can_rebind else self._plan_new_tensor(expected_shape)
             out_entry = self._register_entry(
                 out_entry.storage_id,
                 expected_shape,

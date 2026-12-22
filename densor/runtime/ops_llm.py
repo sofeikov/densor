@@ -181,7 +181,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
             freq_cpu = counts[torch.where(valid, idx_flat, torch.zeros_like(idx_flat))].clamp(min=1).reshape(idx_cpu.shape)
 
         out_shape = (v_size, d_size)
-        out_shards = self._plan_shards(out_shape)
+        out_shards = self._plan_new_tensor(out_shape)
 
         # Fast path: single-worker single-shard grad_output and single-shard grad_weight
         if len(g_views) == 1 and len(out_shards) == 1 and g_views[0]["shard"].worker_idx == out_shards[0].worker_idx:
