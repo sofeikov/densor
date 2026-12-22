@@ -49,12 +49,16 @@ Existing test helpers, `densor/judge` fault injectors, and `_SpyWorker` fixtures
 
 | Backend | `tier1_enabled` (default) | Default `vram_budget` (Tier-0 high-water) | Default `ram_budget` (Tier-1 capacity) | Override / Opt-out |
 |---|---|---|---|---|
-| **`cuda`** | `True` | `int(0.85 * total_vram)` (e.g. ~13.86 GiB on 16 GiB RTX 5070 Ti) | `int(0.75 * host_ram_total)` (e.g. 48 GiB on 64 GiB host) | `--vram-budget` / `DENSOR_VRAM_BUDGET`, `--ram-budget` / `DENSOR_RAM_BUDGET`; `0` disables Tier-1 |
+| **`cuda`** | `True` | `max(free_vram_at_start - 384 MiB, 0.85 * total_vram)` (e.g. 14.4 GiB on a 16 GiB RTX 5070 Ti) | `int(0.75 * host_ram_total)` (e.g. 48 GiB on 64 GiB host) | `--vram-budget` / `DENSOR_VRAM_BUDGET`, `--ram-budget` / `DENSOR_RAM_BUDGET`; `0` disables Tier-1 |
 | **`mps`** | `False` (skips Tier-1; already unified memory) | `None` (unless explicit positive `--vram-budget`) | `0` (unless explicit `--ram-budget` with positive `--vram-budget`) | Pass positive `--vram-budget` for `densor.judge` eviction stress testing |
 | **`cpu`** | `False` (unless explicit positive `--vram-budget`) | `None` (unless explicit positive `--vram-budget`) | `None` (or explicit `--ram-budget`) | Pass positive `--vram-budget` for local simulation & unit/judge tests |
 
+The CUDA default uses the free memory because a small difference can decide if a model fits. *Example:* `Qwen/Qwen2.5-7B` needs 15.2 GB. A budget of 85% is 14.1 GB on a 16 GB RTX 5070 Ti, so every weight moved between VRAM and RAM in each decode step, and a token took 1,340 ms. With the default above, all weights stay in VRAM, and a token takes 22 ms with step trace replay.
+
+The reserve of 384 MiB is for temporary tensors, which the budget does not count. With a prompt of 2,048 tokens, or a batch of four prompts with 256 tokens, the prompt step moves some weights to RAM. They come back, and the decode steps run at full speed. The lower limit of 85% applies when another program uses the card at start. The worker also checks the free memory before each allocation, so it still makes room when another program takes memory later.
+
 On the reference heterogeneous cluster (**16 GiB RTX 5070 Ti + 64 GiB DDR5 Ubuntu host + 25.5 GiB Mac M1 Pro**):
-- **Ubuntu CUDA node:** `tier0_total = 16 GiB` (high-water eviction at `0.85 × 16 GiB = 13.6 GiB`), `tier1_total = 48 GiB`.
+- **Ubuntu CUDA node:** `tier0_total = 16 GiB` (eviction starts at the budget above), `tier1_total = 48 GiB`.
 - **Mac MPS node:** `tier0_total = 25.5 GiB`, `tier1_total = 0` (`Unified (MPS)`).
 - **Combined `densor:0` unified pool:** `16 + 48 + 25.5 ≈ 89.5 GiB`.
 
@@ -107,7 +111,7 @@ Before executing `UNARY`, `BINARY`, `MM`, `REDUCE`, `INPLACE_INIT`, or `COPY_SHA
 
 1. **Unit & Integration (`tests/test_tiered_memory.py`):**
    - `ShardStore` LRU ordering, `protect` sets, batch `ensure_many_in_vram`, zero-byte shard retention, `ram_budget` enforcement, and `MutableMapping` parity.
-   - Mocked CUDA backend defaults (`0.85 * total_vram`, `0.75 * host_ram`), `--vram-budget 0` / `--ram-budget 0` opt-outs, single-copy `pin_memory=True` D2H eviction, and `non_blocking=True` H2D promotion; MPS default skip vs. explicit budget override.
+   - Mocked CUDA backend defaults (free memory minus the reserve, the `0.85 * total_vram` lower limit, `0.75 * host_ram`), `--vram-budget 0` / `--ram-budget 0` opt-outs, single-copy `pin_memory=True` D2H eviction, and `non_blocking=True` H2D promotion; MPS default skip vs. explicit budget override.
    - Pre-op output eviction, `torch.OutOfMemoryError` retry recovery, oversized (`> vram_budget`) direct-to-Tier-1 allocation + ops, `GET`/`GET_SLICE` non-promotion, and `AdamW` ZeRO-Offload parity.
    - Telemetry parity across `densor.cluster_info()`, `densor.profile()`, `densor.print_status()`, `nvml_shim/state_updater.py`, and `densor-smi`.
 2. **Existing Suites & Static Checks:**

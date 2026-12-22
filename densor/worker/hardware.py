@@ -25,6 +25,9 @@ _MPS_UNSUPPORTED_DTYPES: frozenset[torch.dtype] = frozenset({torch.float64}) | F
 DEFAULT_CUDA_VRAM_HIGH_WATER: float = 0.85
 
 
+DEFAULT_CUDA_VRAM_RESERVE: int = 384 * 1024 * 1024
+
+
 DEFAULT_CUDA_RAM_FRACTION: float = 0.75
 
 

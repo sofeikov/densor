@@ -33,6 +33,7 @@ from densor.judge.cluster import LocalCluster
 from densor.worker import (
     DEFAULT_CUDA_RAM_FRACTION,
     DEFAULT_CUDA_VRAM_HIGH_WATER,
+    DEFAULT_CUDA_VRAM_RESERVE,
     DensorWorker,
     ShardStore,
 )
@@ -147,10 +148,10 @@ class ShardStoreUnitTests(unittest.TestCase):
 
 
 class BackendPolicyAndMockedCudaTests(unittest.TestCase):
-    """Tests for CUDA default 85%/75% policies, MPS unified-memory skip, and pinned DMA."""
+    """Tests for CUDA default memory policies, MPS unified-memory skip, and pinned DMA."""
 
     def test_cuda_default_budgets_and_opt_out(self) -> None:
-        """Verify CUDA enables Tier-1 with 85% VRAM / 75% RAM defaults and allows ``0`` opt-out."""
+        """Verify CUDA enables Tier-1 with free-VRAM / 75% RAM defaults and allows ``0`` opt-out."""
         total_vram = 16 * _GIB
         host_ram = 64 * _GIB
         with (
@@ -165,7 +166,7 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
             try:
                 self.assertTrue(w_default.store.tier1_enabled)
                 self.assertFalse(w_default.store.explicit_vram_budget)
-                self.assertEqual(w_default.vram_budget, int(total_vram * DEFAULT_CUDA_VRAM_HIGH_WATER))
+                self.assertEqual(w_default.vram_budget, 15 * _GIB - DEFAULT_CUDA_VRAM_RESERVE)
                 self.assertEqual(w_default.ram_budget, int(host_ram * DEFAULT_CUDA_RAM_FRACTION))
                 info = w_default._info()
                 self.assertEqual(info["tier0_total"], total_vram)
@@ -188,6 +189,18 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
                 self.assertEqual(info_dis["tier1_total"], 0)
             finally:
                 w_disabled.close()
+
+    def test_cuda_default_budget_has_a_lower_limit(self) -> None:
+        """A card that is busy at start, or an unknown free size, keeps the fraction of the total."""
+        for free_vram in (0, 6 * _GIB):
+            store = ShardStore(
+                device=torch.device("cuda:0"),
+                total_vram=16 * _GIB,
+                host_ram_total=64 * _GIB,
+                free_vram=free_vram,
+            )
+            self.assertEqual(store.vram_budget, int(16 * _GIB * DEFAULT_CUDA_VRAM_HIGH_WATER))
+            self.assertFalse(store.explicit_vram_budget)
 
     def test_mps_skips_tier1_by_default_but_honors_explicit_budget(self) -> None:
         """Verify MPS skips Tier-1 by default (unified memory) unless explicit budget is set."""
