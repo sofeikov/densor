@@ -133,6 +133,13 @@
           For example, layer 12 of a pinned pipeline has its weights on worker 1. Its first <code>rms_norm</code> moves the hidden state to worker 1, and the rest of the layer sends no tensor data. Clusters without pinned tensors keep the even dim-0 split and skip this step. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/compute-follows-weights.md"><code>docs/design/compute-follows-weights.md</code></a>.
         </p>
 
+        <h3 id="automatic-placement">Automatic layer placement (prototype)</h3>
+        <p>
+          <code>densor.plan_placement(model)</code> chooses which worker runs which layers. It builds short test models with random weights on the workers and decodes some tokens with step trace replay. The result is the time of a message, a stage, a layer, and the head for each worker. Then dynamic programming over the order of the workers and the cut points finds the split with the shortest step in which the weights and the KV cache of each stage fit into Tier-0.
+        </p>
+        <p>
+          For example, a 20.8 GB model with 40 layers gets 10 layers on the Mac and then 30 layers and the head on the RTX. The first stage holds the embedding, so the RTX has space for more layers. <code>densor.measure_placement(model)</code> returns the measured costs, and <code>costs.predict([("mac", 12), ("rtx", 28)])</code> gives the expected time of a split that you choose.
+        </p>
         <h3 id="step-replay">Step trace replay (prototype)</h3>
         <p>
           Two decode tokens send the same commands in the same order, and each integer that changes grows by a constant. <code>densor.StepReplay(step_fn)</code> records four steps, checks this rule for every field, and stores the trace on the workers with <code>REPLAY_DEFINE</code>. Later steps send one <code>REPLAY_RUN</code> for each segment. A segment is the longest command list of one worker that needs no new data from another worker.
@@ -245,6 +252,7 @@
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0003-async-dispatch-and-batching.md"><code>docs/design/0003-async-dispatch-and-batching.md</code></a> — Full-duplex async pipelining, flush-aware TCP <code>BATCH</code> coalescing, <code>shaperules</code> data-dependent sync barriers, and legacy-worker fallback.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/compute-follows-weights.md"><code>docs/design/compute-follows-weights.md</code></a> — Operations run on the worker that holds their pinned weights, with cached direct activation moves.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0009-step-trace-replay.md"><code>docs/design/0009-step-trace-replay.md</code></a> — Records a repeated step and runs later steps from the workers, with direct kernels and retry-safe segments.</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0014-automatic-placement.md"><code>docs/design/0014-automatic-placement.md</code></a> — Chooses the layer split from measured costs: short test models, a linear cost model, and an exact search.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-awake-workers.md"><code>docs/design/replay-awake-workers.md</code></a> — Why workers poll between replay segments, and the time that this saves.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-generate.md"><code>docs/design/replay-generate.md</code></a> — Uses trace replay for <code>model.generate()</code>: the chosen token is an input of each step, so sampling, processors, and streaming work.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/unified-tiered-memory.md"><code>docs/design/unified-tiered-memory.md</code></a> — Two-tier <code>ShardStore</code> (Tier-0 VRAM &harr; Tier-1 pinned host RAM LRU paging, bulk async DMA, and OOM retry recovery).</li>

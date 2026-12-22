@@ -6,7 +6,7 @@
 
 A model that does not fit on one GPU needs a split. Today the user writes the `device_map` by hand, or `infer_heterogeneous_device_map` fills the devices in order of memory. That function does not know how fast a device is, and it also counts host RAM as memory of the device.
 
-*Example:* `Qwen/Qwen2.5-7B` needs 1,340 ms per token when all 28 layers are on a 16 GB RTX 5070 Ti, because the weights are a little larger than the memory budget of the worker. With four layers on a Mac, it needs about 70 ms.
+*Example:* a model with 40 layers of `Qwen/Qwen2.5-7B` has 20.8 GB of weights. On a 16 GB RTX 5070 Ti and a Mac M1 Pro, the splits that fit need between 78 and 157 ms per token. When the weights of one worker are a little larger than its memory budget, weights move in each step, and a token needs more than 1,200 ms.
 
 ## 2. Goal
 
@@ -22,30 +22,52 @@ A **block** is a part of the model that stays on one worker. *Example:* `model.l
 
 A **stage** is the group of consecutive blocks on one worker. *Example:* layers 0-23 on the RTX are one stage, and layers 24-27 with the head on the Mac are the next one.
 
-The **budget** of a worker is the number of bytes that it can keep in Tier-0. *Example:* the RTX worker has 16.6 GB of VRAM and a budget of 85% of it.
+The **budget** of a worker is the number of bytes that it can keep in Tier-0. *Example:* the RTX worker has 16.6 GB of VRAM and a budget of 15.6 GB. A Mac shares its memory with other programs, so its budget is the free RAM.
 
 ## 4. Cost model
 
 Decode steps run one stage after the other, so the times add up:
 
 ```
-step = sum over stages (stage overhead + sum over blocks (block time on this worker))
-     + sum over messages (message time)
+step  = sum of all stages
+stage = message time + stage overhead + layers * layer time + (head time, only in the last stage)
 ```
 
-A stage is valid when its weights, its KV cache, and a reserve for temporary tensors are not larger than the budget.
+*Example:* the measured costs in milliseconds on the two workers, for layers of the 7B model:
 
-- **Block time** is measured on each worker with random weights of the same shapes. Time does not depend on the values.
-- **Message time** is measured with the worker, not calculated from the bandwidth. A hidden state of one token has only a few kilobytes, so latency decides.
-- **KV cache** grows with the number of tokens. The planner takes the longest sequence and the batch size as arguments.
+| Worker | Message | Stage overhead | Layer | Head |
+|---|---|---|---|---|
+| RTX 5070 Ti | 0.3 | 1.0 | 0.65 | 1.2 |
+| Mac M1 Pro | 6.2 | 7.7 | 4.1 | 5.4 |
+
+Ten layers on the Mac and then 30 layers and the head on the RTX need `(6.2 + 7.7 + 41) + (0.3 + 1.0 + 19.5 + 1.2) = 77` ms.
+
+A stage is valid when its weights and its KV cache are not larger than the budget. The CUDA budget already has a reserve for temporary tensors. The planner takes the longest sequence and the batch size as arguments, because the cache grows with both.
+
+### Measurement
+
+`measure_placement` builds short test models with random weights on the workers, and decodes some tokens with step trace replay. Time does not depend on the values of the weights. Each `REPLAY_RUN` returns the time of its stage, and the rest of the waiting time of the controller is the message time.
+
+Each worker needs a short and a long stage without the head, and one stage with the head. Each test model uses all workers in a chain, so two workers need only three test models:
+
+| Test model | First stage | Last stage, with the head |
+|---|---|---|
+| 1 | RTX, 2 layers | Mac, 6 layers |
+| 2 | Mac, 2 layers | RTX, 6 layers |
+| 3 | RTX, 6 layers | Mac, 2 layers |
+
+A least squares fit gives the costs of each worker. The chain matters: a worker that waits for another one is slower than a worker that runs all the time, and this wait is part of the real split.
+
+The layers of the test model are copies of the most common layer. A layer of another size gets a time in proportion to its bytes.
 
 ## 5. Search
 
 The layers stay in order, so each worker gets one range. For each order of the workers, the planner looks for the best cut points.
 
 - The embedding goes to the first stage and the final norm and the head go to the last stage. The controller sends token numbers and gets one token or the logits of one position, so these places add no message.
-- All workers do not have to be used. A worker that costs more than it saves stays empty.
-- With few workers, the planner tries all orders. For one order, dynamic programming over (layer, worker) finds the best cuts.
+- The planner does not have to use all workers. A worker that costs more than it saves stays empty.
+- The first stage can hold only the embedding, and the last stage only the norm and the head. This can make space for one more layer on a fast worker.
+- Dynamic programming finds the best order and the best cuts together. A state is the set of used workers and the number of placed layers. The number of states doubles with each worker, so this is for a small number of workers.
 
 *Example:* for two workers and 28 layers there are two orders with 27 cuts each, and two maps with only one worker.
 
