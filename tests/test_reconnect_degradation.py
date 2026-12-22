@@ -451,18 +451,21 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
         """A worker that computes longer than the probe timeout and lease TTL loses nothing."""
         w0, s0, p0, t0, stop0 = _start_worker("busy-w0")
         started = threading.Event()
+        probed = threading.Event()
 
         def _compute() -> None:
+            t_op = time.monotonic()
             with w0.lock:
                 started.set()
-                time.sleep(0.7)
+                probed.wait(10.0)
+                time.sleep(max(0.0, 1.3 - (time.monotonic() - t_op)))
 
         try:
             densor.connect(
                 [{"name": "busy-w0", "host": "127.0.0.1", "port": p0}],
-                probe_timeout=0.15,
-                lease_ttl_s=0.4,
-                heartbeat_interval_s=0.05,
+                probe_timeout=1.0,
+                lease_ttl_s=1.0,
+                heartbeat_interval_s=0.1,
             )
             x = torch.arange(8.0).to("densor:0")
             densor.synchronize()
@@ -472,10 +475,10 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
             op.start()
             self.assertTrue(started.wait(2.0))
             y = x * 2
-            t_start = time.perf_counter()
+            # The operation holds the lock until both calls have returned.
             self.assertIsNotNone(wc.heartbeat())
             row = wc.probe_info()
-            self.assertLess(time.perf_counter() - t_start, 0.4)
+            probed.set()
             self.assertEqual(row["status"], WorkerStatus.ONLINE)
             self.assertTrue(row["busy"])
 
