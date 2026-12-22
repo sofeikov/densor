@@ -9,6 +9,7 @@ import importlib
 import inspect
 import math
 import statistics
+import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -16,7 +17,7 @@ from typing import Any
 
 import torch
 
-from .enums import Backend
+from .enums import Backend, RpcCommand
 from .hf_placement import (
     _OFFLOAD_STORE_ATTR,
     _clear_existing_device_hooks,
@@ -44,6 +45,7 @@ _WARM_STEPS: int = 3
 _TIMED_STEPS: int = 16
 _MAX_RECORDED_STEPS: int = 12
 _MAX_CACHE_TOKENS: int = 4096
+_MAX_TOKENS: int = 2048
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,23 @@ class ModelBlocks:
 
 
 @dataclass(frozen=True)
+class PromptCosts:
+    """Measured cost of one worker for one prompt, in milliseconds.
+
+    ``message_ms`` is the time to move the hidden states of the prompt to the worker. ``step_bytes`` is
+    the memory for the temporary tensors of the prompt. ``weight_overhead`` is the additional memory that
+    the device needs for each byte of the weights, for example 0.01.
+    """
+
+    stage_ms: float
+    layer_ms: float
+    head_ms: float
+    message_ms: float
+    step_bytes: int = 0
+    weight_overhead: float = 0.0
+
+
+@dataclass(frozen=True)
 class WorkerCosts:
     """Measured cost of one worker, in milliseconds for one decode step.
 
@@ -75,6 +94,7 @@ class WorkerCosts:
     number of tokens in the cache.
 
     ``excludes`` has the workers that use the same physical memory. A plan uses only one of them.
+    ``prompt`` has the costs of a prompt, if they were measured.
     """
 
     worker: int
@@ -89,13 +109,15 @@ class WorkerCosts:
     step_bytes: int = 0
     step_token_bytes: float = 0.0
     excludes: tuple[int, ...] = ()
+    prompt: PromptCosts | None = None
 
 
 @dataclass(frozen=True)
 class PlacementStage:
     """Consecutive layers ``start`` to ``stop - 1`` on one worker.
 
-    ``used_bytes`` counts the weights, the cache, and the temporary tensors of a step.
+    ``used_bytes`` counts the weights, the cache, and the temporary tensors of a step. ``prompt_ms`` is
+    ``None`` in a plan without ``new_tokens``.
     """
 
     worker: int
@@ -104,15 +126,22 @@ class PlacementStage:
     stop: int
     used_bytes: int
     step_ms: float
+    prompt_ms: float | None = None
 
 
 @dataclass(frozen=True)
 class PlacementPlan:
-    """Chosen ``device_map`` with its predicted time for one decode step."""
+    """Chosen ``device_map`` with its predicted time for one decode step.
+
+    ``prompt_ms`` is the time to the first new token, and ``total_ms`` the time to the last one. They are
+    ``None`` in a plan without ``new_tokens``.
+    """
 
     device_map: dict[str, str]
     step_ms: float
     stages: tuple[PlacementStage, ...]
+    prompt_ms: float | None = None
+    total_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -132,11 +161,54 @@ class StageSample:
 
 
 @dataclass(frozen=True)
+class PromptSample:
+    """Measured stage of a short test model for one prompt.
+
+    ``message_ms`` is ``None`` for the first stage, because it gets only the token numbers.
+    """
+
+    worker: int
+    layers: int
+    head: bool
+    run_ms: float
+    message_ms: float | None
+    step_bytes: int = 0
+    weight_overhead: float = 0.0
+
+
+@dataclass(frozen=True)
+class _Lengths:
+    """Lengths of the sequences for which a plan is made.
+
+    ``mean`` is the length at which a decode step has its mean time.
+    """
+
+    prompt: int
+    longest: int
+    mean: float
+    new: int | None = None
+
+    def total_ms(self, stage: PlacementStage) -> float:
+        """Return the time that the search makes as short as possible.
+
+        Args:
+            stage: Stage with its times.
+
+        Returns:
+            Time of the stage for all new tokens, or for one step without a number of new tokens.
+        """
+        if self.new is None or stage.prompt_ms is None:
+            return stage.step_ms
+        return stage.prompt_ms + (self.new - 1) * stage.step_ms
+
+
+@dataclass(frozen=True)
 class PlacementCosts:
     """Costs of a model on the connected workers.
 
     ``cache_token_bytes`` is the size of the key-value cache of one layer for one token of one
-    sequence. ``batch_size`` is the batch size of the measurement.
+    sequence. ``batch_size`` is the batch size of the measurement. ``prompt_tokens`` is the length of
+    the measured prompt, or 0.
     """
 
     blocks: ModelBlocks
@@ -145,6 +217,31 @@ class PlacementCosts:
     cache_token_bytes: int
     batch_size: int = 1
     samples: tuple[StageSample, ...] = field(default=(), repr=False)
+    prompt_tokens: int = 0
+    prompt_samples: tuple[PromptSample, ...] = field(default=(), repr=False)
+
+    def _lengths(self, max_tokens: int | None, prompt_tokens: int, new_tokens: int | None) -> _Lengths:
+        """Check the lengths that the caller wants.
+
+        Args:
+            max_tokens: Longest sequence, including the prompt, or ``None`` for the usual one.
+            prompt_tokens: Length of the prompt.
+            new_tokens: Number of new tokens, or ``None`` for a plan of the decode steps only.
+
+        Returns:
+            Lengths.
+
+        Raises:
+            ValueError: If the lengths do not match each other or the measurement.
+        """
+        longest = _longest_sequence(max_tokens, prompt_tokens, new_tokens)
+        if new_tokens is None:
+            prompt = min(prompt_tokens, longest)
+            return _Lengths(prompt, longest, (prompt + longest) / 2)
+        if prompt_tokens != self.prompt_tokens:
+            measured = f"a prompt of {self.prompt_tokens} tokens" if self.prompt_tokens else "no prompt"
+            raise ValueError(f"A plan for a prompt of {prompt_tokens} tokens needs its costs, but {measured} was measured")
+        return _Lengths(prompt_tokens, longest, prompt_tokens + new_tokens / 2, new_tokens)
 
     def _cached_tokens(self, start: int, stop: int, tokens: float) -> list[float]:
         """Return how many tokens the cache of some layers holds.
@@ -178,7 +275,7 @@ class PlacementCosts:
         raise ValueError(f"Worker {spec!r} was not measured")
 
     def _stage(
-        self, costs: WorkerCosts, start: int, stop: int, *, first: bool, last: bool, tokens: tuple[int, int]
+        self, costs: WorkerCosts, start: int, stop: int, *, first: bool, last: bool, tokens: _Lengths
     ) -> PlacementStage:
         """Calculate the time and the memory of one stage.
 
@@ -188,56 +285,78 @@ class PlacementCosts:
             stop: Layer after the last one.
             first: Whether the stage holds the embedding.
             last: Whether the stage holds the norm and the head.
-            tokens: Length of the prompt and of the longest sequence.
+            tokens: Lengths of the sequences.
 
         Returns:
             Stage.
         """
         blocks = self.blocks
         weights = sum(blocks.layer_bytes[start:stop])
-        prompt_tokens, max_tokens = tokens
-        longest = self._cached_tokens(start, stop, max_tokens)
+        size = weights / max(1, self.reference_layer_bytes)
+        longest = self._cached_tokens(start, stop, tokens.longest)
         cache = int(sum(longest)) * self.cache_token_bytes * self.batch_size
         cache += costs.step_bytes + math.ceil(costs.step_token_bytes * max(longest, default=0))
+        prompt_ms: float | None = None
+        if tokens.new is not None and (prompt := costs.prompt) is not None:
+            prompt_cache = int(sum(self._cached_tokens(start, stop, tokens.prompt))) * self.cache_token_bytes
+            cache = max(cache, prompt_cache * self.batch_size + prompt.step_bytes)
+            prompt_ms = prompt.stage_ms + prompt.layer_ms * size
+            prompt_ms += (0.0 if first else prompt.message_ms) + (prompt.head_ms if last else 0.0)
         used = weights + cache + (blocks.first_bytes if first else 0) + (blocks.last_bytes if last else 0)
         if first and last:
             used -= blocks.shared_bytes
-        run_ms = costs.stage_ms + costs.layer_ms * weights / max(1, self.reference_layer_bytes)
+        if tokens.new is not None and costs.prompt is not None:
+            used += math.ceil(costs.prompt.weight_overhead * (used - cache))
+        run_ms = costs.stage_ms + costs.layer_ms * size
         # The time grows evenly with the length, so its mean is the time at the mean length.
-        mean = self._cached_tokens(start, stop, (prompt_tokens + max_tokens) / 2)
+        mean = self._cached_tokens(start, stop, tokens.mean)
         run_ms += costs.stage_token_ms * max(mean, default=0.0) + costs.layer_token_ms * sum(mean)
         run_ms += costs.head_ms if last else 0.0
-        return PlacementStage(costs.worker, costs.name, start, stop, used, run_ms + costs.message_ms)
+        return PlacementStage(costs.worker, costs.name, start, stop, used, run_ms + costs.message_ms, prompt_ms)
 
-    def _plan_from(self, stages: Sequence[PlacementStage]) -> PlacementPlan:
+    def _plan_from(self, stages: Sequence[PlacementStage], tokens: _Lengths) -> PlacementPlan:
         """Create the plan for a list of stages.
 
         Args:
             stages: Stages in the order of the layers.
+            tokens: Lengths of the sequences.
 
         Returns:
             Plan with the ``device_map``.
         """
         device_map = _device_map(self.blocks, [(stage.worker, stage.stop - stage.start) for stage in stages])
-        return PlacementPlan(device_map, sum(stage.step_ms for stage in stages), tuple(stages))
+        plan = PlacementPlan(device_map, sum(stage.step_ms for stage in stages), tuple(stages))
+        if tokens.new is None:
+            return plan
+        prompt_ms = sum(stage.prompt_ms or 0.0 for stage in stages)
+        return replace(plan, prompt_ms=prompt_ms, total_ms=sum(tokens.total_ms(stage) for stage in stages))
 
     def predict(
-        self, split: Sequence[tuple[int | str, int]], *, max_tokens: int = 2048, prompt_tokens: int = 0
+        self,
+        split: Sequence[tuple[int | str, int]],
+        *,
+        max_tokens: int | None = None,
+        prompt_tokens: int = 0,
+        new_tokens: int | None = None,
     ) -> PlacementPlan:
         """Predict the time of a split that the caller chose.
 
         Args:
             split: Worker and number of layers of each stage. For example, ``[("mac", 10), ("rtx", 30)]``.
                 Only the first and the last stage can be without layers.
-            max_tokens: Longest sequence, including the prompt.
+            max_tokens: Longest sequence, including the prompt. The default is 2048 tokens, or the
+                prompt and the new tokens.
             prompt_tokens: Length of the prompt.
+            new_tokens: Number of new tokens. The plan then has ``prompt_ms`` and ``total_ms``.
 
         Returns:
             Plan for this split, with the mean time from the prompt to the longest sequence. It can need more memory than a worker has.
 
         Raises:
-            ValueError: If the split does not have the number of layers of the model.
+            ValueError: If the split does not have the number of layers of the model, or if the lengths
+                do not match each other or the measured prompt.
         """
+        tokens = self._lengths(max_tokens, prompt_tokens, new_tokens)
         total = len(self.blocks.layers)
         if not split or sum(count for _worker, count in split) != total or any(count < 0 for _worker, count in split):
             raise ValueError(f"The split must have {total} layers")
@@ -250,32 +369,37 @@ class PlacementCosts:
                 count += parts.pop()[1]
             parts.append((costs, count))
         stages: list[PlacementStage] = []
-        tokens = (min(prompt_tokens, max_tokens), max_tokens)
         start = 0
         for pos, (costs, count) in enumerate(parts):
             first, last = pos == 0, pos == len(parts) - 1
             stages.append(self._stage(costs, start, start + count, first=first, last=last, tokens=tokens))
             start += count
-        return self._plan_from(stages)
+        return self._plan_from(stages, tokens)
 
-    def plan(self, *, max_tokens: int = 2048, prompt_tokens: int = 0) -> PlacementPlan:
+    def plan(
+        self, *, max_tokens: int | None = None, prompt_tokens: int = 0, new_tokens: int | None = None
+    ) -> PlacementPlan:
         """Find the fastest split in which each stage fits into the fast memory of its worker.
 
         Each worker gets at most one stage. The first stage can hold only the embedding, and the
         last stage only the norm and the head.
 
         Args:
-            max_tokens: Longest sequence, including the prompt.
+            max_tokens: Longest sequence, including the prompt. The default is 2048 tokens, or the
+                prompt and the new tokens.
             prompt_tokens: Length of the prompt.
+            new_tokens: Number of new tokens, or ``None`` to count only the decode steps.
 
         Returns:
-            Plan with the shortest mean time from the prompt to the longest sequence.
+            Plan with the shortest mean time from the prompt to the longest sequence, or with the
+            shortest time for the prompt and all new tokens.
 
         Raises:
             RuntimeError: If no split fits.
+            ValueError: If the lengths do not match each other or the measured prompt.
         """
         total = len(self.blocks.layers)
-        tokens = (min(prompt_tokens, max_tokens), max_tokens)
+        tokens = self._lengths(max_tokens, prompt_tokens, new_tokens)
         # A worker also blocks the workers that share its memory.
         bits = {costs.worker: 1 << pos for pos, costs in enumerate(self.workers)}
         blocked = [bits[c.worker] | sum(bits.get(other, 0) for other in c.excludes) for c in self.workers]
@@ -290,27 +414,51 @@ class PlacementCosts:
                         continue
                     first = not stages
                     stage = self._stage(costs, start, total, first=first, last=True, tokens=tokens)
-                    step_ms = before_ms + stage.step_ms
-                    if stage.used_bytes <= costs.capacity_bytes and (best is None or step_ms < best[0]):
-                        best = (step_ms, (*stages, stage))
+                    sum_ms = before_ms + tokens.total_ms(stage)
+                    if stage.used_bytes <= costs.capacity_bytes and (best is None or sum_ms < best[0]):
+                        best = (sum_ms, (*stages, stage))
                     for stop in range(start if first else start + 1, total + 1):
                         stage = self._stage(costs, start, stop, first=first, last=False, tokens=tokens)
                         if stage.used_bytes > costs.capacity_bytes:
                             break
                         key = (used | blocked[bit], stop)
-                        step_ms = before_ms + stage.step_ms
-                        if key not in following or step_ms < following[key][0]:
-                            following[key] = (step_ms, (*stages, stage))
+                        sum_ms = before_ms + tokens.total_ms(stage)
+                        if key not in following or sum_ms < following[key][0]:
+                            following[key] = (sum_ms, (*stages, stage))
             states = following
         if best is None:
             need = self.blocks.first_bytes + sum(self.blocks.layer_bytes) + self.blocks.last_bytes - self.blocks.shared_bytes
-            need += int(sum(self._cached_tokens(0, total, max_tokens))) * self.cache_token_bytes * self.batch_size
+            need += int(sum(self._cached_tokens(0, total, tokens.longest))) * self.cache_token_bytes * self.batch_size
             have = ", ".join(f"{costs.name} {costs.capacity_bytes / 1e9:.1f} GB" for costs in self.workers)
             raise RuntimeError(
                 f"No split fits: the weights and the cache need {need / 1e9:.1f} GB, "
                 f"and the workers have this free fast memory: {have}"
             )
-        return self._plan_from(best[1])
+        return self._plan_from(best[1], tokens)
+
+
+def _longest_sequence(max_tokens: int | None, prompt_tokens: int, new_tokens: int | None) -> int:
+    """Choose the longest sequence of a plan.
+
+    Args:
+        max_tokens: Longest sequence that the caller wants, or ``None``.
+        prompt_tokens: Length of the prompt.
+        new_tokens: Number of new tokens, or ``None``.
+
+    Returns:
+        Number of tokens, including the prompt.
+
+    Raises:
+        ValueError: If the prompt and the new tokens are not possible.
+    """
+    if new_tokens is None:
+        return _MAX_TOKENS if max_tokens is None else max_tokens
+    if new_tokens < 1 or prompt_tokens < 1:
+        raise ValueError("A plan with new_tokens needs one or more new tokens, and one or more prompt_tokens")
+    longest = prompt_tokens + new_tokens
+    if max_tokens is not None and max_tokens < longest:
+        raise ValueError(f"The prompt and the new tokens need {longest} tokens, but max_tokens is {max_tokens}")
+    return longest if max_tokens is None else max_tokens
 
 
 def _device_map(blocks: ModelBlocks, split: Sequence[tuple[int, int]]) -> dict[str, str]:
@@ -742,6 +890,34 @@ def solve_worker_costs(costs: WorkerCosts, samples: Sequence[StageSample], cache
     )
 
 
+def solve_prompt_costs(samples: Sequence[PromptSample]) -> PromptCosts:
+    """Calculate the costs of a prompt on one worker from its measured stages.
+
+    Args:
+        samples: Stages of this worker, all with the same length of the prompt.
+
+    Returns:
+        Costs that are zero or more, with the smallest squared error.
+    """
+    rows = torch.tensor([[1.0, float(s.layers), float(s.head)] for s in samples], dtype=torch.float64)
+    times = torch.tensor([[s.run_ms] for s in samples], dtype=torch.float64)
+    best = [0.0, 0.0, 0.0]
+    best_error = math.inf
+    # A long first run can give a negative cost. Then the best solution is without this cost.
+    for used in ((0, 1, 2), (0, 1), (1, 2), (1,), (0, 2), (0,)):
+        part = rows[:, list(used)]
+        solution = torch.linalg.lstsq(part, times, driver="gelsd").solution
+        error = float((part @ solution - times).square().sum())
+        if float(solution.min()) >= -1e-6 and error < best_error - 1e-6:
+            best_error = error
+            best = [0.0, 0.0, 0.0]
+            for column, value in zip(used, solution.flatten().tolist(), strict=True):
+                best[column] = max(0.0, value)
+    messages = [s.message_ms for s in samples if s.message_ms is not None]
+    message_ms = statistics.median(messages) if messages else 0.0
+    return PromptCosts(*best, message_ms, max(s.step_bytes for s in samples), max(s.weight_overhead for s in samples))
+
+
 def _copy_without_weights(model: torch.nn.Module) -> torch.nn.Module:
     """Copy the structure of a model, with parameters on the ``meta`` device.
 
@@ -1028,6 +1204,123 @@ def _time_steps(
     return samples
 
 
+def _memory_peaks(workers: Sequence[int]) -> dict[int, dict[str, int]]:
+    """Wait for all work, and start a new measurement of the largest memory use.
+
+    Args:
+        workers: Indices of the workers.
+
+    Returns:
+        Bytes now and the most bytes since the last call, by worker. The ``tier0`` values are the
+        tensors, and the ``device`` values are the memory that the device needs for them. A worker with
+        an older version reports nothing.
+    """
+    RUNTIME.synchronize()
+    cluster = RUNTIME._get_cluster()
+    names = ("tier0_bytes", "tier0_peak_bytes", "device_bytes", "device_peak_bytes")
+    found: dict[int, dict[str, int]] = {}
+    for worker in workers:
+        resp, _payload = cluster.workers[worker].call({"cmd": RpcCommand.SYNC, "reset_peak": True})
+        tier0, tier0_peak = (int(resp.get(name, 0)) for name in names[:2])
+        # Only CUDA reports the memory of the device.
+        found[worker] = {
+            "tier0": tier0,
+            "device": int(resp.get(names[2], tier0)),
+            "peak": max(tier0_peak, int(resp.get(names[3], 0))),
+        }
+    return found
+
+
+def _time_prompt(
+    model: torch.nn.Module,
+    list_name: str,
+    split: Sequence[tuple[int, int]],
+    input_ids: torch.Tensor,
+    cache_token_bytes: int,
+) -> list[PromptSample]:
+    """Run one prompt and measure each stage.
+
+    The prompt runs one time, because the first run of a new length is slower on some devices, and a
+    real prompt also has a new length.
+
+    Args:
+        model: Test model with weights. It must have run before.
+        list_name: Name of the list of layers.
+        split: Worker and number of layers of each stage.
+        input_ids: Token IDs of the prompt.
+        cache_token_bytes: Cache of one layer for one token of one sequence.
+
+    Returns:
+        One sample for each stage.
+    """
+    layers = model.get_submodule(list_name)
+    assert isinstance(layers, torch.nn.ModuleList)
+    marks: list[float] = []
+
+    def _mark(*_args: Any) -> None:
+        """Wait for all work and read the clock.
+
+        Args:
+            _args: Module and its arguments.
+        """
+        RUNTIME.synchronize()
+        marks.append(time.perf_counter())
+
+    def _receive(worker: int) -> Callable[[torch.nn.Module, tuple[Any, ...]], None]:
+        """Create a hook that moves the input of a stage and reads the clock before and after.
+
+        Args:
+            worker: Worker of the stage.
+
+        Returns:
+            Forward pre-hook.
+        """
+
+        def _hook(_module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+            """Move the input. The operations of the stage then use this replica.
+
+            Args:
+                _module: First layer of the stage.
+                args: Positional arguments of the layer.
+            """
+            _mark()
+            if args and isinstance(args[0], torch.Tensor) and args[0].device.type == Backend.DENSOR:
+                RUNTIME._tensor_on_worker(args[0], worker)
+            _mark()
+
+        return _hook
+
+    handles: list[torch.utils.hooks.RemovableHandle] = []
+    start = 0
+    for pos, (worker, count) in enumerate(split):
+        if pos:
+            handles.append(layers[start].register_forward_pre_hook(_receive(worker)))
+        start += count
+    keep = {"logits_to_keep": 1} if "logits_to_keep" in inspect.signature(model.forward).parameters else {}
+    workers = [worker for worker, _count in split]
+    try:
+        before = _memory_peaks(workers)
+        _mark()
+        with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
+            out = model(input_ids=input_ids, use_cache=True, **keep)
+            out.logits[:, -1].argmax(dim=-1).cpu()
+        marks.append(time.perf_counter())
+        after = _memory_peaks(workers)
+    finally:
+        for handle in handles:
+            handle.remove()
+    samples: list[PromptSample] = []
+    for pos, (worker, count) in enumerate(split):
+        message_ms = (marks[2 * pos] - marks[2 * pos - 1]) * 1e3 if pos else None
+        run_ms = (marks[2 * pos + 1] - marks[2 * pos]) * 1e3
+        start_bytes = before[worker]
+        used = after[worker]["peak"] - start_bytes["device"] - count * cache_token_bytes * int(input_ids.numel())
+        overhead = start_bytes["device"] / max(1, start_bytes["tier0"]) - 1.0
+        last = pos == len(split) - 1
+        samples.append(PromptSample(worker, count, last, run_ms, message_ms, max(0, used), max(0.0, overhead)))
+    return samples
+
+
 def _drop_locals(exc: BaseException) -> None:
     """Free the tensors that the traceback of an error keeps.
 
@@ -1045,10 +1338,11 @@ def _drop_locals(exc: BaseException) -> None:
 def measure_placement(
     model: Any,
     *,
-    max_tokens: int = 2048,
+    max_tokens: int = _MAX_TOKENS,
     batch_size: int = 1,
     max_memory: Mapping[Any, Any] | None = None,
     dtype: torch.dtype | None = None,
+    prompt_tokens: int = 0,
 ) -> PlacementCosts:
     """Measure what a layer, the head, and the messages cost on each worker.
 
@@ -1062,6 +1356,7 @@ def measure_placement(
         max_memory: Optional limit for each worker, for example ``{"rtx": "12GiB", "mac": None}``.
             ``None`` as a value is the free memory. Workers that are not in it are not used.
         dtype: Type of the weights, or ``None`` for the type in the configuration. A model has its own types.
+        prompt_tokens: Length of a prompt to measure, or 0. A plan with ``new_tokens`` needs it.
 
     Returns:
         Costs, for :meth:`PlacementCosts.plan` and :meth:`PlacementCosts.predict`.
@@ -1092,6 +1387,8 @@ def measure_placement(
     embedding = next((m for m in full.modules() if hasattr(m, "num_embeddings")), None)
     vocab_size = int(getattr(embedding, "num_embeddings", 2))
     samples: list[StageSample] = []
+    prompts: list[PromptSample] = []
+    prompt_length = 0
     cache_bytes = 0
     # The measured steps make the long cache longer.
     longest = max_tokens
@@ -1113,6 +1410,17 @@ def measure_placement(
             with torch.random.fork_rng(devices=[]):
                 _fill_weights(test, _device_map(model_blocks(test, list_name, after), split))
                 found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, longest, spare)
+                if prompt_tokens > 0:
+                    # The memory of a short prompt shows how long a prompt can be.
+                    ids = torch.randint(0, vocab_size, (batch_size, max(_PROMPT_TOKENS, prompt_tokens)))
+                    short = _time_prompt(test, list_name, split, ids[:, :_PROMPT_TOKENS], cache_bytes)
+                    if not prompt_length:
+                        layers = min(count for _short, count in lengths.values())
+                        token_bytes = 2 * max(s.step_bytes for s in short) // _PROMPT_TOKENS
+                        token_bytes += layers * cache_bytes * batch_size
+                        prompt_length = min(prompt_tokens, _MAX_CACHE_TOKENS, limit or prompt_tokens)
+                        prompt_length = max(1, min(prompt_length, spare * layers // max(1, token_bytes)))
+                    prompts.extend(_time_prompt(test, list_name, split, ids[:, :prompt_length], cache_bytes))
             samples.extend(found)
         except Exception as exc:
             _drop_locals(exc)
@@ -1127,41 +1435,76 @@ def measure_placement(
         excludes = _excluded_workers(c, candidates)
         empty = WorkerCosts(c.worker, c.name, c.capacity_bytes, 0.0, 0.0, 0.0, 0.0, excludes=excludes)
         found = [sample for sample in samples if sample.worker == c.worker]
-        costs.append(solve_worker_costs(empty, found, _LONG_STAGE * cache_bytes * batch_size))
-    return PlacementCosts(blocks, tuple(costs), layer_bytes, cache_bytes, batch_size, tuple(samples))
+        solved = solve_worker_costs(empty, found, _LONG_STAGE * cache_bytes * batch_size)
+        if prompts:
+            prompt = solve_prompt_costs([sample for sample in prompts if sample.worker == c.worker])
+            if (scale := prompt_tokens / prompt_length) > 1:
+                values = (prompt.stage_ms, prompt.layer_ms, prompt.head_ms, prompt.message_ms)
+                times = (scale * value for value in values)
+                prompt = PromptCosts(*times, math.ceil(scale * prompt.step_bytes), prompt.weight_overhead)
+            solved = replace(solved, prompt=prompt)
+        costs.append(solved)
+    if prompts and prompt_length < prompt_tokens:
+        logger.warning(
+            "The planner measured a prompt of %d tokens, and calculated the time for %d from it", prompt_length, prompt_tokens
+        )
+    return PlacementCosts(
+        blocks,
+        tuple(costs),
+        layer_bytes,
+        cache_bytes,
+        batch_size,
+        tuple(samples),
+        prompt_tokens if prompts else 0,
+        tuple(prompts),
+    )
 
 
 def plan_placement(
     model: Any,
     *,
-    max_tokens: int = 2048,
+    max_tokens: int | None = None,
     prompt_tokens: int = 0,
+    new_tokens: int | None = None,
     batch_size: int = 1,
     max_memory: Mapping[Any, Any] | None = None,
     dtype: torch.dtype | None = None,
 ) -> PlacementPlan:
-    """Find the fastest ``device_map`` for the decode steps of a model.
+    """Find the fastest ``device_map`` for a model.
 
-    This measures the workers with short test models, which takes some seconds.
+    This measures the workers with short test models, which takes some seconds. With ``new_tokens`` it
+    also measures one prompt of ``prompt_tokens`` in each test model.
 
     Args:
         model: Model, ``transformers`` configuration, or name of a checkpoint. No weights are read.
-        max_tokens: Longest sequence, including the prompt.
+        max_tokens: Longest sequence, including the prompt. The default is 2048 tokens, or the prompt
+            and the new tokens.
         prompt_tokens: Usual length of the prompt. The plan has the shortest mean time from there to ``max_tokens``.
+        new_tokens: Usual number of new tokens. The plan then has the shortest time for the prompt and all
+            new tokens, for example ``prompt_tokens=2000, new_tokens=256``.
         batch_size: Number of sequences that will run together.
         max_memory: Optional limit for each worker. Workers that are not in it are not used.
         dtype: Type of the weights, or ``None`` for the type in the configuration. A model has its own types.
 
     Returns:
-        Plan with ``device_map``, the predicted ``step_ms``, and its ``stages``.
+        Plan with ``device_map``, the predicted ``step_ms``, and its ``stages``. With ``new_tokens`` it also
+        has ``prompt_ms`` and ``total_ms``.
 
     Raises:
         RuntimeError: If no split fits into the fast memory, or if the model cannot be measured.
         ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
             ``max_memory`` or ``dtype`` is not valid.
     """
-    costs = measure_placement(model, max_tokens=max_tokens, batch_size=batch_size, max_memory=max_memory, dtype=dtype)
-    return costs.plan(max_tokens=max_tokens, prompt_tokens=prompt_tokens)
+    longest = _longest_sequence(max_tokens, prompt_tokens, new_tokens)
+    costs = measure_placement(
+        model,
+        max_tokens=longest,
+        batch_size=batch_size,
+        max_memory=max_memory,
+        dtype=dtype,
+        prompt_tokens=0 if new_tokens is None else prompt_tokens,
+    )
+    return costs.plan(max_tokens=longest, prompt_tokens=prompt_tokens, new_tokens=new_tokens)
 
 
 __all__ = [
@@ -1169,9 +1512,12 @@ __all__ = [
     "PlacementCosts",
     "PlacementPlan",
     "PlacementStage",
+    "PromptCosts",
+    "PromptSample",
     "StageSample",
     "WorkerCosts",
     "measure_placement",
     "model_blocks",
     "plan_placement",
+    "solve_prompt_costs",
 ]

@@ -7,6 +7,7 @@ import itertools
 import random
 import tempfile
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -23,14 +24,18 @@ from densor.judge.cluster import LocalCluster
 from densor.placement import (
     ModelBlocks,
     PlacementCosts,
+    PromptCosts,
+    PromptSample,
     StageSample,
     WorkerCosts,
     _probe_orders,
     free_fast_memory,
     model_blocks,
+    solve_prompt_costs,
     solve_worker_costs,
 )
 from densor.replay import StepReplay, TraceMismatchError
+from densor.worker.store import ByteCountedTier
 
 _VOCAB = 53
 _MIB = 1024 * 1024
@@ -256,15 +261,19 @@ def _random_costs(rng: random.Random, workers: int, layers: int) -> PlacementCos
     return PlacementCosts(blocks, found, reference_layer_bytes=100, cache_token_bytes=1)
 
 
-def _best_by_enumeration(costs: PlacementCosts, max_tokens: int) -> float | None:
+def _best_by_enumeration(
+    costs: PlacementCosts, max_tokens: int, *, prompt_tokens: int = 0, new_tokens: int | None = None
+) -> float | None:
     """Try all splits.
 
     Args:
         costs: Problem.
         max_tokens: Longest sequence.
+        prompt_tokens: Length of the prompt.
+        new_tokens: Number of new tokens, or ``None``.
 
     Returns:
-        Shortest step time of a split that fits, or ``None``.
+        Shortest step time of a split that fits, or its total time with ``new_tokens``, or ``None``.
     """
     total = len(costs.blocks.layers)
     capacity = {w.worker: w.capacity_bytes for w in costs.workers}
@@ -274,10 +283,12 @@ def _best_by_enumeration(costs: PlacementCosts, max_tokens: int) -> float | None
             for counts in itertools.product(range(total + 1), repeat=used):
                 if sum(counts) != total or 0 in counts[1:-1]:
                     continue
-                plan = costs.predict(list(zip(order, counts, strict=True)), max_tokens=max_tokens)
+                split = list(zip(order, counts, strict=True))
+                plan = costs.predict(split, max_tokens=max_tokens, prompt_tokens=prompt_tokens, new_tokens=new_tokens)
                 fits = all(stage.used_bytes <= capacity[stage.worker] for stage in plan.stages)
-                if fits and (best is None or plan.step_ms < best):
-                    best = plan.step_ms
+                time_ms = plan.step_ms if plan.total_ms is None else plan.total_ms
+                if fits and (best is None or time_ms < best):
+                    best = time_ms
     return best
 
 
@@ -304,6 +315,79 @@ class PlacementSearchTests(unittest.TestCase):
                         self.assertLessEqual(stage.used_bytes, costs.workers[stage.worker].capacity_bytes)
                     self.assertEqual(set(plan.device_map), {"embed", "norm", "head", *costs.blocks.layers})
         self.assertGreater(solved, 40)
+
+    def test_search_with_a_prompt(self) -> None:
+        """The search finds the split with the shortest time for the prompt and all new tokens."""
+        rng = random.Random(11)
+        solved = 0
+        for workers, layers, repeats in ((1, 5, 5), (2, 7, 30), (3, 5, 15)):
+            for _ in range(repeats):
+                plain = _random_costs(rng, workers, layers)
+                found = tuple(
+                    replace(w, prompt=PromptCosts(*[rng.uniform(0.0, 90.0) for _ in range(4)], step_bytes=rng.randrange(0, 150)))
+                    for w in plain.workers
+                )
+                costs = replace(plain, workers=found, prompt_tokens=8)
+                expected = _best_by_enumeration(costs, 10, prompt_tokens=8, new_tokens=2)
+                with self.subTest(costs=costs):
+                    # The costs of a prompt change nothing without new tokens.
+                    if _best_by_enumeration(plain, 10) is not None:
+                        self.assertEqual(costs.plan(max_tokens=10), plain.plan(max_tokens=10))
+                    if expected is None:
+                        with self.assertRaisesRegex(RuntimeError, "No split fits"):
+                            costs.plan(prompt_tokens=8, new_tokens=2)
+                        continue
+                    solved += 1
+                    plan = costs.plan(prompt_tokens=8, new_tokens=2)
+                    assert plan.prompt_ms is not None and plan.total_ms is not None
+                    self.assertAlmostEqual(plan.total_ms, expected, places=6)
+                    self.assertAlmostEqual(plan.total_ms, plan.prompt_ms + plan.step_ms, places=6)
+        self.assertGreater(solved, 25)
+
+    def test_new_tokens_choose_between_prompt_and_decode(self) -> None:
+        """A worker with a fast prompt wins for a short answer, and one with fast steps for a long one."""
+        blocks = ModelBlocks((), ("l.0", "l.1"), (), 0, (100, 100), 0)
+        prompt = WorkerCosts(0, "prompt", 500, 0.0, 5.0, 0.0, 1.0, prompt=PromptCosts(0.0, 10.0, 0.0, 0.0))
+        decode = WorkerCosts(1, "decode", 500, 0.0, 1.0, 0.0, 0.0, prompt=PromptCosts(5.0, 100.0, 7.0, 40.0, 300))
+        costs = PlacementCosts(blocks, (prompt, decode), 100, 0, prompt_tokens=50)
+        short, long = (costs.plan(prompt_tokens=50, new_tokens=n) for n in (1, 100))
+        self.assertEqual([[s.name for s in p.stages] for p in (short, long)], [["prompt"], ["decode"]])
+        self.assertEqual((short.prompt_ms, short.total_ms), (20.0, 20.0))
+        self.assertEqual((long.prompt_ms, long.total_ms), (212.0, 212.0 + 99 * 2.0))
+        # The temporary tensors of the prompt need more memory than a step, and a transfer counts once.
+        self.assertEqual(long.stages[0].used_bytes, 500)
+        self.assertEqual(costs.predict([(0, 1), (1, 1)], prompt_tokens=50, new_tokens=1).prompt_ms, 10 + 40 + 5 + 100 + 7)
+        # The device needs more memory for the weights than their size.
+        padded = replace(decode, prompt=PromptCosts(5.0, 100.0, 7.0, 40.0, 300, weight_overhead=0.01))
+        tight = replace(costs, workers=(prompt, padded))
+        self.assertEqual(tight.predict([(1, 2)], prompt_tokens=50, new_tokens=100).stages[0].used_bytes, 502)
+        self.assertNotEqual([s.name for s in tight.plan(prompt_tokens=50, new_tokens=100).stages], ["decode"])
+        for bad in ({"new_tokens": 0}, {"new_tokens": 4, "prompt_tokens": 0}, {"new_tokens": 9, "max_tokens": 58}, {"prompt_tokens": 40}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                costs.plan(**{"prompt_tokens": 50, "new_tokens": 5, **bad})
+        with self.assertRaisesRegex(ValueError, "no prompt was measured"):
+            replace(costs, prompt_tokens=0).plan(prompt_tokens=50, new_tokens=5)
+
+    def test_measured_prompts_give_the_costs(self) -> None:
+        """The samples separate the stage, the layer, and the head, and no cost is negative."""
+        shapes = ((2, False), (6, True), (6, False), (2, True))
+        samples = [PromptSample(0, n, head, 7.0 + 3.0 * n + 5.0 * head, 4.0 if head else None, 10 * n) for n, head in shapes]
+        found = solve_prompt_costs(samples[:3])
+        for a, b in zip((found.stage_ms, found.layer_ms, found.head_ms, found.message_ms), (7.0, 3.0, 5.0, 4.0), strict=True):
+            self.assertAlmostEqual(a, b, places=6)
+        self.assertEqual(found.step_bytes, 60)
+        noisy = solve_prompt_costs([replace(samples[0], run_ms=2232.0), replace(samples[1], run_ms=88.0), replace(samples[2], run_ms=81.0)])
+        self.assertTrue(all(v >= 0.0 for v in (noisy.stage_ms, noisy.layer_ms, noisy.head_ms)))
+
+    def test_peak_of_a_tier(self) -> None:
+        """The peak is the largest total since the last reset."""
+        tier: ByteCountedTier[int] = ByteCountedTier(lambda value: value)
+        tier[1], tier[2] = 10, 20
+        del tier[1]
+        tier[3] = 5
+        self.assertEqual((tier.reset_peak(), tier.total_bytes), (30, 25))
+        tier[3] = 1
+        self.assertEqual((tier.peak_bytes, tier.reset_peak(), tier.peak_bytes), (25, 25, 21))
 
     def test_cache_and_tied_weights_count(self) -> None:
         """A longer sequence needs more memory, and a tied head on the same worker needs no copy."""
@@ -457,6 +541,20 @@ class PlacementMeasurementTests(unittest.TestCase):
                 placed: Any = apply_heterogeneous_dispatch(_TinyLM(), plan.device_map)
                 with densor.RUNTIME.whole_tensors(plan.stages[0].worker):
                     self.assertEqual(placed.decode(prompt, 6), expected)
+
+    def test_plan_with_a_prompt(self) -> None:
+        """One prompt of the wanted length runs in each test model, and the plan has its time."""
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            costs = densor.measure_placement(_TinyLM(), max_tokens=64, prompt_tokens=100)
+            self.assertEqual((costs.prompt_tokens, len(costs.prompt_samples)), (100, 6))
+            self.assertEqual([s.message_ms is None for s in costs.prompt_samples], [True, False] * 3)
+            self.assertTrue(all(s.run_ms > 0 and s.step_bytes > 0 for s in costs.prompt_samples))
+            plan = costs.plan(prompt_tokens=100, new_tokens=8)
+            assert plan.prompt_ms is not None and plan.total_ms is not None
+            self.assertGreater(plan.prompt_ms, 0.0)
+            self.assertAlmostEqual(plan.total_ms, plan.prompt_ms + 7 * plan.step_ms, places=6)
+            with self.assertRaisesRegex(ValueError, "max_tokens is 10"):
+                densor.plan_placement(_TinyLM(), prompt_tokens=8, new_tokens=8, max_tokens=10)
 
     def test_position_table_limits_the_long_cache(self) -> None:
         """The measured steps stay inside the positions of the model."""

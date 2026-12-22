@@ -1492,6 +1492,8 @@ class DensorWorker(
 
             if cmd == RpcCommand.SYNC:
                 self._sync_device()
+                if req.get("reset_peak"):
+                    return {"ok": True, **self._restart_memory_peaks()}, b""
                 return {"ok": True}, b""
 
             raise ValueError(f"Unknown RPC command: {cmd}")
