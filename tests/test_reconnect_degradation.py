@@ -525,6 +525,107 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
             for worker, sock, _port, thread, stop in workers:
                 _stop_worker(worker, sock, thread, stop)
 
+    def test_lost_write_is_reported_after_automatic_rejoin(self) -> None:
+        """The P2P setup after a rejoin does not consume the error of a lost write."""
+        workers = [_start_worker(f"blip-w{i}") for i in range(2)]
+        try:
+            densor.connect(
+                [{"name": f"blip-w{i}", "host": "127.0.0.1", "port": w[2]} for i, w in enumerate(workers)],
+                heartbeat_interval_s=0.05,
+                reconnect_initial_s=0.05,
+                reconnect_max_s=0.1,
+            )
+            runtime = densor.RUNTIME
+            cluster = runtime._cluster
+            assert cluster is not None
+            x = torch.zeros(4, 4, device="densor:0")
+            densor.synchronize()
+            client = cluster.workers[1]
+            configured = threading.Event()
+            configure = runtime._configure_p2p
+
+            def _configure() -> None:
+                """Run the real P2P setup and record that it finished."""
+                configure()
+                configured.set()
+
+            with mock.patch.object(runtime, "_configure_p2p", side_effect=_configure):
+                assert client._sock is not None
+                client._sock.shutdown(socket.SHUT_RDWR)
+                with self.assertRaises(ConnectionError):
+                    x.add_(1.0)
+                    self.assertTrue(configured.wait(5.0))
+                    x.cpu()
+        finally:
+            _reset_runtime()
+            for worker, sock, _port, thread, stop in workers:
+                _stop_worker(worker, sock, thread, stop)
+
+    def test_connect_updates_the_lease_while_a_worker_is_degraded(self) -> None:
+        """``connect(lease_ttl_s=...)`` returns when its session call brings a worker back."""
+        workers = [_start_worker(f"lease-w{i}") for i in range(2)]
+        try:
+            densor.connect(
+                [{"name": f"lease-w{i}", "host": "127.0.0.1", "port": w[2]} for i, w in enumerate(workers)],
+                heartbeat_interval_s=30.0,
+                reconnect_initial_s=20.0,
+                reconnect_max_s=20.0,
+            )
+            cluster = densor.RUNTIME._cluster
+            assert cluster is not None
+            _ = torch.ones(4, 4, device="densor:0").cpu()
+            cluster.workers[1]._mark_degraded("test")
+            thread = threading.Thread(target=densor.connect, kwargs={"lease_ttl_s": 10.0}, daemon=True)
+            thread.start()
+            thread.join(5.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(cluster.workers[1].status, WorkerStatus.ONLINE)
+        finally:
+            _reset_runtime()
+            for worker, sock, _port, thread, stop in workers:
+                _stop_worker(worker, sock, thread, stop)
+
+    def test_failed_probe_wakes_the_reader_of_a_silent_worker(self) -> None:
+        """A flush ends with an error when a probe gives up on a worker that holds a request."""
+        w0, s0, p0, t0, stop0 = _start_worker("silent-w0")
+        release = threading.Event()
+        try:
+            densor.connect([{"name": "silent-w0", "host": "127.0.0.1", "port": p0}], heartbeat_interval_s=30.0)
+            cluster = densor.RUNTIME._cluster
+            assert cluster is not None
+            client = cluster.workers[0]
+            x = torch.zeros(4, device="densor:0")
+            densor.synchronize()
+            handle = w0.handle
+
+            def _silent(req: dict[str, Any], payload: bytes = b"") -> tuple[dict[str, Any], bytes]:
+                """Hold every request until the test ends."""
+                release.wait(10.0)
+                return handle(req, payload)
+
+            # The wrong close order blocks the reader only in some rounds.
+            for _ in range(8):
+                release.clear()
+                with mock.patch.object(w0, "handle", side_effect=_silent):
+                    x.add_(1.0)
+                    deadline = time.monotonic() + 5.0
+                    while not client._inflight and time.monotonic() < deadline:
+                        time.sleep(0.002)
+                    sock = client._inflight[0].sock
+                    time.sleep(0.01)
+                    client._mark_unreachable(TimeoutError("test"))
+                    with self.assertRaises(ConnectionError):
+                        client.flush(timeout=2.0)
+                    while sock.fileno() != -1 and time.monotonic() < deadline:
+                        time.sleep(0.002)
+                    self.assertEqual(sock.fileno(), -1)
+                    release.set()
+                self.assertTrue(client.try_reconnect(force=True))
+        finally:
+            release.set()
+            _reset_runtime()
+            _stop_worker(w0, s0, t0, stop0)
+
     def test_heartbeat_replaces_a_dead_idle_compute_socket(self) -> None:
         """After a restart, a heartbeat drops the dead compute socket before the next operation."""
         w0, s0, p0, t0, stop0 = _start_worker("restart-w0")
