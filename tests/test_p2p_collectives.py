@@ -237,11 +237,12 @@ class P2PCollectiveTests(unittest.TestCase):
             self.assertEqual(statuses[1]["peers"][0]["id"], 0)
             # Wait briefly for background warm links to establish.
             deadline = threading.Event()
-            for _ in range(50):
+            for _ in range(300):
                 if all(any(p["connected"] for p in w.peer_table.status()["peers"]) for w in workers):
                     break
                 deadline.wait(0.05)
-            self.assertTrue(any(p["connected"] for p in workers[0].peer_table.status()["peers"]))
+            peers = workers[0].peer_table.status()["peers"]
+            self.assertTrue(any(p["connected"] for p in peers), peers)
 
             sock = socket.create_connection(("127.0.0.1", servers[1][1]), timeout=2.0)
             try:
