@@ -206,6 +206,100 @@ class TestQwen4NativeOps(unittest.TestCase):
         self.assertEqual(prof_mm.result.fallback_ops, 0, f"Fallbacks: {prof_mm.result.fallback_ops_map}")
         self.assertIsNone(compare_tensors(out_slice_d[:6], h1_c[:6]))
 
+    def _to_worker(self, t: torch.Tensor, worker: int | None) -> torch.Tensor:
+        """Copy a CPU tensor to densor.
+
+        Args:
+            t: CPU tensor.
+            worker: Worker for the whole tensor, or ``None`` to split it over all workers.
+
+        Returns:
+            Densor tensor.
+        """
+        if worker is None:
+            return t.to("densor:0")
+        with densor.RUNTIME.whole_tensors(worker):
+            return t.to("densor:0")
+
+    def _reads(self) -> int:
+        """Count the shard reads since the last call.
+
+        Returns:
+            Number of ``GET`` commands on all workers.
+        """
+        densor.synchronize()
+        count = sum(w.recorded_cmds.count(RpcCommand.GET) for w in self.workers)
+        for w in self.workers:
+            w.clear_recorded()
+        return count
+
+    def test_index_on_the_worker_of_the_source_is_not_read(self) -> None:
+        """An index stays on the worker of a whole source, and all other cases give the same rows as before."""
+        x = torch.randn(10, 4)
+        indexes = {
+            "plain": torch.tensor([7, 1, 7]),
+            "int32": torch.tensor([4, 9], dtype=torch.int32),
+            "empty": torch.tensor([], dtype=torch.int64),
+            "strided": torch.arange(10),
+        }
+        for source in (0, None):
+            x_d = self._to_worker(x, source)
+            for name, idx in indexes.items():
+                want = idx[1::3] if name == "strided" else idx
+                for home in (0, 1, None):
+                    with self.subTest(source=source, index=name, home=home):
+                        idx_d = self._to_worker(idx, home)
+                        if name == "strided":
+                            idx_d = idx_d[1::3]
+                        self._reads()
+                        rows, columns = x_d[idx_d], x_d.index_select(1, idx_d % 4)
+                        selected = x_d.index_select(0, idx_d)
+                        reads = self._reads()
+                        torch.testing.assert_close(rows.cpu(), x[want])
+                        torch.testing.assert_close(selected.cpu(), x[want])
+                        torch.testing.assert_close(columns.cpu(), x[:, want % 4])
+                        if source == home == 0:
+                            self.assertEqual(reads, 0)
+                        elif name != "empty":
+                            self.assertGreater(reads, 0)
+
+    def test_negative_or_large_index_on_the_worker_raises(self) -> None:
+        """The worker reports an index that ``index_select`` does not accept."""
+        x_d = self._to_worker(torch.randn(10, 4), 0)
+        for value in (-1, 10):
+            idx_d = self._to_worker(torch.tensor([value]), 0)
+            with self.subTest(value=value), self.assertRaisesRegex(densor.WorkerError, "out of range"):
+                x_d.index_select(0, idx_d).cpu()
+
+    def test_grouped_mm_offsets_stay_on_the_worker(self) -> None:
+        """The worker reads the offsets itself when it has all expert weights and the offsets."""
+        if not hasattr(torch, "_grouped_mm"):
+            self.skipTest("torch._grouped_mm unavailable in this PyTorch build")
+        a, w = torch.randn(8, 6), torch.randn(4, 6, 5)
+        # Expert 1 has no tokens, and rows 6 and 7 belong to no expert.
+        offs = torch.tensor([2, 2, 5, 6], dtype=torch.int32)
+        expected = torch.cat([a[0:2] @ w[0], a[2:5] @ w[2], a[5:6] @ w[3]])
+        spread = torch.stack([offs, offs + 9], dim=1).flatten()
+        for weights, home, form in ((0, 0, "int32"), (0, 0, "int64"), (0, 0, "strided"), (0, 1, "int32"), (0, None, "int32"), (None, 0, "int32")):
+            with self.subTest(weights=weights, home=home, form=form):
+                a_d, w_d = self._to_worker(a, 0), self._to_worker(w, weights)
+                offs_d = self._to_worker(spread, home)[::2] if form == "strided" else self._to_worker(offs, home)
+                if form == "int64":
+                    offs_d = self._to_worker(offs.long(), home)
+                self._reads()
+                out = torch.ops.aten._grouped_mm.default(a_d, w_d, offs_d, None, None)
+                densor.synchronize()
+                payloads = self.workers[0].grouped_mm_payload_bytes[:]
+                reads = self._reads()
+                result = out.cpu()
+                self.assertEqual(tuple(result.shape), (8, 5))
+                torch.testing.assert_close(result[:6], expected)
+                if weights == home == 0:
+                    self.assertEqual((reads, set(payloads)), (0, {0}))
+                    self.assertEqual(int(result[6:].count_nonzero()), 0)
+                else:
+                    self.assertGreater(reads, 0)
+
     def test_topk_sort_histc_and_indexing_strict(self) -> None:
         """Verify ``topk``, ``sort`` (``values_stable``), ``histc``, ``index``, and ``_index_put_impl_``."""
         logits_c = torch.randn(6, 4, dtype=torch.float32)

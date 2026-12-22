@@ -42,7 +42,7 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
             a_cur: Left-hand operand (2-D ``[S, K]`` or 3-D).
             b_cur: Right-hand expert weights (3-D ``[E, K, N]`` or 2-D).
             offs_t: Optional 1-D ``int32`` cumulative expert offsets on ``a_cur.device``.
-            local_offs: Optional host list matching ``offs_t`` for per-expert slicing.
+            local_offs: Optional host list matching ``offs_t``. The per-expert loop reads ``offs_t`` without it.
             bias_cur: Optional bias tensor.
             out_dtype: Requested output dtype.
 
@@ -56,7 +56,9 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
                 return torch._grouped_mm(a_cur, b_cur, offs=offs_t, bias=bias_cur, out_dtype=out_dtype)
             except (RuntimeError, NotImplementedError, TypeError):
                 pass
-        if a_cur.ndim == 2 and b_cur.ndim == 3 and local_offs is not None:
+        if a_cur.ndim == 2 and b_cur.ndim == 3 and offs_t is not None:
+            if local_offs is None:
+                local_offs = offs_t.tolist()
             out = torch.zeros((int(a_cur.shape[0]), int(b_cur.shape[2])), dtype=out_dtype, device=a_cur.device)
             start = 0
             for exp_idx, end in enumerate(local_offs):
@@ -198,6 +200,8 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
                         target_dev=comp_dev,
                         cpu_only=cpu_only,
                     )
+                    assert offs_t is not None
+                    offs_t = offs_t.to(torch.int32).contiguous()
                 return self._exec_grouped_mm_kernel(a_cur, b_cur, offs_t, local_offs, bias_cur, out_dtype)
 
             src_sid = int(a_id) if a_id is not None else (int(b_id) if b_id is not None else None)
