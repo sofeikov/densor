@@ -259,7 +259,7 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         model = _TinyLM()
         for module in model.layers:
             assert isinstance(module, _Block)
-            module.norm = _PythonRMSNorm(32)  # type: ignore[assignment]
+            setattr(module, "norm", _PythonRMSNorm(32))  # noqa: B010
         ids = torch.randint(0, 50, (1, 9))
         want, past = model(ids)
         placed = _pipeline(model)
@@ -326,9 +326,9 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         model = torch.nn.Sequential(_AddOne(), _AddOne(), _AddOne())
         device_map = {"0": "densor:worker:0", "1": "densor:worker:1", "2": "densor:worker:0"}
         placed = apply_heterogeneous_dispatch(copy.deepcopy(model), device_map)
-        hooks = [len(m._forward_pre_hooks) for m in placed]
+        hooks = [len(m._forward_pre_hooks) for m in placed.children()]
         placed = apply_heterogeneous_dispatch(placed, device_map)
-        self.assertEqual([len(m._forward_pre_hooks) for m in placed], hooks)
+        self.assertEqual([len(m._forward_pre_hooks) for m in placed.children()], hooks)
         with torch.no_grad():
             x = torch.arange(4.0)
             torch.testing.assert_close(placed(x.to("densor:0")).cpu(), model(x.clone()))
