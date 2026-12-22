@@ -34,6 +34,8 @@ logger = get_logger(__name__)
 # MPS uses another kernel for at most this number of queries and at least this number of keys.
 _MPS_VECTOR_QUERIES: int = 8
 _MPS_VECTOR_KEYS: int = 1024
+# Random numbers for dropout that are in memory at one time.
+_DROPOUT_PART: int = 1 << 22
 
 
 def attention_with_matmul(
@@ -87,6 +89,63 @@ def attention_with_matmul(
         return torch.matmul(weights, v)
     found = torch.matmul(weights.reshape(*weights.shape[:-3], groups, joined, weights.shape[-1]), v)
     return found.reshape(*found.shape[:-3], heads, count, found.shape[-1])
+
+
+def _attention_weights(
+    q: torch.Tensor, k: torch.Tensor, mask: torch.Tensor | None, *, is_causal: bool, scale: float
+) -> torch.Tensor:
+    """Return the weight of each key for each query, before dropout.
+
+    Args:
+        q: Query tensor in ``float32``.
+        k: Key tensor in ``float32`` with the heads of ``q``.
+        mask: Optional additive or boolean attention mask.
+        is_causal: Whether query ``i`` uses only the keys up to ``i``.
+        scale: Factor for the scores.
+
+    Returns:
+        Weights ``[..., H, L, S]`` with a sum of 1 for each query.
+    """
+    scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+    if is_causal:
+        causal = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
+        scores = scores.masked_fill(~causal, float("-inf"))
+    elif mask is not None:
+        if mask.dtype == torch.bool:
+            scores = scores.masked_fill(~mask.to(device=q.device), float("-inf"))
+        else:
+            scores = scores + mask.to(device=q.device, dtype=torch.float32)
+    return torch.softmax(scores, dim=-1)
+
+
+def _dropout_mask(
+    shape: torch.Size, dropout_p: float, seed: int | None, *, worker: torch.device, target: torch.device
+) -> torch.Tensor:
+    """Return 1 for each attention weight that dropout keeps, and 0 for the others.
+
+    The forward step and the backward step call this function with one seed, so they get one mask. The
+    random numbers come from the device of the worker also when a step runs on the CPU, because each type
+    of device has other numbers for one seed.
+
+    Args:
+        shape: Shape of the attention weights.
+        dropout_p: Probability to drop a weight.
+        seed: Optional seed. Without it, each call gives another mask.
+        worker: Device of the worker.
+        target: Device for the result.
+
+    Returns:
+        Mask in ``float32``.
+    """
+    keep = torch.empty(shape, dtype=torch.float32, device=target)
+    generator = None
+    if seed is not None:
+        generator = torch.Generator(device=worker)
+        generator.manual_seed(int(seed))
+    # Small parts keep the additional memory small on a full device.
+    for part in keep.view(-1).split(_DROPOUT_PART):
+        part.copy_(torch.rand(part.shape, generator=generator, device=worker) >= dropout_p)
+    return keep
 
 
 def _with_normal_strides(tensor: torch.Tensor) -> torch.Tensor:
@@ -243,29 +302,10 @@ class _WorkerLlmOpsMixin(_WorkerCore):
             v_f = v_use.float()
             go_f = grad_out.float()
 
-            scores = torch.matmul(q_f, k_f.transpose(-2, -1)) * scale_f
-            if is_causal:
-                s_q = int(q.shape[-2])
-                s_k = int(k.shape[-2])
-                causal = torch.ones((s_q, s_k), dtype=torch.bool, device=q.device).tril(diagonal=0)
-                scores = scores.masked_fill(~causal, float("-inf"))
-            elif mask is not None:
-                if mask.dtype == torch.bool:
-                    scores = scores.masked_fill(~mask.to(device=q.device), float("-inf"))
-                else:
-                    scores = scores + mask.to(device=q.device, dtype=torch.float32)
-
-            probs = torch.softmax(scores, dim=-1)
+            probs = _attention_weights(q_f, k_f, mask, is_causal=is_causal, scale=scale_f)
             drop_mask: torch.Tensor | None = None
             if dropout_p > 0.0:
-                if seed is not None:
-                    gen = torch.Generator(device=q.device if q.device.type != Backend.MPS else Backend.CPU)
-                    gen.manual_seed(int(seed))
-                    drop_mask = (torch.rand(probs.shape, generator=gen, device=gen.device, dtype=torch.float32) >= dropout_p).to(
-                        device=q.device, dtype=torch.float32
-                    )
-                else:
-                    drop_mask = (torch.rand_like(probs) >= dropout_p).to(dtype=torch.float32)
+                drop_mask = _dropout_mask(probs.shape, dropout_p, seed, worker=self.device, target=q.device)
                 probs_drop = probs * (drop_mask / (1.0 - dropout_p))
             else:
                 probs_drop = probs
@@ -380,22 +420,17 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                 )
 
         if dropout_p > 0.0 and seed is not None:
-            if q.device.type == Backend.MPS:
-                prev_state = torch.mps.get_rng_state()
-                torch.mps.manual_seed(int(seed))
-                try:
-                    return _invoke()
-                finally:
-                    torch.mps.set_rng_state(prev_state)
-            if q.device.type == Backend.CUDA:
-                with torch.random.fork_rng(devices=[q.device]):
-                    torch.cuda.manual_seed(int(seed))
-                    return _invoke()
-            with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(int(seed))
-                return _invoke()
+            # The backward step makes the same mask again. The kernels of PyTorch do not tell which mask they use.
+            if mask is not None and (is_causal or not (mask.dtype == torch.bool or mask.is_floating_point())):
+                raise ValueError("Attention needs a boolean or floating-point mask, and no mask with is_causal")
+            with torch.no_grad():
+                share = q.shape[-3] // k.shape[-3] if enable_gqa and min(q.ndim, k.ndim) >= 3 else 1
+                k_all, v_all = (t.repeat_interleave(share, dim=-3) if share > 1 else t for t in (k, v))
+                factor = float(scale) if scale is not None else 1.0 / math.sqrt(float(q.shape[-1]))
+                probs = _attention_weights(q.float(), k_all.float(), mask, is_causal=is_causal, scale=factor)
+                keep = _dropout_mask(probs.shape, dropout_p, seed, worker=self.device, target=q.device)
+                return torch.matmul(probs * (keep / (1.0 - dropout_p)), v_all.float()).to(q.dtype)
         return _invoke()
-
 
     def _handle_attention_loss_opt_cmd_locked(
         self,
