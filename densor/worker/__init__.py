@@ -22,6 +22,7 @@ from .hardware import (
     _MPS_UNSUPPORTED_DTYPES,
     DEFAULT_CUDA_RAM_FRACTION,
     DEFAULT_CUDA_VRAM_HIGH_WATER,
+    DEFAULT_CUDA_VRAM_RESERVE,
     _get_mac_chip_name,
     _is_oom_error,
     _query_host_ram,
@@ -44,6 +45,7 @@ logger = get_logger(__name__)
 __all__ = [
     "DEFAULT_CUDA_RAM_FRACTION",
     "DEFAULT_CUDA_VRAM_HIGH_WATER",
+    "DEFAULT_CUDA_VRAM_RESERVE",
     "DEFAULT_TIER2_ARENA_BYTES",
     "DensorWorker",
     "SessionLease",

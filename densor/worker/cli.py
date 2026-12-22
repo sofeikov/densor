@@ -198,7 +198,7 @@ def run_worker(
         typer.Option(
             "--vram-budget",
             envvar="DENSOR_VRAM_BUDGET",
-            help="Tier-0 VRAM high-water budget before LRU eviction to Tier-1 RAM (default: 85% on CUDA, off on MPS/CPU; 0 disables).",
+            help="Tier-0 VRAM high-water budget before LRU eviction to Tier-1 RAM (default on CUDA: free memory at start minus 384 MiB, at least 85% of the card; off on MPS/CPU; 0 disables).",
         ),
     ] = None,
     ram_budget: Annotated[
