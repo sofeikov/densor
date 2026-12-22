@@ -104,6 +104,10 @@ chmod +x build.sh densor-smi
 # Benchmark transport RTT/BW, sync vs async BATCH, Transformer step, and Tier-1 DMA:
 .venv/bin/python scripts/benchmark_overhead.py
 
+# Measure prefill and KV-cached time per token (needs transformers); exits 1 if tokens differ.
+# Placements: native, single, pipeline, even. Add --prompt-tokens 512 for a long prompt, --json for JSON:
+.venv/bin/python scripts/benchmark_decode.py --placement native --placement single
+
 # Prove >16 GiB PLE + Transformer + LoRA forward/backward/AdamW under strict mode:
 .venv/bin/python scripts/prove_never_oom_llm.py
 
@@ -363,7 +367,7 @@ with densor.profile() as prof:
               <tr><td class="mono">DENSOR_ASYNC=1 / 0</td><td>Per-worker full-duplex async RPC pipelining (enabled by default; set <code>0</code> for synchronous round-trips) flushed at explicit and <code>shaperules</code> data-dependent sync barriers.</td></tr>
               <tr><td class="mono">DENSOR_BATCH_MAX_SIZE / DENSOR_BATCH_LINGER_US / DENSOR_ASYNC_MAX_INFLIGHT / DENSOR_ASYNC_MAX_INFLIGHT_BYTES</td><td>Tune TCP <code>BATCH</code> coalescing size (default <code>64</code>), flush-aware micro-linger window in &micro;s (default <code>200</code>), max in-flight async commands (default <code>4096</code>), and max in-flight payload bytes (default <code>64MiB</code>).</td></tr>
               <tr><td class="mono">densor.synchronize()</td><td>Flushes pending C++ deleter frees and async queues, then synchronizes CUDA + MPS.</td></tr>
-              <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached driver memory back to CUDA and Metal.</td></tr>
+              <tr><td class="mono">densor.empty_cache()</td><td>Releases unused cached memory to the CUDA and Metal drivers at once. Without this call, a worker releases freed memory after about one idle second.</td></tr>
               <tr><td class="mono">densor.doctor(workers=None, timeout=1.0, probe_bytes=524288, dma_bytes=4194304, ping_samples=5, certs_dir=None, auth_token=None, skip_network=False, skip_bandwidth=False, skip_nvml=False)</td><td>Runs local and cluster diagnostics and returns a <code>DoctorReport</code> (<code>.ok</code>, <code>.status</code>, <code>.counts</code>, <code>.checks</code>, <code>.to_dict()</code>, <code>.format_text()</code>, <code>.exit_code(strict=False)</code>) without mutating <code>densor.RUNTIME._cluster</code> or leaking probe shards.</td></tr>
               <tr><td class="mono">densor.enums.{DoctorStatus, DoctorCategory}</td><td>Canonical <code>StrEnum</code> types exported from <code>densor</code> for diagnostic check outcomes (<code>pass</code>/<code>warn</code>/<code>fail</code>/<code>skip</code>) and categories.</td></tr>
               <tr><td class="mono">densor.serve_dashboard(port=7700)</td><td>Starts the embedded HTTP debug dashboard (Web UI + JSON API) in a background thread.</td></tr>

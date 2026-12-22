@@ -154,9 +154,9 @@ function mountDispatchTracer(root) {
       label: "del x; gc.collect()",
       kind: "GIL-Free Deleter + Session-Lease GC",
       verdictCls: "hot",
-      wireBytes: "~96 B (coalesced FREE + empty_cache)",
-      cudaWork: "del shards[sid]; torch.cuda.empty_cache()",
-      mpsWork: "del shards[sid]; torch.mps.empty_cache()",
+      wireBytes: "~96 B (coalesced FREE)",
+      cudaWork: "del shards[sid]; torch.cuda.empty_cache() when idle",
+      mpsWork: "del shards[sid]; torch.mps.empty_cache() when idle",
       stages: [
         "Python drops the last reference to tensor x; c10::StorageImpl refcount hits 0.",
         "C++ densor_deleter(void* ctx) runs WITHOUT acquiring the GIL and pushes storage_id to g_freed_ids.",

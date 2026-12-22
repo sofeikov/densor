@@ -70,7 +70,7 @@ class DecodeResult:
     ms_per_token: float
     p90_ms_per_token: float
     tokens: list[int] = field(default_factory=list)
-    wire_mb_per_token: float = 0.0
+    payload_mb_per_token: float = 0.0
     rpcs_per_token: float = 0.0
     fallback_ops_per_token: float = 0.0
 
@@ -213,7 +213,7 @@ def run_densor(placement: DecodePlacement, model_id: str, prompt_ids: list[int],
     with densor.profile(print_summary=False) as prof:
         greedy_decode(model, next_ids, 1, past=past)
     counts = prof.result.to_dict()
-    result.wire_mb_per_token = round((counts["network_tx_bytes"] + counts["network_rx_bytes"]) / 1e6, 3)
+    result.payload_mb_per_token = round((counts["network_tx_bytes"] + counts["network_rx_bytes"]) / 1e6, 3)
     result.rpcs_per_token = float(counts["rpc_count"])
     result.fallback_ops_per_token = float(counts["fallback_ops"])
     return result
@@ -291,11 +291,11 @@ def run_benchmark(
     if json_stdout:
         typer.echo(json.dumps(report, indent=2))
     else:
-        typer.echo(f"{'placement':<10}{'prefill ms':>12}{'ms/token':>10}{'p90':>10}{'wire MB/tok':>13}{'RPC/tok':>9}{'fallback':>10}")
+        typer.echo(f"{'placement':<10}{'prefill ms':>12}{'ms/token':>10}{'p90':>10}{'payload MB/tok':>16}{'RPC/tok':>9}{'fallback':>10}")
         for r in results:
             typer.echo(
                 f"{r.placement:<10}{r.prefill_ms:>12.1f}{r.ms_per_token:>10.1f}{r.p90_ms_per_token:>10.1f}"
-                f"{r.wire_mb_per_token:>13.3f}{r.rpcs_per_token:>9.0f}{r.fallback_ops_per_token:>10.0f}"
+                f"{r.payload_mb_per_token:>16.3f}{r.rpcs_per_token:>9.0f}{r.fallback_ops_per_token:>10.0f}"
             )
     if mismatches:
         logger.error("Tokens differ from %s for: %s", results[0].placement, ", ".join(mismatches))

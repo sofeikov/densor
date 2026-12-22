@@ -82,7 +82,7 @@ PyTorch ignores 1-D tensors of size 0 in `cat`, whatever the other shapes are. `
 `scripts/benchmark_decode.py` loads a HuggingFace causal LM and reports prefill time and cached time per token.
 
 - **Placements:** `native`, `even`, `single`, and `pipeline`.
-- **Per case:** median and p90 ms per token, wire bytes, RPC count, and fallback ops, all per token, plus the token IDs. One extra token runs under the profiler for the counts, so the timings have no profiler cost.
+- **Per case:** median and p90 ms per token, tensor payload bytes, RPC frames, and fallback ops, all per token, plus the token IDs. One extra token runs under the profiler for the counts, so the timings have no profiler cost.
 - **Check:** all placements of the same prompt must produce the same tokens. A mismatch gives exit code 1.
 - **Isolation:** the native case runs in a subprocess without `import densor`.
 
@@ -115,3 +115,22 @@ No wire change and no public API change. The visible difference is that `nvidia-
 4. **`cat`:** an empty first tensor matches CPU on one and two workers, with no `GET` when pinned.
 5. **Folding:** a chain of ops sends fewer allocations and keeps the shard metadata. `torch.empty` alone still allocates.
 6. **Real model:** `scripts/benchmark_decode.py` on the RTX 5070 Ti, before and after, and on the RTX and Mac pair. Target: at most 110 ms per cached token on one RTX worker, with tokens equal to native.
+
+## 7. Results
+
+`Qwen/Qwen2.5-0.5B`, `bfloat16`, 6-token prompt unless noted. All runs had 0 fallbacks. After the change, all runs on the Ubuntu host gave the same tokens as native. The RTX and Mac row is one cached step and was not compared with native.
+
+| Placement | Before, ms/token | After, ms/token | Before, prefill ms | After, prefill ms |
+|---|---|---|---|---|
+| Native `cuda:0` | 6.4 | 6.4 | 7.3 | 7.1 |
+| One RTX worker | 626.4 | 79.8-85.2 | 639.7 | 146-164 |
+| One RTX worker, 512-token prompt | 638.3 | 82.6 | 9,573.0 | 166.6 |
+| Pinned pipeline, two loopback CUDA workers | 1,149.6 | 674.1 | 1,207.7 | 889.9 |
+| Even split, two loopback CUDA workers | 2,570.4 | 1,598.2 | 2,552.0 | 1,497.9 |
+| Pinned pipeline, RTX and Mac | not measured | 20,106 | not measured | 20,648 |
+
+On one worker, the controller waits less than 1 ms for the worker at the end of each token. The rest is Python dispatch on the controller, about 80 us for each of about 960 ops. Op-trace replay ([#9](https://github.com/sofeikov/densor/issues/9)) addresses that cost.
+
+Split placements move weights through the controller on every token: 1.26 GB for the pinned pipeline and 1.98 GB for the even split. Placement rules ([#4](https://github.com/sofeikov/densor/issues/4)) address that cost.
+
+On CUDA, `nvidia-smi` showed 1,644 MiB after a 1 GiB tensor was deleted, and 620 MiB about 1.5 s later.
