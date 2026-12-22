@@ -79,7 +79,7 @@ Three new commands:
 | Command | Meaning |
 |---|---|
 | `REPLAY_DEFINE` | Store the segments of a trace. The payload is JSON. |
-| `REPLAY_RUN` | Run one segment for step `n`. The payload has the inputs, and the response has the outputs. |
+| `REPLAY_RUN` | Run one segment for step `n`. The payload has the inputs, and the response has the outputs. With `track_memory`, the response also has `step_bytes`, the most memory that the segment used in addition to the memory at its start. |
 | `REPLAY_DROP` | Remove the trace and free the shards in its ID range. |
 
 A **segment** is the longest command list of one worker that needs no new data from another worker. *Example:* the 7B split has two segments: the 24 RTX layers, then the Mac layers with the head. One token needs two messages.

@@ -6,7 +6,7 @@
 
 A model that does not fit on one GPU needs a split. Today the user writes the `device_map` by hand, or `infer_heterogeneous_device_map` fills the devices in order of memory. That function does not know how fast a device is, and it also counts host RAM as memory of the device.
 
-*Example:* a model with 40 layers of `Qwen/Qwen2.5-7B` has 20.8 GB of weights. On a 16 GB RTX 5070 Ti and a Mac M1 Pro, the splits that fit need between 78 and 157 ms per token. When the weights of one worker are a little larger than its memory budget, weights move in each step, and a token needs more than 1,200 ms.
+*Example:* a model with 40 layers of `Qwen/Qwen2.5-7B` has 20.8 GB of weights. On a 16 GB RTX 5070 Ti and a Mac M1 Pro, the splits that fit need between 74 and 158 ms per token. When the weights of one worker are a little larger than its memory budget, weights move in each step, and a token needs more than 1,200 ms.
 
 ## 2. Goal
 
@@ -22,7 +22,7 @@ A **block** is a part of the model that stays on one worker. *Example:* `model.l
 
 A **stage** is the group of consecutive blocks on one worker. *Example:* layers 0-23 on the RTX are one stage, and layers 24-27 with the head on the Mac are the next one.
 
-The **budget** of a worker is the number of bytes that it can keep in Tier-0. *Example:* the RTX worker has 16.6 GB of VRAM and a budget of 15.6 GB. A Mac shares its memory with other programs, so its budget is the free RAM.
+The **budget** of a worker is the number of bytes that it can keep in Tier-0. *Example:* the RTX worker has 16.6 GB of VRAM and a budget of 15.8 GB. A Mac shares its memory with other programs, so its budget is the free RAM.
 
 ## 4. Cost model
 
@@ -31,6 +31,7 @@ Decode steps run one stage after the other, so the times add up:
 ```
 step  = sum of all stages
 stage = message time + stage overhead + layers * layer time + (head time, only in the last stage)
+        + tokens in the cache * (stage token time + layers * layer token time)
 ```
 
 *Example:* the measured costs in milliseconds on the two workers, for layers of the 7B model:
@@ -42,11 +43,22 @@ stage = message time + stage overhead + layers * layer time + (head time, only i
 
 Ten layers on the Mac and then 30 layers and the head on the RTX need `(6.2 + 7.7 + 41) + (0.3 + 1.0 + 19.5 + 1.2) = 77` ms.
 
-A stage is valid when its weights and its KV cache are not larger than the budget. The CUDA budget already has a reserve for temporary tensors. The planner takes the longest sequence and the batch size as arguments, because the cache grows with both.
+The last line matters on the Mac. *Example:* a 7B layer on the Mac needs 4.1 ms with 16 tokens and about 8 ms with 2,000 tokens. On the RTX the difference is less than 0.1 ms. The time grows evenly, so the mean time from the prompt to the longest sequence is the time at the mean length. The planner looks for the split with the shortest mean time.
+
+A stage is valid when its weights, its KV cache, and the temporary tensors of a step are not larger than the free memory. The cache and the temporary tensors grow with the batch size and the longest sequence. *Example:* replay frees old tensors in groups, so the old and the new cache of some layers are in memory together. The 7B model needs about 9 MB for this with 2,000 tokens.
+
+The **free memory** of a worker is the smallest of these values:
+
+- its budget minus the shards that it holds,
+- on CUDA, the free VRAM and the free blocks of the PyTorch allocator, minus the reserve of 384 MiB, because other programs can use the same GPU,
+- on a Mac or a CPU worker, the free RAM,
+- the limit from `max_memory`.
+
+Two workers can share one memory. *Example:* two CPU workers on one host each see the same free RAM. Each worker reports a `memory_id`, and a plan uses only one worker of each memory. When the user gave both workers a limit, a plan can use both.
 
 ### Measurement
 
-`measure_placement` builds short test models with random weights on the workers, and decodes some tokens with step trace replay. Time does not depend on the values of the weights. Each `REPLAY_RUN` returns the time of its stage, and the rest of the waiting time of the controller is the message time.
+`measure_placement` builds short test models with random weights on the workers, and decodes some tokens with step trace replay. Each test model runs with a short cache of 16 tokens and with a long cache of up to 4,096 tokens. The planner makes the long cache from copies of the short one, because a long prompt takes longer. One more step reports the memory of the temporary tensors. Time does not depend on the values of the weights. Each `REPLAY_RUN` returns the time of its stage, and the rest of the waiting time of the controller is the message time.
 
 Each worker needs a short and a long stage without the head, and one stage with the head. Each test model uses all workers in a chain, so two workers need only three test models:
 
@@ -57,6 +69,8 @@ Each worker needs a short and a long stage without the head, and one stage with 
 | 3 | RTX, 6 layers | Mac, 2 layers |
 
 A least squares fit gives the costs of each worker. The chain matters: a worker that waits for another one is slower than a worker that runs all the time, and this wait is part of the real split.
+
+A forward pass on the `meta` device finds which parts run after the layers. *Example:* OPT defines its last norm before the layers, but it runs after them, so it belongs to the last stage.
 
 The layers of the test model are copies of the most common layer. A layer of another size gets a time in proportion to its bytes.
 
@@ -73,36 +87,61 @@ The layers stay in order, so each worker gets one range. For each order of the w
 
 Splitting one tensor over two workers is not part of the search. Each such layer needs at least two exchanges between the workers, and one exchange costs as much as some layers.
 
-## 6. Experiments
+## 6. Results
 
-1. **Costs.** Time a stage with 1 to 24 layers on each worker. Check that the time grows in a straight line. Repeat with another prompt length and batch size.
-2. **Memory limit.** Add 7B layers to the RTX worker until the time jumps. Repeat with a larger budget.
-3. **Order.** Compare RTX first with Mac first, and the head on each worker.
-4. **Predictions.** Predict all splits before the measurement. Then measure the predicted best split, its neighbours, and some bad splits.
-5. **New cases.** Use the same method on a model size, a prompt length, and a batch size that were not used to build it.
+An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. All runs use step trace replay. The times are medians in milliseconds per token. The weights are random unless the table says otherwise.
 
-One of the models does not fit on one device. All measurements use replay and random weights, and one split is repeated with real weights as a control.
+| Model | Prompt | Split | Predicted | Measured |
+|---|---|---|---|---|
+| 7B shape, 40 layers, 20.8 GB, real weights | 10 | Mac 9, RTX 31 (chosen) | 73 | 74-77 |
+| 7B shape, 40 layers, 20.8 GB | 16 | 11 splits, 8 to 30 layers on the RTX | 76-152 | 79-158 |
+| 7B shape, 40 layers, 20.8 GB | 2,000 | Mac 9, RTX 31 (chosen) | 111 | 109 |
+| 7B shape, 40 layers, 20.8 GB | 2,000 | Mac 10, RTX 30 | 118 | 116 |
+| 7B shape, 40 layers, link with 10 ms more delay | 16 | Mac 9, RTX 31 (chosen) | 93 | 98 |
+| 14B shape, 36 layers, 22.9 GB | 16 | Mac 11, RTX 25 (chosen) | 86 | 85 |
+| 14B shape, 36 layers, 22.9 GB | 4 x 1,024 | Mac 12, RTX 24 | 226 | 231 |
+| 14B shape, 36 layers, 22.9 GB | 4 x 1,024 | RTX 23, Mac 13 | 249 | 250 |
+| 3B shape, 36 layers, 6.8 GB | 16 | RTX only (chosen) | 13.9 | 13.7 |
+
+- The 11 splits have a largest error of 3.9%, and the planner puts them in the measured order. Each split ran two or three times, in mixed order.
+- The largest error of all runs is 4.6%, with the slow link.
+- CPU offload with `accelerate` needs 488 ms for the 20.8 GB model at its best setting, with 28 layers on the RTX.
+- The time of a stage grows in a straight line from 1 to 24 layers.
+- **Memory limit.** With one layer too many on the RTX, the weights moved in each step and a token needed more than 1,200 ms.
+- **Order.** The Mac first is 4 to 5 ms faster than the RTX first, because the RTX then runs the head.
+- A plan takes 8 seconds for a short sequence and about 14 seconds for 2,048 tokens.
+
+The planner looks only at the time of the decode steps. The prompt can take much longer on a slow worker. *Example:* a prompt of 2,000 tokens takes 6.7 seconds with 9 of 28 layers of the 7B model on the Mac, and 0.35 seconds on the RTX alone.
 
 ## 7. Errors and compatibility
 
-- When no split fits into Tier-0, the planner raises an error that names the missing bytes. It does not return a slow map without a warning.
+- When no split fits into Tier-0, the planner raises an error with the bytes that the model needs and the free memory of each worker. It does not return a slow map without a warning.
 - When a worker goes offline during the measurement, the error of the worker reaches the caller, and the temporary tensors are freed.
+- The random weights do not change the random numbers of the caller.
 - Existing `device_map` values do not change their meaning.
 
 ## 8. Other models
 
-The planner must become generic. It has no rule for one model family: it reads the structure of the model and measures the rest. The measurements in this document use only Qwen2 shapes, and these assumptions remain:
+The planner must become generic. It has no rule for one model family: it reads the structure of the model and measures the rest. The measurements in section 6 use only Qwen2 shapes. In addition, small versions of 15 model families ran with two local CPU workers, a split in the middle, and a comparison of 12 tokens with `transformers`:
+
+| Result | Families |
+|---|---|
+| Same tokens | Llama, Mistral, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba |
+| Error, replay does not follow the cache of a sliding window | Gemma 2, Gemma 3, Mistral with a window |
+| Error, replay does not follow the choice of experts | Mixtral, Qwen3-MoE |
+
+These assumptions remain:
 
 - **One list of layers.** The planner divides one list. *Example:* an encoder-decoder model has two lists, and the smaller one stays in the first stage as one block.
 - **Layers of one kind.** The test model has copies of the most common layer, and other layers get a time in proportion to their bytes. *Example:* a mixture-of-experts layer holds many experts but uses only some of them, so its time does not follow its bytes. A model that mixes such layers with dense layers needs one measurement for each kind of layer.
 - **A step that replay supports.** The measurement uses replay. A model whose commands change from step to step gives an error.
-- **A cache with keys and values.** The size of the cache comes from the keys and the values of the first layer. *Example:* the state of a Mamba layer does not grow with the sequence and is not counted.
+- **A cache with keys and values.** The size of the cache comes from the keys and the values of the first layer. *Example:* the state of a Mamba layer does not grow with the sequence. The planner does not count it.
 - **No quantized checkpoint by name.** The planner gives an error, because it does not know the size of the weights.
 
-The next step for this is a measurement for each kind of layer, where a kind is a group of layers with the same modules and shapes.
+The next steps are a measurement without replay for models that replay does not support, and a measurement for each kind of layer. A kind is a group of layers with the same modules and shapes.
 
 ## 9. Verification
 
 1. Unit tests compare the search with a complete enumeration on small random problems with two to four simulated workers.
 2. A test with local workers applies the returned map and compares tokens with the CPU model.
-3. The experiments of section 6 on the RTX 5070 Ti and the Mac M1 Pro.
+3. The runs of section 6 on the RTX 5070 Ti and the Mac M1 Pro.

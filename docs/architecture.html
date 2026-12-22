@@ -135,10 +135,13 @@
 
         <h3 id="automatic-placement">Automatic layer placement (prototype)</h3>
         <p>
-          <code>densor.plan_placement(model)</code> chooses which worker runs which layers. It builds short test models with random weights on the workers and decodes some tokens with step trace replay. The result is the time of a message, a stage, a layer, and the head for each worker. Then dynamic programming over the order of the workers and the cut points finds the split with the shortest step in which the weights and the KV cache of each stage fit into Tier-0.
+          <code>densor.plan_placement(model)</code> chooses which worker runs which layers. It builds short test models with random weights on the workers and decodes some tokens with step trace replay. It does this with a short and with a long cache. The result is the time of a message, a stage, a layer, and the head for each worker, how these times grow with the cache, and the memory for the temporary tensors of a step. Then dynamic programming over the order of the workers and the cut points finds the split with the shortest step in which the weights, the KV cache, and the temporary tensors of each stage fit into Tier-0.
         </p>
         <p>
-          For example, a 20.8 GB model with 40 layers gets 10 layers on the Mac and then 30 layers and the head on the RTX. The first stage holds the embedding, so the RTX has space for more layers. <code>densor.measure_placement(model)</code> returns the measured costs, and <code>costs.predict([("mac", 12), ("rtx", 28)])</code> gives the expected time of a split that you choose.
+          The free memory of a worker counts other programs. Each worker reports a <code>memory_id</code> in <code>INFO</code>, and a plan uses only one of the workers that share a memory, unless each one has its own limit.
+        </p>
+        <p>
+          For example, a 20.8 GB model with 40 layers gets 9 layers on the Mac and then 31 layers and the head on the RTX. The last stage runs the head, which is faster on the RTX. <code>densor.measure_placement(model)</code> returns the measured costs, and <code>costs.predict([("mac", 12), ("rtx", 28)])</code> gives the expected time of a split that you choose.
         </p>
         <h3 id="step-replay">Step trace replay (prototype)</h3>
         <p>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import gc
 import importlib
@@ -780,7 +781,9 @@ def _test_model(model: torch.nn.Module, list_name: str, layer: int, count: int) 
     for config in configs.values():
         types = getattr(config, "layer_types", None)
         if isinstance(types, (list, tuple)) and layer < len(types):
-            config.layer_types = [types[layer]] * count
+            # Some configurations calculate this value from the number of layers.
+            with contextlib.suppress(AttributeError):
+                config.layer_types = [types[layer]] * count
         if hasattr(config, "num_hidden_layers"):
             config.num_hidden_layers = count
     return new
