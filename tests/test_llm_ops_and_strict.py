@@ -194,6 +194,29 @@ class TestLLMOpsAndStrict(unittest.TestCase):
         """Restore ``densor.strict('off')`` after each test."""
         densor.strict(StrictMode.OFF)
 
+    def test_tril_triu_on_split_matrices(self) -> None:
+        """The diagonal of a matrix is correct when its rows are on several workers."""
+        base = torch.arange(1.0, 57.0).view(8, 7)
+        batch = torch.arange(1.0, 121.0).view(5, 4, 6)
+        d, d_batch = base.to("densor:0"), batch.to("densor:0")
+        self.assertGreater(len(densor.RUNTIME._get_entry(d).shards), 1)
+        cases = {
+            "matrix": (d, base),
+            "rows": (d[2:7], base[2:7]),
+            "columns": (d[:, 1:5], base[:, 1:5]),
+            "transposed": (d.t(), base.t()),
+            "batch": (d_batch, batch),
+        }
+        for name, (x, expected) in cases.items():
+            for fn in (torch.tril, torch.triu):
+                for diagonal in (-9, -1, 0, 1, 9):
+                    with self.subTest(case=name, fn=fn.__name__, diagonal=diagonal):
+                        wanted = fn(expected, diagonal)
+                        out = torch.empty(expected.shape).to("densor:0")
+                        fn(x, diagonal, out=out)
+                        self.assertTrue(torch.equal(fn(x, diagonal).cpu(), wanted))
+                        self.assertTrue(torch.equal(out.cpu(), wanted))
+
     def test_strict_modes_context_manager_and_errors(self) -> None:
         """Verify ``off``, ``warn``, ``error``, nesting, and ``StrictFallbackError``."""
         self.assertEqual(densor.get_strict_mode(), StrictMode.OFF)
