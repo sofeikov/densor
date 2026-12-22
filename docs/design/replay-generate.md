@@ -31,12 +31,17 @@ A payload that is equal to an argument, or to a part of it at a fixed position, 
 
 The recorder compares bytes, so a rule is needed when more than one source fits:
 
+- A payload can come only from an argument of the same type.
 - An argument that also fits a constant or a linear payload is ambiguous. *Example:* the tokens `17, 18, 19, 20` at the positions `17, 18, 19, 20`. The recorder cannot tell which payload is the token.
 - An argument that fits at two positions is ambiguous. *Example:* a batch with two equal rows on two workers.
+- An argument that also fits an earlier read of the same step is ambiguous. *Example:* a step reads its own prediction, and the caller passes the correct token, which is the same for some steps. The read of an uploaded argument is an exception, because it always gives the argument.
+- An argument that also fits a read of the step before is not ambiguous. The payload comes from the argument, because a decoding loop passes the last token back. *Limit:* a step that uploads its own last result, and also gets the same value as an argument, follows the argument.
 
 An ambiguous step does not start a replay. Recording continues until a window of four steps has one answer.
 
 An argument must keep its shape and type.
+
+Python can also use an argument without uploading it as it is, for example as a number, as an index, or after a cast. Replay cannot follow such a value. If it changes in the recorded steps, they do not fit a trace. If it is constant in these steps and changes later, the call raises `ReplayError` before the step runs. *Example:* `forward(token, temperature)` uses `float(temperature)`. Replay runs while the temperature stays `1.0`, and `2.0` raises an error.
 
 ## 4. Decoding loop
 
@@ -53,7 +58,7 @@ Sampling uses the CPU generator of the controller, so the same seed gives the sa
 
 densor splits a new tensor with several rows over all workers, because it cannot know if the tensor is a temporary result ([compute follows the weights](compute-follows-weights.md), section 4.4). In a pipeline placement, the layers then collect these rows again. Each collection is a round trip through the controller.
 
-Inside a generation call, all new tensors are results of the model. If each weight is on one worker, `RUNTIME.whole_tensors(worker)` keeps each new tensor of the thread on the worker of the current layer. *Example:* a batch of three rows with two layers on each of two workers needs two segments for each token, the same as one row.
+Inside a generation call, all new tensors are results of the model. If each weight is on one worker, `RUNTIME.whole_tensors(worker)` keeps each new tensor of the thread on the worker of the current layer. *Example:* a batch of three rows with two layers on each of two workers needs two segments for each token, the same as one row. If that worker is offline, the new tensors go to the first worker that is online.
 
 ## 5. Cases without replay
 
@@ -79,7 +84,7 @@ If the model gives steps that do not fit a trace, `StepReplay` calls the model f
 
 1. A small model with the generation interface of `transformers` gives the same tokens as its CPU copy on one and two workers: greedy, sampling with a seed, a batch with an early end, a processor, and a streamer. A batch has the same number of segments as one row.
 2. Each case without replay calls the normal loop.
-3. Ambiguous arguments do not start a replay, and later steps with one answer do.
+3. Ambiguous arguments do not start a replay, and later steps with one answer do. A changed argument gives the correct result or `ReplayError`, never an old value.
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
 5. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
 

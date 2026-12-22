@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import threading
 import unittest
 from typing import Any
 from unittest import mock
@@ -250,6 +251,81 @@ class StepReplayTests(unittest.TestCase):
                 step()
             with self.assertRaisesRegex(densor.ReplayError, "closed"):
                 step()
+
+    def test_uncertain_values_do_not_give_wrong_results(self) -> None:
+        """Values that fit a rule only by chance in the recorded steps give the right result or an error."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            x = torch.arange(3.0).to("densor:0")
+            zero, flags = torch.zeros(1, dtype=torch.int64), {"n": 0}
+            ones = torch.ones(1, dtype=torch.float64).to("densor:0")
+            count: dict[str, torch.Tensor] = {}
+
+            def _float_ramp() -> torch.Tensor:
+                """Upload a float whose bits grow by a constant for four steps."""
+                flags["n"] += 1
+                ramp = torch.tensor([0.5 + 0.25 * flags["n"]], dtype=torch.float64)
+                return (ramp.to("densor:0") + ones).cpu()
+
+            def _int32_pair() -> torch.Tensor:
+                """Upload two int32 values that share eight bytes."""
+                flags["n"] += 1
+                return (torch.tensor([flags["n"] - 6, 100], dtype=torch.int32).to("densor:0") * 2).cpu()
+
+            def _constant_index() -> torch.Tensor:
+                """Read a check value that equals a constant upload until step 8."""
+                flags["n"] += 1
+                bad = int((zero + int(flags["n"] >= 8)).to("densor:0").cpu())
+                return (x + zero.to("densor:0") + 1000 * bad + flags["n"]).cpu()
+
+            def _two_reads() -> torch.Tensor:
+                """Read two flags and return the first one. The second one changes at step 8."""
+                count["x"] = (x[:1] * 0 if flags["n"] == 0 else count["x"]) + 1
+                flags["n"] += 1
+                first = (count["x"] < 0).cpu()
+                (count["x"] >= 8).cpu()
+                return first
+
+            for fn in (_float_ramp, _int32_pair, _constant_index, _two_reads):
+                with self.subTest(fn=fn.__name__):
+                    flags["n"] = 0
+                    expected = [fn().tolist() for _ in range(12)]
+                    flags["n"] = 0
+                    with densor.StepReplay(fn) as step:
+                        self.assertEqual([step().tolist() for _ in range(12)], expected)
+
+    def test_another_thread_does_not_keep_the_recorder(self) -> None:
+        """A read in another thread is not recorded and does not leave recording on."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            other = torch.ones(2).to("densor:0")
+            state = {"x": torch.zeros(1).to("densor:0")}
+            cluster = densor.RUNTIME._cluster
+            assert cluster is not None
+            original = cluster.workers[0].call
+            started, release = threading.Event(), threading.Event()
+
+            def _wait(req: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+                """Hold the read of the other thread until the step ends."""
+                if threading.current_thread() is thread:
+                    started.set()
+                    release.wait(5)
+                return original(req, *args, **kwargs)
+
+            thread = threading.Thread(target=other.cpu)
+
+            def _count() -> torch.Tensor:
+                """Count up while the other thread reads."""
+                if not started.is_set():
+                    thread.start()
+                    started.wait(5)
+                state["x"] = state["x"] + 1
+                return state["x"].cpu()
+
+            with mock.patch.object(cluster.workers[0], "call", side_effect=_wait), densor.StepReplay(_count) as step:
+                self.assertEqual(float(step()), 1.0)
+                release.set()
+                thread.join(5)
+                self.assertIsNone(cluster.recorder)
+                self.assertEqual([float(step()) for _ in range(8)], [2.0 + i for i in range(8)])
 
     def test_repeated_request_runs_once_and_wrong_step_fails(self) -> None:
         """A request that is sent again returns the same response and does not run again."""

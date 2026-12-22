@@ -784,6 +784,8 @@ class _RuntimeCore:
         if worker_idx is None and (whole := getattr(self._tls, "whole_on", None)) is not None:
             stage = self._stage_worker()
             worker_idx = whole if stage is None else stage
+            if cluster.workers[worker_idx].is_degraded():
+                worker_idx = next(iter(cluster.online_worker_indices()), worker_idx)
         if worker_idx is not None:
             if isinstance(worker_idx, bool) or worker_idx < 0 or worker_idx >= n_workers:
                 raise ValueError(

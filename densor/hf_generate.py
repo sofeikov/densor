@@ -209,9 +209,9 @@ def replay_generate(
             if has_eos and pad is not None:
                 tokens = tokens * unfinished + pad * (1 - unfinished)
             ids = torch.cat([ids, tokens[:, None]], dim=-1)
-            unfinished = unfinished & ~stopping_criteria(ids, scores)
             if streamer is not None:
                 streamer.put(tokens)
+            unfinished = unfinished & ~stopping_criteria(ids, scores)
             if int(unfinished.max()) == 0:
                 break
             result = step(tokens[:, None])

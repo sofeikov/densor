@@ -380,6 +380,19 @@ class ReplayGenerateTests(unittest.TestCase):
                         self.assertFalse(any(w.replay_traces for w in cluster.workers))
             self.assertEqual(len(set(segments)), 1, segments)
 
+    def test_streamer_can_stop_the_loop(self) -> None:
+        """A stop that the streamer requests ends the call at the same token."""
+        model = _FakeLM()
+        streamer = _Streamer()
+
+        def _stop(ids: torch.Tensor, scores: Any, **_: Any) -> torch.Tensor:
+            """Stop after the streamer has seen nine tokens."""
+            return torch.full((ids.shape[0],), len(streamer.tokens) >= 9)
+
+        with LocalCluster(num_workers=1, device=Backend.CPU), mock.patch.object(_Criteria, "__call__", side_effect=_stop):
+            out = _run(_placed(model, 1), torch.tensor([[5, 11, 2, 60, 7]]), 30, streamer=streamer)
+        self.assertEqual(out.shape[1], 5 + 9)
+
     def test_unsupported_calls_use_the_normal_loop(self) -> None:
         """Each unsupported option calls the loop of the model with the same arguments."""
         model: Any = _FakeLM()
@@ -429,6 +442,77 @@ class StepArgumentTests(unittest.TestCase):
                 self.assertTrue(step.replaying)
                 with self.assertRaisesRegex(ValueError, "arguments"):
                     step(torch.zeros(2))
+
+    def test_changed_arguments_never_give_a_wrong_result(self) -> None:
+        """Arguments that look simple in the recorded steps give the right result or an error later."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            table = torch.arange(30.0).view(10, 3).to("densor:0")
+            square = torch.tensor([[1.0, 2.0], [3.0, 4.0]]).to("densor:0")
+            count = {"x": torch.zeros(1, dtype=torch.int64).to("densor:0")}
+            zero = count["x"]
+
+            def _scalar(value: torch.Tensor) -> torch.Tensor:
+                """Use the argument as a Python number."""
+                return (table[:1] * float(value)).cpu()
+
+            def _cast(mask: torch.Tensor) -> torch.Tensor:
+                """Upload the argument with another type."""
+                return (table[:1] * mask.to(torch.float32).to("densor:0")).cpu()
+
+            def _index(pos: torch.Tensor) -> torch.Tensor:
+                """Use the argument as an index."""
+                return (table[int(pos)] + 0).cpu()
+
+            def _teacher(target: torch.Tensor) -> torch.Tensor:
+                """Read a prediction that is equal to the argument for some steps."""
+                count["x"] = count["x"] + 1
+                count["x"].cpu()
+                return (target.to("densor:0") * 2).cpu()
+
+            def _slice(values: torch.Tensor) -> torch.Tensor:
+                """Upload a part of the argument."""
+                return (values[1:].to("densor:0") * 2).cpu()
+
+            def _transposed(values: torch.Tensor) -> torch.Tensor:
+                """Upload a tensor that is not in row order."""
+                return (square * values.to("densor:0")).cpu()
+
+            def _bool(values: torch.Tensor) -> torch.Tensor:
+                """Upload a comparison that is equal to the low byte of the argument."""
+                return torch.where((values != 0).to("densor:0"), table[0, :1], table[1, :1]).cpu()
+
+            ones = torch.ones(2, 2)
+            cases = [
+                (_scalar, [torch.tensor(1.0)] * 8 + [torch.tensor(2.0)] * 2),
+                (_cast, [torch.tensor([1, 1, 1])] * 8 + [torch.tensor([1, 0, 1])] * 2),
+                (_index, [torch.tensor(i) for i in (0, 1, 2, 3, 4, 5, 6, 7, 2, 2)]),
+                (_teacher, [torch.tensor([i + 1]) for i in range(8)] + [torch.tensor([50]), torch.tensor([7])]),
+                (_slice, [torch.tensor([i, i, i], dtype=torch.int32) for i in (3, 9, 4, 1, 8, 2, 7, 5)] + [torch.tensor([4, 5, 6], dtype=torch.int32)] * 2),
+                (_transposed, [(ones * i).t() for i in (3, 9, 4, 1, 8, 2, 7, 5)] + [torch.tensor([[4.0, 5.0], [6.0, 7.0]]).t()] * 2),
+                (_bool, [torch.tensor([i]) for i in (0, 1, 1, 0, 1, 0, 0, 1, 256, 512)]),
+            ]
+            for fn, values in cases:
+                with self.subTest(fn=fn.__name__):
+                    count["x"] = zero
+                    expected = [fn(v).tolist() for v in values]
+                    count["x"] = zero
+                    with densor.StepReplay(fn, max_record=20) as step:
+                        for value, wanted in zip(values, expected, strict=True):
+                            try:
+                                self.assertEqual(step(value).tolist(), wanted)
+                            except densor.ReplayError as exc:
+                                self.assertIn("changed", str(exc))
+
+    def test_new_tensors_avoid_an_offline_worker(self) -> None:
+        """During generation, a new tensor does not go to a worker that is offline."""
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            cluster = densor.RUNTIME._cluster
+            assert cluster is not None
+            with densor.RUNTIME.whole_tensors(0):
+                self.assertEqual([s.worker_idx for s in densor.RUNTIME._plan_shards((4, 2))], [0])
+                with mock.patch.object(cluster.workers[0], "is_degraded", return_value=True):
+                    self.assertEqual([s.worker_idx for s in densor.RUNTIME._plan_shards((4, 2))], [1])
+            self.assertEqual(len(densor.RUNTIME._plan_shards((4, 2))), 2)
 
     def test_ambiguous_arguments_wait_for_one_answer(self) -> None:
         """Arguments that look like a position do not start a replay until they differ from it."""

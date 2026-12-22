@@ -60,9 +60,11 @@ A command can carry bytes that came from an earlier response, for example a `PUT
 
 1. a response of the same step or the step before with equal bytes in every step;
 2. constant bytes;
-3. `int64` values that grow by a constant.
+3. `int64` values that grow by a constant. Other types can only be constant, because the bits of a float can grow by a constant for a few steps and then not.
 
-If no rule fits, the steps do not fit a trace.
+If no rule fits, the steps do not fit a trace. The same is true when a constant payload is also equal to a response, because the recorder cannot tell which one is right. Recording continues, and a later window can have one answer.
+
+The result of the step must be equal to one read. If two reads of different shards are equal to it in every step, the steps do not fit.
 
 *Example:* the token ID that the last `GET` of step `n` returns is the payload of the embedding lookup in step `n+1`.
 
@@ -107,7 +109,7 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 - **Failure in a segment.** `StepReplay` drops the trace and raises the error. The cache on the workers is then incomplete, so the caller must start again.
 - **Shard IDs.** Before replay starts, the runtime reserves the ID range for `max_steps` steps. Other tensors get IDs after this range.
 - **Lost controller.** Commands keep the `session_id`, so the lease frees the shards as before.
-- **Threads.** Only one thread may use densor while steps are recorded.
+- **Threads.** The recorder sees only the commands of its own thread. If another thread creates tensors while steps are recorded, the steps do not fit, and recording continues.
 
 ## 7. Limits
 
