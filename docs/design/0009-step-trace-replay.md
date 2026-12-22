@@ -211,8 +211,8 @@ The table shows the additional time of a `densor.generate` call: the sum of all 
 |---|---|---|---|---|
 | Qwen2.5-7B, all layers on the RTX | 1,000 / 40 | 0.70-0.81 s | 0.60 s | 0.14-0.16 s |
 | Qwen2.5-7B, 24 layers on the RTX, 4 on the Mac | 300 / 40 | 1.02-1.24 s | 0.87-0.92 s | 0.22-0.30 s |
-| 20.8 GB, does not fit on one device, 30 layers on the RTX, 10 on the Mac | 1,000 / 64 | 1.48-1.57 s | 0.98 s | 0.23 s |
+| 20.8 GB, does not fit on one device, 30 layers on the RTX, 10 on the Mac | 1,000 / 64 | 1.48-1.57 s | 0.98-1.25 s | 0.23-0.32 s |
 
-*Example:* the second call of the 20.8 GB model went from 11.9 s to 10.7 s. The prompt takes 3.7 s of each.
+*Example:* the second call of the 20.8 GB model went from 11.9 s to 10.7-10.8 s. The prompt takes 3.7-3.8 s of each.
 
 The rest of a later call is one recorded step, about 15-30 ms for the comparison, and 10-45 ms to send the trace to the workers.
