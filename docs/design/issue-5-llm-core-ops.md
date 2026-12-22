@@ -106,7 +106,7 @@ PyTorch uses another MPS kernel for `scaled_dot_product_attention` when there ar
 
 *Example:* `Qwen/Qwen2.5-7B` with its first 9 layers on a Mac continued a prompt of 2,000 tokens with `!!!!`.
 
-An MPS worker calculates this case with matrix products (`attention_with_matmul`). The scores have 32 bits: with scores of 16 bits, the error of the result was 2 to 7 times larger. Without a mask, a Metal kernel of densor now replaces these products, because MPS compiles them again for each new number of keys ([Faster Layers on a Mac Worker](mac-layer-speed.md)). All other shapes keep the kernel of PyTorch.
+An MPS worker calculates this case with matrix products (`attention_with_matmul`). The scores have 32 bits: with scores of 16 bits, the error of the result was 2 to 7 times larger. For 16-bit types without a mask and at most 8,192 keys, a Metal kernel of densor now replaces these products, because MPS compiles them again for each new number of keys ([Faster Layers on a Mac Worker](mac-layer-speed.md)). All other shapes keep the kernel of PyTorch.
 
 ## 6. Verification & Acceptance Criteria
 

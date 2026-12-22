@@ -43,6 +43,18 @@ All other cases, such as a prompt or a head that more than 8 queries share, copy
 
 An MPS worker now also raises an error for an integer mask, and for a mask together with `is_causal`. Without this check, the matrix products give wrong values. An additive mask gets the type of the queries, because the kernel of MPS stops the process if the types differ. An empty batch gives an empty result.
 
+**Inputs for the kernels of PyTorch.** The attention kernels of PyTorch 2.8 on MPS give wrong values, without an error, in some cases. Most of them are older than this change. `prepare_for_mps_attention` and the choice of the kernel now avoid them:
+
+| Case | Solution |
+|---|---|
+| Few queries, and a tensor whose rows are not in the usual order. *Example:* one key head from `x.view(2, 30, 1, 64).transpose(1, 2)`: the second batch entry reads the keys of the first. | Copy the tensor into the usual order. |
+| A slice with gaps between its rows, or an expanded tensor | The same copy |
+| The batch sizes of queries and keys differ | Expand them to one size |
+| A `scale` that differs from an earlier call with the same shapes | Multiply the queries by the factor, and call the kernel without `scale` |
+| Values that are wider or narrower than the queries | Matrix products |
+
+A prompt with a transposed tensor needs no copy, because the kernel for many queries reads it correctly.
+
 ### 3.2 A Metal kernel for a growing cache
 
 MPS compiles a graph for the matrix products, and it compiles again for each new shape. The cache grows by one key with each token, so each token has a new shape. Attention with 1,100 keys needs 0.7 ms when the shape is known and 6.9 ms when it is new. All layers of one step have the same shape, so a step pays this once.
@@ -50,8 +62,9 @@ MPS compiles a graph for the matrix products, and it compiles again for each new
 `metal_attention` is a small Metal kernel, which `torch.mps.compile_shader` compiles once for each type. The number of keys is an argument, not a part of the compiled code.
 
 - One threadgroup calculates one query of one head, and it finds the key head by its number. So shared keys need no copies.
-- The scores and the sums have 32 bits. Each group of threads keeps its largest score, so `exp` does not overflow.
-- It returns `None` if it does not support the tensors: a mask, a type other than `bfloat16` and `float16`, more than 256 numbers for each head, more than 8,192 keys, or a PyTorch version without `compile_shader`. Then the matrix products run.
+- The scores and the sums have 32 bits. Each group of threads keeps its largest score, so `exp` does not overflow. The values are divided by 8,192 for the sum, so that the sum of very large values does not overflow.
+- Its time grows with the number of queries. *Example:* for 8 queries and more than 2,048 keys, the matrix products are faster, and they run.
+- It returns `None` if it does not support the tensors: a mask, a type other than `bfloat16` and `float16`, more than 256 numbers for each head, more than 8,192 keys, more than 16,384 scores for each head, or a PyTorch version without `compile_shader`. Then the matrix products run.
 
 Attention of 10 layers with 28 query heads and 4 key heads, for one new token and a cache that grows:
 
@@ -64,7 +77,7 @@ Attention of 10 layers with 28 query heads and 4 key heads, for one new token an
 
 ### 3.3 Matrix products in blocks
 
-`matrix_product(a, b)` in `densor/worker/matmul.py` replaces `torch.mm` and `torch.addmm` in the `MM` command, in replay, and in the loop over the experts of a mixture-of-experts model. For large `bfloat16` operands on MPS, it does this:
+`matrix_product(a, b)` in `densor/worker/matmul.py` replaces `torch.mm` and `torch.addmm` in the `MM` command, in the partial products of a sharded matrix (`MM_PARTIAL`), in replay, and in the loop over the experts of a mixture-of-experts model. For large `bfloat16` operands on MPS, it does this:
 
 1. Divide the product into blocks of at most 2,048 rows, 3,584 inputs, and 4,096 outputs.
 2. Convert the two parts of a block to `float32` and multiply them. The part of the weight keeps the numbers of one output next to each other, because MPS is slower with the other order (68 ms in place of 44 ms for one large product).
@@ -78,14 +91,14 @@ All other cases call `torch.mm` or `torch.addmm` as before.
 | Form | Time |
 |---|---|
 | `bfloat16` | 66 ms |
-| `float32`, one block | 150 ms |
+| `float32`, one block | 150-210 ms |
 | `float32`, blocks of 3,584 inputs | 44 ms |
 
 Blocks also limit the additional memory. One block has at most 2,048 x 3,584 inputs, 3,584 x 4,096 weights, and two results of 2,048 x 4,096. This is about 200 MB, and the next block uses the same memory again. *Example:* the largest product of the 7B model has a weight of 68 million values. Its full `float32` copy would need 272 MB.
 
 **When blocks run.** The conversion of the weight takes time, so blocks need enough rows: 512 rows if the numbers of one output are contiguous, as in a `Linear` layer, and 1,024 rows for the other order. A step for one token always uses the `bfloat16` product.
 
-The weight also needs at least 512 inputs, 512 outputs, and 1,048,576 values. *Example:* a LoRA adapter with 8 inputs has too little work in the product, and blocks would make it two times slower.
+The weight also needs at least 512 inputs, 512 outputs, and 1,048,576 values. *Example:* a LoRA adapter with 8 inputs has too little work in the product, and blocks would make it two times slower. If the left matrix is transposed, as in the gradient of a weight, the weight needs at least 1,024 inputs and outputs.
 
 ## 4. Results of the product
 
@@ -103,11 +116,11 @@ An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. Real 
 
 | Model | Prompt + new tokens | Prompt, before | Prompt, after | Token, before | Token, after | Call, before | Call, after |
 |---|---|---|---|---|---|---|---|
-| 40 layers, 20.8 GB, does not fit on one device (Mac 10, RTX 30) | 1,000 + 64 | 3.7-3.8 s | 3.2 s | 106-107 ms | 81 ms | 10.6-10.8 s | 8.7 s |
-| 7B (RTX 24, Mac 4 and the head) | 1,000 + 60 | 1.4-1.8 s | 1.2-1.3 s | 91-95 ms | 70-93 ms | 7.2-7.5 s | 5.9-6.8 s |
+| 40 layers, 20.8 GB, does not fit on one device (Mac 10, RTX 30) | 1,000 + 64 | 3.7-3.8 s | 3.2-3.3 s | 106-107 ms | 79-80 ms | 10.6-10.8 s | 8.6-8.8 s |
+| 7B (RTX 24, Mac 4 and the head) | 1,000 + 60 | 1.4-1.8 s | 1.2-1.3 s | 91-101 ms | 76-78 ms | 7.1-7.7 s | 5.9-6.2 s |
 
-- The 7B rows are two runs for each version, in alternation. The time per token of the new version changes from call to call, and I do not know the reason.
-- With a prompt of 30 tokens, the 7B model needs 66-78 ms per token, and 66-67 ms before. Short prompts do not profit.
+- The 7B row has three runs of the old version and one run of the final version. In two runs of an earlier version of this change, the time per token was 70 to 93 ms, so it can change between runs.
+- With a prompt of 30 tokens, an earlier version of this change needed 66-67 ms per token for the 7B model, as before. Short prompts do not profit.
 - **Tokens.** The four calls of the 7B model gave the same tokens as before. Of three calls of the 20.8 GB model, one is equal, and two differ from token 5. In both, the old worker gave two tokens the same score there (10.0 and 8.9375). Before that token, no best score changed by more than 0.125.
 
 ## 7. Limits
@@ -118,8 +131,8 @@ An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. Real 
 
 ## 8. Verification
 
-1. `matrix_product` gives the values of a `float64` product within the rounding of `bfloat16`: several shapes around the block borders, transposed views, views with an offset, a bias, `alpha`, and `beta`. The normal command, a replayed command, and the loop over experts use it. Narrow products do not use blocks.
-2. The Metal kernel gives the values of `float64` attention: several sizes, views, shared heads, NaN, and infinity. It refuses all tensors that it does not support.
-3. Attention with shared heads gives the values of attention with copied heads: causal, with a boolean mask, with an additive mask, with one mask per head, and with more than one query. An empty batch and a wrong mask are checked too.
+1. `matrix_product` gives the values of a `float64` product within the rounding of `bfloat16`: several shapes around the block borders, transposed views, views with an offset, a bias, `alpha`, and `beta`. The normal command, a replayed command, and the loop over experts use it. So do the partial products. Narrow products do not use blocks.
+2. The Metal kernel gives the values of `float64` attention: several sizes, views, shared heads, large scores, large values, NaN, and infinity. It refuses all tensors that it does not support.
+3. Attention with shared heads gives the values of attention with copied heads: causal, with a boolean mask, with an additive mask, with one mask per head, and with more than one query. An empty batch and a wrong mask are checked too. A worker test uses `scale` and `is_causal` with each kernel, and another test uses each layout of the table in section 3.1.
 4. Real weights give the tokens of the version before this change, except where two tokens have almost the same score.
 5. Times for a 7B model and for a model that does not fit on one device.
