@@ -124,6 +124,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
                     )
             return res
         except Exception as exc:
+            self._end_stage()
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
@@ -219,6 +220,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
                     )
             return res
         except Exception as exc:
+            self._end_stage()
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
@@ -265,7 +267,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
                 dst_entry = self._get_entry(dst)
                 if tuple(dst.shape) != tuple(src.shape):
                     dst.resize_(list(src.shape))
-                    shards = self._plan_new_tensor(tuple(int(d) for d in src.shape))
+                    shards = self._plan_shards(tuple(int(d) for d in src.shape))
                     # Free old shards and rebind
                     old_sid = dst_entry.storage_id
                     self._register_entry(old_sid, tuple(int(d) for d in src.shape), dtype_to_name(dst.dtype), shards)
@@ -979,7 +981,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
         dst_entry = self._rebind_if_resized(dst, self._get_entry(dst))
         if tuple(dst.shape) != tuple(cpu_val.shape) and dst.storage_offset() == 0:
             dst.resize_(list(cpu_val.shape))
-            new_shards = self._plan_new_tensor(tuple(int(d) for d in cpu_val.shape))
+            new_shards = self._plan_shards(tuple(int(d) for d in cpu_val.shape))
             dst_entry = self._register_entry(
                 dst_entry.storage_id,
                 tuple(int(d) for d in cpu_val.shape),

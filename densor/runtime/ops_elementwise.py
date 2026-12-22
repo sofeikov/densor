@@ -1264,7 +1264,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         if self._is_base_view(out, out_entry):
             if tuple(int(d) for d in out.shape) != expected_shape:
                 out.resize_(list(expected_shape))
-                new_shards = self._plan_new_tensor(expected_shape)
+                new_shards = self._plan_shards(expected_shape)
                 out_entry = self._register_entry(
                     out_entry.storage_id,
                     expected_shape,

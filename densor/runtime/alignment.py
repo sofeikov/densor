@@ -23,6 +23,10 @@ _COPY_FROM_OPS = frozenset({"aten::_copy_from", "aten::_copy_from_and_resize"})
 _COPY_OPS = _COPY_FROM_OPS | {"aten::copy_"}
 _MAX_SLICE_REPLICAS = 8
 _REPLICATED_PRUNE_LEN = 256
+_SMALL_MOVE_BYTES = 64 * 1024
+"""A move of this size or less never takes an operation away from the stage worker."""
+_STAGE_PREFERENCE = 4
+"""The stage worker is used unless it needs more than this many times the bytes of the best worker."""
 
 
 @cache
@@ -103,25 +107,37 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         """
         pinned = [e for e in entries if e.pinned]
         if pinned:
-            self._tls.stage_worker = int(max(pinned, key=lambda e: e.nbytes).shards[0].worker_idx)
+            self._set_stage(max(pinned, key=lambda e: e.nbytes).shards[0].worker_idx)
         if targets:
             shards = [sh for t in targets for sh in self._get_entry(t).shards]
             workers = {int(sh.worker_idx) for sh in shards}
             return workers.pop() if len(workers) == 1 and len(shards) == len(targets) else None
+        stage = self._stage_worker()
         if pinned:
-            return self._stage_worker()
+            return stage
         if len(tensors) < 2:
             return None
-        single = [e for e in entries if len(e.shards) == 1]
-        stage = self._stage_worker()
-        on_stage = [e.nbytes for e in single if int(e.shards[0].worker_idx) == stage]
-        if on_stage:
+        sizes = [min(t.numel() * t.element_size(), e.nbytes) for t, e in zip(tensors, entries, strict=True)]
+        homes = [int(e.shards[0].worker_idx) if len(e.shards) == 1 else None for e in entries]
+        if None in homes:
             # Do not collect a large split tensor, such as an embedding table, on one worker.
-            split = [e.nbytes for e in entries if len(e.shards) > 1]
-            return stage if max(split, default=0) <= max(on_stage) else None
-        if len(single) != len(entries):
-            return None
-        return int(max(single, key=lambda e: e.nbytes).shards[0].worker_idx)
+            split = max(n for n, home in zip(sizes, homes, strict=True) if home is None)
+            on_stage = max((n for n, home in zip(sizes, homes, strict=True) if home == stage), default=-1)
+            return stage if stage is not None and split <= on_stage else None
+
+        def _bytes_to_move(worker: int) -> int:
+            """Return the operand bytes that ``worker`` does not hold yet."""
+            return sum(
+                n
+                for n, home, e in zip(sizes, homes, entries, strict=True)
+                if home != worker and not any(key[0] == worker for key in list(e.replicas))
+            )
+
+        cost = {home: _bytes_to_move(home) for home in homes if home is not None}
+        cheapest = min(cost, key=lambda w: cost[w])
+        if stage in cost and cost[stage] <= max(_SMALL_MOVE_BYTES, _STAGE_PREFERENCE * cost[cheapest]):
+            return stage
+        return cheapest
 
     def _is_fixed_out(self, out: torch.Tensor, reads: list[torch.Tensor]) -> bool:
         """Return whether an ``out=`` tensor must stay on its worker.
@@ -154,12 +170,12 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             key: Replica cache key.
             replica: Copy on another worker.
         """
-        if not entry.replicas:
-            refs: list[weakref.ref[StorageEntry]] = self._tls.__dict__.setdefault("replicated", [])
-            if len(refs) >= _REPLICATED_PRUNE_LEN:
-                refs[:] = [ref for ref in refs if (live := ref()) is not None and live.replicas]
-            refs.append(weakref.ref(entry))
-        entry.replicas[key] = replica
+        with self._replica_lock:
+            if not entry.replicas:
+                if len(self._replicated) >= _REPLICATED_PRUNE_LEN:
+                    self._replicated = [r for r in self._replicated if (live := r()) is not None and live.replicas]
+                self._replicated.append(weakref.ref(entry))
+            entry.replicas[key] = replica
 
     def _align_operands(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> tuple[Any, ...]:
         """Move the operands of an operation to one worker when pinned tensors are in use.

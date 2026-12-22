@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from typing import Any
 
@@ -101,6 +102,9 @@ class _RuntimeCore:
         self._tls: threading.local = threading.local()
         self._strict_mode: StrictMode = _resolve_strict_mode()
         self._has_pinned: bool = False
+        self._stage_epoch: int = 0
+        self._replica_lock: threading.Lock = threading.Lock()
+        self._replicated: list[weakref.ref[StorageEntry]] = []
 
 
     def get_strict_mode(self) -> StrictMode:
@@ -251,7 +255,11 @@ class _RuntimeCore:
         """Drain all queued async worker RPCs and propagate any deferred errors."""
         cluster = self._cluster
         if cluster is not None:
-            cluster.flush()
+            try:
+                cluster.flush()
+            except Exception:
+                self._end_stage()
+                raise
 
 
     def connect(
@@ -325,6 +333,7 @@ class _RuntimeCore:
                 self._endpoints = endpoints
                 cluster_changed = True
                 self._has_pinned = False
+                self._end_stage()
                 self._cluster = ClusterClient(
                     endpoints,
                     rpc_observer=self._on_rpc_complete,
@@ -346,6 +355,7 @@ class _RuntimeCore:
                 self._endpoints = discover_endpoints()
                 cluster_changed = True
                 self._has_pinned = False
+                self._end_stage()
                 self._cluster = ClusterClient(
                     self._endpoints,
                     rpc_observer=self._on_rpc_complete,
@@ -557,7 +567,16 @@ class _RuntimeCore:
         controller = self._p2p_ready()
         if controller is None:
             raise RuntimeError("P2P controller not ready")
-        return controller.dispatch_jobs(jobs)
+        group = frozenset(int(worker_idx) for worker_idx, _ in jobs)
+        if not controller.group_usable(group):
+            raise RuntimeError(f"P2P is paused for workers {sorted(group)} after a failed transfer")
+        try:
+            results = controller.dispatch_jobs(jobs)
+        except Exception:
+            controller.pause_group(group)
+            raise
+        controller.resume_group(group)
+        return results
 
 
     def _free_temp_shards(self, by_worker: dict[int, list[int]], *, fire_and_forget: bool = True) -> None:
@@ -785,24 +804,47 @@ class _RuntimeCore:
         Returns:
             Worker index, or ``None`` when no stage is active or its worker is unreachable.
         """
-        stage = getattr(self._tls, "stage_worker", None)
+        epoch, stage = getattr(self._tls, "stage", (-1, -1))
         cluster = self._cluster
-        if stage is None or cluster is None or stage >= len(cluster.workers) or cluster.workers[stage].is_degraded():
+        if (
+            epoch != self._stage_epoch
+            or cluster is None
+            or stage >= len(cluster.workers)
+            or cluster.workers[stage].is_degraded()
+        ):
             return None
         return int(stage)
 
 
+    def _set_stage(self, worker_idx: int) -> None:
+        """Record the worker of a pinned operation for this thread.
+
+        Args:
+            worker_idx: Worker that holds the pinned tensor.
+        """
+        self._tls.stage = (self._stage_epoch, int(worker_idx))
+
+
     def _end_stage(self) -> None:
-        """Clear the stage worker and its replicas after the controller reads a tensor value."""
-        self._tls.stage_worker = None
-        for ref in self._tls.__dict__.pop("replicated", ()):
-            entry = ref()
-            if entry is not None:
-                entry.replicas.clear()
+        """End the stage of every thread and drop all replicas.
+
+        This runs when the controller reads a value, when an operation fails, and on a new connection.
+        A worker can report a failed upload late, so no replica is kept after an error.
+        """
+        with self._replica_lock:
+            self._stage_epoch += 1
+            refs, self._replicated = self._replicated, []
+            for ref in refs:
+                entry = ref()
+                if entry is not None:
+                    entry.replicas.clear()
 
 
     def _plan_new_tensor(self, shape: tuple[int, ...]) -> list[ShardSpec]:
-        """Plan the shards of a new tensor, on the stage worker when a stage is active.
+        """Plan the shards of a new tensor during a stage.
+
+        A tensor that is split by default stays split, so that a large user tensor or optimizer
+        state does not fill one worker. A tensor with one shard goes to the stage worker.
 
         Args:
             shape: Logical tensor shape.
@@ -810,7 +852,11 @@ class _RuntimeCore:
         Returns:
             Planned shard descriptors.
         """
-        return self._plan_shards(shape, worker_idx=self._stage_worker())
+        shards = self._plan_shards(shape)
+        stage = self._stage_worker()
+        if stage is not None and len(shards) == 1:
+            shards[0].worker_idx = stage
+        return shards
 
 
     def _register_entry(
@@ -1017,6 +1063,7 @@ class _RuntimeCore:
                 )
             self._dispatch_rpc(items, fire_and_forget=True, op_name="aten::empty", call_site=call_site)
         except Exception as exc:
+            self._end_stage()
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
@@ -1376,7 +1423,7 @@ class _RuntimeCore:
         """
         src = cpu_tensor.detach().to(Backend.CPU).contiguous()
         shape_t = tuple(int(d) for d in src.shape)
-        shards = self._plan_new_tensor(shape_t)
+        shards = self._plan_shards(shape_t)
         t = self._wrap_shards(shape_t, src.dtype, shards)
         entry = self._get_entry(t)
         self._scatter_base_cpu(entry, src)
@@ -1709,7 +1756,7 @@ class _RuntimeCore:
             and (t.numel() * t.element_size() > entry.nbytes or _num_elements(entry.base_shape) == 0)
         ):
             shape_t = tuple(int(d) for d in t.shape)
-            new_shards = self._plan_new_tensor(shape_t)
+            new_shards = self._plan_shards(shape_t)
             return self._register_entry(entry.storage_id, shape_t, dtype_to_name(t.dtype), new_shards)
         return entry
 
@@ -1825,7 +1872,7 @@ class _RuntimeCore:
             if not self._is_base_view(out, out_entry):
                 return None
             out.resize_(list(expected_shape))
-            new_shards = self._make_shards_from_views(ref_views) if can_rebind else self._plan_new_tensor(expected_shape)
+            new_shards = self._make_shards_from_views(ref_views) if can_rebind else self._plan_shards(expected_shape)
             out_entry = self._register_entry(
                 out_entry.storage_id,
                 expected_shape,
@@ -1958,7 +2005,11 @@ class _RuntimeCore:
         """
         del device
         self.sweep_freed()
-        self._get_cluster().synchronize()
+        try:
+            self._get_cluster().synchronize()
+        except Exception:
+            self._end_stage()
+            raise
 
 
     def empty_cache(self) -> None:

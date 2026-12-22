@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import threading
 import unittest
 from typing import Any
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
 
 import densor
+from densor.client import WorkerError
 from densor.enums import RpcCommand
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
@@ -196,7 +199,6 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         self.cluster: LocalCluster = LocalCluster(num_workers=2, device="cpu")
         self.cluster.__enter__()
         self.addCleanup(self.cluster.__exit__, None, None, None)
-        densor.RUNTIME._end_stage()
 
     def test_cached_decode_runs_each_layer_on_its_worker(self) -> None:
         """Check the command order, the payload size, and the logits of a cached step."""
@@ -316,6 +318,110 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         densor.synchronize()
         self.assertEqual(len(densor.RUNTIME._storages), 0)
         self.assertEqual([w.info()["num_shards"] for w in densor.RUNTIME._get_cluster().workers], [0, 0])
+
+    def test_stage_ends_with_a_new_connection(self) -> None:
+        """Check that a stage of an earlier cluster does not place tensors on the next one."""
+        torch.mm(torch.randn(1, 4).to("densor:0"), _pin(torch.randn(4, 4), 1))
+        self.assertEqual(densor.RUNTIME._stage_worker(), 1)
+        densor.connect(self.cluster.endpoints)
+        self.assertIsNone(densor.RUNTIME._stage_worker())
+        self.assertFalse(densor.RUNTIME._has_pinned)
+
+    def test_large_new_tensors_stay_split_during_a_stage(self) -> None:
+        """Check that a second model and the optimizer state do not fill the stage worker."""
+        torch.mm(torch.randn(1, 4).to("densor:0"), _pin(torch.randn(4, 4), 1))
+        other = torch.nn.Linear(8, 8).to("densor:0")
+        for t in (other.weight, torch.zeros_like(other.weight), torch.randn(8, 4, device="densor:0")):
+            self.assertEqual(len(densor.RUNTIME._get_entry(t).shards), 2)
+
+    def test_backward_thread_does_not_keep_a_stage_or_replicas(self) -> None:
+        """Check that reading a gradient also ends the stage of the autograd thread."""
+        model = _pipeline(_TinyLM())
+        ids = torch.tensor([[1, 2, 3, 4]]).to("densor:0")
+        loss = model(ids)[0].sum()
+        loss.item()
+        loss.backward()
+        del loss
+        assert model.head.weight.grad is not None
+        model.head.weight.grad.cpu()
+        densor.RUNTIME.sweep_freed()
+        self.assertEqual([e for e in densor.RUNTIME._storages.values() if e.replicas], [])
+
+    def test_failed_move_does_not_stay_cached(self) -> None:
+        """Check that an operation works again after one failed upload of an operand."""
+        x, w = torch.randn(1, 4), torch.randn(4, 4)
+        xd, wd = x.to("densor:0"), _pin(w, 1)
+        densor.synchronize()
+        worker = self.cluster.workers[1]
+        handle, failed = worker._handle_command, []
+
+        def _fail_once(req: dict[str, Any], payload: Any) -> Any:
+            """Raise an out-of-memory error for the first upload."""
+            if not failed and req["cmd"] == RpcCommand.PUT:
+                failed.append(True)
+                raise RuntimeError("injected out of memory")
+            return handle(req, payload)
+
+        with mock.patch.object(densor.RUNTIME, "_p2p_reshard_copy", return_value=False):
+            with mock.patch.object(worker, "_handle_command", _fail_once), self.assertRaises(WorkerError):
+                torch.mm(xd, wd).cpu()
+            self.assertTrue(failed)
+            torch.testing.assert_close(torch.mm(xd, wd).cpu(), x @ w)
+
+    def test_failed_direct_transfer_pauses_p2p(self) -> None:
+        """Check that workers that cannot reach each other cost one failed attempt, not one per move."""
+        controller = densor.RUNTIME._p2p_ready()
+        assert controller is not None
+        w, wd = (t := torch.randn(4, 4)), _pin(t, 1)
+        with mock.patch.object(controller, "dispatch_jobs", side_effect=TimeoutError("no route")) as jobs:
+            for _ in range(3):
+                x = torch.randn(1, 4)
+                torch.testing.assert_close(torch.mm(x.to("densor:0"), wd).cpu(), x @ w)
+        self.assertEqual(jobs.call_count, 1)
+        group = frozenset({0, 1})
+        self.assertFalse(controller.group_usable(group))
+        controller.resume_group(group)
+        self.assertTrue(controller.group_usable(group))
+
+    def test_large_cache_on_another_worker_does_not_move(self) -> None:
+        """Check that attention runs next to a large cache that the user created elsewhere."""
+        q, kv, w = torch.randn(1, 2, 1, 8), torch.randn(1, 2, 4096, 8), torch.randn(8, 8)
+        kvd = kv.to("densor:0")
+        qd = (q.to("densor:0").view(2, 8) @ _pin(w, 1)).view(1, 2, 1, 8)
+        self.assertEqual((_worker_of(kvd), _worker_of(qd)), (0, 1))
+        out = F.scaled_dot_product_attention(qd, kvd, kvd)
+        self.assertEqual(_worker_of(out), 0)
+        torch.testing.assert_close(out.cpu(), F.scaled_dot_product_attention(q @ w, kv, kv))
+
+    def test_attention_backward_with_split_inputs_before_a_pinned_layer(self) -> None:
+        """Check gradients when split queries and longer keys feed a pinned weight."""
+        q, k, v = torch.randn(2, 2, 3, 4), torch.randn(2, 2, 9, 4), torch.randn(2, 2, 9, 4)
+        w = torch.randn(4, 4)
+        grads: list[list[torch.Tensor]] = []
+        for dev, weight in (("cpu", w), ("densor:0", _pin(w, 1))):
+            leaves = [t.detach().to(dev).requires_grad_() for t in (q, k, v)]
+            query, key, value = leaves
+            (F.scaled_dot_product_attention(query, key, value) @ weight).sum().backward()
+            grads.append([t.grad.cpu() for t in leaves if t.grad is not None])
+        torch.testing.assert_close(grads[1], grads[0])
+
+    def test_addmm_with_a_matrix_bias(self) -> None:
+        """Check a two-dimensional bias for each combination of split and pinned operands."""
+        m, a, b = torch.randn(4, 4), torch.randn(4, 4), torch.randn(4, 4)
+        for pins in itertools.product((None, 0, 1), repeat=3):
+            args = [t.to("densor:0") if p is None else _pin(t, p) for t, p in zip((m, a, b), pins, strict=True)]
+            torch.testing.assert_close(torch.addmm(*args).cpu(), torch.addmm(m, a, b), msg=str(pins))
+
+    def test_topk_into_a_view(self) -> None:
+        """Check ``out=`` tensors that the worker cannot write directly."""
+        x = torch.randn(4, 6)
+        want_v, want_i = torch.topk(x, 2, dim=1)
+        for xd in (x.to("densor:0"), _pin(x, 1)):
+            v = torch.empty(4, 2, device="densor:0")
+            i = torch.zeros(5, 4, dtype=torch.int64, device="densor:0")
+            torch.topk(xd, 2, dim=1, out=(v, i[:4, :2]))
+            torch.testing.assert_close((v.cpu(), i[:4, :2].cpu()), (want_v, want_i))
+            self.assertEqual(int(i.cpu()[4].abs().sum()), 0)
 
     def test_stage_is_local_to_a_thread_and_ends_with_a_read(self) -> None:
         """Check where new tensors go during a stage and after it."""

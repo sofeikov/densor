@@ -789,7 +789,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
             return None
         if tuple(int(d) for d in out_t.shape) != res_shape:
             out_t.resize_(list(res_shape))
-            new_shards = self._plan_new_tensor(res_shape)
+            new_shards = self._plan_shards(res_shape)
             out_entry = self._register_entry(
                 out_entry.storage_id,
                 res_shape,

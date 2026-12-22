@@ -109,6 +109,10 @@ class _MatmulConvOpsMixin(_CollectivesOpsMixin):
             if a_views is None:
                 return None
 
+        # A 2-D bias with more than one row uses the CPU path. Decide this before ``out`` gets new shards.
+        if bias is not None and bias.ndim == 2 and int(bias.shape[0]) > 1:
+            return None
+
         a_entry = self._get_entry(a)
         input_sids = {a_entry.storage_id} | ({self._get_entry(b).storage_id} if _is_densor(b) else set())
         if out is not None:
@@ -132,13 +136,11 @@ class _MatmulConvOpsMixin(_CollectivesOpsMixin):
             bias_views is not None
             and len(bias_views) == 1
             and bias_views[0]["shard"].worker_idx == a_views[0]["shard"].worker_idx
-            and not (bias.ndim == 2 and int(bias.shape[0]) > 1)
         )
         colocated = colocated_b and colocated_bias
 
         owner_pid = os.getpid()
-        has_2d_bias = bias is not None and bias.ndim == 2 and int(bias.shape[0]) > 1
-        if not colocated_b and not has_2d_bias and b_views is not None and self._p2p_ready() is not None:
+        if not colocated_b and b_views is not None and self._p2p_ready() is not None:
             target_workers = sorted({int(v["shard"].worker_idx) for v in a_views})
             p2p_temps = self._p2p_replicate_matrix(b, b_views, target_workers, dtype_to_name(a.dtype))
             if p2p_temps is not None:
@@ -240,9 +242,6 @@ class _MatmulConvOpsMixin(_CollectivesOpsMixin):
             bias_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
             if bias_cpu.dtype != a.dtype:
                 bias_cpu = bias_cpu.to(a.dtype)
-            # If bias is 2D with rows > 1, fall back to CPU so row-broadcasting stays exact
-            if bias_cpu.ndim == 2 and bias_cpu.shape[0] > 1:
-                return None
             bias_raw = pack_tensor(bias_cpu)
             bias_shape = list(bias_cpu.shape)
             bias_dtype = dtype_to_name(bias_cpu.dtype)

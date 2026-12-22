@@ -10,6 +10,7 @@ from concurrent.futures import Future, as_completed
 from typing import TYPE_CHECKING, Any
 
 from ..enums import P2PAlgorithm, RpcCommand
+from ..logging_utils import get_logger
 from .config import (
     p2p_disabled,
     resolve_p2p_algo,
@@ -47,6 +48,12 @@ def _non_wildcard_host(value: Any) -> str | None:
     return text
 
 
+logger = get_logger(__name__)
+
+_PAUSE_INITIAL_S = 30.0
+_PAUSE_MAX_S = 600.0
+
+
 class ControllerP2P:
     """Controller-side topology distributor and P2P job scheduler."""
 
@@ -73,6 +80,43 @@ class ControllerP2P:
             "fallbacks": 0,
         }
         self.last_error: str | None = None
+        self._paused: dict[frozenset[int], tuple[float, float]] = {}
+
+    def group_usable(self, workers: frozenset[int]) -> bool:
+        """Return whether direct transfers in a group of workers may be tried now.
+
+        Args:
+            workers: Indices of the workers that take part in a transfer.
+
+        Returns:
+            ``False`` while the group is paused after a failed transfer.
+        """
+        paused = self._paused.get(workers)
+        return paused is None or time.monotonic() >= paused[0]
+
+    def pause_group(self, workers: frozenset[int]) -> None:
+        """Stop direct transfers in a group for some time after a failure.
+
+        Workers that cannot reach each other make every transfer wait for a timeout. The pause
+        starts at 30 seconds and doubles with each failure, up to 10 minutes.
+
+        Args:
+            workers: Indices of the workers that took part in the failed transfer.
+        """
+        paused = self._paused.get(workers)
+        delay = _PAUSE_INITIAL_S if paused is None else min(_PAUSE_MAX_S, paused[1] * 2.0)
+        self._paused[workers] = (time.monotonic() + delay, delay)
+        logger.warning(
+            "Direct transfer between workers %s failed; the controller relays the data for %.0f s", sorted(workers), delay
+        )
+
+    def resume_group(self, workers: frozenset[int]) -> None:
+        """Forget earlier failures of a group after a transfer succeeds.
+
+        Args:
+            workers: Indices of the workers that took part in the transfer.
+        """
+        self._paused.pop(workers, None)
 
     def new_job_id(self, prefix: str = "p2p") -> str:
         """Generate a controller-unique P2P job identifier.
@@ -207,6 +251,7 @@ class ControllerP2P:
             self.algo = resolve_p2p_algo(worker_algos[0])
         self.ready = True
         self.last_error = None
+        self._paused.clear()
         return True
 
     def _poll_slice_seconds(self) -> float:

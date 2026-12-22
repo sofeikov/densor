@@ -275,49 +275,53 @@ class _Qwen4OpsMixin(_ElementwiseOpsMixin):
                 else [{"shard": views[0]["shard"], "view": None, "start": 0, "end": out_shape[0]}]
             )
             sid_set = {self._get_entry(self_t).storage_id}
-            can_worker = True
+            val_views: list[dict[str, Any]] | None = None
+            idx_views: list[dict[str, Any]] | None = None
             if values_out is not None and indices_out is not None:
                 val_views = self._resolve_out_views(ref_views, values_out, out_shape, self_t.dtype, input_sids=sid_set)
                 idx_views = self._resolve_out_views(ref_views, indices_out, out_shape, torch.int64, input_sids=sid_set)
-                if val_views is None or idx_views is None:
-                    can_worker = False
-            else:
+            # Use new shards for a result that cannot go straight into its ``out`` tensor.
+            val_direct, idx_direct = val_views is not None, idx_views is not None
+            if val_views is None:
                 val_views = self._shards_to_views(self._make_shards_from_views(ref_views))
+            if idx_views is None:
                 idx_views = self._shards_to_views(self._make_shards_from_views(ref_views))
-            if can_worker:
-                assert val_views is not None and idx_views is not None
-                items = [
-                    (
-                        v["shard"].worker_idx,
-                        {
-                            "cmd": RpcCommand.TOPK,
-                            "in_id": v["shard"].shard_id,
-                            "in_view": v["view"],
-                            "k": k_int,
-                            "dim": norm_dim,
-                            "largest": largest,
-                            "sorted": sorted_flag,
-                            "return_result": False,
-                            "val_out_id": vv["shard"].shard_id,
-                            "val_out_view": vv["view"],
-                            "idx_out_id": iv["shard"].shard_id,
-                            "idx_out_view": iv["view"],
-                            "session_id": self.session_id,
-                            "owner_pid": owner_pid,
-                            "start": vv["start"],
-                            "end": vv["end"],
-                        },
-                        b"",
-                    )
-                    for v, vv, iv in zip(views, val_views, idx_views, strict=True)
-                ]
-                self._dispatch_rpc(items, fire_and_forget=True)
-                if values_out is not None and indices_out is not None:
-                    return values_out, indices_out
-                return (
-                    self._wrap_shards(out_shape, self_t.dtype, [vv["shard"] for vv in val_views]),
-                    self._wrap_shards(out_shape, torch.int64, [iv["shard"] for iv in idx_views]),
+            items = [
+                (
+                    v["shard"].worker_idx,
+                    {
+                        "cmd": RpcCommand.TOPK,
+                        "in_id": v["shard"].shard_id,
+                        "in_view": v["view"],
+                        "k": k_int,
+                        "dim": norm_dim,
+                        "largest": largest,
+                        "sorted": sorted_flag,
+                        "return_result": False,
+                        "val_out_id": vv["shard"].shard_id,
+                        "val_out_view": vv["view"],
+                        "idx_out_id": iv["shard"].shard_id,
+                        "idx_out_view": iv["view"],
+                        "session_id": self.session_id,
+                        "owner_pid": owner_pid,
+                        "start": vv["start"],
+                        "end": vv["end"],
+                    },
+                    b"",
                 )
+                for v, vv, iv in zip(views, val_views, idx_views, strict=True)
+            ]
+            self._dispatch_rpc(items, fire_and_forget=True)
+            vals = values_out if val_direct else self._wrap_shards(out_shape, self_t.dtype, [v["shard"] for v in val_views])
+            idxs = indices_out if idx_direct else self._wrap_shards(out_shape, torch.int64, [v["shard"] for v in idx_views])
+            assert vals is not None and idxs is not None
+            if values_out is None or indices_out is None:
+                return vals, idxs
+            if not val_direct and self._copy_cpu_to_out(self._gather_cpu_tensor(vals), values_out) is None:
+                return None
+            if not idx_direct and self._copy_cpu_to_out(self._gather_cpu_tensor(idxs), indices_out) is None:
+                return None
+            return values_out, indices_out
 
         # Multi-shard dim == 0 two-stage distributed topk
         if k_int == 0:
