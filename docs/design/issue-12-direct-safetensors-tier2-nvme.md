@@ -35,6 +35,7 @@ For 0-d tensors (read via `get_tensor(name)`) and tensors whose dim-0 is smaller
 - `densor.load_safetensors(source, *, device="densor:0", dtype=None, tier=None, prefetch=False, revision=None, cache_dir=None, local_files_only=False, token=None, chunk_size=512, keys=None, worker_path_map=None) -> dict[str, torch.Tensor]`
   - Accepts a single file, a directory containing `model.safetensors` / `model.safetensors.index.json` / `*.safetensors`, a sequence of files, a `model.safetensors.index.json` path, or a HuggingFace repo id (resolved via `huggingface_hub.snapshot_download(..., allow_patterns=["*.safetensors", "model.safetensors.index.json"])`).
   - Validates `torch.device(device).type == "densor"`, enforces a `100 MiB` header-size cap and non-negative integer dimensions/offsets in `parse_safetensors_header`, and validates `model.safetensors.index.json` entries stay strictly within the index directory (`is_relative_to`, rejecting `..` and absolute paths).
+  - Accepts a shard link out of the index directory only when it points into the blob directories of the same HuggingFace cache: `models--<id>/blobs/<hash>`, or `blobs/<xx>/<hash>` for files that newer `huggingface_hub` versions share between models. *Example:* `Qwen2.5-7B` has four shard files, and each one links to `hub/blobs/<xx>/<hash>`.
   - Optional `dtype` converts only floating-point non-FP8 tensors on workers (preserving `float8_e4m3fn` / `float8_e5m2` quantized weights alongside integer/boolean buffers unless `dtype` itself is FP8).
   - Optional `keys` filters tensors before planning shards or dispatching `LOAD_SHARDS`.
   - Multi-host resolution:
@@ -53,9 +54,10 @@ For 0-d tensors (read via `get_tensor(name)`) and tensors whose dim-0 is smaller
 New `RpcCommand` members:
 
 - `LOAD_SHARDS`: request body `{"cmd": "LOAD_SHARDS", "shards": [ShardLoadSpec, ...]}` where each spec carries `shard_id`, `path`, `name`, `start`, `end`, `shape`, `dtype`, optional `tier`, optional `hf_*` coordinates, plus standard `storage_id` / `session_id` / `owner_pid`. Workers validate regular-file `.safetensors` (or resolved HF blob) paths and optional `--allowed-load-roots` / `DENSOR_ALLOWED_LOAD_ROOTS`, group specs by resolved file path, open each file **once** per chunk with `safe_open`, perform slicing/casting/Tier-2 file writes **outside `DensorWorker.lock`** (never starving `HEARTBEAT`/`INFO`), and acquire `DensorWorker.lock` only for budget checks and `ShardStore` commits. Missing local files return `{"shard_id": sid, "missing_file": True, "path": path}` so the controller streams only those slices.
+- The worker looks up each file once for each request, not once for each tensor. *Example:* macOS asks the automounter about every path below `/home`, which takes about 100 ms. A Mac worker that gets 146 tensors in four files under `/home/user/.cache` does four lookups.
 - `PREFETCH`: request body `{"cmd": "PREFETCH", "shard_ids": [...]}` deduplicates and bounds Tier-2 shard IDs against Tier-1 `ram_budget` in the worker's background prefetch queue and returns immediately.
 
-Loader dispatch groups specs per worker in bounded chunks (`chunk_size=512`) and issues them in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
+Loader dispatch groups specs per worker in bounded chunks (`chunk_size=512` shards, and at most 1 GiB to read from the source type or to store; a larger shard gets its own request). The request carries `read_bytes`, and the client waits 60 s plus the time to read these bytes at 4 MB/s. *Example:* a 1 GiB request can take 328 s. When a worker without the file can download it from the HuggingFace Hub, the size of the file is added. The dispatcher issues the requests in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
 
 ---
 
