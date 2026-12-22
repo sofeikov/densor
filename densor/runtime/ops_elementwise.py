@@ -34,6 +34,7 @@ from .config import (
     _FLOAT_ONLY_UNARY_OPS,
     _SCALAR_UNARY_OPS,
     ShardSpec,
+    _check_index_range,
     _is_densor,
     _normalize_dims,
     _num_elements,
@@ -1559,6 +1560,8 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         dim: int,
         index: torch.Tensor,
         out: torch.Tensor | None = None,
+        *,
+        wrap_negative: bool = False,
     ) -> torch.Tensor | None:
         """Execute distributed ``aten::index_select`` (zero-comm for ``dim != 0`` or sharded lookup).
 
@@ -1567,6 +1570,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
             dim: Axis along which elements are selected.
             index: 1-D integer index tensor (densor or CPU).
             out: Optional destination ``out=`` tensor.
+            wrap_negative: Count a negative index from the end, as ``x[index]`` does.
 
         Returns:
             Selected densor tensor, or ``None`` if CPU fallback is needed.
@@ -1585,7 +1589,11 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         idx_local = self._shard_on_worker(index, int(views[0]["shard"].worker_idx)) if len(views) == 1 else None
         idx_raw = b""
         if idx_local is None:
-            idx_raw = pack_tensor(self._gather_cpu_tensor(index) if _is_densor(index) else index.detach().to(Backend.CPU))
+            idx_cpu = self._gather_cpu_tensor(index) if _is_densor(index) else index.detach().to(Backend.CPU)
+            if wrap_negative:
+                idx_cpu = torch.where(idx_cpu < 0, idx_cpu + t_shape[norm_dim], idx_cpu)
+            _check_index_range(idx_cpu, t_shape[norm_dim])
+            idx_raw = pack_tensor(idx_cpu)
         owner_pid = os.getpid()
 
         if norm_dim != 0 or len(views) == 1:
@@ -1616,6 +1624,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                         "index_view": idx_local["view"] if idx_local is not None else None,
                         "index_shape": list(index.shape),
                         "index_dtype": dtype_to_name(index.dtype),
+                        "wrap_negative": wrap_negative and idx_local is not None,
                         "session_id": self.session_id,
                         "owner_pid": owner_pid,
                         "start": ov["start"],
