@@ -78,7 +78,7 @@ class BlockProductTests(unittest.TestCase):
             _small_blocks(),
             mock.patch.object(matmul, "_product_in_blocks", side_effect=original) as blocks,
         ):
-            for rows, dtype, calls in ((256, torch.bfloat16, 2), (255, torch.bfloat16, 0), (256, torch.float16, 0)):
+            for rows, dtype, calls in ((512, torch.bfloat16, 2), (511, torch.bfloat16, 0), (512, torch.float16, 0)):
                 with self.subTest(rows=rows, dtype=dtype):
                     blocks.reset_mock()
                     x, weight, bias = (torch.randn(*s).to(dtype) for s in ((1, rows, 50), (30, 50), (30,)))
@@ -89,6 +89,11 @@ class BlockProductTests(unittest.TestCase):
                     ):
                         torch.testing.assert_close(result.double(), expected, rtol=2**-6, atol=0.02)
                     self.assertEqual(blocks.call_count, calls)
+            a, b = torch.randn(512, 50).to("mps", torch.bfloat16), torch.randn(50, 30).to("mps", torch.bfloat16)
+            for rows, calls in ((1, 0), (2, 1)):
+                blocks.reset_mock()
+                matmul.matrix_product(a.repeat(rows, 1), b)
+                self.assertEqual(blocks.call_count, calls)
 
 
 class SharedHeadsTests(unittest.TestCase):

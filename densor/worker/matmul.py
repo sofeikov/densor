@@ -6,9 +6,10 @@ import torch
 
 from ..enums import Backend
 
-# A bfloat16 product on MPS with at least this number of rows is faster in float32 blocks. The
-# product becomes slow for wider blocks, and the number of outputs limits the memory of a block.
-_MPS_BLOCK_MIN_ROWS: int = 256
+# A bfloat16 product on MPS with at least this number of rows is faster in float32 blocks. The first
+# number is for a weight with contiguous outputs, as in ``Linear``, and the second for other weights.
+_MPS_BLOCK_MIN_ROWS: tuple[int, int] = (512, 1024)
+# The product becomes slow for wider blocks, and the number of outputs limits the memory of a block.
 _MPS_BLOCK_ROWS: int = 2048
 _MPS_BLOCK_INPUTS: int = 3584
 _MPS_BLOCK_OUTPUTS: int = 4096
@@ -29,7 +30,7 @@ def _uses_float32_blocks(a: torch.Tensor, b: torch.Tensor) -> bool:
         and b.device.type == Backend.MPS
         and a.dtype == b.dtype == torch.bfloat16
         and a.ndim == b.ndim == 2
-        and a.shape[0] >= _MPS_BLOCK_MIN_ROWS
+        and a.shape[0] >= _MPS_BLOCK_MIN_ROWS[b.stride(0) > b.stride(1)]
         and a.shape[1] == b.shape[0] > 0
         and b.shape[1] > 0
     )
@@ -60,7 +61,9 @@ def _product_in_blocks(
             total: torch.Tensor | None = None
             for first in range(0, inputs, _MPS_BLOCK_INPUTS):
                 part = slice(first, first + _MPS_BLOCK_INPUTS)
-                product = torch.mm(a[lines, part].float(), b[part, columns].float())
+                # The MPS product is faster if each output of the block is contiguous in memory.
+                weight = b[part, columns].t().contiguous().float()
+                product = torch.mm(a[lines, part].float(), weight.t())
                 total = product if total is None else total.add_(product)
             assert total is not None
             if alpha != 1:

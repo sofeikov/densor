@@ -28,10 +28,10 @@ A timer around each command of the Mac worker (`Qwen/Qwen2.5-7B`, `bfloat16`, 1,
 
 ### 3.2 Matrix products in blocks
 
-`matrix_product(a, b)` in `densor/worker/matmul.py` replaces `torch.mm` and `torch.addmm` in the `MM` command, in replay, and in the loop over the experts of a mixture-of-experts model. For `bfloat16` operands on MPS with 256 rows or more, it does this:
+`matrix_product(a, b)` in `densor/worker/matmul.py` replaces `torch.mm` and `torch.addmm` in the `MM` command, in replay, and in the loop over the experts of a mixture-of-experts model. For large `bfloat16` operands on MPS, it does this:
 
 1. Divide the product into blocks of at most 2,048 rows, 3,584 inputs, and 4,096 outputs.
-2. Convert the two parts of a block to `float32` and multiply them.
+2. Convert the two parts of a block to `float32` and multiply them. The part of the weight keeps the numbers of one output next to each other, because MPS is slower with the other order (68 ms in place of 44 ms for one large product).
 3. Add the blocks that have the same rows and outputs. Then apply `alpha`, `beta`, and the bias.
 4. Round the result to `bfloat16`, and write it into the output.
 
@@ -47,7 +47,7 @@ All other cases call `torch.mm` or `torch.addmm` as before.
 
 Blocks also limit the memory. One block needs at most 59 MB for its part of the weight.
 
-**Why 256 rows.** Below this number, the conversion of the weight takes more time than the faster product saves. A step for one token uses the `bfloat16` product.
+**When blocks run.** The conversion of the weight takes time, so blocks need enough rows: 512 rows if the numbers of one output are contiguous, as in a `Linear` layer, and 1,024 rows for the other order. A step for one token always uses the `bfloat16` product.
 
 ## 4. Results of the product
 
@@ -61,7 +61,7 @@ MPS already calculates a `bfloat16` product with `float32` sums. One `float32` b
 ## 6. Limits
 
 - The rules come from measurements on an M1 Pro. A newer chip with `bfloat16` arithmetic can have another best form.
-- Short prompts of fewer than 256 tokens do not become faster.
+- Prompts of fewer than 512 tokens keep the old products.
 
 ## 7. Verification
 
