@@ -185,8 +185,9 @@ class _WorkerCore:
         self.require_allowed_load_roots: bool = bool(require_allowed_load_roots)
         self._hf_file_cache: dict[tuple[str, str | None, str, bool], Path] = {}
 
+        free_vram = 0
         if self.backend == Backend.CUDA:
-            _, total_vram = torch.cuda.mem_get_info(self.device)
+            free_vram, total_vram = torch.cuda.mem_get_info(self.device)
             device_name = torch.cuda.get_device_name(self.device)
         elif self.backend == Backend.MPS:
             total_vram = int(torch.mps.recommended_max_memory())
@@ -207,6 +208,7 @@ class _WorkerCore:
             device=self.device,
             total_vram=int(total_vram),
             host_ram_total=int(host_ram_total),
+            free_vram=int(free_vram),
             vram_budget=vram_budget,
             ram_budget=ram_budget,
             sync_fn=self._sync_device,

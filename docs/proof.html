@@ -118,7 +118,7 @@
 
         <h2 id="tiered-proof">Proof 3 — 32 GiB Tier-0 VRAM + Tier-1 pinned RAM + MPS</h2>
         <p>
-          Allocating eight 4 GiB <code>float32</code> tensors (<strong>32.0 GiB total</strong>, <code>16.0 GiB</code> per worker) exceeds the RTX 5070 Ti's 85% Tier-0 high-water cap (<code>14,116,913,152</code> bytes), automatically spilling two 2 GiB shards (<code>4,294,967,296</code> bytes, 100% page-locked via <code>pin_memory=True</code>) to Ubuntu DDR5 Tier-1 RAM while Mac M1 Pro holds <code>16.0 GiB</code> in unified MPS memory. Touching tensor 0 afterward promotes it back over bulk async H2D DMA (<code>promotions=1</code>, <code>(xs[0] * 2.0).sum() == 2147483648.0</code>, diff <code>0.0</code>), and dropping references returns both nodes to <code>0</code> shards and <code>0</code> Tier-0/Tier-1 bytes:
+          Allocating eight 4 GiB <code>float32</code> tensors (<strong>32.0 GiB total</strong>, <code>16.0 GiB</code> per worker) exceeds the Tier-0 cap of the RTX 5070 Ti (85% in this run, <code>14,116,913,152</code> bytes; the default is now larger), automatically spilling two 2 GiB shards (<code>4,294,967,296</code> bytes, 100% page-locked via <code>pin_memory=True</code>) to Ubuntu DDR5 Tier-1 RAM while Mac M1 Pro holds <code>16.0 GiB</code> in unified MPS memory. Touching tensor 0 afterward promotes it back over bulk async H2D DMA (<code>promotions=1</code>, <code>(xs[0] * 2.0).sum() == 2147483648.0</code>, diff <code>0.0</code>), and dropping references returns both nodes to <code>0</code> shards and <code>0</code> Tier-0/Tier-1 bytes:
         </p>
         <pre class="code"><code>Sun Dec 13 19:31:47 2026       
 +-----------------------------------------------------------------------------------------+

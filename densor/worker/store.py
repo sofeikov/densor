@@ -26,6 +26,7 @@ from ..logging_utils import get_logger
 from .hardware import (
     DEFAULT_CUDA_RAM_FRACTION,
     DEFAULT_CUDA_VRAM_HIGH_WATER,
+    DEFAULT_CUDA_VRAM_RESERVE,
     _is_oom_error,
 )
 
@@ -616,6 +617,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         device: torch.device,
         total_vram: int,
         host_ram_total: int,
+        free_vram: int = 0,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
         vram_high_water: float = DEFAULT_CUDA_VRAM_HIGH_WATER,
@@ -634,9 +636,11 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             device: Target PyTorch execution device for Tier-0 shards.
             total_vram: Physical or recommended Tier-0 memory capacity in bytes.
             host_ram_total: Total host system RAM in bytes.
+            free_vram: Device memory in bytes that is free when the worker starts (``0`` when unknown).
             vram_budget: Optional Tier-0 cap (``None`` uses backend policy, ``0`` disables Tier-1).
             ram_budget: Optional Tier-1 cap (``None`` uses backend policy, ``0`` disables Tier-1).
-            vram_high_water: Default CUDA Tier-0 high-water fraction before LRU eviction.
+            vram_high_water: Smallest default CUDA Tier-0 budget, as a fraction of ``total_vram``. The
+                default is the free memory minus ``DEFAULT_CUDA_VRAM_RESERVE`` when that is larger.
             ram_fraction: Default CUDA Tier-1 host RAM fraction when ``ram_budget`` is ``None``.
             sync_fn: Optional device synchronization callback.
             empty_cache_fn: Optional driver cache-flush callback.
@@ -690,6 +694,12 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         vb = int(vram_budget) if vram_budget is not None else None
         rb = int(ram_budget) if ram_budget is not None else None
 
+        # The reserve is for temporary tensors, which the budget does not count.
+        default_vram_budget = (
+            max(1, int(self.total_vram * vram_high_water), int(free_vram) - DEFAULT_CUDA_VRAM_RESERVE)
+            if self.total_vram > 0
+            else None
+        )
         if vb == 0 or (rb == 0 and not self.tier2_enabled):
             self.tier1_enabled: bool = False
             self.explicit_vram_budget: bool = False
@@ -703,7 +713,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 self.vram_budget = vb
             elif self.backend == Backend.CUDA:
                 self.explicit_vram_budget = False
-                self.vram_budget = max(1, int(self.total_vram * vram_high_water)) if self.total_vram > 0 else None
+                self.vram_budget = default_vram_budget
             else:
                 self.explicit_vram_budget = False
                 self.vram_budget = None
@@ -715,7 +725,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         elif self.backend == Backend.CUDA:
             self.tier1_enabled = True
             self.explicit_vram_budget = False
-            self.vram_budget = max(1, int(self.total_vram * vram_high_water)) if self.total_vram > 0 else None
+            self.vram_budget = default_vram_budget
             if rb is not None:
                 self.ram_budget = rb
             elif self.host_ram_total > 0:
