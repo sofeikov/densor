@@ -1,0 +1,103 @@
+# Worker Hot Path and Cached-Decode Benchmark
+
+- **Related issues:** [#14](https://github.com/sofeikov/densor/issues/14) (estimator and planner), [#4](https://github.com/sofeikov/densor/issues/4) (placement algebra)
+- **Scope:** worker bookkeeping cost, colocated broadcast operands, `cat` with an empty first tensor, and a KV-cached decode benchmark. No placement rule changes.
+
+## 1. Problem
+
+A placement planner chooses between layouts by comparing their run time. Today, worker bookkeeping hides that difference. `Qwen/Qwen2.5-0.5B` needs about 620-680 ms per cached token on one RTX 5070 Ti worker with no network in the path. Native CUDA needs 6.4 ms.
+
+Per-command timing on the worker found three causes:
+
+1. **Flush on free.** A `FREE` of 1 MiB or more runs `gc.collect()`, two device syncs, and `empty_cache()`. A 512-token prefill frees many such buffers. This took 7.3 s of an 8.1 s prefill.
+2. **Byte totals by full scan.** `ShardStore.tier0_bytes()` adds up every live shard. Each `ALLOC_EMPTY` calls it twice. The free-VRAM check also builds the full `torch.cuda` statistics dictionary twice. `ALLOC_EMPTY` costs about 0.35 ms, and one token needs about 970 of them.
+3. **Small operands travel through the controller.** `weight * x` in an RMSNorm gathers `weight` to the controller and sends it back, even when `weight` and `x` are on the same worker. This blocks for a flush and a `GET`, 49 times per token on a 24-layer model.
+
+Two gaps also stop us from measuring the right thing:
+
+4. **Cached decode fails on a one-worker cluster.** `torch.cat([empty(0), k], dim=-2)` returns shape `(1,)`. HuggingFace `DynamicCache` makes this call on the first update.
+5. **No cached-decode benchmark.** `scripts/diagnose_qwen.py` uses `use_cache=False`, so its decode numbers are full forward passes.
+
+## 2. Design
+
+### 2.1 Release driver memory when idle
+
+`FREE` returns freed blocks to the PyTorch allocator only. The next allocation reuses them without a driver call.
+
+The worker still gives memory back to the driver in these cases:
+
+- The controller asks for it: `densor.empty_cache()` sends `FREE` with no shard IDs, or a request sets `empty_cache`.
+- A session is reaped or collected with `GC`.
+- An eviction or an out-of-memory retry needs it. This is unchanged.
+- **New:** the worker has been idle for `idle_release_s` (default 1 s) and at least 1 MiB was freed since the last release. The existing reaper thread does this check.
+
+For example, `del x` on a 1 GiB tensor returns the memory to the driver one to two seconds later, not at once. During a decode loop the worker is never idle that long, so no release runs.
+
+Heartbeats, `PING`, and `INFO` do not count as activity. A dashboard that polls the worker does not block the release.
+
+### 2.2 Running byte totals
+
+`ByteCountedTier` is an `OrderedDict` that keeps the byte size of each entry and a running total. All three tiers use it. `tier0_bytes()`, `tier1_bytes()`, and `tier2_bytes()` become O(1).
+
+The counter is inside the mapping, not beside it. Code in `core.py` and `safetensors.py` writes to `store.tier0`, `store.tier1`, and `store.tier2` directly, and those writes stay correct with no change at the call site.
+
+Example: `tier[7] = t` with a 256-byte tensor adds 256. A second `tier[7] = u` with a 100-byte tensor subtracts 256 and adds 100.
+
+### 2.3 Cheap free-VRAM check
+
+`evict_for_budget` asks the driver for free memory first (`torch.cuda.mem_get_info`, about 3 us). If the request fits, the check ends. Only a possible shortage reads the allocator's cached headroom, with one `memory_stats_as_nested_dict` call. The eviction decision does not change.
+
+### 2.4 Broadcast operands by reference
+
+`_handle_binary` sends the shard ID of a small operand when all of these are true:
+
+- the large operand has exactly one shard view;
+- the small operand has exactly one shard view, on the same worker;
+- both dtypes match, or the op is `masked_fill`;
+- the op does not write to the storage of the small operand.
+
+The `BINARY` command already accepts both `a_id` and `b_id`, so the wire format does not change and older workers keep working. In every other case the current gather path runs.
+
+The worker now sizes the output from the larger operand. Before, it used `a`, which can now be the small one.
+
+`aten::rms_norm` and `aten::native_layer_norm` still gather their weights. They need a new request field, and an older worker would ignore it and skip the weight. HuggingFace Llama and Qwen models use the `weight * x` form.
+
+### 2.5 `cat` with empty 1-D tensors
+
+PyTorch ignores 1-D tensors of size 0 in `cat`, whatever the other shapes are. `_handle_cat` now removes them before it reads the rank and the split, if at least one other tensor remains. The dtype check still covers every input.
+
+### 2.6 Benchmark
+
+`scripts/benchmark_decode.py` loads a HuggingFace causal LM and reports prefill time and cached time per token.
+
+- **Placements:** `native`, `even`, `single`, and `pipeline`.
+- **Per case:** median and p90 ms per token, wire bytes, RPC count, and fallback ops, all per token, plus the token IDs.
+- **Check:** all placements of the same prompt must produce the same tokens. A mismatch gives exit code 1.
+- **Isolation:** the native case runs in a subprocess without `import densor`.
+
+## 3. Concurrency and errors
+
+- `ByteCountedTier` has no lock. `DensorWorker.lock` guards every write, as before.
+- The idle release takes `DensorWorker.lock` and checks the idle time again under it. A command that arrives during a release waits for it, once per idle period.
+- An error in the idle release does not stop the reaper thread. It is logged.
+- `BINARY` with two shard IDs protects both shards from eviction. This is existing behavior.
+
+## 4. Edge cases
+
+- **In-place tensors.** Shards do not change size in place, so the size stored at insert stays correct.
+- **Another process needs the GPU.** Cached blocks stay reserved during active work. `densor.empty_cache()` releases them at once.
+- **0-D operands.** They pass by reference like other small operands, and PyTorch promotion rules apply on the worker.
+- **`x -= x[0]`.** The small operand shares storage with the target, so the gather path runs and the result does not change.
+- **All `cat` inputs are empty.** The current path runs.
+
+## 5. Compatibility
+
+No wire change and no public API change. The visible difference is that `nvidia-smi` shows freed memory after a short idle period.
+
+## 6. Verification
+
+1. **Accounting:** random insert, replace, pop, evict, and promote operations keep each total equal to a full scan.
+2. **Free path:** a large `FREE` runs no release. Idle time runs exactly one. `densor.empty_cache()` runs one at once. `INFO` polling does not delay it.
+3. **Broadcast:** colocated `weight * x` sends no `GET` and matches CPU, for both operand orders, views, 0-D, `out=`, in-place, and `masked_fill`. An aliasing in-place op still matches CPU.
+4. **`cat`:** an empty first tensor matches CPU on one and two workers, with no `GET` when pinned.
+5. **Real model:** `scripts/benchmark_decode.py` on the RTX 5070 Ti, before and after, and on the RTX and Mac pair. Target: at most 110 ms per cached token on one RTX worker, with tokens equal to native.
