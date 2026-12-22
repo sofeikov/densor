@@ -495,6 +495,36 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
             _reset_runtime()
             _stop_worker(w0, s0, t0, stop0)
 
+    def test_heartbeats_continue_while_other_threads_are_blocked(self) -> None:
+        """Blocked compute calls and a blocked sweeper do not stop the lease heartbeats."""
+        workers = [_start_worker(f"blocked-w{i}") for i in range(2)]
+        release = threading.Event()
+        try:
+            densor.connect(
+                [{"name": f"blocked-w{i}", "host": "127.0.0.1", "port": w[2]} for i, w in enumerate(workers)],
+                heartbeat_interval_s=0.05,
+            )
+            runtime = densor.RUNTIME
+            cluster = runtime._cluster
+            assert cluster is not None
+            for _ in range(16):
+                cluster._pool.submit(release.wait, 10.0)
+            with mock.patch.object(runtime, "sweep_freed", side_effect=lambda: release.wait(10.0)) as sweep:
+                deadline = time.monotonic() + 5.0
+                while not sweep.called and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(sweep.called)
+                blocked_at = time.time()
+                while (runtime._last_heartbeat_at or 0.0) <= blocked_at and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertGreater(runtime._last_heartbeat_at or 0.0, blocked_at)
+                release.set()
+        finally:
+            release.set()
+            _reset_runtime()
+            for worker, sock, _port, thread, stop in workers:
+                _stop_worker(worker, sock, thread, stop)
+
     def test_heartbeat_replaces_a_dead_idle_compute_socket(self) -> None:
         """After a restart, a heartbeat drops the dead compute socket before the next operation."""
         w0, s0, p0, t0, stop0 = _start_worker("restart-w0")
