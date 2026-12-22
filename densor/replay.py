@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gc
 import itertools
 import json
@@ -18,7 +19,7 @@ import torch
 from .client import ClusterClient, WorkerError, fold_redundant_alloc
 from .enums import RpcCommand
 from .logging_utils import get_logger
-from .protocol import dtype_to_name
+from .protocol import dtype_to_name, pack_tensor
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
@@ -28,6 +29,10 @@ _FREE_GROUP: int = 64
 _FREE_DELAY: int = 16
 _FIXED_KEYS: frozenset[str] = frozenset({"storage_id"})
 _NON_SHARD_ID_KEYS: frozenset[str] = frozenset({"storage_id", "session_id", "owner_pid", "job_id", "peer_id"})
+# A command only reads the shards in these fields. It can write to the shard in each other ID field.
+_INPUT_KEYS: frozenset[str] = frozenset(
+    {"a_id", "b_id", "bias_id", "in_id", "in_ids", "index_id", "k_id", "mask_id", "q_id", "src_id", "weight_id"}
+)
 
 
 class ReplayError(RuntimeError):
@@ -66,7 +71,7 @@ class StepArgument:
         Returns:
             Values in row order.
         """
-        return cls(dtype_to_name(tensor.dtype), tensor.element_size(), _tensor_bytes(tensor))
+        return cls(dtype_to_name(tensor.dtype), tensor.element_size(), pack_tensor(tensor))
 
 
 @dataclass
@@ -99,16 +104,29 @@ class RecordedStep:
 
 @dataclass(frozen=True)
 class DataSource:
-    """Origin of the bytes of a payload."""
+    """Origin of the bytes of a payload.
+
+    ``equal`` has the responses that have the same bytes as a constant payload.
+    """
 
     command: int | None = None
     previous_step: bool = False
     constant: bytes = b""
     growth: tuple[int, ...] | None = None
     argument: tuple[int, int, int] | None = None
+    equal: tuple[int, ...] = ()
+
+    @property
+    def fixed(self) -> bool:
+        """Return whether the bytes are the same in each step.
+
+        Returns:
+            ``True`` for a constant.
+        """
+        return self.command is None and self.argument is None and self.growth is None
 
     def value(self, step: int, arguments: list[bytes]) -> bytes:
-        """Return the bytes of a source that does not read a response.
+        """Return the bytes of an argument or of values that grow.
 
         Args:
             step: Step number after the last recorded step.
@@ -120,8 +138,7 @@ class DataSource:
         if self.argument is not None:
             number, start, size = self.argument
             return arguments[number][start : start + size]
-        if self.growth is None:
-            return self.constant
+        assert self.growth is not None
         base = _as_int64(self.constant)
         return _int64_bytes([b + step * g for b, g in zip(base, self.growth, strict=True)])
 
@@ -143,22 +160,9 @@ class StepTrace:
 
     segments: list[SegmentPlan]
     result: int
-    guards: dict[int, bytes]
     argument_guards: list[tuple[int, int, bytes]]
     last_responses: dict[int, bytes]
     shards_per_step: int
-
-
-def _tensor_bytes(tensor: torch.Tensor) -> bytes:
-    """Return the raw bytes of a CPU tensor.
-
-    Args:
-        tensor: Tensor of any type.
-
-    Returns:
-        Bytes in row order.
-    """
-    return tensor.contiguous().view(-1).view(torch.uint8).numpy().tobytes()
 
 
 def _as_int64(raw: bytes) -> list[int]:
@@ -185,15 +189,15 @@ def _int64_bytes(values: list[int]) -> bytes:
     return b"".join(v.to_bytes(8, "little", signed=True) for v in values)
 
 
-def _shard_refs(value: Any, key: str = "") -> Iterator[int]:
-    """Yield every shard ID in a request.
+def _shard_refs(value: Any, key: str = "") -> Iterator[tuple[str, int]]:
+    """Yield every shard ID in a request with the name of its field.
 
     Args:
         value: Request or a value in it.
         key: Name of the field that holds ``value``.
 
     Yields:
-        Shard IDs of inputs, outputs, and freed shards.
+        Field names and shard IDs of inputs, outputs, and freed shards.
     """
     if isinstance(value, dict):
         for k, v in value.items():
@@ -202,7 +206,7 @@ def _shard_refs(value: Any, key: str = "") -> Iterator[int]:
         for v in value:
             yield from _shard_refs(v, key)
     elif isinstance(value, int) and key.endswith(("id", "ids")) and key not in _NON_SHARD_ID_KEYS:
-        yield value
+        yield key, value
 
 
 def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
@@ -244,7 +248,7 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
             allocs[(c.worker, int(c.req["shard_id"]))] = c
             continue
         req = c.req
-        for sid in dict.fromkeys(_shard_refs(c.req)):
+        for sid in dict.fromkeys(ref for _, ref in _shard_refs(c.req)):
             alloc = allocs.pop((c.worker, sid), None)
             if alloc is None:
                 continue
@@ -399,6 +403,7 @@ def _find_source(
     limit: int,
     arguments: list[list[StepArgument]],
     echoes: dict[int, tuple[int, int, int]],
+    stateful: set[int],
 ) -> DataSource:
     """Find where the bytes of a payload come from.
 
@@ -408,6 +413,7 @@ def _find_source(
         limit: Position of the command. Only earlier responses of the same step can be a source.
         arguments: Arguments of each recorded step.
         echoes: Commands before ``limit`` that read back an uploaded argument.
+        stateful: Commands before ``limit`` that use an argument or data from the step before.
 
     Returns:
         Source of the payload.
@@ -431,6 +437,9 @@ def _find_source(
         if constant or growing is not None or any(echoes.get(pos) != argument.argument for pos in same):
             raise TraceMismatchError(f"the payload of command {limit} fits an argument and also another source")
         return DataSource(command=same[-1]) if same else argument
+    if constant and same and stateful.isdisjoint(same):
+        # The caller must check these responses, because each of them can be the real source.
+        return DataSource(constant=values[0], equal=tuple(same))
     if constant and (same or before):
         raise TraceMismatchError(f"the payload of command {limit} is a constant and also equal to a response")
     if same:
@@ -524,17 +533,32 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     rows = _drop_repeated_reads(rows)
     last = rows[-1]
     changes: list[list[tuple[tuple[Any, ...], int]]] = []
-    sources: dict[int, DataSource] = {}
-    uploaded: dict[tuple[int, Any], tuple[int, int, int]] = {}
-    echoes: dict[int, tuple[int, int, int]] = {}
     for pos in range(len(last)):
         if any(r[pos].worker != last[pos].worker for r in rows):
             raise TraceMismatchError(f"command {pos} changes its worker")
         found: list[tuple[tuple[Any, ...], int]] = []
         _fit_value([r[pos].req for r in rows], (), stride, found)
         changes.append(found)
+    sources: dict[int, DataSource] = {}
+    uploaded: dict[tuple[int, Any], tuple[int, int, int]] = {}
+    echoes: dict[int, tuple[int, int, int]] = {}
+    refs = [list(zip(_shard_refs(a.req), _shard_refs(b.req), strict=True)) for a, b in zip(rows[0], last, strict=True)]
+    # Shards that depend on an argument or on data from the step before. An older shard that each step writes is one of them.
+    state = {
+        (c.worker, new)
+        for c, pairs in zip(last, refs, strict=True)
+        for (key, old), (_, new) in pairs
+        if old == new and key not in _INPUT_KEYS and c.req["cmd"] != RpcCommand.GET
+    }
+    stateful: set[int] = set()
+    for pos in range(len(last)):
         if any(r[pos].payload for r in rows):
-            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes)
+            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes, stateful)
+        src, worker = sources.get(pos), last[pos].worker
+        reads_state = any((worker, new) in state or old != new < steps[-1].first_shard_id for (_, old), (_, new) in refs[pos])
+        if reads_state or (src is not None and (src.argument is not None or src.previous_step or src.command in stateful)):
+            stateful.add(pos)
+            state.update((worker, new) for _, (key, new) in refs[pos] if key not in _INPUT_KEYS)
         shard = (last[pos].worker, last[pos].req.get("shard_id"))
         if last[pos].req["cmd"] == RpcCommand.GET:
             if shard in uploaded:
@@ -542,17 +566,23 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
             continue
         for key in ("shard_id", "out_id", "dst_id"):
             uploaded.pop((last[pos].worker, last[pos].req.get(key)), None)
-        part = sources[pos].argument if pos in sources else None
+        part = src.argument if src is not None else None
         if last[pos].req["cmd"] == RpcCommand.PUT and part is not None:
             uploaded[shard] = part
     result = _find_result(rows, [s.result_bytes for s in steps])
 
     used = {s.command for s in sources.values() if s.command is not None} | {result}
+    for pos, src in sources.items():
+        if used.intersection(src.equal):
+            raise TraceMismatchError(f"the payload of command {pos} is a constant and also equal to a result that can change")
     guards: dict[int, bytes] = {}
     for pos, c in enumerate(last):
         if c.response and pos not in used:
             if any(r[pos].response != c.response for r in rows):
                 raise TraceMismatchError(f"Python reads a changing value of command {pos} ({c.req['cmd']})")
+            if pos in sources and not sources[pos].fixed:
+                # The response is the same only by chance, for example for tokens that another worker looks up.
+                raise TraceMismatchError(f"Python reads a value of command {pos} that depends on a changing payload")
             guards[pos] = c.response
 
     levels: dict[int, int] = {}
@@ -563,7 +593,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if src is not None and src.command is not None and not src.previous_step:
             level = max(level, levels[src.command] + (last[src.command].worker != c.worker))
         levels[pos] = current[c.worker] = level
-    sent = {result, *guards}
+    sent = {result}
     for pos, src in sources.items():
         if src.command is not None and (src.previous_step or last[src.command].worker != last[pos].worker):
             sent.add(src.command)
@@ -574,13 +604,17 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         record: dict[str, Any] = {"req": c.req, "changes": changes[pos]}
         src = sources.get(pos)
         if src is not None:
-            if src.command is not None and not src.previous_step and last[src.command].worker == c.worker:
+            if src.fixed:
+                record["source"] = ("fixed", base64.b64encode(src.constant).decode())
+            elif src.command is not None and not src.previous_step and last[src.command].worker == c.worker:
                 record["source"] = ("kept", src.command)
             else:
                 record["source"] = ("input", len(plan.inputs))
                 plan.inputs.append(src)
         if c.response:
             record["keep"] = pos
+        if pos in guards:
+            record["guard"] = base64.b64encode(guards[pos]).decode()
         if pos in sent:
             record["send"] = True
             plan.outputs.append(pos)
@@ -588,7 +622,6 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     return StepTrace(
         segments=[plans[key] for key in sorted(plans)],
         result=result,
-        guards=guards,
         argument_guards=_guard_arguments(arguments, sources.values()),
         last_responses={pos: last[pos].response for pos in sent},
         shards_per_step=stride,
@@ -610,17 +643,28 @@ class StepReplay:
     in addition to the memory at its start. This makes the step slower.
     """
 
-    def __init__(self, step_fn: Callable[..., torch.Tensor], *, max_record: int = 12, max_steps: int = 1 << 20) -> None:
+    def __init__(
+        self,
+        step_fn: Callable[..., torch.Tensor],
+        *,
+        max_record: int = 12,
+        max_steps: int = 1 << 20,
+        max_calls: int | None = None,
+    ) -> None:
         """Create the replay without running a step.
 
         Args:
             step_fn: Function that runs one step.
             max_record: Number of recorded steps without a trace after which recording stops.
             max_steps: Number of steps for which shard IDs are reserved.
+            max_calls: Number of calls for which ``step_fn`` does the same operations. It counts recorded
+                and replayed calls together, and the next call is an error. ``None`` is no limit.
         """
         self.step_fn: Callable[..., torch.Tensor] = step_fn
         self.max_record: int = max(WINDOW_STEPS, int(max_record))
         self.max_steps: int = max(1, int(max_steps))
+        self.max_calls: int | None = max_calls
+        self._calls: int = 0
         self.reason: str | None = None
         self._recorded: int = 0
         self._window: list[RecordedStep] = []
@@ -676,17 +720,21 @@ class StepReplay:
             Result of the step as a CPU tensor.
 
         Raises:
-            ReplayError: If the replay is closed, a replayed step failed, or a fixed argument changed.
+            ReplayError: If the replay is closed, a replayed step failed, a fixed argument changed, or
+                ``max_calls`` calls ran.
             ValueError: If an argument is not on the CPU, or changes its shape or type during replay.
         """
         if self._closed:
             raise ReplayError("This StepReplay is closed")
         if any(a.device.type != "cpu" for a in args):
             raise ValueError("The arguments of a StepReplay must be CPU tensors")
+        if self.max_calls is not None and self._calls >= self.max_calls:
+            raise ReplayError(f"StepReplay reached max_calls={self.max_calls}. The operations of a later step can be different")
+        self._calls += 1
         if self._trace is not None:
             if [(a.dtype, a.shape) for a in args] != self._argument_types:
                 raise ValueError(f"The recorded steps have the arguments {self._argument_types}")
-            data = [_tensor_bytes(a) for a in args]
+            data = [pack_tensor(a) for a in args]
             for number, start, expected in self._trace.argument_guards:
                 if data[number][start : start + len(expected)] != expected:
                     raise ReplayError(f"Argument {number} changed, but the recorded steps used it as a fixed value")
@@ -722,7 +770,7 @@ class StepReplay:
                 gc.enable()
         self._recorded += 1
         step.result = result.detach().clone()
-        step.result_bytes = _tensor_bytes(step.result)
+        step.result_bytes = pack_tensor(step.result)
         self._window = [*self._window[-(WINDOW_STEPS - 1) :], step]
         if len(self._window) == WINDOW_STEPS:
             try:
@@ -778,7 +826,7 @@ class StepReplay:
             Result of the step.
 
         Raises:
-            ReplayError: If a worker fails, a guard changes, or the reserved shard IDs are used up.
+            ReplayError: If a worker fails, a fixed response changes, or the reserved shard IDs are used up.
         """
         if self._step >= self.max_steps:
             raise ReplayError(f"StepReplay reached max_steps={self.max_steps}")
@@ -821,13 +869,8 @@ class StepReplay:
                     for pos, size in zip(plan.outputs, resp["sizes"], strict=True):
                         now[pos] = bytes(raw[offset : offset + size])
                         offset += size
-            for pos, expected in trace.guards.items():
-                if now[pos] != expected:
-                    raise ReplayError("A value that the step function reads changed, so the recorded operations may be wrong")
         except Exception as exc:
             self.close()
-            if isinstance(exc, ReplayError):
-                raise
             raise ReplayError(f"Replay step {self._step} failed: {exc}") from exc
         self._responses = now
         self.segment_ms = segment_ms

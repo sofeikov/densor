@@ -234,6 +234,19 @@ Sun Dec 13 19:31:48 2026
           <strong>With a model that does not fit on one device:</strong> a 40-layer, <code>20.8 GB</code> model (Qwen2.5-7B with 12 layers repeated) with 26 layers on a 16 GB RTX 5070 Ti and the rest on the Mac M1 Pro. <code>densor.generate</code> needs <code>119 ms</code> per greedy token (<code>394 ms</code> without replay, <code>556 ms</code> with CPU offload), <code>163 ms</code> per sampled token, and <code>180 ms</code> per step for a sampled batch of two. Since workers stay awake between segments, a greedy token needs <code>97 ms</code> (<code>120&ndash;125 ms</code> in the same test without polling). Replay gives bit-equal logits to the same loop and placement without replay.
         </p>
         <p>
+          <strong>With a sliding attention window:</strong> Gemma 2, Gemma 3, and Mistral from <code>transformers</code> 5.27.1, as small models with random weights and a window of 32 tokens, on one and two local CPU workers. Each case ran with greedy decoding and with a sampled batch of two. All tokens are equal to the plain CPU model.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Window</th><th>Prompt + new tokens</th><th>Loop</th><th>Tokens</th></tr></thead>
+            <tbody>
+              <tr><td>Never full</td><td>8 + 24</td><td>Replay</td><td>Equal</td></tr>
+              <tr><td>Full from the start</td><td>40 + 30</td><td>Replay</td><td>Equal</td></tr>
+              <tr><td>Full during the call</td><td>12 + 40</td><td>Normal loop, with a warning</td><td>Equal</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
           <strong>With experts (prototype):</strong> small Mixtral and Qwen3-MoE models with random weights and four layers, on CPU workers with <code>transformers</code> 5.27.1. A decode step needed <code>18</code> round trips on one worker and <code>23</code> on two, and did not replay. A replayed step now needs <code>1</code> and <code>2</code>, and all 44 tokens are equal to <code>transformers</code> on the CPU. This counts messages and is not a measurement of speed. <code>tests/test_step_replay.py</code> checks a model whose chosen experts change during replay.
         </p>
         <p>

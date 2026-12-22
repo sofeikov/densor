@@ -47,6 +47,7 @@ _EMPTY_SYNCS: int = 4
 _SHORT_PROMPT: int = 64
 _TIMED_STEPS: int = 16
 _MAX_RECORDED_STEPS: int = 12
+_MEASURED_STEPS: int = _MAX_RECORDED_STEPS + _WARM_STEPS + _TIMED_STEPS + 1
 _MAX_CACHE_TOKENS: int = 4096
 _MAX_TOKENS: int = 2048
 
@@ -536,7 +537,7 @@ def _layer_list(model: torch.nn.Module) -> tuple[str, torch.nn.ModuleList]:
 
 
 def _layer_windows(model: torch.nn.Module, count: int) -> tuple[int | None, ...]:
-    """Read how many tokens the cache of each layer keeps.
+    """Read from the configuration how many tokens the cache of each layer keeps.
 
     Args:
         model: Model.
@@ -547,6 +548,8 @@ def _layer_windows(model: torch.nn.Module, count: int) -> tuple[int | None, ...]
     """
     config = _text_config(model)
     types, window = getattr(config, "layer_types", None), getattr(config, "sliding_window", None)
+    if types is None and window:
+        return (int(window),) * count
     if not isinstance(types, (list, tuple)) or len(types) != count or not window:
         return (None,) * count
     return tuple(int(window) if kind == "sliding_attention" else None for kind in types)
@@ -623,18 +626,33 @@ def model_blocks(
     )
 
 
-def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
-    """Find which parts of a model run after its layers.
+def _cache_name(model: torch.nn.Module) -> str:
+    """Return the name that a model uses for its cache.
+
+    Args:
+        model: Model.
+
+    Returns:
+        Argument of the model and field of its result.
+    """
+    return "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
+
+
+def _run_order(
+    model: torch.nn.Module, blocks: ModelBlocks
+) -> tuple[dict[str, bool], tuple[int | None, ...] | None]:
+    """Find which parts of a model run after its layers, and the sliding windows of its cache.
 
     A model can define its last norm before the layers. This runs a prompt on the ``meta`` device,
     which calculates nothing.
 
     Args:
-        model: Short test model without weights. Its buffers can move to the ``meta`` device.
+        model: Model without weights. Its buffers can move to the ``meta`` device.
         blocks: Parts of ``model`` in the order in which it defines them.
 
     Returns:
-        Whether a part runs after the layers. Parts that did not run are not in it.
+        Whether a part runs after the layers, and the window of each layer. Parts that did not run are
+        not in the first value. The second value is ``None`` if the cache has no entry for each layer.
     """
     modules = dict(model.named_modules())
     after: dict[str, bool] = {}
@@ -684,8 +702,10 @@ def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
             layers_done = False
             try:
                 with torch.no_grad():
-                    model(input_ids=torch.zeros((1, 2), dtype=torch.int64, device=Backend.META), use_cache=True)
-                return after
+                    out = model(input_ids=torch.zeros((1, 2), dtype=torch.int64, device=Backend.META), use_cache=True)
+                entries = getattr(getattr(out, _cache_name(model), None), "layers", None) or ()
+                windows = tuple(getattr(entry, "sliding_window", None) for entry in entries)
+                return after, windows if len(windows) == len(blocks.layers) else None
             except Exception as exc:  # noqa: BLE001 - a model can need real values
                 error = error or exc
         logger.warning(
@@ -694,7 +714,7 @@ def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
     finally:
         for handle in handles:
             handle.remove()
-    return after
+    return after, None
 
 
 def _free_physical_memory(info: Mapping[str, Any]) -> int | None:
@@ -979,7 +999,7 @@ def _meta_model(model: Any, dtype: torch.dtype | None) -> torch.nn.Module:
 
 
 def _usual_layer(blocks: ModelBlocks) -> int:
-    """Find a layer with the most common size.
+    """Find a layer with the most common size, without a sliding window if there is one.
 
     Args:
         blocks: Parts of the model.
@@ -987,7 +1007,10 @@ def _usual_layer(blocks: ModelBlocks) -> int:
     Returns:
         Index of the first such layer.
     """
-    return blocks.layer_bytes.index(statistics.mode(blocks.layer_bytes))
+    usual = statistics.mode(blocks.layer_bytes)
+    windows = blocks.layer_windows or (None,) * len(blocks.layers)
+    same = [idx for idx, size in enumerate(blocks.layer_bytes) if size == usual]
+    return max(same, key=lambda idx: math.inf if windows[idx] is None else windows[idx])
 
 
 def _test_model(model: torch.nn.Module, list_name: str, layer: int, count: int) -> torch.nn.Module:
@@ -1061,8 +1084,14 @@ def _fill_weights(model: torch.nn.Module, device_map: Mapping[str, str]) -> None
             if buffer is None or buffer.device.type != Backend.META or _recompute_rope_inv_freq(module, name, cpu, cpu):
                 continue
             module._buffers[name] = torch.zeros(tuple(buffer.shape), dtype=buffer.dtype)
-            if callable(init_module) and not list(module.parameters(recurse=False)):
-                init_module(module)
+            if callable(init_module):
+                # This copy has the same buffers, and its parameters have no data.
+                shell = copy.copy(module)
+                shell._parameters = {
+                    key: None if p is None else torch.nn.Parameter(torch.empty(p.shape, device=Backend.META), requires_grad=False)
+                    for key, p in module._parameters.items()
+                }
+                init_module(shell)
     apply_heterogeneous_dispatch(model, device_map)
 
 
@@ -1094,6 +1123,7 @@ def _time_stages(
     vocab_size: int,
     max_tokens: int,
     spare_layer_bytes: int,
+    prompt_tokens: int,
 ) -> tuple[list[StageSample], int]:
     """Decode some tokens with a short and with a long cache, and measure each stage.
 
@@ -1104,6 +1134,7 @@ def _time_stages(
         vocab_size: Number of token IDs.
         max_tokens: Longest cache that the model allows.
         spare_layer_bytes: Free memory for each layer. The long cache is shorter if it does not fit.
+        prompt_tokens: Length of the prompt.
 
     Returns:
         Samples and the cache bytes of one layer for one token of one sequence.
@@ -1124,30 +1155,32 @@ def _time_stages(
         """
         return torch.randint(0, vocab_size, (batch_size, count), generator=generator)
 
-    cache_name = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
+    cache_name = _cache_name(model)
     samples: list[StageSample] = []
     cache_bytes = 0
     copies = 0
     while True:
         with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
-            out = model(input_ids=_tokens(_PROMPT_TOKENS), use_cache=True)
+            out = model(input_ids=_tokens(prompt_tokens), use_cache=True)
             cache = getattr(out, cache_name, None)
             if cache is None:
                 raise RuntimeError(f"The decode step cannot be measured, because the model returns no {cache_name}")
             if copies and not _lengthen_cache(cache, copies):
                 logger.info("The planner measures only a short sequence, because it cannot make this cache longer")
                 return samples, cache_bytes
+            layer = cache.layers[0] if getattr(cache, "layers", None) else None
+            pair = (getattr(layer, "keys", None), getattr(layer, "values", None))
+            states = [t for t in pair if isinstance(t, torch.Tensor) and t.ndim > 1]
+            # A layer with a sliding window keeps fewer tokens than it got.
+            length = int(states[0].shape[-2]) if states else prompt_tokens * (1 + copies)
             if not copies:
-                layer = cache.layers[0] if getattr(cache, "layers", None) else None
-                for tensor in (getattr(layer, "keys", None), getattr(layer, "values", None)):
-                    if isinstance(tensor, torch.Tensor):
-                        cache_bytes += int(tensor.numel()) * int(tensor.element_size()) // (_PROMPT_TOKENS * batch_size)
-            samples.extend(_time_steps(model, cache_name, cache, split, _tokens, _PROMPT_TOKENS * (1 + copies)))
+                cache_bytes = sum(int(t.numel()) * int(t.element_size()) // (length * batch_size) for t in states)
+            samples.extend(_time_steps(model, cache_name, cache, split, _tokens, length))
         # A step needs space for the cache, for its old tensors, and for other temporary tensors.
         fits = spare_layer_bytes // max(1, 4 * cache_bytes * batch_size)
         if copies or not cache_bytes or min(max_tokens, fits) < 4 * _PROMPT_TOKENS:
             return samples, cache_bytes
-        copies = int(min(max_tokens, fits, _MAX_CACHE_TOKENS)) // _PROMPT_TOKENS - 1
+        copies = int(min(max_tokens, fits, _MAX_CACHE_TOKENS)) // prompt_tokens - 1
 
 
 def _time_steps(
@@ -1423,12 +1456,12 @@ def measure_placement(
     """
     full = _meta_model(model, dtype)
     list_name, _layers = _layer_list(full)
-    blocks = model_blocks(full, list_name)
+    after, windows = _run_order(_copy_without_weights(full), model_blocks(full, list_name))
+    blocks = model_blocks(full, list_name, after)
+    if windows is not None:
+        blocks = replace(blocks, layer_windows=windows)
     usual = _usual_layer(blocks)
     layer_bytes = blocks.layer_bytes[usual]
-    single = _test_model(full, list_name, usual, 1)
-    after = _run_order(single, model_blocks(single, list_name))
-    blocks = model_blocks(full, list_name, after)
 
     candidates = _candidates(max_memory)
     lengths = _probe_lengths(candidates, blocks, layer_bytes, prompt=prompt_tokens > 0)
@@ -1445,16 +1478,17 @@ def measure_placement(
     prompts: list[PromptSample] = []
     prompt_length = 0
     cache_bytes = 0
-    window = blocks.layer_windows[usual] if blocks.layer_windows else None
-    # The measured steps make the long cache longer.
-    longest = max_tokens
+    # The measured steps make the cache longer. A sliding window must not become full in these steps.
+    longest, test_tokens = max_tokens, _PROMPT_TOKENS
+    if (window := blocks.layer_windows[usual]) is not None:
+        test_tokens = window if window <= _PROMPT_TOKENS + _MEASURED_STEPS else _PROMPT_TOKENS
+        longest = min(longest, window - 1 - _MEASURED_STEPS)
     if (limit := _position_limit(full)) is not None:
-        measured = _MAX_RECORDED_STEPS + _WARM_STEPS + _TIMED_STEPS + 1
-        if limit < _PROMPT_TOKENS + measured:
+        if limit < test_tokens + _MEASURED_STEPS:
             raise ValueError(
-                f"The model has {limit} positions, and the measurement needs {_PROMPT_TOKENS + measured} or more"
+                f"The model has {limit} positions, and the measurement needs {test_tokens + _MEASURED_STEPS} or more"
             )
-        longest = min(max_tokens, limit - measured)
+        longest = min(longest, limit - _MEASURED_STEPS)
         if prompt_tokens > limit:
             raise ValueError(f"The model has {limit} positions, but the prompt has {prompt_tokens} tokens")
     other_bytes = max(blocks.first_bytes, blocks.last_bytes)
@@ -1468,7 +1502,7 @@ def measure_placement(
             # The random weights do not change the random numbers of the caller.
             with torch.random.fork_rng(devices=[]):
                 _fill_weights(test, _device_map(model_blocks(test, list_name, after), split))
-                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, longest, spare)
+                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, longest, spare, test_tokens)
                 if prompt_tokens > 0:
                     # The first run of a length is slower on some devices. Each test model gets another
                     # length, so that this time is in all samples.

@@ -60,18 +60,43 @@ densor splits a new tensor with several rows over all workers, because it cannot
 
 Inside a generation call, all new tensors are results of the model. If each weight is on one worker, `RUNTIME.whole_tensors(worker)` keeps each new tensor of the thread on the worker of the current layer. *Example:* a batch of three rows with two layers on each of two workers needs two segments for each token, the same as one row. If that worker is offline, the new tensors go to the first worker that is online.
 
+### 4.2 Sliding windows
+
+Some models limit the cache of a layer to a window of `W` tokens. *Example:* Mistral with `sliding_window=4096`. The cache layer of `transformers` then keeps the last `W - 1` tokens.
+
+The operations of a step depend on the state of the window:
+
+| State before the step | Cache | Mask |
+|---|---|---|
+| Fewer than `W - 1` tokens | grows by one token | none |
+| `W - 1` tokens | moves by one token and keeps its size | `W` values, all `True` |
+
+Each state fits a trace, but no trace covers the change from one state to the other. Replay does not see the change. *Example:* with `W = 32`, a prompt of 12 tokens, and 40 new tokens, a trace from the first state continues without a mask after token 32, and gives wrong tokens.
+
+So `densor.generate` looks at the window of each cache layer before the first token. Replay runs in these two cases:
+
+- **The window is never full.** The longest result has `W` tokens or fewer. The end-of-sequence token can only make the call shorter, so `max_length` is the right limit.
+- **The window is already full.** The prompt has `W - 1` tokens or more.
+
+Each layer is checked alone. *Example:* one layer has a full window of 32 tokens, and another layer keeps all tokens. In all other cases the normal loop runs, and the warning names the longest `max_length` that works. The same is true when a window is not full and the call has no maximum length.
+
+`StepReplay` also gets the number of calls until a window becomes full as `max_calls`. This is a second check.
+
 ## 5. Cases without replay
 
 The normal loop of `transformers` runs, with one warning that tells the reason, in these cases:
 
 - beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
 - a batch with padding, because its attention mask grows in each step;
-- a cache that is not a plain growing cache, such as a sliding-window or static cache, or a cache that the caller passed;
+- a sliding window that becomes full during the call (section 4.2);
+- a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache, or a cache that the caller passed;
 - `output_attentions` or `output_hidden_states`;
 - `inputs_embeds`;
 - inputs on densor together with logits processors, because these processors keep tensors on the device of the inputs. `densor.generate` moves the inputs to the CPU first.
 
-If the model gives steps that do not fit a trace, `StepReplay` calls the model from Python for all steps. The result is the same. *Example:* a mixture-of-experts model with `experts_implementation="eager"` reads the chosen experts in Python. The default of `transformers` replays ([replay for mixture-of-experts models](moe-replay.md)).
+If the model gives steps that do not fit a trace, `StepReplay` calls the model from Python for all steps. The result is the same. *Example:* a model on `densor:0` without a `device_map` is split evenly over two workers. Its token lookup does not fit a trace ([section 4.2 of step trace replay](0009-step-trace-replay.md)). For replay on several workers, put each weight on one worker with a `device_map`.
+
+Another example is a mixture-of-experts model with `experts_implementation="eager"`, which reads the chosen experts in Python. The default of `transformers` replays ([replay for mixture-of-experts models](moe-replay.md)).
 
 ## 6. Limits
 
@@ -83,7 +108,7 @@ If the model gives steps that do not fit a trace, `StepReplay` calls the model f
 ## 7. Verification
 
 1. A small model with the generation interface of `transformers` gives the same tokens as its CPU copy on one and two workers: greedy, sampling with a seed, a batch with an early end, a processor, and a streamer. A batch has the same number of segments as one row.
-2. Each case without replay calls the normal loop.
+2. Each case without replay calls the normal loop. A model with one mask for all layers gives the tokens of the CPU model on one and two workers, for a window that is never full, already full, and full during the call. A model that is split evenly over two workers also gives these tokens, without replay.
 3. Ambiguous arguments do not start a replay, and later steps with one answer do. A changed argument gives the correct result or `ReplayError`, never an old value.
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
 5. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
@@ -104,3 +129,19 @@ The model does not fit on one device: 40 layers in `bfloat16`, 20.8 GB, on a 16 
 - Without replay, a batch of 2 is split over both workers in each layer. With replay it stays whole (section 4.1), so this row shows both changes.
 - Replay gives bit-equal logits to the same loop and placement without replay. This was checked with Qwen2.5-0.5B on the RTX and the Mac: greedy, and a sampled batch of 2, with 40 tokens each.
 - Plain `model.generate()` splits the rows of a batch over both devices. Its logits differ by up to 0.4 from the replay loop, because the devices round differently. A sampled batch can therefore give other tokens.
+
+### 8.1 Sliding windows
+
+The table is from `transformers` 5.27.1 on local CPU workers. The models are small, with random weights and a window of 32 tokens. Each case ran twice: greedy with one row, and sampling with two rows. All tokens are equal to the plain CPU model.
+
+I also ran the three models with a full window (prompt of 40 tokens, 30 new tokens, two rows) on an RTX 5070 Ti, on an M1 Pro, and with two layers on each. All nine runs replayed and gave the same tokens as the CPU.
+
+| Case | Prompt + new tokens | Gemma 2 | Gemma 3 | Mistral |
+|---|---|---|---|---|
+| Never full, 1 and 2 workers | 8 + 24 | replay | replay | replay |
+| Full from the start, 1 and 2 workers | 40 + 30 | replay | replay | replay |
+| Full during the call, 1 and 2 workers | 12 + 40 | normal loop | normal loop | normal loop |
+
+The limits are exact. A result of 32 tokens replays, and a result of 33 tokens does not. A prompt of 31, 32, or 33 tokens replays, and a prompt of 30 tokens with 24 new tokens does not. When a test skips this check, `max_calls` stops the call before the first step with other operations.
+
+Models that are split evenly over two workers run from Python. Seven small models (Mistral with windows of 200 and 4,096 tokens, Gemma 2, Gemma 3, Llama, Qwen3, and GPT-2) gave the tokens of the CPU model in 8 of 8 calls with 60 new tokens each.

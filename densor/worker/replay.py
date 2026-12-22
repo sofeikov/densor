@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from collections.abc import Callable
@@ -173,13 +174,18 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
 
 @dataclass
 class ReplayCommand:
-    """One stored command with its step sizes and data links."""
+    """One stored command with its step sizes and data links.
+
+    ``fixed`` is a payload that is the same in each step, and ``guard`` is the only allowed response.
+    """
 
     req: dict[str, Any]
     changes: list[tuple[Any, Any, int]]
     source: tuple[str, int] | None
     keep: int | None
     send: bool
+    fixed: bytes = b""
+    guard: bytes | None = None
     kernel: Kernel | None = None
     temporary: bool = False
 
@@ -226,7 +232,8 @@ class ReplayTrace:
                     for part in path[:-1]:
                         owner = owner[part]
                     changes.append((owner, path[-1], int(delta)))
-                source = rec.get("source")
+                source, guard = rec.get("source"), rec.get("guard")
+                fixed = source is not None and source[0] == "fixed"
                 moving = {str(path[0]) for path, _delta in rec["changes"]}
                 plain = source is None and rec.get("keep") is None
                 out_key = _OUTPUT_KEYS.get(req["cmd"])
@@ -236,7 +243,9 @@ class ReplayTrace:
                         temporary=out_key is not None and req[out_key] in freed,
                         req=req,
                         changes=changes,
-                        source=(str(source[0]), int(source[1])) if source is not None else None,
+                        source=(str(source[0]), int(source[1])) if source is not None and not fixed else None,
+                        fixed=base64.b64decode(source[1]) if fixed else b"",
+                        guard=base64.b64decode(guard) if guard is not None else None,
                         keep=rec.get("keep"),
                         send=bool(rec.get("send", False)),
                     )
@@ -264,7 +273,7 @@ class ReplayTrace:
             Tuple of ``(response_header_dict, joined_outputs)``.
 
         Raises:
-            ValueError: If ``step`` is not the next step.
+            ValueError: If ``step`` is not the next step, or if a response with a guard changed.
         """
         segment = self.segments[segment_id]
         if step == segment.step and segment.last_response is not None:
@@ -337,11 +346,13 @@ class ReplayTrace:
                     moved = temporary.pop(sid, None)
                     if moved is not None:
                         worker._store_shard_locked(sid, moved, {"session_id": self.session_id}, protect={sid})
-            data = b""
+            data = command.fixed
             if command.source is not None:
                 kind, slot = command.source
                 data = inputs[slot] if kind == "input" else self.kept[slot]
             _resp, raw = worker._handle_command(req, data)
+            if command.guard is not None and bytes(raw) != command.guard:
+                raise ValueError("A value that the step function reads changed, so the recorded operations may be wrong")
             if command.keep is not None:
                 self.kept[command.keep] = bytes(raw)
             if command.send:

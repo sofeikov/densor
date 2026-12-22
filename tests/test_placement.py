@@ -195,6 +195,76 @@ class _PositionLM(_TinyLM):
         return SimpleNamespace(logits=self.head(self.model.norm(x)), cache=cache)
 
 
+class _WindowCache(_Cache):
+    """Cache in which some layers keep only the last tokens."""
+
+    def __init__(self, windows: list[int | None]) -> None:
+        """Create an empty cache.
+
+        Args:
+            windows: Sliding window of each layer.
+        """
+        super().__init__(len(windows))
+        self.seen: int = 0
+        for entry, window in zip(self.layers, windows, strict=True):
+            entry.sliding_window = window
+
+    def update(self, keys: torch.Tensor, values: torch.Tensor, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Add tokens to one layer.
+
+        Args:
+            keys: New keys ``[B, H, S, D]``.
+            values: New values.
+            idx: Layer.
+
+        Returns:
+            Keys and values before the oldest ones are removed.
+        """
+        found = super().update(keys, values, idx)
+        self.seen += int(keys.shape[2]) if idx == 0 else 0
+        entry = self.layers[idx]
+        if entry.sliding_window is not None:
+            entry.keys, entry.values = (t[:, :, 1 - entry.sliding_window :] for t in found)
+        return found
+
+
+class _WindowLM(_TinyLM):
+    """Model with sliding windows and one attention mask for all of these layers."""
+
+    def __init__(self, types: list[str], window: int) -> None:
+        """Create the model.
+
+        Args:
+            types: Kind of each layer, as in ``transformers``.
+            window: Size of the window.
+        """
+        super().__init__(layers=len(types))
+        self.config.layer_types = types
+        self.window: int = window
+
+    def forward(self, input_ids: torch.Tensor, cache: Any = None, use_cache: bool = True) -> Any:
+        """Compute logits.
+
+        Args:
+            input_ids: Token IDs.
+            cache: Cache of all layers, or ``None`` for a new one.
+            use_cache: Unused, because the model always uses a cache.
+
+        Returns:
+            Object with ``logits`` and ``cache``.
+        """
+        windows = [self.window if kind == "sliding_attention" else None for kind in self.config.layer_types]
+        cache = _WindowCache(windows) if cache is None else cache
+        x = self.model.embed(input_ids.to(self.model.embed.weight.device))
+        size = min(cache.seen, self.window - 1) + 1
+        # A full window needs a mask. The first worker creates it, and the other ones get a copy.
+        mask = torch.arange(size, device=x.device) < size if size == self.window and x.shape[1] == 1 else None
+        for layer, window in zip(self.model.layers, windows, strict=True):
+            # All values are true, so the mask does not change the result.
+            x = layer(x if mask is None or window is None else x * mask[: x.shape[-1]], cache)
+        return SimpleNamespace(logits=self.head(self.model.norm(x)), cache=cache)
+
+
 class _FlagLM(_TinyLM):
     """Model that reads a value from a buffer in each run."""
 
@@ -422,6 +492,12 @@ class PlacementSearchTests(unittest.TestCase):
         self.assertEqual(long.step_ms, 16 + 500 + 16)
         self.assertEqual(costs.predict([(0, 3)], max_tokens=1000, prompt_tokens=800).step_ms, 16 + 900 + 16)
 
+    def test_window_without_layer_types(self) -> None:
+        """A configuration that has only the size of a window has it in all layers."""
+        model = _TinyLM(layers=3)
+        model.config.sliding_window = 16
+        self.assertEqual(model_blocks(model).layer_windows, (16, 16, 16))
+
     def test_workers_with_the_same_memory_are_not_added(self) -> None:
         """Two workers that count the same free memory cannot share a model."""
         blocks = ModelBlocks((), tuple(f"l.{i}" for i in range(4)), (), 0, (100,) * 4, 0)
@@ -622,6 +698,53 @@ class PlacementMeasurementTests(unittest.TestCase):
         self.assertEqual(costs.blocks.last, ("model.norm", "head"))
         self.assertTrue(all(b.device.type == Backend.CPU for b in model.buffers()))
 
+    def test_sliding_windows(self) -> None:
+        """No window becomes full during the measured steps, and the samples have the real length of the cache."""
+        slide, full = "sliding_attention", "full_attention"
+
+        def _no_steps(*args: Any) -> list[StageSample]:
+            """Return a sample without running a step."""
+            return [StageSample(0, args[3][0][1], True, 1.0, 1.0, args[5], 1)]
+
+        cases: list[tuple[list[str], int, set[int]]] = [
+            ([slide] * 2, 49, {16}),
+            ([slide] * 2, 200, {16, 160}),
+            ([slide, slide, full], 20, {16, 256}),
+        ]
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            # The mask of a full window moves from the first worker to the second one.
+            costs = densor.measure_placement(_WindowLM([slide] * 2, 20), max_tokens=256)
+            self.assertEqual({s.tokens for s in costs.samples}, {19})
+            for types, window, lengths in cases:
+                with self.subTest(types=types, window=window), mock.patch("densor.placement._time_steps", _no_steps):
+                    costs = densor.measure_placement(_WindowLM(types, window), max_tokens=256, max_memory={0: None})
+                    self.assertEqual({s.tokens for s in costs.samples}, lengths)
+                    self.assertEqual(costs.blocks.layer_windows, tuple(window if t == slide else None for t in types))
+                    self.assertEqual(costs.cache_token_bytes, 2 * 16 * 4)
+
+    def test_calculated_buffer_next_to_a_weight(self) -> None:
+        """A buffer that the model calculates gets its value, and the weight of the same module stays random."""
+        model: Any = _TinyLM(layers=1)
+
+        def _init(module: torch.nn.Module) -> None:
+            """Set the start values of a module.
+
+            Args:
+                module: Module of the model.
+            """
+            if isinstance(module, torch.nn.Embedding):
+                torch.nn.init.zeros_(module.weight)
+                assert isinstance(module.scale, torch.Tensor)
+                torch.nn.init.constant_(module.scale, 4.0)
+
+        model._init_weights = _init
+        model.model.embed.register_buffer("scale", torch.empty((), device=Backend.META), persistent=False)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            device_map = dict.fromkeys(("model.embed", "model.layers.0", "model.norm", "head"), "densor:worker:0")
+            placement._fill_weights(model, device_map)
+            self.assertEqual(float(model.model.embed.scale), 4.0)
+            self.assertGreater(float(model.model.embed.weight.cpu().std()), 0.0)
+
     def test_too_few_positions_is_an_error(self) -> None:
         """The measured steps do not run past the last position."""
         with LocalCluster(num_workers=1, device=Backend.CPU), self.assertRaisesRegex(ValueError, "47 positions"):
@@ -648,7 +771,7 @@ class PlacementMeasurementTests(unittest.TestCase):
         model = placement._copy_without_weights(model)
         blocks = placement.model_blocks(model)
         self.assertIn("model.norm", blocks.first)
-        self.assertTrue(placement._run_order(model, blocks)["model.norm"])
+        self.assertTrue(placement._run_order(model, blocks)[0]["model.norm"])
 
     def test_many_light_layers_fit(self) -> None:
         """The memory of a step does not grow with the number of layers, also for layers with few operations."""

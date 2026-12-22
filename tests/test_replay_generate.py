@@ -46,16 +46,64 @@ class DynamicLayer:
         return self.keys, self.values
 
 
+class DynamicSlidingWindowLayer(DynamicLayer):
+    """Cache of one layer that keeps the last tokens of a window, with the rules of ``transformers``."""
+
+    def __init__(self, sliding_window: int) -> None:
+        """Create an empty layer.
+
+        Args:
+            sliding_window: Size of the window.
+        """
+        super().__init__()
+        self.sliding_window: int = sliding_window
+        self.cumulative_length: int = 0
+
+    def update(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Append keys and values, and keep one token less than the window.
+
+        Args:
+            k: New keys.
+            v: New values.
+
+        Returns:
+            Keys and values before the oldest ones are removed.
+        """
+        keys, values = super().update(k, v)
+        self.cumulative_length += k.shape[2]
+        self.keys, self.values = (t[:, :, 1 - self.sliding_window :] for t in (keys, values))
+        return keys, values
+
+    def mask(self, count: int, device: torch.device) -> torch.Tensor | None:
+        """Create the attention mask before an update.
+
+        Args:
+            count: Number of new tokens.
+            device: Device of the mask.
+
+        Returns:
+            Mask ``[1, 1, count, keys]``, or ``None`` if the window is not full.
+        """
+        kept = min(self.cumulative_length, self.sliding_window - 1)
+        if kept + count < self.sliding_window:
+            return None
+        new = (torch.arange(count, device=device) + self.cumulative_length).unsqueeze(1)
+        old = (torch.arange(kept + count, device=device) + self.cumulative_length - kept).unsqueeze(0)
+        return ((old <= new) & (old > new - self.sliding_window))[None, None]
+
+
 class _Cache:
     """List of growing layers."""
 
-    def __init__(self, count: int) -> None:
+    def __init__(self, count: int, windows: tuple[int | None, ...] = ()) -> None:
         """Create the cache.
 
         Args:
             count: Number of layers.
+            windows: Sliding window of each layer, or nothing for layers that keep all tokens.
         """
-        self.layers: list[Any] = [DynamicLayer() for _ in range(count)]
+        found = windows or (None,) * count
+        self.layers: list[Any] = [DynamicLayer() if w is None else DynamicSlidingWindowLayer(w) for w in found]
 
     def get_seq_length(self) -> int:
         """Return the number of cached positions.
@@ -63,6 +111,9 @@ class _Cache:
         Returns:
             Sequence length.
         """
+        length = getattr(self.layers[0], "cumulative_length", None)
+        if length is not None:
+            return int(length)
         keys = self.layers[0].keys
         return 0 if keys is None else int(keys.shape[2])
 
@@ -80,12 +131,13 @@ class _Layer(torch.nn.Module):
         self.qkv: torch.nn.ModuleList = torch.nn.ModuleList(torch.nn.Linear(dim, dim) for _ in range(3))
         self.mlp: torch.nn.Linear = torch.nn.Linear(dim, dim)
 
-    def forward(self, x: torch.Tensor, cache: Any) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache: Any, mask: torch.Tensor | None = None) -> torch.Tensor:
         """Run the layer.
 
         Args:
             x: Hidden state ``[B, S, D]``.
             cache: Cache of this layer.
+            mask: Attention mask, or ``None`` for a layer that sees all earlier tokens.
 
         Returns:
             New hidden state.
@@ -93,7 +145,7 @@ class _Layer(torch.nn.Module):
         q, k, v = (f(x).unsqueeze(1) for f in self.qkv)
         first = cache.keys is None
         k, v = cache.update(k, v)
-        x = x + F.scaled_dot_product_attention(q, k, v, is_causal=first).squeeze(1)
+        x = x + F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=first and mask is None).squeeze(1)
         return x + F.silu(self.mlp(x))
 
 
@@ -126,8 +178,11 @@ class _FakeLM(torch.nn.Module):
         device = self.embed.weight.device
         x = self.embed(input_ids.to(device))
         x = x + torch.sin(position_ids.to(device).to(torch.float32) * 0.7).unsqueeze(-1)
+        # One mask on the first worker serves all layers with a window.
+        sliding = next((kv for kv in cache.layers if isinstance(kv, DynamicSlidingWindowLayer)), None)
+        mask = sliding.mask(input_ids.shape[1], x.device) if sliding is not None else None
         for layer, kv in zip(self.layers, cache.layers, strict=True):
-            x = layer(x, kv)
+            x = layer(x, kv, mask if isinstance(kv, DynamicSlidingWindowLayer) else None)
         return SimpleNamespace(logits=self.head(x), cache=cache)
 
     def _prefill(self, input_ids: torch.Tensor, _config: Any, kwargs: dict[str, Any], is_first_iteration: bool = True) -> Any:
@@ -260,7 +315,7 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         new: Maximum number of new tokens.
         eos: Token ID that ends a row.
         processors: Logits processors.
-        **options: ``do_sample`` and ``streamer``.
+        **options: ``do_sample``, ``streamer``, and ``windows`` of the cache.
 
     Returns:
         All token IDs.
@@ -284,13 +339,22 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         config,
         streamer=options.get("streamer"),
         use_cache=True,
-        cache=_Cache(2),
+        cache=_Cache(2, options.get("windows", ())),
         position_ids=torch.arange(prompt.shape[1]).expand(prompt.shape[0], -1).clone(),
         attention_mask=None,
     )
 
 
-def _reference(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = None, processors: Any = (), do_sample: bool = False) -> torch.Tensor:
+def _reference(
+    model: _FakeLM,
+    prompt: torch.Tensor,
+    new: int,
+    *,
+    eos: int | None = None,
+    processors: Any = (),
+    do_sample: bool = False,
+    windows: tuple[int | None, ...] = (),
+) -> torch.Tensor:
     """Generate on the CPU without a cache or replay.
 
     Args:
@@ -300,6 +364,7 @@ def _reference(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | Non
         eos: Token ID that ends a row.
         processors: Logits processors.
         do_sample: Whether to sample.
+        windows: Sliding window of each layer.
 
     Returns:
         All token IDs.
@@ -309,7 +374,7 @@ def _reference(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | Non
     with torch.no_grad():
         for _ in range(new):
             pos = torch.arange(ids.shape[1]).expand(ids.shape[0], -1)
-            scores = _Processors(processors)(ids, model(ids, pos, _Cache(2)).logits[:, -1])
+            scores = _Processors(processors)(ids, model(ids, pos, _Cache(2, windows)).logits[:, -1])
             token = torch.multinomial(scores.softmax(-1), 1).squeeze(1) if do_sample else scores.argmax(-1)
             token = token * live if eos is not None else token
             ids = torch.cat([ids, token[:, None]], dim=1)
@@ -380,6 +445,44 @@ class ReplayGenerateTests(unittest.TestCase):
                         self.assertFalse(any(w.replay_traces for w in cluster.workers))
             self.assertEqual(len(set(segments)), 1, segments)
 
+    def test_sliding_windows(self) -> None:
+        """Replay runs when no window becomes full during the call, and gives the tokens of the CPU model."""
+        model = _FakeLM()
+        prompts = torch.randint(0, _VOCAB, (2, 40), generator=torch.Generator().manual_seed(2))
+        cases = (
+            ("never full", 5, 11, (16, 16), True),
+            ("one token too many", 5, 12, (16, 16), False),
+            ("full after the first token", 14, 20, (16, None), False),
+            ("full", 15, 20, (16, 16), True),
+            ("full, and a layer without a window", 21, 20, (None, 16), True),
+        )
+        for workers in (1, 2):
+            with LocalCluster(num_workers=workers, device=Backend.CPU):
+                placed: Any = _placed(model, workers)
+                placed._sample = mock.Mock(return_value="normal loop")
+                for name, length, new, windows, replays in cases:
+                    with self.subTest(case=name, workers=workers):
+                        prompt = prompts[:, :length]
+                        options: dict[str, Any] = {"do_sample": True, "windows": windows}
+                        placed.calls = 0
+                        if not replays:
+                            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                                self.assertEqual(_run(placed, prompt, new, **options), "normal loop")
+                            self.assertIn("max_length of 16 or less", logs.output[0])
+                            continue
+                        out = _run(placed, prompt, new, **options)
+                        self.assertEqual(out.tolist(), _reference(model, prompt, new, **options).tolist())
+                        self.assertLess(placed.calls, new - 1)
+
+    def test_weights_that_are_split_over_the_workers(self) -> None:
+        """Only one worker looks up a token. A run of tokens on one worker is not a rule for later tokens."""
+        model = _FakeLM()
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed: Any = copy.deepcopy(model).to("densor:0")
+            prompt = torch.tensor([[9, 2, 3]])
+            want = _reference(model, prompt, 24, do_sample=True)
+            self.assertEqual(_run(placed, prompt, 24, do_sample=True).tolist(), want.tolist())
+
     def test_streamer_can_stop_the_loop(self) -> None:
         """A stop that the streamer requests ends the call at the same token."""
         model = _FakeLM()
@@ -399,15 +502,16 @@ class ReplayGenerateTests(unittest.TestCase):
         model._sample = mock.Mock(return_value="sample")
         model._beam_search = mock.Mock(return_value="beams")
         ids = torch.tensor([[1, 2]])
-        sliding = _Cache(1)
-        sliding.layers = [SimpleNamespace(is_sliding=True)]
+        static = _Cache(1)
+        static.layers = [SimpleNamespace(is_sliding=True, sliding_window=8)]
         filled = _Cache(1)
         filled.layers[0].update(torch.zeros(1, 1, 2, 4), torch.zeros(1, 1, 2, 4))
         cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
             ("beam", {"num_beams": 2}, {}),
             ("padding", {}, {"attention_mask": torch.tensor([[0, 1]])}),
             ("no cache", {}, {"use_cache": False}),
-            ("growing", {}, {"cache": sliding}),
+            ("plain growing", {}, {"cache": static}),
+            ("sliding window", {}, {"cache": _Cache(1, (8,))}),
             ("passed a cache", {}, {"cache": filled}),
             ("hidden states", {"output_hidden_states": True}, {}),
         ]
@@ -415,7 +519,7 @@ class ReplayGenerateTests(unittest.TestCase):
             with self.subTest(text), self.assertLogs("densor.hf_generate", "WARNING") as logs:
                 config = SimpleNamespace(**{"num_beams": 1, **options})
                 call: dict[str, Any] = {"use_cache": True, "cache": _Cache(1), "attention_mask": None, **kwargs}
-                out = densor.replay_generate(model, ids, _Processors(), _Criteria(), config, **call)
+                out = densor.replay_generate(model, ids, _Processors(), SimpleNamespace(), config, **call)
                 self.assertEqual(out, "beams" if text == "beam" else "sample")
                 self.assertIn(text, logs.output[0])
 
