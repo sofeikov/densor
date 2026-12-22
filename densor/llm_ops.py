@@ -57,11 +57,11 @@ class _DensorSDPAFn(torch.autograd.Function):
             "aten::scaled_dot_product_attention",
             "default",
             (query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa),
-            lambda: runtime._handle_sdpa_fwd(
-                query,
-                key,
-                value,
-                attn_mask,
+            lambda q, k, v, mask, *_: runtime._handle_sdpa_fwd(
+                q,
+                k,
+                v,
+                mask,
                 dropout_p,
                 is_causal,
                 scale,
@@ -99,12 +99,12 @@ class _DensorSDPAFn(torch.autograd.Function):
             "aten::scaled_dot_product_attention_backward",
             "default",
             (grad_out, query, key, value, attn_mask),
-            lambda: runtime._handle_sdpa_bwd(
-                grad_out,
-                query,
-                key,
-                value,
-                attn_mask,
+            lambda g, q, k, v, mask: runtime._handle_sdpa_bwd(
+                g,
+                q,
+                k,
+                v,
+                mask,
                 ctx.dropout_p,
                 ctx.is_causal,
                 ctx.scale,
@@ -147,7 +147,7 @@ class _DensorRMSNormFn(torch.autograd.Function):
             "aten::rms_norm",
             "default",
             (input_t, list(normalized_shape), weight, eps),
-            lambda: runtime._handle_rms_norm_fwd(input_t, normalized_shape, weight, eps, need_rstd=True),
+            lambda x, _shape, w, _eps: runtime._handle_rms_norm_fwd(x, normalized_shape, w, eps, need_rstd=True),
         )
         ctx.norm_shape = normalized_shape
         ctx.save_for_backward(input_t, weight, rstd)
@@ -173,13 +173,13 @@ class _DensorRMSNormFn(torch.autograd.Function):
         gx, gw = runtime.run_registered_native_op(
             "aten::rms_norm_backward",
             "default",
-            (grad_out, input_t, list(ctx.norm_shape), weight),
-            lambda: runtime._handle_rms_norm_bwd(
-                grad_out,
-                input_t,
-                rstd,
+            (grad_out, input_t, list(ctx.norm_shape), weight, rstd),
+            lambda g, x, _shape, w, r: runtime._handle_rms_norm_bwd(
+                g,
+                x,
+                r,
                 ctx.norm_shape,
-                weight,
+                w,
                 need_x=need_x,
                 need_w=need_w,
             ),
@@ -232,11 +232,11 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
             "aten::scaled_dot_product_attention",
             "default",
             (query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa),
-            lambda: runtime._handle_sdpa_fwd(
-                query,
-                key,
-                value,
-                attn_mask,
+            lambda q, k, v, mask, *_: runtime._handle_sdpa_fwd(
+                q,
+                k,
+                v,
+                mask,
                 float(dropout_p),
                 bool(is_causal),
                 float(scale) if scale is not None else None,
@@ -266,10 +266,10 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
             "aten::rms_norm",
             "default",
             (input_t, list(norm_shape), weight, eps),
-            lambda: runtime._handle_rms_norm_fwd(
-                input_t,
+            lambda x, _shape, w, _eps: runtime._handle_rms_norm_fwd(
+                x,
                 norm_shape,
-                weight,
+                w,
                 float(eps) if eps is not None else None,
                 need_rstd=False,
             ),
@@ -286,9 +286,9 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
         """Dispatch ``aten::native_layer_norm`` natively across worker shards."""
         norm_list = [int(d) for d in normalized_shape]
 
-        def _run() -> tuple[bool, Any]:
+        def _run(x: torch.Tensor, _shape: list[int], w: torch.Tensor | None, b: torch.Tensor | None, _eps: float) -> tuple[bool, Any]:
             """Execute ``native_layer_norm`` on the runtime and report whether handled."""
-            res = runtime._handle_native_layer_norm(input_t, norm_list, weight, bias, float(eps))
+            res = runtime._handle_native_layer_norm(x, norm_list, w, b, float(eps))
             return (res is not None, res)
 
         return runtime.run_registered_native_op(
@@ -307,11 +307,11 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
     ) -> torch.Tensor:
         """Dispatch ``aten::embedding`` natively across vocab shards."""
 
-        def _run() -> tuple[bool, Any]:
+        def _run(w: torch.Tensor, idx: torch.Tensor, *_rest: Any) -> tuple[bool, Any]:
             """Execute ``embedding`` on the runtime and report whether handled."""
             res = runtime._handle_embedding(
-                weight,
-                indices,
+                w,
+                idx,
                 int(padding_idx),
                 bool(scale_grad_by_freq),
                 bool(sparse),
@@ -342,12 +342,12 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
         dilation_l = [int(v) for v in dilation]
         out_pad_l = [int(v) for v in output_padding]
 
-        def _run() -> tuple[bool, Any]:
+        def _run(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None, *_rest: Any) -> tuple[bool, Any]:
             """Execute convolution forward on the runtime and report whether handled."""
             res = runtime._handle_convolution_fwd(
-                input_t,
-                weight,
-                bias,
+                x,
+                w,
+                b,
                 stride_l,
                 padding_l,
                 dilation_l,
@@ -398,12 +398,12 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
             else None
         )
 
-        def _run() -> tuple[bool, Any]:
+        def _run(g: torch.Tensor, x: torch.Tensor, w: torch.Tensor, *_rest: Any) -> tuple[bool, Any]:
             """Execute convolution backward on the runtime and report whether handled."""
             res = runtime._handle_convolution_bwd(
-                grad_output,
-                input_t,
-                weight,
+                g,
+                x,
+                w,
                 bias_sizes,
                 stride_l,
                 padding_l,
@@ -454,9 +454,9 @@ def register_native_llm_ops(runtime: DensorRuntime) -> None:
         ) -> torch.Tensor:
             """Dispatch ``aten::_grouped_mm`` natively across expert-parallel shards."""
 
-            def _run() -> tuple[bool, Any]:
+            def _run(a: torch.Tensor, b: torch.Tensor, off: torch.Tensor | None, bias_t: torch.Tensor | None, _dtype: torch.dtype | None) -> tuple[bool, Any]:
                 """Execute grouped matrix multiplication on the runtime and report whether handled."""
-                res = runtime._handle_grouped_mm(mat_a, mat_b, offs=offs, bias=bias, out_dtype=out_dtype)
+                res = runtime._handle_grouped_mm(a, b, offs=off, bias=bias_t, out_dtype=out_dtype)
                 return (res is not None, res)
 
             return runtime.run_registered_native_op(

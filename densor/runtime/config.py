@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -284,6 +284,10 @@ class ShardSpec:
     tier: MemoryTier = MemoryTier.TIER0
 
 
+ReplicaKey = tuple[int, tuple[tuple[int, ...], tuple[int, ...], int] | None]
+"""Destination worker, and the ``(size, stride, offset)`` of a slice or ``None`` for the whole storage."""
+
+
 @dataclass
 class StorageEntry:
     """Registry record tracking a logical densor storage and its worker shards."""
@@ -296,6 +300,17 @@ class StorageEntry:
     placement: str = "Single"
     session_id: str = ""
     created_at: float = 0.0
+    replicas: dict[ReplicaKey, torch.Tensor] = field(default_factory=dict)
+    writes: int = 0
+
+    @property
+    def pinned(self) -> bool:
+        """Return whether the user placed this storage on one worker.
+
+        Returns:
+            ``True`` for a single shard with a ``Worker(<name>)`` placement label.
+        """
+        return len(self.shards) == 1 and self.placement.startswith("Worker(")
 
 
 def _num_elements(shape: tuple[int, ...]) -> int:

@@ -9,7 +9,9 @@ import socket
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
+from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -103,6 +105,11 @@ class _RuntimeCore:
         self._profilers: list[Any] = []
         self._tls: threading.local = threading.local()
         self._strict_mode: StrictMode = _resolve_strict_mode()
+        self._has_pinned: bool = False
+        self._stage_epoch: int = 0
+        self._replica_lock: threading.Lock = threading.Lock()
+        self._seen_async_failures: int = 0
+        self._replicated: list[weakref.ref[StorageEntry]] = []
 
 
     def get_strict_mode(self) -> StrictMode:
@@ -253,7 +260,11 @@ class _RuntimeCore:
         """Drain all queued async worker RPCs and propagate any deferred errors."""
         cluster = self._cluster
         if cluster is not None:
-            cluster.flush()
+            try:
+                cluster.flush()
+            except Exception:
+                self._end_stage()
+                raise
 
 
     def connect(
@@ -326,6 +337,8 @@ class _RuntimeCore:
                     self._cluster.close()
                 self._endpoints = endpoints
                 cluster_changed = True
+                self._has_pinned = False
+                self._end_stage()
                 self._cluster = ClusterClient(
                     endpoints,
                     rpc_observer=self._on_rpc_complete,
@@ -346,6 +359,8 @@ class _RuntimeCore:
             elif self._cluster is None:
                 self._endpoints = discover_endpoints()
                 cluster_changed = True
+                self._has_pinned = False
+                self._end_stage()
                 self._cluster = ClusterClient(
                     self._endpoints,
                     rpc_observer=self._on_rpc_complete,
@@ -420,6 +435,9 @@ class _RuntimeCore:
         Args:
             event: Emitted :class:`NodeTransitionEvent`.
         """
+        if event.kind in (NodeEventKind.DEGRADED, NodeEventKind.REJOINED):
+            # A restarted worker no longer holds its replicas.
+            self._end_stage()
         if event.kind == NodeEventKind.REJOINED:
             logger.info("Worker %s (%s) rejoined; scheduling P2P reconfigure", event.worker_name, event.endpoint)
             self._schedule_p2p_reconfigure()
@@ -535,8 +553,11 @@ class _RuntimeCore:
             return None
 
 
-    def _p2p_ready(self) -> p2p_mod.ControllerP2P | None:
+    def _p2p_ready(self, workers: Iterable[int] | None = None) -> p2p_mod.ControllerP2P | None:
         """Return the configured P2P controller if it matches the active cluster.
+
+        Args:
+            workers: Optional group of workers that must not be paused after a failed transfer.
 
         Returns:
             Ready controller or ``None``.
@@ -545,17 +566,22 @@ class _RuntimeCore:
         cluster = self._cluster
         if controller is None or cluster is None or controller.cluster is not cluster or not controller.ready:
             return None
+        if workers is not None and not controller.group_usable(frozenset(workers)):
+            return None
         return controller
 
 
     def _p2p_safe_dispatch(
         self,
         jobs: list[tuple[int, dict[str, Any]]],
+        *,
+        ignore_pause: bool = False,
     ) -> list[dict[str, Any]]:
         """Dispatch P2P jobs with fallback accounting on failure.
 
         Args:
             jobs: Worker-indexed job descriptors.
+            ignore_pause: Try the transfer although an earlier one failed.
 
         Returns:
             Per-job result dictionaries.
@@ -566,7 +592,18 @@ class _RuntimeCore:
         controller = self._p2p_ready()
         if controller is None:
             raise RuntimeError("P2P controller not ready")
-        return controller.dispatch_jobs(jobs)
+        group = frozenset(int(worker_idx) for worker_idx, _ in jobs)
+        if not ignore_pause and not controller.group_usable(group):
+            raise RuntimeError(f"P2P is paused for workers {sorted(group)} after a failed transfer")
+        started_at = time.monotonic()
+        try:
+            results = controller.dispatch_jobs(jobs)
+        except Exception as exc:
+            if p2p_mod.is_link_failure(exc):
+                controller.pause_group(group, started_at)
+            raise
+        controller.resume_group(group)
+        return results
 
 
     def _free_temp_shards(self, by_worker: dict[int, list[int]], *, fire_and_forget: bool = True) -> None:
@@ -666,13 +703,15 @@ class _RuntimeCore:
             return 0
 
         by_worker: dict[int, list[int]] = {}
-        with self._lock:
-            for sid in freed_ids:
-                entry = self._storages.pop(int(sid), None)
-                if entry is None:
-                    continue
-                for sh in entry.shards:
+        while freed_ids:
+            with self._lock:
+                entries = [self._storages.pop(int(sid), None) for sid in freed_ids]
+            for shards in [e.shards for e in entries if e is not None]:
+                for sh in shards:
                     by_worker.setdefault(sh.worker_idx, []).append(sh.shard_id)
+            # Dropping an entry also drops its replicas, so drain again.
+            entries.clear()
+            freed_ids = self._c_mod.drain_freed_storage_ids()
 
         if not by_worker:
             return 0
@@ -721,6 +760,7 @@ class _RuntimeCore:
             self._cluster = None
             self._p2p_controller = None
             self._storages.clear()
+            self._has_pinned = False
 
 
     def _plan_shards(self, shape: tuple[int, ...], *, worker_idx: int | None = None) -> list[ShardSpec]:
@@ -802,6 +842,91 @@ class _RuntimeCore:
         ]
 
 
+    def _stage_worker(self) -> int | None:
+        """Return the worker of the last pinned operation in this thread.
+
+        Returns:
+            Worker index, or ``None`` when no stage is active or its worker is unreachable.
+        """
+        epoch, stage = getattr(self._tls, "stage", (-1, -1))
+        cluster = self._cluster
+        if (
+            epoch != self._stage_epoch
+            or cluster is None
+            or stage >= len(cluster.workers)
+            or cluster.workers[stage].is_degraded()
+        ):
+            return None
+        return int(stage)
+
+
+    def _set_stage(self, worker_idx: int) -> None:
+        """Record the worker of a pinned operation for this thread.
+
+        Args:
+            worker_idx: Worker that holds the pinned tensor.
+        """
+        self._tls.stage = (self._stage_epoch, int(worker_idx))
+
+
+    def _end_stage(self) -> None:
+        """End the stage of every thread and drop all replicas.
+
+        This runs when the controller reads a value, when an operation fails, and on a new connection.
+        A worker can report a failed upload late, so no replica is kept after an error.
+        """
+        with self._replica_lock:
+            self._stage_epoch += 1
+            refs, self._replicated = self._replicated, []
+            for ref in refs:
+                entry = ref()
+                if entry is not None:
+                    entry.replicas.clear()
+
+
+    def _check_async_failures(self) -> None:
+        """End the stage when a queued command has failed since the last call.
+
+        The failed command can be the upload of a replica. Its error can surface in any call that
+        waits for the workers, so this check does not depend on that call.
+        """
+        cluster = self._cluster
+        failures = sum(w.async_failures for w in cluster.workers) if cluster is not None else 0
+        if failures != self._seen_async_failures:
+            self._seen_async_failures = failures
+            self._end_stage()
+
+
+    def _note_write(self, entry: StorageEntry) -> None:
+        """Drop the replicas of a storage because its values change.
+
+        Args:
+            entry: Storage entry that an operation writes.
+        """
+        with self._replica_lock:
+            entry.writes += 1
+            entry.replicas.clear()
+
+
+    def _plan_new_tensor(self, shape: tuple[int, ...]) -> list[ShardSpec]:
+        """Plan the shards of a new tensor during a stage.
+
+        A tensor that is split by default stays split, so that a large user tensor or optimizer
+        state does not fill one worker. A tensor with one shard goes to the stage worker.
+
+        Args:
+            shape: Logical tensor shape.
+
+        Returns:
+            Planned shard descriptors.
+        """
+        shards = self._plan_shards(shape)
+        stage = self._stage_worker()
+        if stage is not None and len(shards) == 1:
+            shards[0].worker_idx = stage
+        return shards
+
+
     def _register_entry(
         self,
         storage_id: int,
@@ -835,6 +960,8 @@ class _RuntimeCore:
             session_id=self.session_id,
             created_at=time.time(),
         )
+        if entry.pinned:
+            self._has_pinned = True
         old_entry: StorageEntry | None = None
         with self._lock:
             old_entry = self._storages.get(storage_id)
@@ -959,6 +1086,43 @@ class _RuntimeCore:
             self._op_stats["evictions_total"] += ev_delta
 
 
+    def _alloc_shards(self, storage_id: int, shape: tuple[int, ...], dtype_name: str, shards: list[ShardSpec]) -> None:
+        """Ask the workers to allocate uninitialized shards.
+
+        Args:
+            storage_id: Storage that owns the shards.
+            shape: Base shape of the storage.
+            dtype_name: Wire dtype name.
+            shards: Planned shards.
+        """
+        call_site = getattr(self._tls, "current_call_site", None)
+        if call_site is None and is_debug_enabled():
+            call_site = capture_call_site()
+
+        owner_pid = os.getpid()
+        items = []
+        for sh in shards:
+            sh_shape = list(self._shard_shape(shape, sh))
+            items.append(
+                (
+                    sh.worker_idx,
+                    {
+                        "cmd": RpcCommand.ALLOC_EMPTY,
+                        "shard_id": sh.shard_id,
+                        "shape": sh_shape,
+                        "dtype": dtype_name,
+                        "storage_id": storage_id,
+                        "session_id": self.session_id,
+                        "owner_pid": owner_pid,
+                        "start": sh.start,
+                        "end": sh.end,
+                    },
+                    b"",
+                )
+            )
+        self._dispatch_rpc(items, fire_and_forget=True, op_name="aten::empty", call_site=call_site)
+
+
     def on_alloc(self, storage_id: int, shape: list[int], dtype_name: str) -> None:
         """Handle C++ PrivateUse1 tensor allocation callbacks by provisioning shards.
 
@@ -974,36 +1138,14 @@ class _RuntimeCore:
         shape_t = tuple(int(d) for d in shape)
         try:
             self.sweep_freed()
-            shards = self._plan_shards(shape_t)
+            shards = self._plan_new_tensor(shape_t)
             self._register_entry(int(storage_id), shape_t, dtype_name, shards)
 
-            call_site = getattr(self._tls, "current_call_site", None)
-            if call_site is None and is_debug_enabled():
-                call_site = capture_call_site()
-
-            owner_pid = os.getpid()
-            items = []
-            for sh in shards:
-                sh_shape = list(self._shard_shape(shape_t, sh))
-                items.append(
-                    (
-                        sh.worker_idx,
-                        {
-                            "cmd": RpcCommand.ALLOC_EMPTY,
-                            "shard_id": sh.shard_id,
-                            "shape": sh_shape,
-                            "dtype": dtype_name,
-                            "storage_id": int(storage_id),
-                            "session_id": self.session_id,
-                            "owner_pid": owner_pid,
-                            "start": sh.start,
-                            "end": sh.end,
-                        },
-                        b"",
-                    )
-                )
-            self._dispatch_rpc(items, fire_and_forget=True, op_name="aten::empty", call_site=call_site)
+            self._alloc_shards(int(storage_id), shape_t, dtype_name, shards)
+            if self._has_pinned:
+                self._tls.new_storages = {*getattr(self._tls, "new_storages", ()), int(storage_id)}
         except Exception as exc:
+            self._end_stage()
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
@@ -1251,6 +1393,7 @@ class _RuntimeCore:
             entry: Destination :class:`StorageEntry`.
             cpu_tensor: Source CPU tensor matching ``entry.base_shape``.
         """
+        self._note_write(entry)
         src = cpu_tensor.detach().to(Backend.CPU).contiguous()
         owner_pid = os.getpid()
         if len(entry.shards) == 1:
@@ -1944,14 +2087,18 @@ class _RuntimeCore:
         """
         del device
         self.sweep_freed()
-        self._get_cluster().synchronize()
+        try:
+            self._get_cluster().synchronize()
+        except Exception:
+            self._end_stage()
+            raise
 
 
     def empty_cache(self) -> None:
         """Flush pending frees and trigger ``empty_cache()`` on all online workers."""
         self.sweep_freed()
         cluster = self._get_cluster()
-        cluster.flush()
+        self._flush_cluster()
         online = cluster.online_worker_indices()
         if not online:
             return

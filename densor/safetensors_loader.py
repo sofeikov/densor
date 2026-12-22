@@ -1268,7 +1268,7 @@ def _scatter_donor_file_p2p(
                     )
                     recv_job_targets.append((len(jobs) - 1, dst_w, dst_sid))
 
-            results = RUNTIME._p2p_safe_dispatch(jobs)
+            results = RUNTIME._p2p_safe_dispatch(jobs, ignore_pause=True)
             for job_idx, dst_w, dst_sid in recv_job_targets:
                 res = results[job_idx]
                 desc = next(d for w_i, d in wave if w_i == dst_w and int(d["shard_id"]) == dst_sid)
@@ -1496,7 +1496,7 @@ def _scatter_seed_file_p2p(
                                 )
                             )
                             recv_job_targets.append((len(jobs) - 1, dst_w, dst_sid, storage_id))
-                    results = RUNTIME._p2p_safe_dispatch(jobs)
+                    results = RUNTIME._p2p_safe_dispatch(jobs, ignore_pause=True)
                     for job_idx, dst_w, dst_sid, storage_id in recv_job_targets:
                         res = results[job_idx]
                         res_tier = MemoryTier(str(res.get("tier", MemoryTier.TIER0)))

@@ -24,6 +24,7 @@ from ..protocol import (
     dtype_to_name,
 )
 from ..sync_barriers import is_data_dependent_op
+from .alignment import _AlignmentMixin
 from .config import (
     StrictFallbackError,
     _collect_written_pairs,
@@ -38,7 +39,7 @@ from .ops_qwen4 import _Qwen4OpsMixin
 logger = get_logger(__name__)
 
 
-class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
+class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
     """Distributed PrivateUse1 runtime orchestrating sharded execution across workers."""
 
     def run_registered_native_op(
@@ -46,7 +47,7 @@ class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
         op_name: str,
         overload_name: str,
         args: tuple[Any, ...],
-        fn: Callable[[], tuple[bool, Any]],
+        fn: Callable[..., tuple[bool, Any]],
     ) -> Any:
         """Execute a Python ``torch.library`` op with profiler, ring-buffer, and strict guards.
 
@@ -54,13 +55,13 @@ class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
             op_name: Qualified ATen operator name (e.g. ``"aten::rms_norm"``).
             overload_name: Overload name string.
             args: Input argument tuple for telemetry summarization and fallback.
-            fn: Zero-arg callable returning ``(handled, result)``.
+            fn: Callable that receives ``args`` with aligned operands and returns ``(handled, result)``.
 
         Returns:
             Operator output(s).
 
         Raises:
-            StrictFallbackError: If ``fn()`` returns ``(False, None)`` under ``strict('error')``.
+            StrictFallbackError: If ``fn`` returns ``(False, None)`` under ``strict('error')``.
         """
         t0 = time.perf_counter()
         tx0, rx0 = self._wire_bytes_snapshot()
@@ -86,7 +87,7 @@ class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
             self.sweep_freed()
             if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
                 self._flush_cluster()
-            handled, res = fn()
+            handled, res = fn(*self._align_operands(op_name, overload_name, args))
             if handled:
                 out = res
                 if profilers:
@@ -123,9 +124,11 @@ class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
                     )
             return res
         except Exception as exc:
+            self._end_stage()
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            self._finish_writes()
             self._tls.dispatch_depth = prev_depth
             self._tls.current_op = prev_op
             self._tls.current_call_site = prev_site
@@ -180,7 +183,8 @@ class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
             self.sweep_freed()
             if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
                 self._flush_cluster()
-            handled, res = self._dispatch_native(op_name, overload_name, args)
+            aligned = self._align_operands(op_name, overload_name, args)
+            handled, res = self._dispatch_native(op_name, overload_name, aligned)
             if handled:
                 out = res
                 if profilers:
@@ -217,9 +221,11 @@ class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
                     )
             return res
         except Exception as exc:
+            self._end_stage()
             err = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            self._finish_writes()
             self._tls.dispatch_depth = prev_depth
             self._tls.current_op = prev_op
             self._tls.current_call_site = prev_site
@@ -277,12 +283,14 @@ class DensorRuntime(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
         if op_name == "aten::_local_scalar_dense":
             self._flush_cluster()
             cpu_val = self._gather_cpu_tensor(args[0])
+            self._end_stage()
             return True, cpu_val.item()
 
         if op_name == "aten::equal":
             self._flush_cluster()
             a_cpu = self._gather_cpu_tensor(args[0]) if _is_densor(args[0]) else args[0]
             b_cpu = self._gather_cpu_tensor(args[1]) if _is_densor(args[1]) else args[1]
+            self._end_stage()
             return True, bool(torch.equal(a_cpu, b_cpu))
 
         # In-place initializers

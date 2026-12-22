@@ -13,7 +13,7 @@ from .config import (
     resolve_p2p_chunk_bytes,
     resolve_p2p_timeout_s,
 )
-from .controller import ControllerP2P, rows_for_row_shards
+from .controller import ControllerP2P, is_link_failure, rows_for_row_shards
 from .executors import execute_p2p_job
 from .jobs import (
     P2PJob,
@@ -30,6 +30,7 @@ from .links import PeerLink, PeerTable
 
 __all__ = [
     "ControllerP2P",
+    "is_link_failure",
     "P2PAlgorithm",
     "P2PCollectiveOp",
     "P2PJob",

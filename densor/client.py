@@ -527,6 +527,7 @@ class WorkerClient:
         self._pending_cmd_count: int = 0
         self._pending_payload_bytes: int = 0
         self._async_error: Exception | None = None
+        self.async_failures: int = 0
         self._pipeline_started: bool = False
         self._closed: bool = False
         self._writer_thread: threading.Thread | None = None
@@ -1316,6 +1317,8 @@ class WorkerClient:
         self._pending_cmd_count = max(0, self._pending_cmd_count - len(cmds))
         payload_sum = sum(len(c.payload) for c in cmds)
         self._pending_payload_bytes = max(0, self._pending_payload_bytes - payload_sum)
+        if any(c.done_event is None for c in cmds):
+            self.async_failures += 1
         for c in cmds:
             if c.cmd_seq > 0 and c.cmd_seq > self._completed_cmd_seq:
                 self._completed_cmd_seq = c.cmd_seq
