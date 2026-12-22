@@ -49,6 +49,12 @@ For greedy decoding without processors, the worker computes the `argmax`, and on
 
 Sampling uses the CPU generator of the controller, so the same seed gives the same tokens with and without replay.
 
+### 4.1 Batches on several workers
+
+densor splits a new tensor with several rows over all workers, because it cannot know if the tensor is a temporary result ([compute follows the weights](compute-follows-weights.md), section 4.4). In a pipeline placement, the layers then collect these rows again. Each collection is a round trip through the controller.
+
+Inside a generation call, all new tensors are results of the model. If each weight is on one worker, `RUNTIME.whole_tensors(worker)` keeps each new tensor of the thread on the worker of the current layer. *Example:* a batch of three rows with two layers on each of two workers needs two segments for each token, the same as one row.
+
 ## 5. Cases without replay
 
 The normal loop of `transformers` runs, with one warning that tells the reason, in these cases:
@@ -71,7 +77,7 @@ If the model gives steps that do not fit a trace, `StepReplay` calls the model f
 
 ## 7. Verification
 
-1. A small model with the generation interface of `transformers` gives the same tokens as its CPU copy on one and two workers: greedy, sampling with a seed, a batch with an early end, a processor, and a streamer.
+1. A small model with the generation interface of `transformers` gives the same tokens as its CPU copy on one and two workers: greedy, sampling with a seed, a batch with an early end, a processor, and a streamer. A batch has the same number of segments as one row.
 2. Each case without replay calls the normal loop.
 3. Ambiguous arguments do not start a replay, and later steps with one answer do.
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.

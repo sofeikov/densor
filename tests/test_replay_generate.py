@@ -1,0 +1,514 @@
+"""Tests for step replay with step arguments and for generation with replay."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import unittest
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+import torch
+import torch.nn.functional as F
+
+import densor
+from densor.enums import Backend
+from densor.hf_placement import apply_heterogeneous_dispatch
+from densor.judge.cluster import LocalCluster
+from densor.replay import RecordedStep, StepTrace, build_trace
+
+_VOCAB = 61
+_HAS_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
+
+
+class DynamicLayer:
+    """Growing key-value cache of one layer, with the class name that ``transformers`` uses."""
+
+    def __init__(self) -> None:
+        """Create an empty layer."""
+        self.keys: torch.Tensor | None = None
+        self.values: torch.Tensor | None = None
+
+    def update(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Append keys and values.
+
+        Args:
+            k: New keys.
+            v: New values.
+
+        Returns:
+            All keys and values.
+        """
+        self.keys = k if self.keys is None else torch.cat([self.keys, k], dim=2)
+        self.values = v if self.values is None else torch.cat([self.values, v], dim=2)
+        return self.keys, self.values
+
+
+class _Cache:
+    """List of growing layers."""
+
+    def __init__(self, count: int) -> None:
+        """Create the cache.
+
+        Args:
+            count: Number of layers.
+        """
+        self.layers: list[Any] = [DynamicLayer() for _ in range(count)]
+
+    def get_seq_length(self) -> int:
+        """Return the number of cached positions.
+
+        Returns:
+            Sequence length.
+        """
+        keys = self.layers[0].keys
+        return 0 if keys is None else int(keys.shape[2])
+
+
+class _Layer(torch.nn.Module):
+    """Attention layer with a small MLP."""
+
+    def __init__(self, dim: int) -> None:
+        """Create the layer.
+
+        Args:
+            dim: Hidden size.
+        """
+        super().__init__()
+        self.qkv: torch.nn.ModuleList = torch.nn.ModuleList(torch.nn.Linear(dim, dim) for _ in range(3))
+        self.mlp: torch.nn.Linear = torch.nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor, cache: Any) -> torch.Tensor:
+        """Run the layer.
+
+        Args:
+            x: Hidden state ``[B, S, D]``.
+            cache: Cache of this layer.
+
+        Returns:
+            New hidden state.
+        """
+        q, k, v = (f(x).unsqueeze(1) for f in self.qkv)
+        first = cache.keys is None
+        k, v = cache.update(k, v)
+        x = x + F.scaled_dot_product_attention(q, k, v, is_causal=first).squeeze(1)
+        return x + F.silu(self.mlp(x))
+
+
+class _FakeLM(torch.nn.Module):
+    """Language model with the generation interface that :func:`densor.replay_generate` uses."""
+
+    def __init__(self) -> None:
+        """Create the model with fixed weights."""
+        super().__init__()
+        torch.manual_seed(5)
+        self.config: Any = SimpleNamespace(is_encoder_decoder=False)
+        self.embed: torch.nn.Embedding = torch.nn.Embedding(_VOCAB, 16)
+        self.layers: torch.nn.ModuleList = torch.nn.ModuleList(_Layer(16) for _ in range(2))
+        self.head: torch.nn.Linear = torch.nn.Linear(16, _VOCAB, bias=False)
+        self.calls: int = 0
+
+    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, cache: Any, **_: Any) -> Any:
+        """Compute logits.
+
+        Args:
+            input_ids: Token IDs.
+            position_ids: Position of each token.
+            cache: Key-value cache.
+            **_: Unused arguments.
+
+        Returns:
+            Object with ``logits`` and ``cache``.
+        """
+        self.calls += 1
+        device = self.embed.weight.device
+        x = self.embed(input_ids.to(device))
+        x = x + torch.sin(position_ids.to(device).to(torch.float32) * 0.7).unsqueeze(-1)
+        for layer, kv in zip(self.layers, cache.layers, strict=True):
+            x = layer(x, kv)
+        return SimpleNamespace(logits=self.head(x), cache=cache)
+
+    def _prefill(self, input_ids: torch.Tensor, _config: Any, kwargs: dict[str, Any], is_first_iteration: bool = True) -> Any:
+        """Run the prompt."""
+        return self(input_ids=input_ids, **kwargs)
+
+    def _update_model_kwargs_for_generation(self, _outputs: Any, kwargs: dict[str, Any], **_: Any) -> dict[str, Any]:
+        """Add one position."""
+        pos = kwargs["position_ids"]
+        kwargs["position_ids"] = torch.cat([pos, pos[:, -1:] + 1], dim=1)
+        return kwargs
+
+    def prepare_inputs_for_generation(self, input_ids: torch.Tensor, next_sequence_length: int, **kwargs: Any) -> dict[str, Any]:
+        """Keep only the inputs of the new token.
+
+        Args:
+            input_ids: All token IDs.
+            next_sequence_length: Number of new tokens.
+            **kwargs: Other model arguments.
+
+        Returns:
+            Model arguments.
+        """
+        pos = kwargs.pop("position_ids")[:, -next_sequence_length:].clone()
+        return {"input_ids": input_ids[:, -next_sequence_length:].clone(), "position_ids": pos, **kwargs}
+
+
+class _Criteria(list[Any]):
+    """Stopping criteria list."""
+
+    max_length: int = 0
+
+    def __call__(self, ids: torch.Tensor, scores: Any) -> torch.Tensor:
+        """Combine all criteria.
+
+        Args:
+            ids: All token IDs.
+            scores: Scores of each step.
+
+        Returns:
+            Whether each row is finished.
+        """
+        done = torch.full((ids.shape[0],), ids.shape[1] >= self.max_length)
+        for criteria in self:
+            done = done | criteria(ids, scores)
+        return done
+
+
+class _Eos:
+    """Stop a row after one token ID."""
+
+    def __init__(self, token: int) -> None:
+        """Create the criteria.
+
+        Args:
+            token: Token ID that ends a row.
+        """
+        self.eos_token_id: int = token
+
+    def __call__(self, ids: torch.Tensor, _scores: Any) -> torch.Tensor:
+        """Check the last token.
+
+        Args:
+            ids: All token IDs.
+
+        Returns:
+            Whether each row is finished.
+        """
+        return ids[:, -1] == self.eos_token_id
+
+
+class _Processors(list[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]]):
+    """Logits processor list."""
+
+    def __call__(self, ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        """Run all processors.
+
+        Args:
+            ids: All token IDs.
+            scores: Scores of the last position.
+
+        Returns:
+            New scores.
+        """
+        for processor in self:
+            scores = processor(ids, scores)
+        return scores
+
+
+def _no_repeat(ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """Forbid the last three tokens.
+
+    Args:
+        ids: All token IDs.
+        scores: Scores of the last position.
+
+    Returns:
+        Scores with ``-inf`` for these tokens.
+    """
+    return scores.scatter(1, ids[:, -3:], float("-inf"))
+
+
+class _Streamer:
+    """Collect streamed tokens."""
+
+    def __init__(self) -> None:
+        """Create an empty streamer."""
+        self.tokens: list[torch.Tensor] = []
+        self.ended: bool = False
+
+    def put(self, value: torch.Tensor) -> None:
+        """Store tokens.
+
+        Args:
+            value: New tokens.
+        """
+        self.tokens.append(value.clone())
+
+    def end(self) -> None:
+        """Mark the end."""
+        self.ended = True
+
+
+def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = None, processors: Any = (), **options: Any) -> torch.Tensor:
+    """Generate with the replay loop.
+
+    Args:
+        model: Model on any device.
+        prompt: Token IDs on the CPU.
+        new: Maximum number of new tokens.
+        eos: Token ID that ends a row.
+        processors: Logits processors.
+        **options: ``do_sample`` and ``streamer``.
+
+    Returns:
+        All token IDs.
+    """
+    criteria = _Criteria([] if eos is None else [_Eos(eos)])
+    criteria.max_length = prompt.shape[1] + new
+    config: Any = SimpleNamespace(
+        num_beams=1,
+        do_sample=options.get("do_sample", False),
+        return_dict_in_generate=False,
+        output_scores=False,
+        output_logits=False,
+        _pad_token_tensor=torch.tensor(0),
+    )
+    torch.manual_seed(11)
+    return densor.replay_generate(
+        model,
+        prompt,
+        _Processors(processors),
+        criteria,
+        config,
+        streamer=options.get("streamer"),
+        use_cache=True,
+        cache=_Cache(2),
+        position_ids=torch.arange(prompt.shape[1]).expand(prompt.shape[0], -1).clone(),
+        attention_mask=None,
+    )
+
+
+def _reference(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = None, processors: Any = (), do_sample: bool = False) -> torch.Tensor:
+    """Generate on the CPU without a cache or replay.
+
+    Args:
+        model: CPU model.
+        prompt: Token IDs.
+        new: Maximum number of new tokens.
+        eos: Token ID that ends a row.
+        processors: Logits processors.
+        do_sample: Whether to sample.
+
+    Returns:
+        All token IDs.
+    """
+    torch.manual_seed(11)
+    ids, live = prompt, torch.ones(prompt.shape[0], dtype=torch.long)
+    with torch.no_grad():
+        for _ in range(new):
+            pos = torch.arange(ids.shape[1]).expand(ids.shape[0], -1)
+            scores = _Processors(processors)(ids, model(ids, pos, _Cache(2)).logits[:, -1])
+            token = torch.multinomial(scores.softmax(-1), 1).squeeze(1) if do_sample else scores.argmax(-1)
+            token = token * live if eos is not None else token
+            ids = torch.cat([ids, token[:, None]], dim=1)
+            if eos is not None:
+                live = live & (token != eos)
+                if not live.any():
+                    break
+    return ids
+
+
+def _placed(model: _FakeLM, workers: int) -> _FakeLM:
+    """Place a copy of the model on the workers.
+
+    Args:
+        model: CPU model.
+        workers: Number of workers.
+
+    Returns:
+        Placed model.
+    """
+    last = f"densor:worker:{workers - 1}"
+    device_map = {"embed": "densor:worker:0", "layers.0": "densor:worker:0", "layers.1": last, "head": last}
+    placed = apply_heterogeneous_dispatch(copy.deepcopy(model), device_map)
+    assert isinstance(placed, _FakeLM)
+    placed.calls = 0
+    return placed
+
+
+class ReplayGenerateTests(unittest.TestCase):
+    """The replay loop gives the tokens of the CPU model."""
+
+    def test_same_tokens_as_the_cpu_model(self) -> None:
+        """Greedy, sampling, processors, batches, and an early end work on one and two workers."""
+        model = _FakeLM()
+        one = torch.tensor([[5, 11, 2, 60, 7]])
+        two = torch.tensor([[5, 11, 2, 60, 7], [9, 3, 44, 1, 30]])
+        greedy = _reference(model, two, 30, processors=[_no_repeat])
+        eos = int(greedy[0, 5 + 14])
+        cases: dict[str, tuple[torch.Tensor, dict[str, Any]]] = {
+            "greedy": (one, {}),
+            "processor": (one, {"processors": [_no_repeat]}),
+            "sample": (one, {"do_sample": True}),
+            "batch sample": (two, {"do_sample": True}),
+            "batch eos": (two, {"processors": [_no_repeat], "eos": eos}),
+        }
+        for workers in (1, 2):
+            segments: list[int] = []
+
+            def _count(steps: list[RecordedStep], _segments: list[int] = segments) -> StepTrace:
+                """Record the number of segments of each trace."""
+                trace = build_trace(steps)
+                _segments.append(len(trace.segments))
+                return trace
+
+            with LocalCluster(num_workers=workers, device=Backend.CPU) as cluster, mock.patch("densor.replay.build_trace", _count):
+                placed = _placed(model, workers)
+                for name, (prompt, options) in cases.items():
+                    with self.subTest(case=name, workers=workers):
+                        expected = _reference(model, prompt, 30, **options)
+                        placed.calls = 0
+                        streamer = _Streamer()
+                        out = _run(placed, prompt, 30, streamer=streamer, **options)
+                        self.assertEqual(out.tolist(), expected.tolist())
+                        self.assertEqual(torch.stack(streamer.tokens, dim=1).tolist(), expected[:, 5:].tolist())
+                        self.assertTrue(streamer.ended)
+                        if name not in ("greedy", "batch eos"):
+                            self.assertLess(placed.calls, 20)
+                        self.assertFalse(any(w.replay_traces for w in cluster.workers))
+            self.assertEqual(len(set(segments)), 1, segments)
+
+    def test_unsupported_calls_use_the_normal_loop(self) -> None:
+        """Each unsupported option calls the loop of the model with the same arguments."""
+        model: Any = _FakeLM()
+        model._sample = mock.Mock(return_value="sample")
+        model._beam_search = mock.Mock(return_value="beams")
+        ids = torch.tensor([[1, 2]])
+        sliding = _Cache(1)
+        sliding.layers = [SimpleNamespace(is_sliding=True)]
+        filled = _Cache(1)
+        filled.layers[0].update(torch.zeros(1, 1, 2, 4), torch.zeros(1, 1, 2, 4))
+        cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+            ("beam", {"num_beams": 2}, {}),
+            ("padding", {}, {"attention_mask": torch.tensor([[0, 1]])}),
+            ("no cache", {}, {"use_cache": False}),
+            ("growing", {}, {"cache": sliding}),
+            ("passed a cache", {}, {"cache": filled}),
+            ("hidden states", {"output_hidden_states": True}, {}),
+        ]
+        for text, options, kwargs in cases:
+            with self.subTest(text), self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                config = SimpleNamespace(**{"num_beams": 1, **options})
+                call: dict[str, Any] = {"use_cache": True, "cache": _Cache(1), "attention_mask": None, **kwargs}
+                out = densor.replay_generate(model, ids, _Processors(), _Criteria(), config, **call)
+                self.assertEqual(out, "beams" if text == "beam" else "sample")
+                self.assertIn(text, logs.output[0])
+
+
+class StepArgumentTests(unittest.TestCase):
+    """Rules for the arguments of a step function."""
+
+    def test_arguments_reach_the_workers(self) -> None:
+        """Replayed steps use the new argument, and a changed shape is an error."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            state = {"x": torch.zeros(3).to("densor:0")}
+
+            def _add(value: torch.Tensor) -> torch.Tensor:
+                """Add the argument."""
+                state["x"] = state["x"] + value.to("densor:0")
+                return state["x"].cpu()
+
+            values = [torch.tensor([float(i * i), 2.0**i, -float(i)]) for i in range(12)]
+            total = torch.zeros(3)
+            with densor.StepReplay(_add) as step:
+                for value in values:
+                    total = total + value
+                    self.assertEqual(step(value).tolist(), total.tolist())
+                self.assertTrue(step.replaying)
+                with self.assertRaisesRegex(ValueError, "arguments"):
+                    step(torch.zeros(2))
+
+    def test_ambiguous_arguments_wait_for_one_answer(self) -> None:
+        """Arguments that look like a position do not start a replay until they differ from it."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            state = {"pos": 0}
+
+            def _mix(token: torch.Tensor) -> torch.Tensor:
+                """Combine a token and a position in a way that shows an exchange."""
+                pos = torch.tensor([state["pos"]])
+                state["pos"] += 1
+                return (token.to("densor:0") * 100 + pos.to("densor:0")).cpu()
+
+            tokens = [0, 1, 2, 3, 4, 5, 9, 2, 7, 1, 1, 8]
+            started: list[int] = []
+            with densor.StepReplay(_mix, max_record=20) as step:
+                for pos, token in enumerate(tokens):
+                    if step.replaying:
+                        started.append(pos)
+                    self.assertEqual(int(step(torch.tensor([token]))), token * 100 + pos)
+            self.assertTrue(started)
+            self.assertGreater(started[0], 6)
+
+
+@unittest.skipUnless(_HAS_TRANSFORMERS, "transformers is not installed")
+class TransformersTests(unittest.TestCase):
+    """Same results as ``model.generate()`` with a real model class."""
+
+    def test_same_result_as_generate(self) -> None:
+        """Greedy, sampling, penalties, batches, streaming, scores, and fallbacks match."""
+        transformers: Any = importlib.import_module("transformers")
+        torch.manual_seed(0)
+        config = transformers.Qwen2Config(
+            vocab_size=200, hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2
+        )
+        cpu = transformers.Qwen2ForCausalLM(config).eval()
+        ids = torch.tensor([[5, 11, 2, 60, 7], [9, 3, 44, 1, 30]])
+        padded = {"input_ids": ids, "attention_mask": torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]])}
+        eos = int(cpu.generate(ids, max_new_tokens=20, do_sample=False, pad_token_id=0)[0, 18])
+        cases: dict[str, dict[str, Any]] = {
+            "greedy": {"input_ids": ids[:1]},
+            "sample": {"input_ids": ids, "do_sample": True, "top_p": 0.9, "temperature": 0.8, "repetition_penalty": 1.1},
+            "eos": {"input_ids": ids, "eos_token_id": eos, "min_new_tokens": 3},
+            "scores": {"input_ids": ids, "do_sample": True, "return_dict_in_generate": True, "output_scores": True, "output_logits": True},
+            "sequences": {"input_ids": ids[:1], "do_sample": True, "num_return_sequences": 3},
+            "padding": padded,
+            "beams": {"input_ids": ids[:1], "num_beams": 2},
+        }
+        densor.enable_hf()
+        self.addCleanup(densor.disable_hf)
+        for workers in (1, 2):
+            last = f"densor:worker:{workers - 1}"
+            device_map = {"model.embed_tokens": "densor:worker:0", "model.rotary_emb": "densor:worker:0", "model.norm": last, "lm_head": last}
+            device_map |= {f"model.layers.{i}": "densor:worker:0" if i < 2 else last for i in range(4)}
+            with LocalCluster(num_workers=workers, device=Backend.CPU):
+                placed: Any = apply_heterogeneous_dispatch(copy.deepcopy(cpu), device_map)
+                for name, options in cases.items():
+                    with self.subTest(case=name, workers=workers):
+                        call: dict[str, Any] = {"max_new_tokens": 24, "pad_token_id": 0, "do_sample": False, **options}
+                        torch.manual_seed(4)
+                        expected = cpu.generate(**call)
+                        torch.manual_seed(4)
+                        calls: list[int] = []
+                        hook = placed.register_forward_hook(lambda *_args, calls=calls: calls.append(1))
+                        self.addCleanup(hook.remove)
+                        streamer = _Streamer() if name != "beams" else None
+                        out = densor.generate(placed, streamer=streamer, **call)
+                        if name == "scores":
+                            for a, b in zip(out.scores, expected.scores, strict=True):
+                                torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
+                            self.assertEqual(len(out.logits), len(expected.logits))
+                            self.assertIsNone(out.cache)
+                            out, expected = out.sequences, expected.sequences
+                        hook.remove()
+                        self.assertEqual(out.tolist(), expected.tolist())
+                        if name in ("sample", "scores", "sequences"):
+                            self.assertLess(len(calls), 16)
+                        if streamer is not None:
+                            self.assertEqual(len(streamer.tokens), 1 + expected.shape[1] - 5)
+                            self.assertTrue(streamer.ended)
+
+
+if __name__ == "__main__":
+    unittest.main()
