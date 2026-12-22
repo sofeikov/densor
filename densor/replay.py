@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import itertools
 import json
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -52,6 +53,7 @@ class RecordedStep:
     commands: list[RecordedCommand] = field(default_factory=list)
     result: torch.Tensor | None = None
     result_bytes: bytes = b""
+    thread_id: int = field(default_factory=threading.get_ident)
 
     def record(
         self,
@@ -280,35 +282,81 @@ def _drop_repeated_reads(rows: list[list[RecordedCommand]]) -> list[list[Recorde
     return [[r[pos] for pos in kept] for r in rows]
 
 
-def _find_source(steps: list[list[RecordedCommand]], values: list[bytes], limit: int) -> DataSource:
+def _payload_dtype(req: dict[str, Any]) -> str | None:
+    """Return the type of the values in the payload of a command.
+
+    Args:
+        req: Command header.
+
+    Returns:
+        Wire name of the type for an uploaded tensor and for the indices of a lookup, else ``None``.
+    """
+    name = req.get("dtype") if req["cmd"] == RpcCommand.PUT else req.get("index_dtype")
+    return str(name) if name is not None else None
+
+
+def _find_source(steps: list[list[RecordedCommand]], values: list[bytes], limit: int, *, int64: bool) -> DataSource:
     """Find where the bytes of a payload come from.
 
     Args:
         steps: Commands of each recorded step.
         values: Payload in each recorded step.
         limit: Only responses before this command of the same step can be a source.
+        int64: Whether the payload holds ``int64`` values, which can grow by a constant.
 
     Returns:
         Source of the payload.
 
     Raises:
-        TraceMismatchError: If no rule explains the payload.
+        TraceMismatchError: If no rule explains the payload, or if more than one rule does.
     """
     count = len(steps)
-    for pos in range(limit - 1, -1, -1):
-        if steps[-1][pos].response and all(steps[s][pos].response == values[s] for s in range(count)):
-            return DataSource(command=pos)
-    for pos in range(len(steps[0]) - 1, -1, -1):
-        if steps[-1][pos].response and all(steps[s - 1][pos].response == values[s] for s in range(1, count)):
-            return DataSource(command=pos, previous_step=True)
-    if all(v == values[0] for v in values):
+    constant = all(v == values[0] for v in values)
+    same = [pos for pos in range(limit) if steps[-1][pos].response and all(steps[s][pos].response == values[s] for s in range(count))]
+    before = [
+        pos
+        for pos in range(len(steps[0]))
+        if steps[-1][pos].response and all(steps[s - 1][pos].response == values[s] for s in range(1, count))
+    ]
+    if constant and (same or before):
+        raise TraceMismatchError(f"the payload of command {limit} is a constant and also equal to a response")
+    if same:
+        return DataSource(command=same[-1])
+    if before:
+        return DataSource(command=before[-1], previous_step=True)
+    if constant:
         return DataSource(constant=values[0])
-    if all(len(v) == len(values[0]) and len(v) % 8 == 0 for v in values):
+    if int64 and all(len(v) == len(values[0]) and len(v) % 8 == 0 for v in values):
         rows = [_as_int64(v) for v in values]
         growth = tuple(b - a for a, b in zip(rows[0], rows[1], strict=True))
         if all(tuple(y - x for x, y in zip(a, b, strict=True)) == growth for a, b in itertools.pairwise(rows)):
             return DataSource(constant=values[-1], growth=growth)
     raise TraceMismatchError(f"the payload of command {limit} has no known source")
+
+
+def _find_result(steps: list[list[RecordedCommand]], values: list[bytes]) -> int:
+    """Find the response that the step function returned.
+
+    Args:
+        steps: Commands of each recorded step.
+        values: Result of each recorded step.
+
+    Returns:
+        Position of the command.
+
+    Raises:
+        TraceMismatchError: If no response fits, or if two different reads fit.
+    """
+    found = [
+        pos
+        for pos in range(len(steps[-1]))
+        if steps[-1][pos].response and all(row[pos].response == v for row, v in zip(steps, values, strict=True))
+    ]
+    if not found:
+        raise TraceMismatchError("the result of the step does not come from a worker response")
+    if any((steps[-1][pos].worker, steps[-1][pos].req) != (steps[-1][found[0]].worker, steps[-1][found[0]].req) for pos in found):
+        raise TraceMismatchError("two different reads are equal to the result of the step")
+    return found[-1]
 
 
 def build_trace(steps: list[RecordedStep]) -> StepTrace:
@@ -341,12 +389,10 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         _fit_value([r[pos].req for r in rows], (), stride, found)
         changes.append(found)
         if any(r[pos].payload for r in rows):
-            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos)
-    result = _find_source(rows, [s.result_bytes for s in steps], len(last))
-    if result.command is None or result.previous_step:
-        raise TraceMismatchError("the result of the step does not come from a worker response")
+            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, int64=_payload_dtype(last[pos].req) == "int64")
+    result = _find_result(rows, [s.result_bytes for s in steps])
 
-    used = {s.command for s in sources.values() if s.command is not None} | {result.command}
+    used = {s.command for s in sources.values() if s.command is not None} | {result}
     guards: dict[int, bytes] = {}
     for pos, c in enumerate(last):
         if c.response and pos not in used:
@@ -362,7 +408,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if src is not None and src.command is not None and not src.previous_step:
             level = max(level, levels[src.command] + (last[src.command].worker != c.worker))
         levels[pos] = current[c.worker] = level
-    sent = {result.command, *guards}
+    sent = {result, *guards}
     for pos, src in sources.items():
         if src.command is not None and (src.previous_step or last[src.command].worker != last[pos].worker):
             sent.add(src.command)
@@ -386,7 +432,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         plan.records.append(record)
     return StepTrace(
         segments=[plans[key] for key in sorted(plans)],
-        result=result.command,
+        result=result,
         guards=guards,
         last_responses={pos: last[pos].response for pos in sent},
         shards_per_step=stride,
