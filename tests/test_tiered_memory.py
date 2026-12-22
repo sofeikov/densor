@@ -260,7 +260,8 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
         pool = store._host_pool
         assert pool is not None
         self.enterContext(mock.patch.object(pool, "_record_event", return_value=None))
-        self.enterContext(mock.patch.object(pool, "_unlock_pages"))
+        # The mock of ``copy_`` below keeps a block until after the test, so this patch never ends.
+        mock.patch.object(pool, "_unlock_pages").start()
         self.enterContext(mock.patch.object(pool, "_query_free", return_value=None))
         # The cleanups run in reverse order, so the store closes before the patches end.
         self.addCleanup(store.close)
