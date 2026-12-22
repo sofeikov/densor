@@ -29,6 +29,49 @@ from .store import (
 
 logger = get_logger(__name__)
 
+# MPS uses another kernel for at most this number of queries and at least this number of keys.
+_MPS_VECTOR_QUERIES: int = 8
+_MPS_VECTOR_KEYS: int = 1024
+
+
+def attention_with_matmul(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    *,
+    is_causal: bool = False,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """Calculate scaled dot-product attention with matrix products.
+
+    PyTorch 2.8 on MPS can return NaN or wrong values for few queries and 1024 or more keys, in the
+    types with 16 bits. This is the decode step of a language model with a long sequence.
+
+    The scores have 32 bits, because rounded or too large scores change the result of softmax.
+
+    Args:
+        q: Query tensor ``[..., H, L, D]``.
+        k: Key tensor ``[..., H or fewer, S, D]``. Fewer heads are repeated.
+        v: Value tensor with the heads of ``k``.
+        mask: Optional additive or boolean attention mask.
+        is_causal: Whether query ``i`` uses only the keys up to ``i``.
+        scale: Optional factor for the scores.
+
+    Returns:
+        Attention output ``[..., H, L, D]``.
+    """
+    if q.ndim >= 3 and k.shape[-3] != q.shape[-3]:
+        repeats = q.shape[-3] // k.shape[-3]
+        k, v = k.repeat_interleave(repeats, dim=-3), v.repeat_interleave(repeats, dim=-3)
+    factor = scale if scale is not None else 1.0 / math.sqrt(q.shape[-1])
+    scores = torch.matmul(q.float() * factor, k.float().transpose(-2, -1))
+    if is_causal:
+        mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
+    if mask is not None:
+        scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask
+    return torch.matmul(torch.softmax(scores, dim=-1).to(v.dtype), v)
+
 
 class _WorkerLlmOpsMixin(_WorkerCore):
     """Attention, loss, optimizer, FP8, and convolution op executors."""
@@ -171,6 +214,9 @@ class _WorkerLlmOpsMixin(_WorkerCore):
         """
         def _invoke() -> torch.Tensor:
             """Invoke SDPA with a ``repeat_interleave`` GQA fallback if unsupported."""
+            few_queries = q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS
+            if q.device.type == Backend.MPS and few_queries and dropout_p == 0.0:
+                return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
             try:
                 return torch.nn.functional.scaled_dot_product_attention(
                     q,

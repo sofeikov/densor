@@ -100,6 +100,14 @@ Transformer blocks constantly create views (`qkv.view(B, S, 3, H, Dh).unbind(2)`
 
 ---
 
+### Attention with many keys on MPS
+
+PyTorch uses another MPS kernel for `scaled_dot_product_attention` when there are at most 8 queries and at least 1024 keys. In PyTorch 2.8 this kernel can return NaN or wrong values for `bfloat16` and `float16`. The error comes and goes, probably because the kernel reads memory that it did not write. This is the decode step of a language model with a long sequence, so each token after a prompt of 1024 tokens could be wrong.
+
+*Example:* `Qwen/Qwen2.5-7B` with its first 9 layers on a Mac continued a prompt of 2,000 tokens with `!!!!`.
+
+An MPS worker calculates this case with matrix products (`attention_with_matmul`). The scores have 32 bits: with scores of 16 bits, the error of the result was 2 to 7 times larger. One layer of the 7B model needs about 0.5 ms more with 2,000 keys. All other shapes keep the kernel of PyTorch.
+
 ## 6. Verification & Acceptance Criteria
 
 - **Unit & integration tests (`tests/test_llm_ops_and_strict.py`):**
