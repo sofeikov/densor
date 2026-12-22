@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import unittest
+import weakref
 from typing import Any
 from unittest.mock import patch
 
@@ -377,6 +378,48 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
             _reset_runtime()
             _stop_worker(w0, srv0, thr0, stop0)
             _stop_worker(w1, srv1, thr1, stop1)
+
+    def test_client_threads_do_not_keep_a_failed_command(self) -> None:
+        """The tensors in the traceback of an error are free when the caller drops the error."""
+        w0, srv0, p0, thr0, stop0 = _start_worker("drop-0")
+        try:
+            densor.connect([{"name": "drop-0", "host": "127.0.0.1", "port": p0}])
+            x = torch.ones(4, device="densor:0")
+            for command, sync in ((RpcCommand.UNARY, False), (RpcCommand.GET, True)):
+                refs: list[weakref.ref[Any]] = []
+
+                def _fail(sync: bool = sync, refs: list[weakref.ref[Any]] = refs) -> None:
+                    """Raise the error of a worker from a frame with a tensor.
+
+                    Args:
+                        sync: Whether the failed command is the one that waits.
+                        refs: List that gets a weak reference to the tensor.
+                    """
+                    held = x + 1
+                    refs.append(weakref.ref(held))
+                    if sync:
+                        held.cpu()
+                    else:
+                        torch.relu(held)
+                        densor.synchronize()
+
+                with self.subTest(command=command):
+                    densor.synchronize()
+                    w0.reset_stats()
+                    w0.fail_cmd, w0.fail_on_call_num = command, 1
+                    failed = False
+                    try:
+                        # assertRaises would clear the frames of the traceback.
+                        _fail()
+                    except densor.WorkerError:
+                        failed = True
+                    self.assertTrue(failed)
+                    w0.fail_cmd = w0.fail_on_call_num = None
+                    gc.collect()
+                    self.assertIsNone(refs[0]())
+        finally:
+            _reset_runtime()
+            _stop_worker(w0, srv0, thr0, stop0)
 
     def test_shaperules_data_dependent_sync_barrier_classification(self) -> None:
         """Verify ``shaperules.library('torch')`` flags data-dependent ops and syncs e2e."""

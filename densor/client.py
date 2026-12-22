@@ -1332,228 +1332,240 @@ class WorkerClient:
 
     def _writer_loop(self) -> None:
         """Background writer loop coalescing batchable RPCs and pipelining wire frames."""
-        while True:
-            cmds: list[_QueuedCommand] = []
-            with self._state_lock:
-                while not self._closed and (
-                    not self._send_queue
-                    or (not self._batch_confirmed and any(f.is_batch for f in self._inflight))
-                ):
+        while self._write_frame():
+            pass
+
+    def _write_frame(self) -> bool:
+        """Wait for commands and send them as one frame.
+
+        This is a method of its own, because the waiting writer thread must not keep the last
+        commands in a local variable. The traceback of an error can hold all tensors of the caller.
+
+        Returns:
+            Whether the client is still open.
+        """
+        cmds: list[_QueuedCommand] = []
+        with self._state_lock:
+            while not self._closed and (
+                not self._send_queue
+                or (not self._batch_confirmed and any(f.is_batch for f in self._inflight))
+            ):
+                self._writer_cond.wait()
+            if self._closed:
+                return False
+
+            head = self._send_queue[0]
+            if (
+                head.batchable
+                and self._batch_supported
+                and self.batch_max_size > 1
+                and self.batch_linger_s > 0.0
+                and self._flush_target_seq < head.cmd_seq
+                and len(self._send_queue) < self.batch_max_size
+                and self._send_queue[-1].batchable
+            ):
+                deadline = time.monotonic() + self.batch_linger_s
+                while not self._closed:
+                    head = self._send_queue[0]
+                    if (
+                        not head.batchable
+                        or self._flush_target_seq >= head.cmd_seq
+                        or len(self._send_queue) >= self.batch_max_size
+                        or not self._send_queue[-1].batchable
+                    ):
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._writer_cond.wait(timeout=rem)
+                if self._closed:
+                    return False
+
+            head = self._send_queue[0]
+            if head.batchable and self._batch_supported and self.batch_max_size > 1:
+                while self._send_queue and self._send_queue[0].batchable and len(cmds) < self.batch_max_size:
+                    cmds.append(self._send_queue.popleft())
+            else:
+                cmds.append(self._send_queue.popleft())
+
+            with self._sock_lock:
+                sock = self._sock
+            if sock is None:
+                while self._inflight and not self._closed:
                     self._writer_cond.wait()
                 if self._closed:
-                    break
+                    self._settle_cmds_error_locked(
+                        cmds,
+                        ConnectionError(f"WorkerClient {self.name} closed"),
+                        record_async=False,
+                    )
+                    return False
 
-                head = self._send_queue[0]
+        if sock is None:
+            first_cmd = cmds[0]
+            new_sock: socket.socket | None = None
+            try:
+                new_sock = self._connect()
+                self._session_registered = False
+                self._authenticate_on_sock(new_sock)
                 if (
-                    head.batchable
-                    and self._batch_supported
-                    and self.batch_max_size > 1
-                    and self.batch_linger_s > 0.0
-                    and self._flush_target_seq < head.cmd_seq
-                    and len(self._send_queue) < self.batch_max_size
-                    and self._send_queue[-1].batchable
+                    self.session_id is not None
+                    and self._session_supported
+                    and first_cmd.req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
                 ):
-                    deadline = time.monotonic() + self.batch_linger_s
-                    while not self._closed:
-                        head = self._send_queue[0]
-                        if (
-                            not head.batchable
-                            or self._flush_target_seq >= head.cmd_seq
-                            or len(self._send_queue) >= self.batch_max_size
-                            or not self._send_queue[-1].batchable
-                        ):
-                            break
-                        rem = deadline - time.monotonic()
-                        if rem <= 0.0:
-                            break
-                        self._writer_cond.wait(timeout=rem)
-                    if self._closed:
-                        break
-
-                head = self._send_queue[0]
-                if head.batchable and self._batch_supported and self.batch_max_size > 1:
-                    while self._send_queue and self._send_queue[0].batchable and len(cmds) < self.batch_max_size:
-                        cmds.append(self._send_queue.popleft())
-                else:
-                    cmds.append(self._send_queue.popleft())
-
-                with self._sock_lock:
-                    sock = self._sock
-                if sock is None:
-                    while self._inflight and not self._closed:
-                        self._writer_cond.wait()
-                    if self._closed:
-                        self._settle_cmds_error_locked(
-                            cmds,
-                            ConnectionError(f"WorkerClient {self.name} closed"),
-                            record_async=False,
-                        )
-                        break
-
-            if sock is None:
-                first_cmd = cmds[0]
-                new_sock: socket.socket | None = None
-                try:
-                    new_sock = self._connect()
-                    self._session_registered = False
-                    self._authenticate_on_sock(new_sock)
-                    if (
-                        self.session_id is not None
-                        and self._session_supported
-                        and first_cmd.req.get("cmd") not in SESSION_LIFECYCLE_COMMANDS
-                    ):
-                        self._register_session_on_sock(new_sock)
-                    self._probe_wire_on_sock(new_sock)
-                except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
-                    if new_sock is not None:
-                        try:
-                            new_sock.close()
-                        except OSError:
-                            pass
-                    deg_evt: NodeTransitionEvent | None = None
-                    with self._state_lock:
-                        if len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
-                            cmds[0].attempt = 1
-                            self._send_queue.appendleft(cmds[0])
-                            self._writer_cond.notify()
-                        else:
-                            deg_evt = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
-                            self._settle_cmds_error_locked(
-                                cmds,
-                                ConnectionError(
-                                    f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
-                                ),
-                            )
-                    self._emit_status_event(deg_evt)
-                    continue
-                except Exception as exc:
-                    if new_sock is not None:
-                        try:
-                            new_sock.close()
-                        except OSError:
-                            pass
-                    with self._state_lock:
-                        self._settle_cmds_error_locked(cmds, exc)
-                    continue
-                with self._state_lock:
-                    if self._closed:
-                        self._settle_cmds_error_locked(
-                            cmds,
-                            ConnectionError(f"WorkerClient {self.name} closed"),
-                            record_async=False,
-                        )
-                        is_closed = True
-                    else:
-                        is_closed = False
-                if is_closed:
+                    self._register_session_on_sock(new_sock)
+                self._probe_wire_on_sock(new_sock)
+            except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
+                if new_sock is not None:
                     try:
                         new_sock.close()
                     except OSError:
                         pass
-                    break
-                with self._sock_lock:
-                    replaced, self._sock = self._sock, new_sock
-                    sock = new_sock
-                if replaced is not None:
-                    # A reconnect probe connected at the same time.
-                    replaced.close()
-
-            with self._state_lock:
-                self._wire_seq_counter += 1
-                wire_seq = self._wire_seq_counter
-                batch_ok = self._batch_supported
-            is_batch = len(cmds) > 1 and batch_ok
-            accept = self._wire_accept_header()
-            try:
-                if is_batch:
-                    wire_req: dict[str, Any] = {
-                        "cmd": RpcCommand.BATCH,
-                        "seq": wire_seq,
-                        "commands": [c.req for c in cmds],
-                    }
-                    if accept is not None:
-                        wire_req["accept_wire"] = accept
-                    wire_payload: Any = b""
-                else:
-                    if len(cmds) > 1:
-                        with self._state_lock:
-                            for c in reversed(cmds[1:]):
-                                self._send_queue.appendleft(c)
-                            cmds = [cmds[0]]
-                    wire_req = dict(cmds[0].req)
-                    wire_req["seq"] = wire_seq
-                    if accept is not None:
-                        wire_req["accept_wire"] = accept
-                    wire_payload = cmds[0].payload
-                    if wire_payload:
-                        wire_req, wire_payload = transport.encode_frame_payload(
-                            wire_req,
-                            wire_payload,
-                            compression=self._neg_wire_compress,
-                            wire_dtype=self._neg_wire_dtype,
-                            min_bytes=self.wire_compress_min_bytes,
-                        )
-            except Exception as exc:
-                logger.warning("WorkerClient %s failed to encode frame: %s", self.name, exc)
+                deg_evt: NodeTransitionEvent | None = None
                 with self._state_lock:
-                    self._settle_cmds_error_locked(cmds, exc)
-                continue
-
-            t0 = time.perf_counter()
-            with self._state_lock:
-                self._sending_sock = sock
-            try:
-                tx_bytes = send_frame_counted(sock, wire_req, wire_payload)
-            except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
-                with self._sock_lock:
-                    if self._sock is sock:
-                        self._sock = None
-                        self._session_registered = False
-                with self._state_lock:
-                    self._sending_sock = None
-                self._release_sock(sock)
-                deg_evt_send: NodeTransitionEvent | None = None
-                with self._state_lock:
-                    if len(self._inflight) == 0 and len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
+                    if len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
                         cmds[0].attempt = 1
                         self._send_queue.appendleft(cmds[0])
                         self._writer_cond.notify()
                     else:
-                        deg_evt_send = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
+                        deg_evt = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
                         self._settle_cmds_error_locked(
                             cmds,
                             ConnectionError(
                                 f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
                             ),
                         )
-                self._emit_status_event(deg_evt_send)
-                continue
+                self._emit_status_event(deg_evt)
+                return True
             except Exception as exc:
-                logger.warning("WorkerClient %s failed to send frame: %s", self.name, exc)
-                with self._sock_lock:
-                    if self._sock is sock:
-                        self._sock = None
-                        self._session_registered = False
-                with self._state_lock:
-                    self._sending_sock = None
-                self._release_sock(sock)
+                if new_sock is not None:
+                    try:
+                        new_sock.close()
+                    except OSError:
+                        pass
                 with self._state_lock:
                     self._settle_cmds_error_locked(cmds, exc)
-                continue
+                return True
+            with self._state_lock:
+                if self._closed:
+                    self._settle_cmds_error_locked(
+                        cmds,
+                        ConnectionError(f"WorkerClient {self.name} closed"),
+                        record_async=False,
+                    )
+                    is_closed = True
+                else:
+                    is_closed = False
+            if is_closed:
+                try:
+                    new_sock.close()
+                except OSError:
+                    pass
+                return False
+            with self._sock_lock:
+                replaced, self._sock = self._sock, new_sock
+                sock = new_sock
+            if replaced is not None:
+                # A reconnect probe connected at the same time.
+                replaced.close()
 
-            frame = _InflightFrame(
-                wire_seq=wire_seq,
-                sock=sock,
-                cmds=cmds,
-                is_batch=is_batch,
-                tx_bytes=tx_bytes,
-                payload_bytes=len(wire_payload),
-                sent_at=t0,
-            )
+        with self._state_lock:
+            self._wire_seq_counter += 1
+            wire_seq = self._wire_seq_counter
+            batch_ok = self._batch_supported
+        is_batch = len(cmds) > 1 and batch_ok
+        accept = self._wire_accept_header()
+        try:
+            if is_batch:
+                wire_req: dict[str, Any] = {
+                    "cmd": RpcCommand.BATCH,
+                    "seq": wire_seq,
+                    "commands": [c.req for c in cmds],
+                }
+                if accept is not None:
+                    wire_req["accept_wire"] = accept
+                wire_payload: Any = b""
+            else:
+                if len(cmds) > 1:
+                    with self._state_lock:
+                        for c in reversed(cmds[1:]):
+                            self._send_queue.appendleft(c)
+                        cmds = [cmds[0]]
+                wire_req = dict(cmds[0].req)
+                wire_req["seq"] = wire_seq
+                if accept is not None:
+                    wire_req["accept_wire"] = accept
+                wire_payload = cmds[0].payload
+                if wire_payload:
+                    wire_req, wire_payload = transport.encode_frame_payload(
+                        wire_req,
+                        wire_payload,
+                        compression=self._neg_wire_compress,
+                        wire_dtype=self._neg_wire_dtype,
+                        min_bytes=self.wire_compress_min_bytes,
+                    )
+        except Exception as exc:
+            logger.warning("WorkerClient %s failed to encode frame: %s", self.name, exc)
+            with self._state_lock:
+                self._settle_cmds_error_locked(cmds, exc)
+            return True
+
+        t0 = time.perf_counter()
+        with self._state_lock:
+            self._sending_sock = sock
+        try:
+            tx_bytes = send_frame_counted(sock, wire_req, wire_payload)
+        except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
+            with self._sock_lock:
+                if self._sock is sock:
+                    self._sock = None
+                    self._session_registered = False
             with self._state_lock:
                 self._sending_sock = None
-                self._inflight.append(frame)
-                self._reader_cond.notify()
+            self._release_sock(sock)
+            deg_evt_send: NodeTransitionEvent | None = None
+            with self._state_lock:
+                if len(self._inflight) == 0 and len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
+                    cmds[0].attempt = 1
+                    self._send_queue.appendleft(cmds[0])
+                    self._writer_cond.notify()
+                else:
+                    deg_evt_send = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
+                    self._settle_cmds_error_locked(
+                        cmds,
+                        ConnectionError(
+                            f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
+                        ),
+                    )
+            self._emit_status_event(deg_evt_send)
+            return True
+        except Exception as exc:
+            logger.warning("WorkerClient %s failed to send frame: %s", self.name, exc)
+            with self._sock_lock:
+                if self._sock is sock:
+                    self._sock = None
+                    self._session_registered = False
+            with self._state_lock:
+                self._sending_sock = None
+            self._release_sock(sock)
+            with self._state_lock:
+                self._settle_cmds_error_locked(cmds, exc)
+            return True
+
+        frame = _InflightFrame(
+            wire_seq=wire_seq,
+            sock=sock,
+            cmds=cmds,
+            is_batch=is_batch,
+            tx_bytes=tx_bytes,
+            payload_bytes=len(wire_payload),
+            sent_at=t0,
+        )
+        with self._state_lock:
+            self._sending_sock = None
+            self._inflight.append(frame)
+            self._reader_cond.notify()
+        return True
 
     def _reader_loop(self) -> None:
         """Background reader loop consuming pipelined responses in strict FIFO order."""
@@ -1563,152 +1575,163 @@ class WorkerClient:
                     self._reader_cond.wait()
                 if self._closed and not self._inflight:
                     break
-                frame = self._inflight[0]
+            self._read_frame()
 
-            try:
-                frame.sock.settimeout(max(reply_timeout(c.req, self.timeout) for c in frame.cmds))
-                resp, resp_payload, rx_bytes = recv_frame_counted(frame.sock)
-            except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
-                with self._sock_lock:
-                    if self._sock is frame.sock:
-                        self._sock = None
-                        self._session_registered = False
-                deg_evt_recv: NodeTransitionEvent | None = None
-                with self._state_lock:
-                    popped: list[_InflightFrame] = []
-                    while self._inflight and self._inflight[0].sock is frame.sock:
-                        popped.append(self._inflight.popleft())
-                    if (
-                        len(popped) == 1
-                        and len(popped[0].cmds) == 1
-                        and popped[0].cmds[0].sync
-                        and popped[0].cmds[0].attempt == 0
-                        and not self._closed
-                    ):
-                        retry_cmd = popped[0].cmds[0]
-                        retry_cmd.attempt = 1
-                        self._send_queue.appendleft(retry_cmd)
-                        self._writer_cond.notify_all()
-                        self._reader_cond.notify_all()
-                    else:
-                        deg_evt_recv = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
-                        conn_err = ConnectionError(
-                            f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
-                        )
-                        for f in popped:
-                            self._settle_cmds_error_locked(f.cmds, conn_err)
-                        self._writer_cond.notify_all()
-                self._release_sock(frame.sock)
-                self._emit_status_event(deg_evt_recv)
-                continue
-            except Exception as exc:
-                logger.warning("WorkerClient %s failed to receive/decode frame: %s", self.name, exc)
-                with self._sock_lock:
-                    if self._sock is frame.sock:
-                        self._sock = None
-                        self._session_registered = False
-                with self._state_lock:
-                    popped_err: list[_InflightFrame] = []
-                    while self._inflight and self._inflight[0].sock is frame.sock:
-                        popped_err.append(self._inflight.popleft())
-                    if not popped_err and self._inflight and self._inflight[0] is frame:
-                        popped_err.append(self._inflight.popleft())
-                    for f in popped_err:
-                        self._settle_cmds_error_locked(f.cmds, exc)
-                    self._writer_cond.notify_all()
-                self._release_sock(frame.sock)
-                continue
+    def _read_frame(self) -> None:
+        """Receive the response of the oldest frame and give it to the commands of the frame.
 
-            elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
-            ok = bool(resp.get("ok", False))
-            observer: RpcObserver | None = None
-            raw_cmd = frame.cmds[0].req.get("cmd", RpcCommand.PING)
-            primary_cmd = RpcCommand.BATCH if frame.is_batch else RpcCommand(str(raw_cmd))
-            legacy_batch_fallback = (
-                frame.is_batch
-                and not ok
-                and "Unknown RPC command" in str(resp.get("error", ""))
-            )
+        This is a method of its own, because the waiting reader thread must not keep the last frame
+        in a local variable. The traceback of an error can hold all tensors of the caller.
+        """
+        with self._state_lock:
+            if not self._inflight:
+                return
+            frame = self._inflight[0]
 
+        try:
+            frame.sock.settimeout(max(reply_timeout(c.req, self.timeout) for c in frame.cmds))
+            resp, resp_payload, rx_bytes = recv_frame_counted(frame.sock)
+        except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
+            with self._sock_lock:
+                if self._sock is frame.sock:
+                    self._sock = None
+                    self._session_registered = False
+            deg_evt_recv: NodeTransitionEvent | None = None
             with self._state_lock:
-                if self._inflight and self._inflight[0] is frame:
-                    self._inflight.popleft()
-                if legacy_batch_fallback:
-                    self._batch_supported = False
-                    for c in reversed(frame.cmds):
-                        self._send_queue.appendleft(c)
+                popped: list[_InflightFrame] = []
+                while self._inflight and self._inflight[0].sock is frame.sock:
+                    popped.append(self._inflight.popleft())
+                if (
+                    len(popped) == 1
+                    and len(popped[0].cmds) == 1
+                    and popped[0].cmds[0].sync
+                    and popped[0].cmds[0].attempt == 0
+                    and not self._closed
+                ):
+                    retry_cmd = popped[0].cmds[0]
+                    retry_cmd.attempt = 1
+                    self._send_queue.appendleft(retry_cmd)
                     self._writer_cond.notify_all()
                     self._reader_cond.notify_all()
-                    continue
-
-                self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
-                self.tx_bytes_total += frame.tx_bytes
-                self.rx_bytes_total += rx_bytes
-                self.rpc_count += 1
-                self.commands_sent += len(frame.cmds)
-                if frame.is_batch:
-                    self.batches_sent += 1
-                    self.batched_commands += len(frame.cmds)
-                payload_total = frame.payload_bytes + len(resp_payload)
-                if payload_total >= 4096 and elapsed_s > 0.0:
-                    self.last_bandwidth_mb_s = round(
-                        (frame.tx_bytes + rx_bytes) / (1024.0 * 1024.0) / elapsed_s,
-                        2,
+                else:
+                    deg_evt_recv = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
+                    conn_err = ConnectionError(
+                        f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
                     )
-                ev = resp.get("evicted", resp.get("evictions", 0))
-                if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and primary_cmd != RpcCommand.INFO:
-                    self.evictions_observed += ev
-                if not frame.is_batch and frame.cmds[0].req.get("cmd") == RpcCommand.REGISTER_SESSION and ok:
-                    self._session_registered = True
-                if frame.is_batch:
-                    self._batch_confirmed = True
+                    for f in popped:
+                        self._settle_cmds_error_locked(f.cmds, conn_err)
                     self._writer_cond.notify_all()
-                if ok:
-                    online_evt_reader = self._mark_online_locked(
-                        instance_id=resp.get("instance_id"),
-                        wake_count=resp.get("wake_count"),
-                        last_wake_at=resp.get("last_wake_at"),
-                        reason="rpc_ok",
-                    )
-                    observer = self.rpc_observer
-                else:
-                    online_evt_reader = None
-
-            self._emit_status_event(online_evt_reader)
-            if observer is not None:
-                try:
-                    observer(
-                        self.name,
-                        primary_cmd,
-                        frame.payload_bytes,
-                        len(resp_payload),
-                        resp,
-                    )
-                except Exception as exc:
-                    logger.warning("WorkerClient %s rpc_observer failed: %s", self.name, exc)
-
+            self._release_sock(frame.sock)
+            self._emit_status_event(deg_evt_recv)
+            return
+        except Exception as exc:
+            logger.warning("WorkerClient %s failed to receive/decode frame: %s", self.name, exc)
+            with self._sock_lock:
+                if self._sock is frame.sock:
+                    self._sock = None
+                    self._session_registered = False
             with self._state_lock:
-                if ok:
-                    self._settle_cmds_ok_locked(frame.cmds, resp, resp_payload)
-                else:
-                    if frame.is_batch:
-                        raw_idx = resp.get("failed_index", 0)
-                        failed_idx = (
-                            int(raw_idx)
-                            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(frame.cmds)
-                            else 0
-                        )
-                        failed_cmd = frame.cmds[failed_idx]
-                    else:
-                        failed_cmd = frame.cmds[0]
-                    w_err = WorkerError(
-                        self.name,
-                        str(resp.get("error", "unknown error")),
-                        str(resp.get("traceback", "")),
-                        op_name=failed_cmd.op_name,
-                        call_site=failed_cmd.call_site,
+                popped_err: list[_InflightFrame] = []
+                while self._inflight and self._inflight[0].sock is frame.sock:
+                    popped_err.append(self._inflight.popleft())
+                if not popped_err and self._inflight and self._inflight[0] is frame:
+                    popped_err.append(self._inflight.popleft())
+                for f in popped_err:
+                    self._settle_cmds_error_locked(f.cmds, exc)
+                self._writer_cond.notify_all()
+            self._release_sock(frame.sock)
+            return
+
+        elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
+        ok = bool(resp.get("ok", False))
+        observer: RpcObserver | None = None
+        raw_cmd = frame.cmds[0].req.get("cmd", RpcCommand.PING)
+        primary_cmd = RpcCommand.BATCH if frame.is_batch else RpcCommand(str(raw_cmd))
+        legacy_batch_fallback = (
+            frame.is_batch
+            and not ok
+            and "Unknown RPC command" in str(resp.get("error", ""))
+        )
+
+        with self._state_lock:
+            if self._inflight and self._inflight[0] is frame:
+                self._inflight.popleft()
+            if legacy_batch_fallback:
+                self._batch_supported = False
+                for c in reversed(frame.cmds):
+                    self._send_queue.appendleft(c)
+                self._writer_cond.notify_all()
+                self._reader_cond.notify_all()
+                return
+
+            self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
+            self.tx_bytes_total += frame.tx_bytes
+            self.rx_bytes_total += rx_bytes
+            self.rpc_count += 1
+            self.commands_sent += len(frame.cmds)
+            if frame.is_batch:
+                self.batches_sent += 1
+                self.batched_commands += len(frame.cmds)
+            payload_total = frame.payload_bytes + len(resp_payload)
+            if payload_total >= 4096 and elapsed_s > 0.0:
+                self.last_bandwidth_mb_s = round(
+                    (frame.tx_bytes + rx_bytes) / (1024.0 * 1024.0) / elapsed_s,
+                    2,
+                )
+            ev = resp.get("evicted", resp.get("evictions", 0))
+            if isinstance(ev, int) and not isinstance(ev, bool) and ev > 0 and primary_cmd != RpcCommand.INFO:
+                self.evictions_observed += ev
+            if not frame.is_batch and frame.cmds[0].req.get("cmd") == RpcCommand.REGISTER_SESSION and ok:
+                self._session_registered = True
+            if frame.is_batch:
+                self._batch_confirmed = True
+                self._writer_cond.notify_all()
+            if ok:
+                online_evt_reader = self._mark_online_locked(
+                    instance_id=resp.get("instance_id"),
+                    wake_count=resp.get("wake_count"),
+                    last_wake_at=resp.get("last_wake_at"),
+                    reason="rpc_ok",
+                )
+                observer = self.rpc_observer
+            else:
+                online_evt_reader = None
+
+        self._emit_status_event(online_evt_reader)
+        if observer is not None:
+            try:
+                observer(
+                    self.name,
+                    primary_cmd,
+                    frame.payload_bytes,
+                    len(resp_payload),
+                    resp,
+                )
+            except Exception as exc:
+                logger.warning("WorkerClient %s rpc_observer failed: %s", self.name, exc)
+
+        with self._state_lock:
+            if ok:
+                self._settle_cmds_ok_locked(frame.cmds, resp, resp_payload)
+            else:
+                if frame.is_batch:
+                    raw_idx = resp.get("failed_index", 0)
+                    failed_idx = (
+                        int(raw_idx)
+                        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(frame.cmds)
+                        else 0
                     )
-                    self._settle_cmds_error_locked(frame.cmds, w_err)
+                    failed_cmd = frame.cmds[failed_idx]
+                else:
+                    failed_cmd = frame.cmds[0]
+                w_err = WorkerError(
+                    self.name,
+                    str(resp.get("error", "unknown error")),
+                    str(resp.get("traceback", "")),
+                    op_name=failed_cmd.op_name,
+                    call_site=failed_cmd.call_site,
+                )
+                self._settle_cmds_error_locked(frame.cmds, w_err)
 
     def _call_via_pipeline(
         self,
