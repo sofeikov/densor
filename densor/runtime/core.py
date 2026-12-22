@@ -74,6 +74,8 @@ class _RuntimeCore:
         self._sweeper_started: bool = False
         self._sweeper_thread: threading.Thread | None = None
         self._sweeper_wakeup: threading.Event = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._heartbeat_wakeup: threading.Event = threading.Event()
         self._rejoin_listener: RejoinListener | None = None
         self._p2p_reconfig_pending: bool = False
         self._p2p_reconfig_thread: threading.Thread | None = None
@@ -401,6 +403,11 @@ class _RuntimeCore:
                 t = threading.Thread(target=self._gc_sweeper_loop, name="densor-gc", daemon=True)
                 self._sweeper_thread = t
                 t.start()
+            if self._heartbeat_thread is None or not self._heartbeat_thread.is_alive():
+                self._heartbeat_thread = threading.Thread(
+                    target=self._heartbeat_loop, name="densor-heartbeat", daemon=True
+                )
+                self._heartbeat_thread.start()
             if cluster_changed or self._p2p_controller is None or self._p2p_controller.cluster is not self._cluster:
                 self._configure_p2p()
             self._ensure_rejoin_listener(rejoin_listen_port, auth_token=auth_token)
@@ -603,7 +610,7 @@ class _RuntimeCore:
 
 
     def _gc_sweeper_loop(self) -> None:
-        """Background daemon loop draining freed C++ storage IDs and sending heartbeats."""
+        """Background daemon loop draining freed C++ storage IDs."""
         while not self._closed:
             self._sweeper_wakeup.wait(timeout=0.05)
             self._sweeper_wakeup.clear()
@@ -613,6 +620,19 @@ class _RuntimeCore:
                 self.sweep_freed()
             except Exception:
                 pass
+
+
+    def _heartbeat_loop(self) -> None:
+        """Background daemon loop sending lease heartbeats and probing degraded workers.
+
+        This is not part of the sweeper, because a ``FREE`` can wait behind a long operation. A worker
+        frees all shards of a session that sends no heartbeat within its lease.
+        """
+        while not self._closed:
+            self._heartbeat_wakeup.wait(timeout=0.05)
+            self._heartbeat_wakeup.clear()
+            if self._closed:
+                break
             try:
                 if self._cluster is not None:
                     now_mono = time.monotonic()
@@ -663,7 +683,7 @@ class _RuntimeCore:
 
 
     def shutdown(self) -> None:
-        """Flush pending frees, stop the background sweeper, and close worker connections."""
+        """Flush pending frees, stop the background threads, and close worker connections."""
         try:
             self.sweep_freed()
         except Exception:
@@ -671,6 +691,7 @@ class _RuntimeCore:
         self._closed = True
         self._sweeper_started = False
         self._sweeper_wakeup.set()
+        self._heartbeat_wakeup.set()
         if self._rejoin_listener is not None:
             try:
                 self._rejoin_listener.close()
