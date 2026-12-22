@@ -96,7 +96,7 @@ A recorded step runs from Python, so it is slow. *Example:* a 7B model on one RT
 
 **The first step counts.** The first step after a prompt reads shards that the prompt made. Later steps read shards that the step before made. *Example:* step 1 joins the new key with shard 812 of the prompt, and step 2 joins it with shard 2,450 of step 1. The four steps `s1..s4` therefore do not fit one trace with the rules of section 4.1. In this case, the recorder builds the trace from `s2..s4` and then compares it with `s1`. The comparison uses the rules below. Four steps still support the trace, and no fifth step is necessary.
 
-**A trace from an earlier call.** A `TraceCache` keeps the last four traces, without payloads and responses. `StepReplay(trace_cache=...)` records one step and compares it with each trace. If one fits, the next step is a replay. If none fits, recording continues as before. *Example:* one call had a prompt of 1,000 tokens, and the next call has 700. The recorded step of the second call must have the same commands, and each length must be 300 lower, or a multiple of that for a field with a larger step size.
+**A trace from an earlier call.** A `TraceCache` keeps the last four traces, without payloads and responses. `densor.StepReplay(trace_cache=...)` records one step and compares it with each trace. If one fits, the next step is a replay. If none fits, recording continues as before. *Example:* one call had a prompt of 1,000 tokens, and the next call has 700. The recorded step of the second call must have the same commands, and each length must be 300 lower, or a multiple of that for a field with a larger step size.
 
 One step `r` fits a trace with the base step `b` if all of these are true:
 
