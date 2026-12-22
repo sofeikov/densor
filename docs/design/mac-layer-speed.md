@@ -23,12 +23,13 @@ A timer around each command of the Mac worker (`Qwen/Qwen2.5-7B`, `bfloat16`, 1,
 
 The worker joins the queries of all heads that share one key head. *Example:* 28 query heads with one query each and 4 key heads become 4 heads with 7 queries each. The keys and values are not copied. A mask for each head is joined in the same way.
 
-Two kernels use this form when there are few queries, as in a step for one token:
+Three kernels do not copy the keys when there are few queries, as in a step for one token:
 
 | Keys | Kernel | Reason |
 |---|---|---|
 | Fewer than 1,024 | The kernel of PyTorch, if at most 8 queries are joined (`attention_with_joined_heads`) | It is the fastest one, and it gives the same error as with copies. For more than 8 queries, MPS uses another kernel, which is less exact with 16 bits. |
-| 1,024 or more | Matrix products (`attention_with_matmul`) | The kernel of PyTorch 2.8 can give wrong values here. |
+| 1,024 to 8,192, no mask, 16 bits | A Metal kernel of densor (`densor/worker/metal_attention.py`, section 3.2) | The kernel of PyTorch 2.8 can give wrong values here. |
+| 1,024 or more, all other cases | Matrix products (`attention_with_matmul`) | They support each mask and each size. |
 
 Time for one new token, in ms per layer, with 28 query heads and 4 key heads of 128 values:
 
@@ -42,7 +43,26 @@ All other cases, such as a prompt or a head that more than 8 queries share, copy
 
 An MPS worker now also raises an error for an integer mask, and for a mask together with `is_causal`. Without this check, the matrix products give wrong values. An additive mask gets the type of the queries, because the kernel of MPS stops the process if the types differ. An empty batch gives an empty result.
 
-### 3.2 Matrix products in blocks
+### 3.2 A Metal kernel for a growing cache
+
+MPS compiles a graph for the matrix products, and it compiles again for each new shape. The cache grows by one key with each token, so each token has a new shape. Attention with 1,100 keys needs 0.7 ms when the shape is known and 6.9 ms when it is new. All layers of one step have the same shape, so a step pays this once.
+
+`metal_attention` is a small Metal kernel, which `torch.mps.compile_shader` compiles once for each type. The number of keys is an argument, not a part of the compiled code.
+
+- One threadgroup calculates one query of one head, and it finds the key head by its number. So shared keys need no copies.
+- The scores and the sums have 32 bits. Each group of threads keeps its largest score, so `exp` does not overflow.
+- It returns `None` if it does not support the tensors: a mask, a type other than `bfloat16` and `float16`, more than 256 numbers for each head, more than 8,192 keys, or a PyTorch version without `compile_shader`. Then the matrix products run.
+
+Attention of 10 layers with 28 query heads and 4 key heads, for one new token and a cache that grows:
+
+| Keys | Before | After |
+|---|---|---|
+| 900 | 13.8 ms | 1.0 ms |
+| 1,100 | 28.5 ms | 2.1 ms |
+| 4,000 | 77 ms | 6.1 ms |
+| 8,000 | 142 ms | 11.7 ms |
+
+### 3.3 Matrix products in blocks
 
 `matrix_product(a, b)` in `densor/worker/matmul.py` replaces `torch.mm` and `torch.addmm` in the `MM` command, in replay, and in the loop over the experts of a mixture-of-experts model. For large `bfloat16` operands on MPS, it does this:
 
@@ -74,7 +94,8 @@ MPS already calculates a `bfloat16` product with `float32` sums. One `float32` b
 ## 5. Options that were not used
 
 - **`float16` weights on the Mac.** A layer would take about 10% less time than with this design. But about 6% of the output values change, and a value above 65,504 overflows.
-- **An own Metal kernel for one token.** It reads the weights with 170 to 185 GB/s, and MPS reads them with 145 to 165 GB/s. The gain is about 0.4 ms per layer.
+- **An own Metal kernel for the products of one token.** It reads the weights with 170 to 185 GB/s, and MPS reads them with 145 to 165 GB/s. The gain is about 0.4 ms per layer, and these products do not compile again, because their shapes stay the same.
+- **A cache update without `torch.cat`.** MPS also compiles `torch.cat` for each new length, which costs about 1.5 ms per token. A copy of the parts does not compile, but it takes more time in each layer for a long cache.
 
 ## 6. Results
 
@@ -96,6 +117,7 @@ Five of the six calls gave the same tokens as before. The other call differs fro
 ## 8. Verification
 
 1. `matrix_product` gives the values of a `float64` product within the rounding of `bfloat16`: several shapes around the block borders, transposed views, views with an offset, a bias, `alpha`, and `beta`. The normal command, a replayed command, and the loop over experts use it. Narrow products do not use blocks.
-2. Attention with shared heads gives the values of attention with copied heads: causal, with a boolean mask, with an additive mask, with one mask per head, and with more than one query. An empty batch and a wrong mask are checked too.
-3. Real weights give the tokens of the version before this change, except where two tokens have almost the same score.
-4. Times for a 7B model and for a model that does not fit on one device.
+2. The Metal kernel gives the values of `float64` attention: several sizes, views, shared heads, NaN, and infinity. It refuses all tensors that it does not support.
+3. Attention with shared heads gives the values of attention with copied heads: causal, with a boolean mask, with an additive mask, with one mask per head, and with more than one query. An empty batch and a wrong mask are checked too.
+4. Real weights give the tokens of the version before this change, except where two tokens have almost the same score.
+5. Times for a 7B model and for a model that does not fit on one device.
