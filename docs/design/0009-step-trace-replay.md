@@ -40,6 +40,7 @@ The first calls run `decode_one` and record its commands. When four steps in a r
 - `step.replaying` tells if the trace is in use.
 - `step.reason` tells why the last recorded steps do not fit a trace.
 - After `max_record` recorded steps without a fit, `StepReplay` calls `decode_one` for all later steps.
+- `max_calls` is the number of calls for which the operations stay the same. It counts recorded and replayed calls together. The next call raises `ReplayError`. *Example:* a cache window of 32 tokens keeps 31 tokens. After a prompt of 12 tokens, the operations stay the same for 19 calls.
 
 After replay starts, the Python objects that `decode_one` holds, such as `past_key_values`, stay at the last recorded step. Do not use them again. `close()` frees the shards that replay created.
 
@@ -62,7 +63,14 @@ A command can carry bytes that came from an earlier response, for example a `PUT
 2. constant bytes;
 3. `int64` values that grow by a constant. Other types can only be constant, because the bits of a float can grow by a constant for a few steps and then not.
 
-If no rule fits, the steps do not fit a trace. The same is true when a constant payload is also equal to a response, because the recorder cannot tell which one is right. Recording continues, and a later window can have one answer.
+If no rule fits, the steps do not fit a trace. Recording continues, and a later window can have one answer.
+
+A constant payload can also be equal to an earlier response of the same step. The bytes do not show which one is the source. Replay then uses the constant, and checks the response in each step. A changed response raises `ReplayError`, so an old value is never used. *Example:* all layers of a model use one attention mask on the first worker. The controller reads the mask there and uploads it to the second worker. For one new token and a full sliding window, the mask is `True` for all 32 tokens in each step.
+
+The steps still do not fit in two cases:
+
+- The equal response is the result of the step. *Example:* a greedy loop that returns the same token four times.
+- Only a response of the step before is equal.
 
 The result of the step must be equal to one read. If two reads of different shards are equal to it in every step, the steps do not fit.
 
@@ -71,6 +79,12 @@ The result of the step must be equal to one read. If two reads of different shar
 A step can also read a shard that the step before already read. The recorder removes this second `GET` when the shard ID and the bytes are equal in every step. *Example:* the step reads the new token to return it, and the next step reads it again for the embedding lookup. Without this rule, each token needs one more round trip.
 
 A response that Python reads but that no command uses can control a branch, for example `if mask.all()`. If it was constant, replay checks it in each step and raises `ReplayError` when it changes. If it was not constant, the steps do not fit.
+
+### 4.3 Constant bytes stay on the workers
+
+`REPLAY_DEFINE` carries each constant payload and each expected response once. The worker uses its copy of the payload, and compares the response itself. A replayed step does not send them. *Example:* a window of 4,096 tokens has a mask of 4 KB. With 20 layers on the second worker, each step would send 80 KB in each direction. Now it sends none of this. `REPLAY_DEFINE` is about 220 KB longer, because JSON needs Base64 text.
+
+The first worker still reads the mask from its device once for each of these layers, and the second worker still copies it to its device.
 
 ## 5. Trace on the workers
 
@@ -113,7 +127,9 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 
 ## 7. Limits
 
-- A step must do the same operations each time. A sliding-window cache that becomes full after the recording changes the operations, and replay does not see it.
+- A step must do the same operations each time. Replay does not see a change after the recording. *Example:* a sliding-window cache becomes full. The caller knows the window, so it must set `max_calls`, or use replay only when the window is already full.
+- A value that moves between two workers and is equal in all recorded steps counts as a constant. If it changes later, the call raises `ReplayError` and does not continue from Python.
+- The controller and the workers must have the same densor version. A worker without section 4.3 does not check the expected responses.
 - A value that the controller creates must be an argument of the step function. For example, a sampled token is not in any response. [Trace replay for `model.generate()`](replay-generate.md) passes it as an argument.
 - A payload source is found by equal bytes, not by tracking. Four recorded steps make a false match very unlikely, but not impossible.
 - Temporary results of direct kernels do not count for the VRAM budget and are not in the shard list. For one decoded token they are small.
@@ -123,7 +139,7 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 
 1. A small decoder with a growing cache gives the same tokens with and without replay on one and two CPU workers.
 2. Replay sends one `REPLAY_RUN` for each segment and step, and no other compute command.
-3. Changing operations, controller-side sampling, and a changed guard value are found.
+3. Changing operations, controller-side sampling, and a changed guard value are found. A mask that all layers share replays on two workers, and no step sends it.
 4. A repeated `REPLAY_RUN` returns the same response and runs once.
 5. `close()` leaves no shard of the trace on a worker.
 6. Qwen2.5-0.5B and Qwen2.5-7B on the RTX alone and on RTX and Mac: tokens equal native CUDA, with ms per token before and after.

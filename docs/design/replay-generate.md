@@ -60,13 +60,36 @@ densor splits a new tensor with several rows over all workers, because it cannot
 
 Inside a generation call, all new tensors are results of the model. If each weight is on one worker, `RUNTIME.whole_tensors(worker)` keeps each new tensor of the thread on the worker of the current layer. *Example:* a batch of three rows with two layers on each of two workers needs two segments for each token, the same as one row. If that worker is offline, the new tensors go to the first worker that is online.
 
+### 4.2 Sliding windows
+
+Some models limit the cache of a layer to a window of `W` tokens. *Example:* Mistral with `sliding_window=4096`. The cache layer of `transformers` then keeps the last `W - 1` tokens.
+
+The operations of a step depend on the state of the window:
+
+| State before the step | Cache | Mask |
+|---|---|---|
+| Fewer than `W - 1` tokens | grows by one token | none |
+| `W - 1` tokens | moves by one token and keeps its size | `W` values, all `True` |
+
+Each state fits a trace, but no trace covers the change from one state to the other. Replay does not see the change. *Example:* with `W = 32`, a prompt of 12 tokens, and 40 new tokens, a trace from the first state continues without a mask after token 32, and gives wrong tokens.
+
+So `densor.generate` looks at the window of each cache layer before the first token. Replay runs in these two cases:
+
+- **The window is never full.** The longest result has `W` tokens or fewer. The end-of-sequence token can only make the call shorter, so `max_length` is the right limit.
+- **The window is already full.** The prompt has `W - 1` tokens or more.
+
+Each layer is checked alone. *Example:* one layer has a full window of 32 tokens, and another layer keeps all tokens. In all other cases the normal loop runs, and the warning names the longest `max_length` that works. The same is true when a window is not full and the call has no maximum length.
+
+`StepReplay` also gets the number of calls until a window becomes full as `max_calls`. This is a second check.
+
 ## 5. Cases without replay
 
 The normal loop of `transformers` runs, with one warning that tells the reason, in these cases:
 
 - beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
 - a batch with padding, because its attention mask grows in each step;
-- a cache that is not a plain growing cache, such as a sliding-window or static cache, or a cache that the caller passed;
+- a sliding window that becomes full during the call (section 4.2);
+- a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache, or a cache that the caller passed;
 - `output_attentions` or `output_hidden_states`;
 - `inputs_embeds`;
 - inputs on densor together with logits processors, because these processors keep tensors on the device of the inputs. `densor.generate` moves the inputs to the CPU first.
@@ -83,7 +106,7 @@ If the model gives steps that do not fit a trace, `StepReplay` calls the model f
 ## 7. Verification
 
 1. A small model with the generation interface of `transformers` gives the same tokens as its CPU copy on one and two workers: greedy, sampling with a seed, a batch with an early end, a processor, and a streamer. A batch has the same number of segments as one row.
-2. Each case without replay calls the normal loop.
+2. Each case without replay calls the normal loop. A model with one mask for all layers gives the tokens of the CPU model on one and two workers, for a window that is never full, already full, and full during the call.
 3. Ambiguous arguments do not start a replay, and later steps with one answer do. A changed argument gives the correct result or `ReplayError`, never an old value.
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
 5. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.

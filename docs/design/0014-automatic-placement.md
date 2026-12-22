@@ -68,9 +68,21 @@ Each worker needs a short and a long stage without the head, and one stage with 
 | 2 | Mac, 2 layers | RTX, 6 layers |
 | 3 | RTX, 6 layers | Mac, 2 layers |
 
+A layer with a sliding window of `W` tokens runs other operations when the window is full ([replay for generate](replay-generate.md), section 4.2). A measurement must stay on one side of this change:
+
+- The test uses a layer without a window when the model has one of the most common size.
+- Otherwise the long cache ends before the window is full. *Example:* 32 steps follow, so a window of 512 tokens allows a cache of 464 tokens, in groups of 16.
+- For a window of 48 tokens or fewer, the prompt fills the window before the first step, and there is no long cache.
+
+Each sample has the real number of tokens in the cache, and the bytes of the cache are divided by this number.
+
+The windows come from the cache that the model creates in the pass on the `meta` device below. If this pass fails, they come from the configuration. A configuration with `sliding_window` and without `layer_types` has the window in all layers.
+
 A least squares fit gives the costs of each worker. The chain matters: a worker that waits for another one is slower than a worker that runs all the time, and this wait is part of the real split.
 
 A forward pass on the `meta` device finds which parts run after the layers. *Example:* OPT defines its last norm before the layers, but it runs after them, so it belongs to the last stage.
+
+Some buffers are not in the checkpoint, and the model calculates them. The test model calculates them in the same way. *Example:* Gemma multiplies its embeddings by a buffer. With a zero in this buffer, all hidden states are zero, and replay cannot find the source of a payload.
 
 The layers of the test model are copies of the most common layer. A layer of another size gets a time in proportion to its bytes.
 
@@ -127,14 +139,14 @@ The planner must become generic. It has no rule for one model family: it reads t
 
 | Result | Families |
 |---|---|
-| Same tokens | Llama, Mistral, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba |
-| Error, replay does not follow the cache of a sliding window | Gemma 2, Gemma 3, Mistral with a window |
-| Error, replay does not follow the choice of experts | Mixtral, Qwen3-MoE |
+| Same tokens | Llama, Mistral, Mistral with a window, Gemma 2, Gemma 3, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba |
+| Error in the planner, normal loop in `densor.generate`: replay does not follow the choice of experts | Mixtral, Qwen3-MoE |
 
 These assumptions remain:
 
 - **One list of layers.** The planner divides one list. *Example:* an encoder-decoder model has two lists, and the smaller one stays in the first stage as one block.
 - **Layers of one kind.** The test model has copies of the most common layer, and other layers get a time in proportion to their bytes. *Example:* a mixture-of-experts layer holds many experts but uses only some of them, so its time does not follow its bytes. A model that mixes such layers with dense layers needs one measurement for each kind of layer.
+- **One state of a window.** The test does not measure the mask of a full window that has more than 48 tokens. *Example:* a mask can select a slower attention kernel on CUDA. The planner does not see this time.
 - **A step that replay supports.** The measurement uses replay. A model whose commands change from step to step gives an error.
 - **A cache with keys and values.** The size of the cache comes from the keys and the values of the first layer. *Example:* the state of a Mamba layer does not grow with the sequence. The planner does not count it.
 - **No quantized checkpoint by name.** The planner gives an error, because it does not know the size of the weights.
