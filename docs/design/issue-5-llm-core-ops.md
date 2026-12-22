@@ -108,6 +108,14 @@ PyTorch uses another MPS kernel for `scaled_dot_product_attention` when there ar
 
 An MPS worker calculates this case with matrix products (`attention_with_matmul`). The scores have 32 bits: with scores of 16 bits, the error of the result was 2 to 7 times larger. For 16-bit types without a mask and at most 8,192 keys, a Metal kernel of densor now replaces these products, because MPS compiles them again for each new number of keys ([Faster Layers on a Mac Worker](mac-layer-speed.md)). All other shapes keep the kernel of PyTorch.
 
+### Dropout of attention weights
+
+The controller sends one seed with `SDPA_FWD` and with the related `SDPA_BWD`. Both steps call `_dropout_mask` with this seed, so they drop the same weights. *Example:* if the forward step drops the weight of key 3 for query 0, then key 3 gets no gradient from query 0.
+
+The kernels of PyTorch do not tell which weights they drop, and their random numbers differ from `torch.rand` with the same seed. So an attention step with dropout and a seed does not use these kernels. It calculates the weights, the mask, and the product with separate operations. An earlier version used the kernel for the forward step only. The backward step then had another mask, and the gradients of the queries, keys, and values were wrong.
+
+The random numbers always come from the device of the worker, also when a step runs on the CPU because the GPU memory is full. Each type of device has other numbers for one seed.
+
 ## 6. Verification & Acceptance Criteria
 
 - **Unit & integration tests (`tests/test_llm_ops_and_strict.py`):**
