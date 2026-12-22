@@ -330,6 +330,36 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             for idx, arg in enumerate(args)
         )
 
+    def _enter_stage(self, x: Any, worker_idx: int) -> Any:
+        """Make a worker the stage worker and move the input of its next module there.
+
+        Without this, each use of the input before the first weight runs on the previous worker. The
+        input and the result of these operations then both cross the link.
+
+        Args:
+            x: First argument of the module.
+            worker_idx: Worker that holds the weights of the module.
+
+        Returns:
+            Copy of ``x`` on ``worker_idx``. ``x`` itself when it is not a whole tensor on another
+            worker, or when it needs a gradient.
+        """
+        if not self._alignment_active():
+            return x
+        self._set_stage(worker_idx)
+        if not _is_densor(x) or x.numel() == 0 or (x.requires_grad and torch.is_grad_enabled()):
+            return x
+        try:
+            entry = self._get_entry(x)
+        except KeyError:
+            return x
+        if entry.pinned or len(entry.shards) != 1 or int(entry.shards[0].worker_idx) == worker_idx:
+            return x
+        if dtype_to_name(x.dtype) != entry.dtype_name:
+            return x
+        # The module can write to its input, so this copy is not a cached replica of ``x``.
+        return self._copy_to_worker(x.detach(), worker_idx)
+
     def _tensor_on_worker(self, t: torch.Tensor, worker_idx: int) -> torch.Tensor:
         """Return a copy of ``t`` on one worker, from the replica cache when possible.
 

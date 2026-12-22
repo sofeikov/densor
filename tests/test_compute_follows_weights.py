@@ -95,6 +95,30 @@ class _TinyLM(torch.nn.Module):
         return self.head(x), cache
 
 
+class _PythonRMSNorm(torch.nn.Module):
+    """RMS norm of single operations that uses its weight last, as in many ``transformers`` models."""
+
+    def __init__(self, dim: int) -> None:
+        """Create the norm.
+
+        Args:
+            dim: Hidden size.
+        """
+        super().__init__()
+        self.weight: torch.nn.Parameter = torch.nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize the last dimension.
+
+        Args:
+            x: Hidden state.
+
+        Returns:
+            Normalized hidden state.
+        """
+        return self.weight * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6))
+
+
 def _pipeline(model: _TinyLM) -> _TinyLM:
     """Place the first two layers on worker 0 and the rest on worker 1.
 
@@ -229,6 +253,85 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         self.assertEqual(len(densor.RUNTIME._get_entry(ids_d).shards), 2)
         with torch.no_grad():
             torch.testing.assert_close(model(ids_d)[0].cpu(), ref(ids)[0])
+
+    def test_hidden_state_crosses_a_stage_boundary_once(self) -> None:
+        """The input of the next stage moves one time, also when the weight is not in the first operation."""
+        model = _TinyLM()
+        for module in model.layers:
+            assert isinstance(module, _Block)
+            module.norm = _PythonRMSNorm(32)  # type: ignore[assignment]
+        ids = torch.randint(0, 50, (1, 9))
+        want, past = model(ids)
+        placed = _pipeline(model)
+        runtime = densor.RUNTIME
+        moved: list[tuple[int, ...]] = []
+        original = runtime._copy_to_worker
+
+        def _copy(src: torch.Tensor, worker_idx: int) -> torch.Tensor:
+            """Record the shape and copy.
+
+            Args:
+                src: Source tensor.
+                worker_idx: Destination worker.
+
+            Returns:
+                Copy on the destination worker.
+            """
+            moved.append(tuple(src.shape))
+            return original(src, worker_idx)
+
+        with (
+            torch.no_grad(),
+            runtime.whole_tensors(0),
+            mock.patch.object(type(runtime), "_copy_to_worker", lambda _self, src, worker_idx: _copy(src, worker_idx)),
+        ):
+            got, cache = placed(ids.to("densor:0"))
+            self.assertEqual(moved.count((1, 9, 32)), 1, moved)
+            got = got.cpu()
+            moved.clear()
+            token = torch.tensor([[7]])
+            step = placed(token.to("densor:0"), cache)[0].cpu()
+            self.assertEqual(moved.count((1, 1, 32)), 1, moved)
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(step, model(token, past)[0], rtol=1e-4, atol=1e-4)
+        # The backward pass needs the original input, so training does not use the moved copy.
+        placed(ids.to("densor:0"))[0].sum().backward()
+        model(ids)[0].sum().backward()
+        assert placed.embed.weight.grad is not None and model.embed.weight.grad is not None
+        torch.testing.assert_close(placed.embed.weight.grad.cpu(), model.embed.weight.grad, rtol=1e-3, atol=1e-3)
+
+    def test_module_that_writes_to_its_input(self) -> None:
+        """A write inside the next stage gives the CPU result, and a second dispatch adds no second hook."""
+
+        class _AddOne(torch.nn.Module):
+            """Module that changes its input in place."""
+
+            def __init__(self) -> None:
+                """Create the module."""
+                super().__init__()
+                self.weight: torch.nn.Parameter = torch.nn.Parameter(torch.full((4,), 2.0))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                """Add one to the input and scale it.
+
+                Args:
+                    x: Input that changes.
+
+                Returns:
+                    Scaled input.
+                """
+                x += 1
+                return x * self.weight
+
+        model = torch.nn.Sequential(_AddOne(), _AddOne(), _AddOne())
+        device_map = {"0": "densor:worker:0", "1": "densor:worker:1", "2": "densor:worker:0"}
+        placed = apply_heterogeneous_dispatch(copy.deepcopy(model), device_map)
+        hooks = [len(m._forward_pre_hooks) for m in placed]
+        placed = apply_heterogeneous_dispatch(placed, device_map)
+        self.assertEqual([len(m._forward_pre_hooks) for m in placed], hooks)
+        with torch.no_grad():
+            x = torch.arange(4.0)
+            torch.testing.assert_close(placed(x.to("densor:0")).cpu(), model(x.clone()))
 
     def test_training_step_matches_cpu(self) -> None:
         """Check gradients and one optimizer step across the stage boundary."""
