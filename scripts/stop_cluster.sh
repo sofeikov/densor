@@ -9,6 +9,11 @@ if [[ -f "$HOME/.densor/mac_worker.pid" ]]; then
     rm -f "$HOME/.densor/mac_worker.pid"
 fi
 pkill -f "densor\.worker.*--port ${MAC_PORT}" 2>/dev/null || true
+if [[ -f "$HOME/.densor/tunnel.pid" ]]; then
+    kill "$(cat "$HOME/.densor/tunnel.pid")" 2>/dev/null || true
+    rm -f "$HOME/.densor/tunnel.pid"
+fi
+pkill -f "densor.*tunnel.*--reverse ${MAC_PORT}:127\.0\.0\.1:${MAC_PORT}" 2>/dev/null || true
 pkill -f "ssh .* -R ${MAC_PORT}:127\.0\.0\.1:${MAC_PORT}" 2>/dev/null || true
 
 if [[ -n "$REMOTE_HOST" ]]; then

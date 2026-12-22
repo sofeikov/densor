@@ -109,10 +109,13 @@ export function App() {
   }, []);
 
   const clusterMeta = cluster
-    ? `mode=${cluster.mode || "cluster"} · updated ${new Date(
+    ? `mode=${cluster.mode || "cluster"} · health=${cluster.unified?.cluster_health || "healthy"} · updated ${new Date(
         (cluster.timestamp || Date.now() / 1000) * 1000,
       ).toLocaleTimeString()}`
     : "--";
+  const degradedCount = Number(cluster?.unified?.degraded_nodes ?? 0);
+  const recentEvents = cluster?.events ?? [];
+  const latestEvent = recentEvents.length > 0 ? recentEvents[0] : null;
 
   return (
     <>
@@ -132,6 +135,30 @@ export function App() {
           onRunProbe={(action, sizeMb) => void handleRunProbe(action, sizeMb)}
           onRunGc={() => void handleRunGc()}
         />
+
+        {(degradedCount > 0 || (latestEvent && latestEvent.kind === "rejoined")) && (
+          <div
+            id="cluster-health-banner"
+            className={`rounded-[10px] border px-4 py-2.5 font-mono text-xs flex flex-wrap items-center justify-between gap-2 ${
+              degradedCount > 0
+                ? "border-warn/50 bg-warn-soft/35 text-warn"
+                : "border-good/40 bg-good-soft/30 text-good"
+            }`}
+          >
+            <span>
+              {degradedCount > 0
+                ? `DEGRADED MODE: ${cluster?.unified?.active_nodes ?? 0}/${
+                    cluster?.unified?.configured_nodes ?? 0
+                  } nodes online — auto-reconnecting sleeping/unreachable workers.`
+                : `HOT REJOIN: ${latestEvent?.worker_name} (${latestEvent?.endpoint}) rejoined the cluster.`}
+            </span>
+            {latestEvent && (
+              <span className="text-[11px] text-muted tabular-nums">
+                Latest: {latestEvent.worker_name} → {latestEvent.kind} ({latestEvent.reason || "ok"})
+              </span>
+            )}
+          </div>
+        )}
 
         <KpiGrid cluster={cluster} ops={ops} />
 

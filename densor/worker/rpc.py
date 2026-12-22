@@ -39,6 +39,7 @@ from ..protocol import (
     send_frame,
     unpack_tensor,
 )
+from ..resilience import enable_tcp_keepalive
 from .core import _CONN_COUNTER
 from .hardware import (
     _is_oom_error,
@@ -195,6 +196,75 @@ class DensorWorker(
             "tier1_enabled": tier1_enabled,
         }
 
+    def _heartbeat_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Register or refresh a session lease while holding the worker lock.
+
+        Args:
+            req: ``HEARTBEAT`` request.
+
+        Returns:
+            Response header with the lease state.
+
+        Raises:
+            ValueError: If the session id is empty or the lease TTL is not positive.
+        """
+        session_id = str(req.get("session_id") or "").strip()
+        if not session_id:
+            raise ValueError("HEARTBEAT requires a non-empty session_id")
+        raw_ttl = req.get("lease_ttl_s")
+        lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
+        if lease_ttl_s is not None and lease_ttl_s <= 0:
+            raise ValueError(f"lease_ttl_s must be > 0, got {lease_ttl_s}")
+        raw_eph = req.get("ephemeral")
+        ephemeral = bool(raw_eph) if raw_eph is not None else None
+        owner_pid = req.get("owner_pid")
+        hostname = req.get("hostname")
+        lease = self._register_or_refresh_session_locked(
+            session_id,
+            lease_ttl_s=lease_ttl_s,
+            ephemeral=ephemeral,
+            owner_pid=int(owner_pid) if owner_pid is not None else None,
+            hostname=str(hostname) if hostname is not None else None,
+            create_if_missing=True,
+        )
+        assert lease is not None
+        return {
+            "ok": True,
+            "instance_id": self.instance_id,
+            "session_id": lease.session_id,
+            "lease_ttl_s": lease.lease_ttl_s,
+            "ephemeral": lease.ephemeral,
+            "expires_in_s": round(max(0.0, lease.expires_at_mono - time.monotonic()), 3),
+        }
+
+    def _heartbeat_while_busy(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Extend a session lease while another thread holds the worker lock.
+
+        The lease must not expire during a long operation, because the reaper would then free
+        the tensors of a live controller as soon as the operation ends.
+
+        Args:
+            req: ``HEARTBEAT`` request.
+
+        Returns:
+            Response header with ``"busy": True``.
+
+        Raises:
+            ValueError: If the request has no session id.
+        """
+        session_id = str(req.get("session_id") or "").strip()
+        if not session_id:
+            raise ValueError("HEARTBEAT requires a non-empty session_id")
+        resp: dict[str, Any] = {"ok": True, "busy": True, "instance_id": self.instance_id, "session_id": session_id}
+        lease = self.sessions.get(session_id)
+        if lease is not None:
+            now_mono = time.monotonic()
+            lease.last_heartbeat_at = time.time()
+            lease.last_heartbeat_mono = now_mono
+            lease.expires_at_mono = now_mono + lease.lease_ttl_s
+            resp.update(lease_ttl_s=lease.lease_ttl_s, ephemeral=lease.ephemeral, expires_in_s=lease.lease_ttl_s)
+        return resp
+
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Execute one RPC request and record worker activity for the idle memory release.
 
@@ -269,10 +339,21 @@ class DensorWorker(
                 "backend": self.backend,
                 "auth_required": self.auth_token is not None,
                 "wire_capabilities": self.wire_capabilities(),
+                "instance_id": self.instance_id,
+                "wake_count": int(self.wake_count),
+                "last_wake_at": self.last_wake_at,
             }, b""
 
         if cmd == RpcCommand.INFO:
             return self._info(), b""
+
+        if cmd == RpcCommand.HEARTBEAT:
+            if not self.lock.acquire(blocking=False):
+                return self._heartbeat_while_busy(req), b""
+            try:
+                return self._heartbeat_locked(req), b""
+            finally:
+                self.lock.release()
 
         if cmd == RpcCommand.BENCH_DMA:
             return self._bench_dma(req), b""
@@ -393,6 +474,7 @@ class DensorWorker(
                 ephemeral = bool(req.get("ephemeral", False))
                 owner_pid = req.get("owner_pid")
                 hostname = req.get("hostname")
+                session_existed = session_id in self.sessions
                 lease = self._register_or_refresh_session_locked(
                     session_id,
                     lease_ttl_s=lease_ttl_s,
@@ -402,38 +484,17 @@ class DensorWorker(
                     create_if_missing=True,
                 )
                 assert lease is not None
-                return {
-                    "ok": True,
-                    "session_id": lease.session_id,
-                    "lease_ttl_s": lease.lease_ttl_s,
-                    "ephemeral": lease.ephemeral,
-                    "expires_in_s": round(max(0.0, lease.expires_at_mono - time.monotonic()), 3),
-                }, b""
-
-            if cmd == RpcCommand.HEARTBEAT:
-                session_id = str(req.get("session_id") or "").strip()
-                if not session_id:
-                    raise ValueError("HEARTBEAT requires a non-empty session_id")
-                raw_ttl = req.get("lease_ttl_s")
-                lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
-                if lease_ttl_s is not None and lease_ttl_s <= 0:
-                    raise ValueError(f"lease_ttl_s must be > 0, got {lease_ttl_s}")
-                raw_eph = req.get("ephemeral")
-                ephemeral = bool(raw_eph) if raw_eph is not None else None
-                owner_pid = req.get("owner_pid")
-                hostname = req.get("hostname")
-                lease = self._register_or_refresh_session_locked(
-                    session_id,
-                    lease_ttl_s=lease_ttl_s,
-                    ephemeral=ephemeral,
-                    owner_pid=int(owner_pid) if owner_pid is not None else None,
-                    hostname=str(hostname) if hostname is not None else None,
-                    create_if_missing=True,
+                existing_shards = sum(
+                    1 for meta in self.shard_meta.values() if meta.get("session_id") == lease.session_id
                 )
-                assert lease is not None
                 return {
                     "ok": True,
                     "session_id": lease.session_id,
+                    "session_existed": session_existed,
+                    "existing_shards": existing_shards,
+                    "instance_id": self.instance_id,
+                    "wake_count": int(self.wake_count),
+                    "last_wake_at": self.last_wake_at,
                     "lease_ttl_s": lease.lease_ttl_s,
                     "ephemeral": lease.ephemeral,
                     "expires_in_s": round(max(0.0, lease.expires_at_mono - time.monotonic()), 3),
@@ -1444,6 +1505,7 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_NOSIGPIPE, 1)
             except OSError:
                 pass
+        enable_tcp_keepalive(conn)
         frame_idx = 0
         authenticated = worker.auth_token is None
         while True:

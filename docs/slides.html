@@ -483,8 +483,8 @@ model = AutoModelForCausalLM.from_pretrained(<span class="str">"Qwen/Qwen2.5-0.5
           <p><strong>Real <code style="font-family:var(--mono)">nvidia-smi</code>, macOS CLI, Web UI &amp; CI fuzzer.</strong></p>
           <ul>
             <li>Linux <code style="font-family:var(--mono)">libnvidia-ml.so.1</code> shim wraps 413 symbols + <code style="font-family:var(--mono)">nvmlInternalGetExportTable</code> (<code style="font-family:var(--mono)">EXIT=0</code>).</li>
-            <li>Zero-SIP macOS <code style="font-family:var(--mono)">densor-smi</code> (<code style="font-family:var(--mono)">--json</code> / <code style="font-family:var(--mono)">watch</code>) + FastAPI/React/SSE dashboard (<code style="font-family:var(--mono)">densor-dashboard</code>).</li>
-            <li><code style="font-family:var(--mono)">densor doctor</code> (&lt;3s GPU/ABI/RTT/DMA/mTLS/NVML), <code style="font-family:var(--mono)">densor-judge</code> fuzzing/eviction/leak suite, corner-only <code style="font-family:var(--mono)">print()</code>, <code style="font-family:var(--mono)">densor.profile()</code> (Tier-1/Tier-2 DMA + prefetch metrics), <code style="font-family:var(--mono)">DENSOR_DEBUG=1</code>.</li>
+            <li>Zero-SIP macOS <code style="font-family:var(--mono)">densor-smi</code> (<code style="font-family:var(--mono)">--json</code> / <code style="font-family:var(--mono)">watch</code>, non-blocking <code style="font-family:var(--mono)">DEGRADED</code> rows) + FastAPI/React/SSE dashboard (<code style="font-family:var(--mono)">densor-dashboard</code>) with degraded/hot-rejoin alerts.</li>
+            <li><code style="font-family:var(--mono)">densor doctor</code> (&lt;3s GPU/ABI/RTT/DMA/mTLS/NVML), supervised <code style="font-family:var(--mono)">densor tunnel</code> + wake/rejoin auto-reconnect (<code style="font-family:var(--mono)">#24</code>), <code style="font-family:var(--mono)">densor-judge</code> fuzzing/eviction/leak suite, corner-only <code style="font-family:var(--mono)">print()</code>, <code style="font-family:var(--mono)">densor.profile()</code>, <code style="font-family:var(--mono)">DENSOR_DEBUG=1</code>.</li>
           </ul>
         </div>
       </div>
@@ -642,7 +642,7 @@ model = AutoModelForCausalLM.from_pretrained(<span class="str">"Qwen/Qwen2.5-0.5
 
       <div class="card" style="margin-top:16px; flex:0;">
         <h3><span class="pill cuda">Quick Commands</span></h3>
-        <pre>./scripts/start_cluster.sh                  <span class="cmt"># Start Mac MPS + SSH tunnel + Ubuntu CUDA + NVML updater</span>
+        <pre>./scripts/start_cluster.sh                  <span class="cmt"># Start Mac MPS + supervised densor tunnel + Ubuntu CUDA + NVML updater</span>
 .venv/bin/densor doctor                     <span class="cmt"># &lt;3s GPU, ABI, RTT/DMA, mTLS/auth &amp; NVML shim check</span>
 .venv/bin/densor-smi -l 1                   <span class="cmt"># Cross-platform VRAM + Tier-1 monitor (Mac table / Ubuntu NVML)</span>
 .venv/bin/python -m densor.dashboard        <span class="cmt"># FastAPI + React/SSE debug dashboard on http://localhost:7700</span>

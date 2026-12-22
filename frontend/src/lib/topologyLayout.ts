@@ -11,7 +11,7 @@ export interface PositionedNode {
 
 export interface PositionedEdge {
   edge: TopologyEdge;
-  kindClass: "online" | "offline" | "p2p";
+  kindClass: "online" | "degraded" | "offline" | "p2p";
   markerId: string;
   pathD: string;
   label: string;
@@ -120,6 +120,7 @@ export function computeTopologyLayout(topology: TopologyGraph | null | undefined
     if (!src || !dst) continue;
 
     const isOffline = edge.status === "offline";
+    const isDegraded = edge.status === "degraded";
     const isP2P = edge.kind === "p2p";
     let pathD = "";
     let labelX = 0;
@@ -146,8 +147,20 @@ export function computeTopologyLayout(topology: TopologyGraph | null | undefined
       labelY = (y1 + y2) / 2;
     }
 
-    const kindClass: "online" | "offline" | "p2p" = isP2P ? "p2p" : isOffline ? "offline" : "online";
-    const markerId = isP2P ? "topo-arrow-p2p" : isOffline ? "topo-arrow-offline" : "topo-arrow-online";
+    const kindClass: "online" | "degraded" | "offline" | "p2p" = isP2P
+      ? "p2p"
+      : isDegraded
+        ? "degraded"
+        : isOffline
+          ? "offline"
+          : "online";
+    const markerId = isP2P
+      ? "topo-arrow-p2p"
+      : isDegraded
+        ? "topo-arrow-degraded"
+        : isOffline
+          ? "topo-arrow-offline"
+          : "topo-arrow-online";
     const label = edgeLabelText(edge);
     const pillW = Math.max(76, label.length * 6.8 + 18);
     const pillH = 21;

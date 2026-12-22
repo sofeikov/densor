@@ -14,6 +14,12 @@ export interface components {
          */
         Backend: "cuda" | "mps" | "cpu" | "densor" | "meta" | "auto" | "controller" | "offline" | "unknown";
         /**
+         * ClusterHealth
+         * @description Aggregate health state for the connected Densor cluster.
+         * @enum {string}
+         */
+        ClusterHealth: "healthy" | "degraded" | "offline" | "local";
+        /**
          * ClusterMode
          * @description Collection source modes for cluster snapshots and the debug dashboard.
          * @enum {string}
@@ -24,6 +30,8 @@ export interface components {
          * @description Full ``/api/cluster`` snapshot payload.
          */
         ClusterResponse: {
+            /** Events */
+            events?: components["schemas"]["NodeEvent"][];
             /**
              * Local Host
              * @default null
@@ -135,6 +143,57 @@ export interface components {
          * @enum {string}
          */
         MemoryTier: "tier0" | "tier1" | "tier2";
+        /**
+         * NodeEvent
+         * @description Worker connectivity transition event emitted during degrade/reconnect cycles.
+         */
+        NodeEvent: {
+            /**
+             * Attempt
+             * @default 0
+             */
+            attempt: number;
+            /**
+             * Endpoint
+             * @default
+             */
+            endpoint: string;
+            kind: components["schemas"]["NodeEventKind"];
+            /**
+             * Next Retry In S
+             * @default null
+             */
+            next_retry_in_s: number | null;
+            previous_status: components["schemas"]["WorkerStatus"];
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /**
+             * Seq
+             * @default 0
+             */
+            seq: number;
+            status: components["schemas"]["WorkerStatus"];
+            /** Timestamp */
+            timestamp: number;
+            /**
+             * Worker Instance Id
+             * @default null
+             */
+            worker_instance_id: string | null;
+            /** Worker Name */
+            worker_name: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * NodeEventKind
+         * @description Lifecycle transition event kinds emitted for cluster workers.
+         * @enum {string}
+         */
+        NodeEventKind: "degraded" | "reconnecting" | "rejoined" | "wake_detected" | "endpoint_updated";
         /**
          * OpPath
          * @description Execution dispatch paths recorded in the runtime operation ring buffer.
@@ -479,7 +538,7 @@ export interface components {
          * @description Hardware telemetry collector source identifiers for a worker.
          * @enum {string}
          */
-        TelemetrySource: "nvidia-smi" | "ioreg+mps" | "cpu" | "offline" | "unknown";
+        TelemetrySource: "nvidia-smi" | "ioreg+mps" | "cpu" | "degraded" | "offline" | "unknown";
         /**
          * TierSummary
          * @description Aggregate byte and shard counts split by Tier-0 VRAM, Tier-1 RAM, and Tier-2 NVMe.
@@ -635,11 +694,18 @@ export interface components {
              * @default null
              */
             avg_rtt_ms: number | null;
+            /** @default healthy */
+            cluster_health: components["schemas"]["ClusterHealth"];
             /**
              * Configured Nodes
              * @default 0
              */
             configured_nodes: number;
+            /**
+             * Degraded Nodes
+             * @default 0
+             */
+            degraded_nodes: number;
             /**
              * Device
              * @default densor:0
@@ -794,6 +860,11 @@ export interface components {
              * @default null
              */
             bandwidth_mb_s: number | null;
+            /**
+             * Degraded Since
+             * @default null
+             */
+            degraded_since: number | null;
             /** Device Name */
             device_name: string;
             /**
@@ -835,8 +906,18 @@ export interface components {
              * @default 0
              */
             ioreg_in_use_bytes: number;
+            /**
+             * Last Seen At
+             * @default null
+             */
+            last_seen_at: number | null;
             /** Name */
             name: string;
+            /**
+             * Next Retry In S
+             * @default null
+             */
+            next_retry_in_s: number | null;
             /**
              * Num Shards
              * @default 0
@@ -869,6 +950,16 @@ export interface components {
              * @default null
              */
             ram_budget_bytes: number | null;
+            /**
+             * Reconnect Attempts
+             * @default 0
+             */
+            reconnect_attempts: number;
+            /**
+             * Reconnect Count
+             * @default 0
+             */
+            reconnect_count: number;
             /**
              * Rtt Ms
              * @default null
@@ -1007,6 +1098,11 @@ export interface components {
              * @default null
              */
             vram_budget_bytes: number | null;
+            /**
+             * Wake Count
+             * @default 0
+             */
+            wake_count: number;
         } & {
             [key: string]: unknown;
         };
@@ -1015,7 +1111,7 @@ export interface components {
          * @description Availability status values for cluster and local workers.
          * @enum {string}
          */
-        WorkerStatus: "online" | "offline" | "local";
+        WorkerStatus: "online" | "degraded" | "offline" | "local";
     };
     responses: never;
     parameters: never;

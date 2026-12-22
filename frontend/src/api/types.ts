@@ -6,6 +6,7 @@ export type WorkerInfo = components["schemas"]["WorkerInfo"];
 export type TopologyNode = components["schemas"]["TopologyNode"];
 export type TopologyEdge = components["schemas"]["TopologyEdge"];
 export type TopologyGraph = components["schemas"]["TopologyGraph"];
+export type NodeEvent = components["schemas"]["NodeEvent"];
 export type ClusterResponse = components["schemas"]["ClusterResponse"];
 export type ShardPlacement = components["schemas"]["ShardPlacement"];
 export type StorageShardEntry = components["schemas"]["StorageShardEntry"];
