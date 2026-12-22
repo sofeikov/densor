@@ -355,8 +355,9 @@ def fold_redundant_alloc(alloc_req: dict[str, Any], req: dict[str, Any]) -> dict
         req: Request that directly follows ``alloc_req`` in the same worker queue.
 
     Returns:
-        Copy of ``req`` that carries the shard metadata of ``alloc_req``, or ``None`` when
-        the allocation is still needed.
+        Copy of ``req`` that carries the metadata, shape, and dtype of ``alloc_req``, or
+        ``None`` when the allocation is still needed. The worker uses the shape and dtype
+        to create the shard if the command fails.
     """
     if alloc_req.get("cmd") != RpcCommand.ALLOC_EMPTY or alloc_req.get("tier") is not None:
         return None
@@ -368,7 +369,8 @@ def fold_redundant_alloc(alloc_req: dict[str, Any], req: dict[str, Any]) -> dict
         return None
     if any(req.get(key) == sid for key in _SHARD_INPUT_KEYS) or sid in req.get("in_ids", ()):
         return None
-    return {**{key: alloc_req[key] for key in _ALLOC_META_KEYS if key in alloc_req}, **req}
+    meta = {key: alloc_req[key] for key in _ALLOC_META_KEYS if key in alloc_req}
+    return {**meta, **req, "alloc_shape": alloc_req["shape"], "alloc_dtype": alloc_req["dtype"]}
 
 
 class WorkerClient:

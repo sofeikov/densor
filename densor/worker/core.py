@@ -1491,7 +1491,8 @@ class _WorkerCore:
             for d in shape:
                 numel *= d
             return src.reshape(-1)[offset : offset + numel].reshape(shape)
-        return src.as_strided(shape, tuple(int(s) for s in stride), offset)
+        # as_strided counts from the start of the storage, so keep the offset of the shard itself.
+        return src.as_strided(shape, tuple(int(s) for s in stride), int(src.storage_offset()) + offset)
 
 
     @staticmethod
@@ -1682,6 +1683,27 @@ class _WorkerCore:
             force_tier1=(self._is_host_tier_locked(out_id)),
             count_direct_tier1=False,
         )
+
+
+    @staticmethod
+    def _owned_copy(x: torch.Tensor, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """Convert ``x`` into a contiguous tensor that never shares storage with it.
+
+        Args:
+            x: Source tensor or view.
+            dtype: Target dtype.
+            device: Target device.
+
+        Returns:
+            Contiguous tensor with its own storage.
+        """
+        if device.type == Backend.CPU and x.device.type != Backend.CPU:
+            out = x.to(device=device).to(dtype=dtype).contiguous()
+        else:
+            out = x.to(dtype=dtype).to(device=device).contiguous()
+        if out.device == x.device and out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr():
+            out = out.clone()
+        return out
 
 
     def _shard_for_exec(

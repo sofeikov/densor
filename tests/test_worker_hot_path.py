@@ -305,6 +305,59 @@ def _chain(x: torch.Tensor) -> torch.Tensor:
     return y
 
 
+def test_output_survives_a_failed_folded_op() -> None:
+    """Verify an ``out=`` tensor stays usable after its op fails on the worker."""
+    with LocalCluster(num_workers=1, device=Backend.CPU):
+        a = torch.ones(2, 4, dtype=torch.int64, device="densor:0")
+        zeros = torch.zeros(2, 4, dtype=torch.int64, device="densor:0")
+        densor.synchronize()
+        out = torch.empty(2, 4, dtype=torch.int64, device="densor:0")
+        with pytest.raises(Exception, match="ZeroDivisionError"):
+            torch.floor_divide(a, zeros, out=out)
+            densor.synchronize()
+        assert out.cpu().shape == (2, 4)
+        assert torch.equal(out.fill_(3).cpu(), torch.full((2, 4), 3))
+
+
+def test_cloned_slice_owns_its_memory() -> None:
+    """Verify clones of slices are independent of the source and readable through views."""
+    x = torch.arange(1.0, 41.0).reshape(5, 8)
+    with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+        dx = x.to("densor:0")
+        row = dx[2].clone()
+        want_row = x[2].clone()
+        cases = [
+            (dx * row[0], x * want_row[0]),
+            (dx / row[-1], x / want_row[-1]),
+            (dx - row[2:3], x - want_row[2:3]),
+            (dx[:, :4] * row[4:], x[:, :4] * want_row[4:]),
+            (row[1:].neg(), want_row[1:].neg()),
+            (row[1:] + row[:-1], want_row[1:] + want_row[:-1]),
+        ]
+        for idx, (got, want) in enumerate(cases):
+            assert torch.equal(got.cpu(), want), f"case {idx}"
+        row.zero_()
+        assert torch.equal(dx.cpu(), x)
+        want = x.clone()
+        want //= want[2, 3].clone()
+        dx //= dx[2, 3].clone()
+        assert torch.equal(dx.cpu(), want)
+
+        # A view with a nonzero storage offset can still enter the store directly.
+        entry = densor.RUNTIME._get_entry(row)
+        cluster.workers[0].store[entry.shards[0].shard_id] = x[2]
+        assert torch.equal((row[1:] + 0).cpu(), x[2, 1:])
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+def test_mps_zero_dim_operand_with_offset() -> None:
+    """Verify small-integer bitwise ops with a 0-D element of a larger tensor on MPS."""
+    a = torch.arange(8, dtype=torch.uint8).reshape(2, 4)
+    b = torch.tensor([1, 2, 4], dtype=torch.uint8)
+    with LocalCluster(num_workers=1, device=Backend.MPS):
+        assert torch.equal((a.to("densor:0") ^ b.to("densor:0")[2]).cpu(), a ^ b[2])
+
+
 def test_uninitialized_tensor_is_still_allocated() -> None:
     """Verify an allocation that no op replaces reaches the worker."""
     with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
@@ -318,7 +371,7 @@ def test_fold_redundant_alloc_rules() -> None:
     alloc = {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 7, "shape": [2], "dtype": "float32", "storage_id": 70}
     unary = {"cmd": RpcCommand.UNARY, "op": UnaryOp.NEG, "in_id": 1, "out_id": 7}
     folded = fold_redundant_alloc(alloc, unary)
-    assert folded == {**unary, "storage_id": 70}
+    assert folded == {**unary, "storage_id": 70, "alloc_shape": [2], "alloc_dtype": "float32"}
     assert "storage_id" not in unary
     kept: list[dict[str, Any]] = [
         {**unary, "out_id": 8},

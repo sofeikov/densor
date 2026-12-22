@@ -59,6 +59,10 @@ Example: `tier[7] = t` with a 256-byte tensor adds 256. A second `tier[7] = u` w
 
 The `BINARY` command already accepts both `a_id` and `b_id`, so the wire format does not change and older workers keep working. In every other case the current gather path runs.
 
+Passing operands by reference needs shards that own their memory. A clone of a slice did not: `COPY_VIEW` returned an alias of the source shard. `r = x[2].clone(); r.zero_()` then cleared row 2 of `x`, and views of `r` read from the start of `x`. `COPY_VIEW` and `CAST` now always return a tensor with its own storage, and views add the storage offset of the shard.
+
+On MPS, the worker clones 0-D operands first, because some integer kernels in PyTorch 2.8 ignore their storage offset.
+
 The worker now sizes the output from the larger operand. Before, it used `a`, which can now be the small one.
 
 `aten::rms_norm` and `aten::native_layer_norm` still gather their weights. They need a new request field, and an older worker would ignore it and skip the weight. HuggingFace Llama and Qwen models use the `weight * x` form.
@@ -67,7 +71,7 @@ The worker now sizes the output from the larger operand. Before, it used `a`, wh
 
 PyTorch allocates the output tensor before each `out=` kernel. densor sent an `ALLOC_EMPTY` for it, and the worker then stored the kernel result as a new tensor. The empty tensor was never used. These allocations were about 40% of all commands in a decode step.
 
-`WorkerClient.enqueue` now looks at the last command in the queue. If it is an unsent `ALLOC_EMPTY` and the new command replaces the whole shard, the client drops the allocation and copies its shard metadata into the new command.
+`WorkerClient.enqueue` now looks at the last command in the queue. If it is an unsent `ALLOC_EMPTY` and the new command replaces the whole shard, the client drops the allocation and copies its shard metadata, shape, and dtype into the new command.
 
 For example, `ALLOC_EMPTY(7)` followed by `UNARY(neg, in=1, out=7)` becomes one `UNARY` command.
 
@@ -91,7 +95,7 @@ PyTorch ignores 1-D tensors of size 0 in `cat`, whatever the other shapes are. `
 - `ByteCountedTier` has no lock. `DensorWorker.lock` guards every write, as before.
 - The idle release takes `DensorWorker.lock` and checks the idle time again under it. A command that arrives during a release waits for it, once per idle period.
 - Folding runs under the client's queue lock. A dropped `ALLOC_EMPTY` has a lower sequence number than the command that replaces it, so `flush()` still waits for the right point.
-- If a folded command fails, its output shard does not exist on the worker. The next `flush()` raises the original error, as before.
+- If a folded command fails, the worker creates the empty output shard from the copied shape and dtype. The next `flush()` raises the original error, and the output tensor stays usable, as before.
 - An error in the idle release does not stop the reaper thread. It is logged.
 - `BINARY` with two shard IDs protects both shards from eviction. This is existing behavior.
 
@@ -113,8 +117,9 @@ No wire change and no public API change. The visible difference is that `nvidia-
 2. **Free path:** a large `FREE` runs no release. Idle time runs exactly one. `densor.empty_cache()` runs one at once. `INFO` polling does not delay it.
 3. **Broadcast:** colocated `weight * x` sends no `GET` and matches CPU, for both operand orders, views, 0-D, `out=`, in-place, and `masked_fill`. An operand that shares storage with the in-place target is not passed by reference.
 4. **`cat`:** an empty first tensor matches CPU on one and two workers, with no `GET` when pinned.
-5. **Folding:** a chain of ops sends fewer allocations and keeps the shard metadata. `torch.empty` alone still allocates.
-6. **Real model:** `scripts/benchmark_decode.py` on the RTX 5070 Ti, before and after, and on the RTX and Mac pair. Target: at most 110 ms per cached token on one RTX worker, with tokens equal to native.
+5. **Memory ownership:** a cloned slice does not share memory with its source, and views of it read the right elements.
+6. **Folding:** a chain of ops sends fewer allocations and keeps the shard metadata. `torch.empty` alone still allocates.
+7. **Real model:** `scripts/benchmark_decode.py` on the RTX 5070 Ti, before and after, and on the RTX and Mac pair. Target: at most 110 ms per cached token on one RTX worker, with tokens equal to native.
 
 ## 7. Results
 

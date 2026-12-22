@@ -210,9 +210,32 @@ class DensorWorker(
         """
         try:
             return self._handle_command(req, payload)
+        except Exception:
+            if "alloc_shape" in req:
+                self._restore_folded_alloc(req)
+            raise
         finally:
             if req.get("cmd") not in PASSIVE_COMMANDS:
                 self._last_activity_mono = time.monotonic()
+
+    def _restore_folded_alloc(self, req: dict[str, Any]) -> None:
+        """Create the empty output shard that a failed command was going to replace.
+
+        The client drops ``ALLOC_EMPTY`` when the next command replaces the shard. If that
+        command fails, the controller still holds a tensor for the shard, so it must exist.
+
+        Args:
+            req: Failed request with ``alloc_shape`` and ``alloc_dtype``.
+        """
+        sid = int(req["out_id"] if "out_id" in req else req["dst_id"])
+        meta = {key: req[key] for key in ("storage_id", "session_id", "owner_pid", "start", "end") if key in req}
+        try:
+            with self.lock:
+                if sid not in self.store:
+                    alloc = {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": sid, "shape": req["alloc_shape"], "dtype": req["alloc_dtype"]}
+                    self._handle_command({**alloc, **meta}, b"")
+        except Exception:
+            logger.exception("Worker %s could not restore output shard %d", self.name, sid)
 
     def _handle_command(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Dispatch a single decoded RPC request and return response header and payload.
@@ -881,6 +904,12 @@ class DensorWorker(
                         cur_b = self._materialize_view(self.shards[int(b_id)], b_view)
                     else:
                         cur_b = None
+                    if self.backend == Backend.MPS:
+                        # Some MPS integer kernels ignore the storage offset of a 0-D operand.
+                        if cur_a is not None and cur_a.ndim == 0 and not inplace:
+                            cur_a = cur_a.clone()
+                        if cur_b is not None and cur_b.ndim == 0:
+                            cur_b = cur_b.clone()
                     if cur_a is None:
                         assert cur_b is not None
                         cur_a = unpack_tensor(payload, req["a_shape"], req["a_dtype"]).to(device=cur_b.device)
