@@ -40,7 +40,7 @@ The first calls run `decode_one` and record its commands. When four steps in a r
 - `step.replaying` tells if the trace is in use.
 - `step.reason` tells why the last recorded steps do not fit a trace.
 - After `max_record` recorded steps without a fit, `StepReplay` calls `decode_one` for all later steps.
-- `trace_cache` keeps traces for later `StepReplay` objects that run the same kind of step.
+- `trace_cache` is for `densor.generate`. It keeps traces for later calls (section 4.4).
 - `max_calls` is the number of calls for which the operations stay the same. It counts recorded and replayed calls together. The next call raises `ReplayError`. *Example:* a cache window of 32 tokens keeps 31 tokens. After a prompt of 12 tokens, the operations stay the same for 19 calls.
 
 After replay starts, the Python objects that `decode_one` holds, such as `past_key_values`, stay at the last recorded step. Do not use them again. `close()` frees the shards that replay created.
@@ -96,7 +96,7 @@ A recorded step runs from Python, so it is slow. *Example:* a 7B model on one RT
 
 **The first step counts.** The first step after a prompt reads shards that the prompt made. Later steps read shards that the step before made. *Example:* step 1 joins the new key with shard 812 of the prompt, and step 2 joins it with shard 2,450 of step 1. The four steps `s1..s4` therefore do not fit one trace with the rules of section 4.1. In this case, the recorder builds the trace from `s2..s4` and then compares it with `s1`. The comparison uses the rules below. Four steps still support the trace, and no fifth step is necessary.
 
-**A trace from an earlier call.** A `TraceCache` keeps the last four traces, without payloads and responses. `densor.StepReplay(trace_cache=...)` records one step and compares it with each trace. If one fits, the next step is a replay. If none fits, recording continues as before. *Example:* one call had a prompt of 1,000 tokens, and the next call has 700. The recorded step of the second call must have the same commands, and each length must be 300 lower, or a multiple of that for a field with a larger step size.
+**A trace from an earlier call.** A `TraceCache` keeps the four traces that were used last. It keeps constant payloads and expected responses, because the comparison needs them, and no other data. `StepReplay(trace_cache=...)` records one step and compares it with each trace. If one fits, the next step is a replay. If none fits, recording continues as before. *Example:* one call had a prompt of 1,000 tokens, and the next call has 700. The recorded step of the second call must have the same commands, and each length must be 300 lower, or a multiple of that for a field with a larger step size.
 
 One step `r` fits a trace with the base step `b` if all of these are true:
 
@@ -110,9 +110,22 @@ One step `r` fits a trace with the base step `b` if all of these are true:
 
 The new trace uses the requests of `r`, so a weight that has a new shard ID is not a problem. An ID that must point to a shard of the step before does not come from `r`, because `r` read a shard of the prompt there. It comes from the trace, moved to the ID range of `r`. The `FREE` commands also come from the trace.
 
-A trace is not kept if it uses a response of the step before, because the first step of a call cannot show that value.
+A trace is not kept in these cases, because one step cannot show that it fits:
 
-`densor.generate` has one `TraceCache` for each model object. The cache disappears with the model.
+- It uses a response of the step before.
+- It reads or frees a shard that is two steps old or older. *Example:* `x = a + b; a, b = b, x` reads the results of two steps. The recorded step shows two shards of the prompt, and the trace does not know which one the next step needs.
+- Python reads a value that depends on the data, on the position, or on a length, or an argument has a fixed value. This value can be equal by chance in one step. A value that depends only on constants does not matter. *Example:* `if weight[0] == 1`.
+
+If the trace fits but the replay cannot start, or if a replayed step fails, the cache removes this trace.
+
+**What one step does not show.** One step does not show how the call goes on. *Example:* one call moves its position by 1 in each step and another call by 3, or a hook of the user starts to change the output at the third token. The recorded step is the same, but the later steps are not. For this reason `TraceCache` is not part of the public API. `densor.generate` uses it, because it knows the conditions:
+
+- The position grows by one token in each step.
+- Each model object has its own caches. There is one for each answer to the question "which sliding windows are full after the prompt?".
+- A call does not use a trace if the model has a forward hook that is not from densor or `transformers`.
+- If a window becomes full or a rotary embedding changes its form during the call, the normal loop runs ([Trace Replay for `model.generate()`](replay-generate.md)).
+
+The cache disappears with the model. A trace of a 40-layer model needs about 3 MB.
 
 ## 5. Trace on the workers
 
@@ -155,12 +168,12 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 
 ## 7. Limits
 
-- A step must do the same operations each time. Replay does not see a change after the recording. *Example:* a sliding-window cache becomes full. The caller knows the window, so it must set `max_calls`, or use replay only when the window is already full.
+- A step must do the same operations each time. Replay does not see a change after the recording. In a later call of `densor.generate`, the recording is only one step. So Python code in the model must not count tokens and change the operations, except in a forward hook. *Example:* a sliding-window cache becomes full. The caller knows the window, so it must set `max_calls`, or use replay only when the window is already full.
 - A value that moves between two workers, is equal in all recorded steps, and depends only on the position counts as a constant. If it changes later, the call raises `ReplayError` and does not continue from Python.
 - Python can read bytes and send only a part of them. If this part is equal in all recorded steps and equal to no response, replay uses it as a constant and does not check it.
 - The controller and the workers must have the same densor version. A worker without section 4.3 does not check the expected responses.
 - A value that the controller creates must be an argument of the step function. For example, a sampled token is not in any response. [Trace replay for `model.generate()`](replay-generate.md) passes it as an argument.
-- A payload source is found by equal bytes, not by tracking. Four recorded steps make a false match very unlikely, but not impossible.
+- A payload source is found by equal bytes, not by tracking. Four recorded steps make a false match very unlikely, but not impossible. A kept trace has this support from its own call, and one more step from each later call.
 - Temporary results of direct kernels do not count for the VRAM budget and are not in the shard list. For one decoded token they are small.
 - Workers without the new commands return an error for `REPLAY_DEFINE`. `StepReplay` then stays with `decode_one`.
 
@@ -171,7 +184,7 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 3. Changing operations, controller-side sampling, and a changed guard value are found. A mask that all layers share replays on two workers, and no step sends it. A token that repeats by chance does not start a replay with an old value.
 4. A repeated `REPLAY_RUN` returns the same response and runs once.
 5. `close()` leaves no shard of the trace on a worker.
-   A second call with another prompt length records one step and gives the same tokens as a call without a trace cache. A changed batch size, model code, mask, or weight shard gives correct tokens, with or without the old trace.
+   A second call with another prompt length records one step and gives the same tokens as a call without a trace cache. A changed batch size, window, or weight shard gives correct tokens. A step that uses old results, a value that Python reads, or a shard that changes in place gives correct values in later calls, and no other tensor of the caller is freed.
 6. Qwen2.5-0.5B and Qwen2.5-7B on the RTX alone and on RTX and Mac: tokens equal native CUDA, with ms per token before and after.
 
 ## 9. Results
@@ -197,7 +210,7 @@ The table shows the additional time of a `densor.generate` call: the sum of all 
 | Model and placement | Prompt / new tokens | Before, each call | Now, first call | Now, later calls |
 |---|---|---|---|---|
 | Qwen2.5-7B, all layers on the RTX | 1,000 / 40 | 0.70-0.81 s | 0.60 s | 0.14-0.16 s |
-| Qwen2.5-7B, 24 layers on the RTX, 4 on the Mac | 300 / 40 | 1.02-1.24 s | 0.87 s | 0.22-0.26 s |
+| Qwen2.5-7B, 24 layers on the RTX, 4 on the Mac | 300 / 40 | 1.02-1.24 s | 0.87-0.92 s | 0.22-0.30 s |
 | 20.8 GB, does not fit on one device, 30 layers on the RTX, 10 on the Mac | 1,000 / 64 | 1.48-1.57 s | 0.98 s | 0.23 s |
 
 *Example:* the second call of the 20.8 GB model went from 11.9 s to 10.7 s. The prompt takes 3.7 s of each.

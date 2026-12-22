@@ -89,6 +89,7 @@ The normal loop of `transformers` runs, with one warning that tells the reason, 
 - beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
 - a batch with padding, because its attention mask grows in each step;
 - a sliding window that becomes full during the call (section 4.2);
+- a `longrope` or `dynamic` rotary embedding that changes its form during the call. *Example:* the border is 4,096 tokens, the prompt has 4,000 tokens, and the call can make 200 new tokens;
 - a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache, or a cache that the caller passed;
 - `output_attentions` or `output_hidden_states`;
 - `inputs_embeds`;
@@ -101,7 +102,8 @@ Another example is a mixture-of-experts model with `experts_implementation="eage
 ## 6. Limits
 
 - With `return_dict_in_generate=True`, the `cache` of the result is `None`, because the Python cache does not follow the replayed steps.
-- The first call for a model records four steps or more. For a short answer, most steps are then recorded, and replay gives little. Later calls record one step. A new batch size, another mode such as sampling after greedy decoding, or another kind of cache is a new kind of step.
+- The first call for a model records four steps or more. For a short answer, most steps are then recorded, and replay gives little. Later calls record one step. A new batch size, another mode such as sampling after greedy decoding, or another kind of cache is a new kind of step. The last four kinds stay.
+- A call for a model with a forward hook of the user always records four steps or more, because the hook can start later.
 - The prompt of a call with a full sliding window leaves another view of the cache than a step does. Such a call records one step more.
 - A worker error during replay raises `ReplayError`. The call does not continue from Python.
 - Two equal best logits can give another token than the CPU `argmax`, because the devices choose differently. This is the same without replay when the inputs are on densor.
