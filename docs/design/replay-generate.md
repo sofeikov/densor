@@ -98,6 +98,7 @@ The model does not fit on one device: 40 layers in `bfloat16`, 20.8 GB, on a 16 
 | Sampling with top-p and repetition penalty | not measured | 379 | 163 |
 | Sampling, batch of 2 | 557 | 3,840 | 180 |
 
+- These values are from before [workers stayed awake](replay-awake-workers.md). A greedy token now needs 97 ms.
 - The replay column shows the second half of an 80-token call. Over the whole call, with the recorded steps, the averages are 136, 173, and 203 ms.
 - Sampling sends 304 KB of logits for each row and token from the Mac.
 - Without replay, a batch of 2 is split over both workers in each layer. With replay it stays whole (section 4.1), so this row shows both changes.

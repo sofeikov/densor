@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import socket
 import threading
+import time
 import unittest
 from typing import Any
 from unittest import mock
@@ -17,6 +19,7 @@ from densor.enums import Backend, RpcCommand
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
 from densor.replay import RecordedCommand, fold_step
+from densor.worker.rpc import _poll_until_readable
 
 _VOCAB = 97
 
@@ -292,6 +295,47 @@ class StepReplayTests(unittest.TestCase):
                     flags["n"] = 0
                     with densor.StepReplay(fn) as step:
                         self.assertEqual([step().tolist() for _ in range(12)], expected)
+
+    def test_worker_polls_only_after_a_replay_message(self) -> None:
+        """A worker stays awake after each replayed segment, and reports the time of the segment."""
+        for poll_ms, expected in (("50", 6), ("0", 0)):
+            with (
+                self.subTest(poll_ms=poll_ms),
+                mock.patch.dict("os.environ", {"DENSOR_REPLAY_POLL_MS": poll_ms}),
+                mock.patch("densor.worker.rpc._poll_until_readable") as poll,
+                LocalCluster(num_workers=1, device=Backend.CPU),
+            ):
+                state = {"x": torch.zeros(1).to("densor:0")}
+
+                def _count(state: dict[str, torch.Tensor] = state) -> torch.Tensor:
+                    """Count up on the worker."""
+                    state["x"] = state["x"] + 1
+                    return state["x"].cpu()
+
+                with densor.StepReplay(_count) as step:
+                    while not step.replaying:
+                        step()
+                    self.assertEqual(poll.call_count, 0)
+                    for _ in range(6):
+                        step()
+                    densor.synchronize()
+                    self.assertEqual([w for w, _ms in step.segment_ms], [0])
+                    self.assertGreater(step.segment_ms[0][1], 0.0)
+                self.assertEqual(poll.call_count, expected)
+
+    def test_polling_ends_with_data_a_closed_socket_or_the_limit(self) -> None:
+        """Polling does not block a worker."""
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            started = time.perf_counter()
+            _poll_until_readable(ours, 0.02)
+            self.assertGreaterEqual(time.perf_counter() - started, 0.02)
+            theirs.sendall(b"x")
+            _poll_until_readable(ours, 60.0)
+            self.assertEqual(ours.recv(1), b"x")
+            theirs.close()
+            _poll_until_readable(ours, 60.0)
+            self.assertEqual(ours.recv(1), b"")
 
     def test_another_thread_does_not_keep_the_recorder(self) -> None:
         """A read in another thread is not recorded and does not leave recording on."""

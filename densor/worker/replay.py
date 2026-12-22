@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -272,6 +273,7 @@ class ReplayTrace:
         for size in sizes:
             inputs.append(bytes(view[offset : offset + size]))
             offset += size
+        started = time.perf_counter()
         # A failed segment must not run again, so the step counts from here.
         segment.step = step
         segment.last_response = None
@@ -331,7 +333,10 @@ class ReplayTrace:
                 self.kept[command.keep] = bytes(raw)
             if command.send:
                 outputs.append(bytes(raw))
-        segment.last_response = ({"ok": True, "sizes": [len(o) for o in outputs]}, b"".join(outputs))
+        if not outputs:
+            worker._sync_device()
+        run_ms = (time.perf_counter() - started) * 1000.0
+        segment.last_response = ({"ok": True, "sizes": [len(o) for o in outputs], "run_ms": run_ms}, b"".join(outputs))
         return segment.last_response
 
 

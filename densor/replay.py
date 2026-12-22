@@ -593,6 +593,8 @@ class StepReplay:
     after replay starts.
 
     ``step_fn`` can take CPU tensors, for example the next token. They must keep their shape and type.
+
+    ``segment_ms`` holds the worker index and the worker time of each segment of the last replayed step.
     """
 
     def __init__(self, step_fn: Callable[..., torch.Tensor], *, max_record: int = 12, max_steps: int = 1 << 20) -> None:
@@ -617,6 +619,7 @@ class StepReplay:
         self._argument_types: list[tuple[torch.dtype, torch.Size]] = []
         self._shard_range: tuple[int, int] = (0, 0)
         self._closed: bool = False
+        self.segment_ms: list[tuple[int, float]] = []
 
     @property
     def replaying(self) -> bool:
@@ -761,6 +764,7 @@ class StepReplay:
         cluster = RUNTIME._get_cluster()
         self._step += 1
         now: dict[int, bytes] = {}
+        segment_ms: list[tuple[int, float]] = []
         try:
             for _level, group in itertools.groupby(enumerate(trace.segments), key=lambda item: item[1].level):
                 plans = list(group)
@@ -782,6 +786,7 @@ class StepReplay:
                     items.append((plan.worker, req, b"".join(data)))
                 responses = cluster.call_rpc(items, op_name="densor::replay_step")
                 for (_number, plan), (resp, raw) in zip(plans, responses, strict=True):
+                    segment_ms.append((plan.worker, float(resp.get("run_ms", 0.0))))
                     offset = 0
                     for pos, size in zip(plan.outputs, resp["sizes"], strict=True):
                         now[pos] = bytes(raw[offset : offset + size])
@@ -795,6 +800,7 @@ class StepReplay:
                 raise
             raise ReplayError(f"Replay step {self._step} failed: {exc}") from exc
         self._responses = now
+        self.segment_ms = segment_ms
         assert self._result is not None
         return torch.frombuffer(bytearray(now[trace.result]), dtype=self._result.dtype).view(self._result.shape)
 
