@@ -172,6 +172,8 @@ def test_close_does_not_wait_for_a_long_gpu_queue() -> None:
         assert waiting
         release.set()
         assert worker.close()
+        for thread in waiting:
+            thread.join(5.0)
     assert not any(t.is_alive() for t in waiting)
 
 
