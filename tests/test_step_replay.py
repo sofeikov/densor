@@ -208,6 +208,37 @@ class StepReplayTests(unittest.TestCase):
             for i, t in enumerate(others):
                 self.assertEqual(t.cpu().tolist(), [first + i + 1.0] * 3)
 
+    def test_overwritten_shard_does_not_stay_in_the_store(self) -> None:
+        """A temporary result replaces the shard that the same step filled before."""
+        with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+            state = torch.ones(256).to("densor:0")
+
+            def _step(token: torch.Tensor) -> torch.Tensor:
+                """Fill a tensor, overwrite it, and free it.
+
+                Args:
+                    token: Unused input.
+
+                Returns:
+                    New state.
+                """
+                nonlocal state
+                buffer = torch.zeros(256, device="densor:0")
+                torch.add(state, 1, out=buffer)
+                state = buffer * 0.5
+                return state.cpu()
+
+            expected = torch.ones(256)
+            counts = []
+            with densor.StepReplay(_step) as step:
+                for _ in range(16):
+                    expected = (expected + 1) * 0.5
+                    torch.testing.assert_close(step(torch.zeros(1)), expected)
+                    if step.replaying:
+                        counts.append(len(cluster.workers[0].store))
+            self.assertGreater(len(counts), 4)
+            self.assertEqual(len(set(counts)), 1)
+
     def test_steps_without_a_trace_run_from_python(self) -> None:
         """Controller sampling and changing operations never start a replay and stay correct."""
         with LocalCluster(num_workers=1, device=Backend.CPU):

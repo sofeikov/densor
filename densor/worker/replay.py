@@ -320,6 +320,8 @@ class ReplayTrace:
                     out_id = req[_OUTPUT_KEYS[req["cmd"]]]
                     if command.temporary:
                         temporary[out_id] = out
+                        # The result replaces a shard that an earlier command put in the store.
+                        worker._remove_shard_locked(out_id)
                     else:
                         worker._store_shard_locked(out_id, out, req, protect={out_id})
                     if track_memory:

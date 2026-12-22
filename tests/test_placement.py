@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 import densor
+from densor import placement
 from densor.enums import Backend
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.hf_quant import DensorFP8Embedding
@@ -187,6 +188,37 @@ class _PositionLM(_TinyLM):
         for layer in self.model.layers:
             x = layer(x, cache)
         return SimpleNamespace(logits=self.head(self.model.norm(x)), cache=cache)
+
+
+class _FlagLM(_TinyLM):
+    """Model that reads a value from a buffer in each run."""
+
+    def __init__(self, layers: int) -> None:
+        """Create the model.
+
+        Args:
+            layers: Number of layers.
+        """
+        super().__init__(layers=layers)
+        self.model.register_buffer("flag", torch.tensor(1))
+
+    def forward(self, input_ids: torch.Tensor, cache: Any = None, use_cache: bool = True) -> Any:
+        """Compute logits.
+
+        Args:
+            input_ids: Token IDs.
+            cache: Cache of all layers, or ``None`` for a new one.
+            use_cache: Whether to use a cache.
+
+        Returns:
+            Object with ``logits`` and ``cache``.
+
+        Raises:
+            ValueError: If the flag is not set.
+        """
+        if not int(self.model.flag):
+            raise ValueError("The flag is not set")
+        return super().forward(input_ids, cache, use_cache)
 
 
 def _random_costs(rng: random.Random, workers: int, layers: int) -> PlacementCosts:
@@ -444,6 +476,34 @@ class PlacementMeasurementTests(unittest.TestCase):
         self.assertEqual(costs.blocks.last, ("model.norm", "head"))
         self.assertTrue(all(b.device.type == Backend.CPU for b in model.buffers()))
 
+    def test_too_few_positions_is_an_error(self) -> None:
+        """The measured steps do not run past the last position."""
+        with LocalCluster(num_workers=1, device=Backend.CPU), self.assertRaisesRegex(ValueError, "47 positions"):
+            densor.measure_placement(_PositionLM(positions=47), max_tokens=8)
+
+    def test_limits_that_fit_into_the_host_memory(self) -> None:
+        """Workers with limits work together when the RAM has space for both limits."""
+        limits = {0: "6GiB", 1: "6GiB"}
+        for free_gib, excludes in ((56, [(), ()]), (10, [(1,), (0,)])):
+            ram = ((64 - free_gib) << 30, 64 << 30)
+            with (
+                self.subTest(free_gib=free_gib),
+                mock.patch("densor.worker._query_host_ram", return_value=ram),
+                LocalCluster(num_workers=2, device=Backend.CPU),
+            ):
+                costs = densor.measure_placement(_TinyLM(layers=2), max_memory=limits)
+                self.assertEqual([c.excludes for c in costs.workers], excludes)
+
+    def test_early_norm_with_a_value_in_a_buffer(self) -> None:
+        """A model can read a value from a buffer in the run that finds the order."""
+        model: Any = _FlagLM(layers=2)
+        parts = model.model._modules
+        model.model._modules = {"embed": parts["embed"], "norm": parts["norm"], "layers": parts["layers"]}
+        model = placement._copy_without_weights(model)
+        blocks = placement.model_blocks(model)
+        self.assertIn("model.norm", blocks.first)
+        self.assertTrue(placement._run_order(model, blocks)["model.norm"])
+
     def test_many_light_layers_fit(self) -> None:
         """The memory of a step does not grow with the number of layers, also for layers with few operations."""
         model = _TinyLM(layers=30)
@@ -523,7 +583,8 @@ class PlacementMeasurementTests(unittest.TestCase):
 
     def test_local_workers_share_the_memory(self) -> None:
         """Workers on one host are not added, unless the user gives each one a limit."""
-        with LocalCluster(num_workers=2, device=Backend.CPU):
+        ram = mock.patch("densor.worker._query_host_ram", return_value=(54 << 30, 64 << 30))
+        with ram, LocalCluster(num_workers=2, device=Backend.CPU):
             costs = densor.measure_placement(_TinyLM(layers=2))
             self.assertEqual([c.excludes for c in costs.workers], [(1,), (0,)])
             costs = densor.measure_placement(_TinyLM(layers=2), max_memory={0: "1MiB", 1: "1MiB"})

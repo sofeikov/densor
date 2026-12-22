@@ -479,16 +479,12 @@ def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
     which calculates nothing.
 
     Args:
-        model: Short test model without weights. Its buffers move to the ``meta`` device.
+        model: Short test model without weights. Its buffers can move to the ``meta`` device.
         blocks: Parts of ``model`` in the order in which it defines them.
 
     Returns:
         Whether a part runs after the layers. Parts that did not run are not in it.
     """
-    for module in model.modules():
-        for name, buffer in module._buffers.items():
-            if buffer is not None:
-                module._buffers[name] = buffer.to(Backend.META)
     modules = dict(model.named_modules())
     after: dict[str, bool] = {}
     layers_done = False
@@ -526,40 +522,65 @@ def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
 
     handles = [modules[blocks.layers[-1]].register_forward_pre_hook(_layer_hook)]
     handles += [modules[n].register_forward_pre_hook(_part_hook(n)) for n in (*blocks.first, *blocks.last) if n in modules]
+    buffers = [(m, name, b) for m in model.modules() for name, b in m._buffers.items() if b is not None]
+    error: Exception | None = None
     try:
-        with torch.no_grad():
-            model(input_ids=torch.zeros((1, 2), dtype=torch.int64, device=Backend.META), use_cache=True)
-    except Exception as exc:  # noqa: BLE001 - a model can need real values
-        logger.warning("The planner uses the order in which the model defines its parts, because it cannot run it: %s", exc)
+        # Most models calculate with their buffers, which must be on the same device. Some read a value from a buffer.
+        for device in (Backend.META, None):
+            for module, name, buffer in buffers:
+                module._buffers[name] = buffer if device is None else buffer.to(device)
+            after.clear()
+            layers_done = False
+            try:
+                with torch.no_grad():
+                    model(input_ids=torch.zeros((1, 2), dtype=torch.int64, device=Backend.META), use_cache=True)
+                return after
+            except Exception as exc:  # noqa: BLE001 - a model can need real values
+                error = error or exc
+        logger.warning(
+            "The planner uses the order in which the model defines its parts, because it cannot run it: %s", error
+        )
     finally:
         for handle in handles:
             handle.remove()
     return after
 
 
-def free_fast_memory(info: Mapping[str, Any], *, use_budget: bool = True) -> int:
+def _free_physical_memory(info: Mapping[str, Any]) -> int | None:
+    """Return the free bytes of the memory that holds the fast tier of a worker.
+
+    Args:
+        info: Entry of ``densor.cluster_info()``.
+
+    Returns:
+        Free bytes without the reserve, or ``None`` if the worker does not report them.
+    """
+    if info.get("backend") == Backend.CUDA:
+        total = int(info.get("total_vram", 0))
+        # Other programs can use the same GPU. The allocator of the worker can use its own free blocks again.
+        unused = int(info.get("torch_reserved", 0)) - int(info.get("torch_allocated", 0))
+        free = total - int(info.get("used_vram", 0)) + max(0, unused) - DEFAULT_CUDA_VRAM_RESERVE
+    else:
+        # The GPU of a Mac and a CPU worker share the memory with all other programs.
+        total = int(info.get("host_ram_total", 0))
+        free = total - int(info.get("host_ram_used", 0))
+    return max(0, free) if total > 0 else None
+
+
+def free_fast_memory(info: Mapping[str, Any]) -> int:
     """Return the bytes that a worker can use for a model without moving data to slower memory.
 
     Args:
         info: Entry of ``densor.cluster_info()``.
-        use_budget: Whether the budget of the worker limits the result.
 
     Returns:
         Free bytes.
     """
-    budget = info.get("vram_budget") if use_budget else None
-    limit = int(info.get("tier0_total" if use_budget else "total_vram", 0)) if budget is None else int(budget)
+    budget = info.get("vram_budget")
+    limit = int(info.get("tier0_total", 0)) if budget is None else int(budget)
     free = limit - int(info.get("tier0_shard_bytes", 0))
-    if info.get("backend") == Backend.CUDA:
-        total = int(info.get("total_vram", 0))
-        if total > 0:
-            # Other programs can use the same GPU. The allocator of the worker can use its own free blocks again.
-            unused = int(info.get("torch_reserved", 0)) - int(info.get("torch_allocated", 0))
-            free = min(free, total - int(info.get("used_vram", 0)) + max(0, unused) - DEFAULT_CUDA_VRAM_RESERVE)
-    elif (ram_total := int(info.get("host_ram_total", 0))) > 0:
-        # The GPU of a Mac and a CPU worker share the memory with all other programs.
-        free = min(free, ram_total - int(info.get("host_ram_used", 0)))
-    return max(0, free)
+    physical = _free_physical_memory(info)
+    return max(0, free if physical is None else min(free, physical))
 
 
 @dataclass(frozen=True)
@@ -606,7 +627,8 @@ def _candidates(max_memory: Mapping[Any, Any] | None) -> list[_Candidate]:
                 logger.warning("max_memory of %s is more than its %.1f GB of free fast memory", names[idx], capacity / 1e9)
             capacity = min(capacity, limit)
         has_limit = limit is not None or bool(info.get("explicit_vram_budget"))
-        memory = free_fast_memory(info, use_budget=False)
+        physical = _free_physical_memory(info)
+        memory = capacity if physical is None else physical
         found.append(_Candidate(idx, names[idx], capacity, info.get("memory_id"), memory, has_limit))
     return found
 
@@ -1074,7 +1096,12 @@ def measure_placement(
     # The measured steps make the long cache longer.
     longest = max_tokens
     if (limit := _position_limit(full)) is not None:
-        longest = min(max_tokens, limit - _MAX_RECORDED_STEPS - _WARM_STEPS - _TIMED_STEPS - 1)
+        measured = _MAX_RECORDED_STEPS + _WARM_STEPS + _TIMED_STEPS + 1
+        if limit < _PROMPT_TOKENS + measured:
+            raise ValueError(
+                f"The model has {limit} positions, and the measurement needs {_PROMPT_TOKENS + measured} or more"
+            )
+        longest = min(max_tokens, limit - measured)
     other_bytes = max(blocks.first_bytes, blocks.last_bytes)
     if len(candidates) == 1:
         other_bytes = blocks.first_bytes + blocks.last_bytes - blocks.shared_bytes
