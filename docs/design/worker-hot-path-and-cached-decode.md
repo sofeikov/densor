@@ -128,10 +128,10 @@ No wire change and no public API change. The visible difference is that `nvidia-
 | Placement | Before, ms/token | After, ms/token | Before, prefill ms | After, prefill ms |
 |---|---|---|---|---|
 | Native `cuda:0` | 6.4 | 6.4 | 7.3 | 7.1 |
-| One RTX worker | 626.4 | 79.8-85.2 | 639.7 | 146-164 |
-| One RTX worker, 512-token prompt | 638.3 | 82.6 | 9,573.0 | 166.6 |
-| Pinned pipeline, two loopback CUDA workers | 1,149.6 | 674.1 | 1,207.7 | 889.9 |
-| Even split, two loopback CUDA workers | 2,570.4 | 1,598.2 | 2,552.0 | 1,497.9 |
+| One RTX worker | 626.4 | 83-84 | 639.7 | 157-168 |
+| One RTX worker, 512-token prompt | 638.3 | 82.5 | 9,573.0 | 89-167 |
+| Pinned pipeline, two loopback CUDA workers | 1,149.6 | 698.3 | 1,207.7 | 1,210.3 |
+| Even split, two loopback CUDA workers | 2,570.4 | 1,597.0 | 2,552.0 | 1,700.0 |
 | Pinned pipeline, RTX and Mac | not measured | 20,106 | not measured | 20,648 |
 
 On one worker, the controller waits less than 1 ms for the worker at the end of each token. The rest is Python dispatch on the controller, about 80 us for each of about 960 ops. Op-trace replay ([#9](https://github.com/sofeikov/densor/issues/9)) addresses that cost.
