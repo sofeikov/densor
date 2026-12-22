@@ -133,10 +133,12 @@ Measured with `scripts/benchmark_decode.py` on `Qwen/Qwen2.5-0.5B` (`bfloat16`, 
 
 | Placement | Before, ms/token | After, ms/token | Before, prefill ms | After, prefill ms | Payload per token |
 |---|---|---|---|---|---|
-| Native `cuda:0` | 6.4 | 6.3 | 7.1 | 7.0 | - |
-| One RTX worker | 83-84 | 88 | 157-168 | 163 | < 0.01 MB |
-| Pinned pipeline, two loopback CUDA workers | 698 | 104-109 | 1,210 | 178-184 | 1,260 MB to 0.004 MB |
-| Pinned pipeline, RTX and Mac | 20,106 | 262 | 20,648 | 279 | 1,260 MB to 0.004 MB |
+| Native `cuda:0` | 6.4 | 6.4 | 7.1 | 7.4 | - |
+| One RTX worker | 82-84 | 88-92 | 152-158 | 156-163 | < 0.01 MB |
+| Pinned pipeline, two loopback CUDA workers | 675-678 | 118-119 | 687-711 | 197-209 | 1,260 MB to 0.004 MB |
+| Pinned pipeline, RTX and Mac | 20,106 | 204-234 | 20,648 | 239-295 | 1,260 MB to 0.004 MB |
 | Even split, two loopback CUDA workers | 1,597 | 1,619 | 1,700 | 1,658 | 1,976 MB |
 
-The remaining time is Python dispatch on the controller. The one-worker run and the even split have no pinned operands to move, so their differences are measurement noise.
+The one-worker and two-worker rows are ranges of two or three runs, before and after on the same day. The RTX and Mac "before" value is one cached step.
+
+The remaining time is Python dispatch on the controller. The one-worker run has no tensor to move, but it is 4-8 ms per token slower than before. The probable cause is the extra bookkeeping for each operation. The even split does not change beyond the measurement noise.
