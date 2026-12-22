@@ -72,37 +72,37 @@ def _collect_densor_tensors(obj: Any, out: list[torch.Tensor]) -> None:
 class _AlignmentMixin(_CollectivesOpsMixin):
     """Move operands to the worker that holds the weights before a native handler runs."""
 
-    def _drop_replicas(self, args: tuple[Any, ...], written: tuple[tuple[int, bool], ...]) -> None:
-        """Drop cached copies of every storage that an operation writes.
+    def _alignment_active(self) -> bool:
+        """Return whether operations can need operands from another worker.
+
+        Returns:
+            ``True`` when a tensor is pinned and the cluster has two or more workers.
+        """
+        cluster = self._cluster
+        return self._has_pinned and cluster is not None and len(cluster.workers) > 1
+
+    def _drop_replicas(self, storage_ids: list[int]) -> None:
+        """Drop cached copies of storages that an operation writes.
 
         Args:
-            args: Boxed operator arguments.
-            written: Written arguments from :func:`_written_args`.
+            storage_ids: Identifiers of the written storages.
         """
-        targets: list[torch.Tensor] = []
-        for idx, _is_out in written:
-            if idx < len(args):
-                _collect_densor_tensors(args[idx], targets)
-        for t in targets:
-            with self._lock:
-                entry = self._storages.get(int(self._c_mod.storage_id(t)))
+        for sid in storage_ids:
+            entry = self._storages.get(sid)
             if entry is not None:
                 self._note_write(entry)
 
-    def _finish_writes(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> None:
+    def _finish_writes(self) -> None:
         """Drop the replicas of written storages after the write is queued.
 
         Another thread can copy a storage just before the write is queued. The second drop makes
         sure that this old copy is not used later.
-
-        Args:
-            op_name: Qualified ATen operator name.
-            overload_name: Overload name string.
-            args: Boxed operator arguments.
         """
-        if self._has_pinned:
-            self._drop_replicas(args, _written_args(op_name, overload_name or "default"))
-        if getattr(self._tls, "dispatch_depth", 0) <= 1:
+        depth = getattr(self._tls, "dispatch_depth", 0)
+        written: dict[int, list[int]] | None = getattr(self._tls, "written", None)
+        if written:
+            self._drop_replicas(written.pop(depth, []))
+        if depth <= 1 and getattr(self._tls, "new_storages", None):
             self._tls.new_storages = set()
 
     def _choose_home_worker(
@@ -197,6 +197,20 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         """
         return entry.storage_id in getattr(self._tls, "new_storages", ())
 
+    def _result_grows(self, tensors: list[torch.Tensor], outputs: list[torch.Tensor]) -> bool:
+        """Return whether an output is much larger than each operand.
+
+        Args:
+            tensors: Operands of the operation.
+            outputs: New output buffers.
+
+        Returns:
+            ``True`` when an even part of an output is larger than the largest operand.
+        """
+        largest = max(t.numel() * t.element_size() for t in tensors)
+        workers = len(self._get_cluster().workers)
+        return any(t.numel() * t.element_size() > workers * largest for t in outputs)
+
     def _place_output(self, out: torch.Tensor, worker_idx: int) -> None:
         """Allocate a new output buffer again on the worker that runs the operation.
 
@@ -253,13 +267,20 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         Returns:
             Arguments with the moved operands replaced. Written arguments are never replaced.
         """
-        cluster = self._cluster
-        if not self._has_pinned or cluster is None or len(cluster.workers) < 2:
+        if not self._alignment_active():
             return args
         self._check_async_failures()
         written = _written_args(op_name, overload_name or "default")
-        if written:
-            self._drop_replicas(args, written)
+        outs: list[torch.Tensor] = []
+        for idx, _is_out in written:
+            if idx < len(args):
+                _collect_densor_tensors(args[idx], outs)
+        written_ids = [int(self._c_mod.storage_id(t)) for t in outs]
+        if written_ids:
+            self._drop_replicas(written_ids)
+            if getattr(self._tls, "written", None) is None:
+                self._tls.written = {}
+            self._tls.written[getattr(self._tls, "dispatch_depth", 0)] = written_ids
         written_idx = {idx for idx, _ in written}
         reads: list[torch.Tensor] = []
         for idx, arg in enumerate(args):
@@ -269,7 +290,7 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         outputs: list[torch.Tensor] = []
         for idx, is_out in written:
             if idx < len(args):
-                outs: list[torch.Tensor] = []
+                outs = []
                 _collect_densor_tensors(args[idx], outs)
                 for t in outs:
                     (targets if not is_out or self._is_fixed_out(t, reads) else outputs).append(t)
@@ -283,6 +304,11 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         home = self._choose_home_worker(tensors, entries, targets)
         if home is None:
             return args
+        if not targets and not any(e.pinned for e in entries) and self._result_grows(tensors, outputs):
+            # Joined rows or an outer product can be too large for one worker.
+            if any(len(e.shards) > 1 for e in entries):
+                return args
+            outputs = []
         for t in outputs:
             self._place_output(t, home)
         moved: dict[int, torch.Tensor] = {}
@@ -293,7 +319,7 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         if not moved:
             return args
         # A read operand can share its storage with a written one.
-        self._drop_replicas(args, written)
+        self._drop_replicas(written_ids)
         if op_name in _COPY_OPS:
             # An explicit copy already keeps the values on the destination worker.
             for t in reads:

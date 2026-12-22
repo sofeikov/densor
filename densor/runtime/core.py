@@ -1134,7 +1134,8 @@ class _RuntimeCore:
             self._register_entry(int(storage_id), shape_t, dtype_name, shards)
 
             self._alloc_shards(int(storage_id), shape_t, dtype_name, shards)
-            self._tls.new_storages = {*getattr(self._tls, "new_storages", ()), int(storage_id)}
+            if self._has_pinned:
+                self._tls.new_storages = {*getattr(self._tls, "new_storages", ()), int(storage_id)}
         except Exception as exc:
             self._end_stage()
             err = f"{type(exc).__name__}: {exc}"

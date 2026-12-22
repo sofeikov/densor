@@ -48,10 +48,10 @@ The step does nothing when the cluster has one worker or when no tensor was ever
 
 The first rule that applies is used:
 
-1. The operation writes into a tensor on one worker: that worker. The write must reach the original tensor. PyTorch sends `a.add_(b)` as `add(a, b, out=a)`, so an `out=` tensor counts as written in place when it is pinned, is a partial view, or shares storage with an operand. A fresh output buffer does not count.
+1. The operation writes into a tensor on one worker: that worker. The write must reach the original tensor. PyTorch sends `a.add_(b)` as `add(a, b, out=a)`, so an `out=` tensor counts as written in place when it is pinned, is a partial view, shares storage with an operand, or is a view with another layout of a buffer that has values. A new output buffer does not count. If an operand is split and larger than the target, there is no home worker: each worker reduces its part, and only the results move.
 2. An operand is pinned: the worker of the largest pinned operand.
 3. All operands are on one worker: that worker. Nothing moves.
-4. An operand is split, and nothing is pinned: the stage worker, if it holds an operand at least as large as each split one. If not, there is no home worker, and the handler runs as before. This keeps a large split table, such as an embedding, split.
+4. An operand is split, and nothing is pinned: a worker that holds an operand at least as large as each split one. The stage worker is preferred, then the worker of the largest such operand. If there is none, there is no home worker, and the handler runs as before. This keeps a large split table, such as an embedding, split.
 5. Each operand is on one worker, but not on the same one: the worker that needs the fewest bytes moved. The stage worker is preferred when it holds an operand and needs at most 64 KiB, or at most 4 times the bytes of the best worker.
 
 *Example:* `mm(hidden, weight)` has `hidden` on worker 0 and the pinned `weight` on worker 1. Rule 2 selects worker 1. `hidden` moves, and the stage worker becomes 1. The later `add(residual, mlp_out)` has no pinned operand. Rule 5 selects worker 1, and only `residual` moves. If a user keeps a 1 MB key-value cache on worker 0, attention runs there, and only the small query moves.
@@ -71,21 +71,26 @@ Replicas are stored on the `StorageEntry` of the source. The residual connection
 - A replica is freed with its source, or when the stage ends (section 4.5). A long-lived tensor does not hold extra memory on other workers.
 - A source has at most 8 cached slices. The oldest one is dropped first.
 - An explicit copy between workers does not leave a replica.
-- An operation that writes into a storage drops its replicas first. The operator schema tells which arguments are written, so this includes in-place operations, `out=` arguments, and list arguments of `_foreach` and fused optimizer operations.
+- An operation that writes into a storage drops its replicas before and after the write is queued. A write count on the `StorageEntry` shows whether another thread wrote the source during a copy. Such a copy is used once and is not cached.
+- A replica is not used after a queued command of any worker fails, because that command can be the upload of the replica.
+- The operator schema tells which arguments are written, so this includes in-place operations, `out=` arguments, and list arguments of `_foreach` and fused optimizer operations.
 - A rebind of the storage creates a new `StorageEntry`, which has no replicas.
 
 ### 4.4 New tensors
 
 During a stage, a new tensor that would have one shard goes to the stage worker. In cached decode of one sequence, almost all outputs have one row, so they are allocated in the right place.
 
-A tensor that is split by default stays split. The allocation callback cannot tell an output buffer from a tensor that the user creates. If all new tensors went to the stage worker, a second model or the optimizer state could fill that worker. The cost is small: a multi-row output buffer is allocated split, and then replaced on the home worker.
+A tensor that is split by default stays split. The allocation callback cannot tell an output buffer from a tensor that the user creates. If all new tensors went to the stage worker, a second model or the optimizer state could fill that worker. The cost is small: a multi-row output buffer is allocated split, and the alignment step then allocates it again on the home worker. This applies only to a buffer that no operation has used, so user data is not lost.
+
+An output that is much larger than each operand stays split when nothing is pinned. *Example:* `torch.cat` of 3,072 rows of 16 KB gives 48 MB. Each row is on worker 0, but the result is split evenly.
 
 ### 4.5 End of a stage
 
 A stage ends for all threads, and all replicas are dropped, when:
 
 - the controller reads a tensor value, which ends a decode step;
-- an operation fails;
+- an operation or a queued command fails;
+- a worker becomes unreachable or comes back;
 - the runtime connects to a cluster.
 
 The runtime keeps one epoch number. Each thread stores its stage worker together with the epoch, and a stage with an old epoch is ignored. This also ends the stage of the autograd thread.
@@ -95,7 +100,9 @@ The runtime keeps one epoch number. Each thread stores its stage worker together
 - Each thread has its own stage worker, so two threads can run different models. A value read in one thread also ends the stage of the other. This can cause an extra move, but it does not change results.
 - A worker can report a failed upload after the replica is cached. Replicas are dropped after each error, so the next try sends the data again.
 - A P2P transfer waits for the queued operations of both workers. An error of an earlier operation is raised at that point, as at every synchronization point.
-- When a P2P transfer fails, the controller path is used. Workers that cannot reach each other make each try wait for about 2 seconds. P2P is therefore paused for that group of workers for 30 seconds, and the pause doubles with each new failure, up to 10 minutes. A successful transfer or a new topology ends the pause.
+- When a P2P transfer fails, the controller path is used. Workers that cannot reach each other make each try wait for about 2 seconds. P2P is therefore paused for that group of workers for 30 seconds, and the pause doubles with each new failure, up to 10 minutes. Failures at the same time count once. A successful transfer or a new topology ends the pause.
+- Only connection errors and timeouts pause P2P. An out-of-memory error or a missing shard does not. A checkpoint load tries P2P also during a pause.
+- A P2P transfer does not consume the deferred error of an earlier operation. That error is raised at the next synchronization point.
 - Alignment happens below autograd. Gradients go to the original tensors.
 - If the native handler does not support the operation, the CPU fallback gets the original arguments, so its write-back reaches the original tensors.
 

@@ -448,6 +448,19 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
                 assert got.grad is not None and exp.grad is not None
                 torch.testing.assert_close(got.grad.cpu(), exp.grad, atol=1e-4, rtol=1e-4)
 
+    def test_large_result_of_small_operands_stays_split(self) -> None:
+        """Check joined rows and outer products of unpinned tensors while another tensor is pinned."""
+        _pin(torch.randn(4, 4), 1)
+        row, col = torch.randn(1, 64), torch.randn(16, 1)
+        rowd, cold = row.to("densor:0"), col.to("densor:0")
+        for got, want in (
+            (torch.cat([rowd] * 16), torch.cat([row] * 16)),
+            (cold @ rowd, col @ row),
+            (cold + rowd, col + row),
+        ):
+            self.assertEqual(len(densor.RUNTIME._get_entry(got).shards), 2)
+            torch.testing.assert_close(got.cpu(), want)
+
     def test_out_with_another_layout_stays_in_place(self) -> None:
         """Check ``out=`` views that cover a whole buffer which already has values."""
         x, w = torch.randn(2, 4), torch.randn(4, 4)
