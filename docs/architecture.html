@@ -138,7 +138,10 @@
           Two decode tokens send the same commands in the same order, and each integer that changes grows by a constant. <code>densor.StepReplay(step_fn)</code> records four steps, checks this rule for every field, and stores the trace on the workers with <code>REPLAY_DEFINE</code>. Later steps send one <code>REPLAY_RUN</code> for each segment. A segment is the longest command list of one worker that needs no new data from another worker.
         </p>
         <p>
-          For example, a model with layers 0&ndash;23 on worker 0 and the rest on worker 1 has two segments, so one token needs two messages. Inside a segment, frequent commands call their kernel directly, and results that the segment also frees do not enter the shard store. Steps that do not fit a trace, such as sampling on the controller, still run from Python. <code>REPLAY_DROP</code> frees the shards that replay created.
+          For example, a model with layers 0&ndash;23 on worker 0 and the rest on worker 1 has two segments, so one token needs two messages. Inside a segment, frequent commands call their kernel directly, and results that the segment also frees do not enter the shard store. Steps that do not fit a trace still run from Python. <code>REPLAY_DROP</code> frees the shards that replay created.
+        </p>
+        <p>
+          The step function can take CPU tensors, such as the next token. <code>densor.generate(model, ...)</code> uses this for <code>model.generate()</code> of <code>transformers</code>: the controller chooses each token with the usual sampling and processors, and the workers run the model. During this call, the new tensors of a pinned model stay whole on the worker of the current layer, so a batch needs no extra messages.
         </p>
 
         <h2 id="fallback">4. Native LLM kernels + the 1,900-op cheat code + <code>densor.strict()</code></h2>

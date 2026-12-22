@@ -82,3 +82,19 @@ If the model gives steps that do not fit a trace, `StepReplay` calls the model f
 3. Ambiguous arguments do not start a replay, and later steps with one answer do.
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
 5. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
+
+## 8. Results
+
+The model does not fit on one device: 40 layers in `bfloat16`, 20.8 GB, on a 16 GB RTX 5070 Ti. It is Qwen2.5-7B with 12 layers repeated, so the speed is real but the text has no meaning. 26 layers run on the RTX, and 14 layers and the head run on a Mac M1 Pro. CPU offload uses `accelerate` with the same 26 layers on the RTX. All values are medians in ms per token, or per step for the batch.
+
+| Call | CPU offload | densor without replay | densor with replay |
+|---|---|---|---|
+| Greedy | 556 | 394 | 119 |
+| Sampling with top-p and repetition penalty | not measured | 379 | 163 |
+| Sampling, batch of 2 | 557 | 3,840 | 180 |
+
+- The replay column shows the second half of an 80-token call. Over the whole call, with the recorded steps, the averages are 136, 173, and 203 ms.
+- Sampling sends 304 KB of logits for each row and token from the Mac.
+- Without replay, a batch of 2 is split over both workers in each layer. With replay it stays whole (section 4.1), so this row shows both changes.
+- Replay gives bit-equal logits to the same loop and placement without replay. This was checked with Qwen2.5-0.5B on the RTX and the Mac: greedy, and a sampled batch of 2, with 40 tokens each.
+- Plain `model.generate()` splits the rows of a batch over both devices. Its logits differ by up to 0.4 from the replay loop, because the devices round differently. A sampled batch can therefore give other tokens.

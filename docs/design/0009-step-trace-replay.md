@@ -112,7 +112,7 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 ## 7. Limits
 
 - A step must do the same operations each time. A sliding-window cache that becomes full after the recording changes the operations, and replay does not see it.
-- Sampling on the controller does not fit, because no response contains the sampled token. Greedy decoding fits.
+- A value that the controller creates must be an argument of the step function. For example, a sampled token is not in any response. [Trace replay for `model.generate()`](replay-generate.md) passes it as an argument.
 - A payload source is found by equal bytes, not by tracking. Four recorded steps make a false match very unlikely, but not impossible.
 - Temporary results of direct kernels do not count for the VRAM budget and are not in the shard list. For one decoded token they are small.
 - Workers without the new commands return an error for `REPLAY_DEFINE`. `StepReplay` then stays with `decode_one`.
