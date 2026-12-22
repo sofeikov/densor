@@ -1573,6 +1573,24 @@ class _WorkerCore:
                 time.sleep(min(0.002, 0.00005 + (time.perf_counter() - started) / 50))
 
 
+    def _restart_memory_peaks(self) -> dict[str, int]:
+        """Report the largest memory use, free idle device memory, and start a new measurement.
+
+        On CUDA the allocator holds more memory than the shards need, because it rounds sizes and
+        keeps free blocks. The ``device`` values are this memory.
+
+        Returns:
+            Tier-0 bytes now and at the peak, and on CUDA also the bytes that the allocator holds.
+        """
+        found = {"tier0_bytes": self.store.tier0.total_bytes, "tier0_peak_bytes": self.store.tier0.reset_peak()}
+        if self.backend == Backend.CUDA:
+            found["device_peak_bytes"] = int(torch.cuda.max_memory_reserved(self.device))
+            self._empty_cache()
+            torch.cuda.reset_peak_memory_stats(self.device)
+            found["device_bytes"] = int(torch.cuda.memory_reserved(self.device))
+        return found
+
+
     def _drain_device(self) -> None:
         """Wait for all queued GPU work before the worker stops. A failure is only logged."""
         try:

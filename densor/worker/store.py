@@ -537,7 +537,8 @@ class ByteCountedTier(OrderedDict[int, _V], Generic[_V]):
     """LRU-ordered shard map that keeps an exact running total of its entry sizes.
 
     The size of an entry is read once, when it is inserted. Shards never change size
-    in place, so the total always equals a full scan.
+    in place, so the total always equals a full scan. ``peak_bytes`` is the largest total since
+    the last :meth:`reset_peak`.
     """
 
     def __init__(self, size_fn: Callable[[_V], int]) -> None:
@@ -550,6 +551,7 @@ class ByteCountedTier(OrderedDict[int, _V], Generic[_V]):
         self._size_fn: Callable[[_V], int] = size_fn
         self._sizes: dict[int, int] = {}
         self._total_bytes: int = 0
+        self.peak_bytes: int = 0
 
     @property
     def total_bytes(self) -> int:
@@ -559,6 +561,15 @@ class ByteCountedTier(OrderedDict[int, _V], Generic[_V]):
             Sum of entry sizes in bytes.
         """
         return self._total_bytes
+
+    def reset_peak(self) -> int:
+        """Start a new measurement of the largest total.
+
+        Returns:
+            Largest total since the last reset, in bytes.
+        """
+        peak, self.peak_bytes = self.peak_bytes, self._total_bytes
+        return peak
 
     def __setitem__(self, sid: int, value: _V) -> None:
         """Insert or replace an entry and update the running total.
@@ -571,6 +582,7 @@ class ByteCountedTier(OrderedDict[int, _V], Generic[_V]):
         super().__setitem__(sid, value)
         self._total_bytes += nbytes - self._sizes.get(sid, 0)
         self._sizes[sid] = nbytes
+        self.peak_bytes = max(self.peak_bytes, self._total_bytes)
 
     def __delitem__(self, sid: int) -> None:
         """Delete an entry and update the running total.

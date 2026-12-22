@@ -10,7 +10,7 @@ A model that does not fit on one GPU needs a split. Today the user writes the `d
 
 ## 2. Goal
 
-A function takes a model and the connected workers, and returns a `device_map` with the predicted time per token.
+A function takes a model and the connected workers, and returns a `device_map` with the predicted time per token. When the caller gives the length of the prompt and the number of new tokens, it also returns the predicted time for the prompt and for all tokens together.
 
 - The prediction is within 15% of the measured time.
 - The chosen split is within 5% of the best split that we measured.
@@ -45,7 +45,29 @@ Ten layers on the Mac and then 30 layers and the head on the RTX need `(6.2 + 7.
 
 The last line matters on the Mac. *Example:* a 7B layer on the Mac needs 4.1 ms with 16 tokens and about 8 ms with 2,000 tokens. On the RTX the difference is less than 0.1 ms. The time grows evenly, so the mean time from the prompt to the longest sequence is the time at the mean length. The planner looks for the split with the shortest mean time.
 
+### Prompt
+
+A prompt runs all its tokens in one pass, so it needs much more work in each layer than a decode step. *Example:* a 7B layer on the Mac needs about 290 ms for a prompt of 1,000 tokens and 4 ms for a decode step. On the RTX the prompt needs 8 ms per layer.
+
+With `new_tokens`, the search makes this sum as small as possible:
+
+```
+total  = prompt + (new tokens - 1) * step
+prompt = sum of all stages
+stage  = message time + stage overhead + layers * layer time + (head time, only in the last stage)
+```
+
+The costs of the prompt are measured, and are not calculated from the decode costs. The prompt gives the first new token, so the steps make one token less.
+
+*Example:* a worker with a slow GPU and a fast link can be good for many new tokens and bad for a long prompt with few new tokens. The two cases can get two different splits.
+
+Without `new_tokens` the planner does not measure a prompt, and the plan is the same as before.
+
+### Memory
+
 A stage is valid when its weights, its KV cache, and the temporary tensors of a step are not larger than the free memory. The cache and the temporary tensors grow with the batch size and the longest sequence. *Example:* replay frees old tensors in groups, so the old and the new cache of some layers are in memory together. A group waits for at most 16 other commands, so this memory does not grow with the number of layers. The 7B model needs about 9 MB for this with 2,000 tokens.
+
+A prompt needs more temporary memory than a step. The planner measures the largest memory use of each worker during the prompt. On CUDA it uses the memory that the PyTorch allocator holds, and not the size of the tensors, because the allocator rounds sizes and keeps free blocks. *Example:* on the RTX the allocator holds 20 to 140 MB more than the tensors, for 1 to 28 layers of the 7B model. This does not grow with the number of layers, so the planner adds the largest measured number of bytes, and not a percentage. Without the memory of the prompt, a plan for the 20.8 GB model had one layer too many on the RTX. The prompt then moved up to 11 GB of weights out of the VRAM and back, and took 5.2 s in place of the predicted 2.5 s.
 
 The **free memory** of a worker is the smallest of these values:
 
@@ -86,6 +108,16 @@ Some buffers are not in the checkpoint, and the model calculates them. The test 
 
 The layers of the test model are copies of the most common layer. A layer of another size gets a time in proportion to its bytes.
 
+With `new_tokens`, each test model also runs one prompt after its decode steps. It has about the length that the caller gave, because the time does not grow evenly with the length. The first run with a new length is slower on some devices, and a real prompt also has a new length. So each test model runs the prompt one time, and each one uses another length. *Example:* for 1,000 tokens and three test models, the lengths are 1,002, 1,001, and 1,000. With the same length in all models, only the first model would have the additional time, and the fit would give a wrong time for a layer.
+
+A hook waits for the work of the last worker at the start of each stage, and moves the input of the stage between two reads of the clock. This gives the message time and the run time of each stage. The time of an empty `SYNC` is subtracted. Other workers in the cluster have no effect.
+
+For a prompt of more than 64 tokens, a prompt of 17 to 19 tokens runs first. Its memory shows how long the measured prompt can be, and the long stages keep the space of one layer free. If the wanted prompt is too long for the test, the planner measures a shorter one and logs a warning. The result is then on a line through the short and the long measurement, because a part of the time does not grow with the prompt. If a worker has no space for a prompt of 64 tokens, the planner raises an error with the name of the worker.
+
+The fit for the prompt gives no negative costs. A worker with an older version does not report its memory use. The plan then counts only the weights, the cache, and the temporary tensors of a decode step.
+
+The largest memory use is one number for each worker, and not for each session. Other programs that use the same worker during the measurement change it, so run the planner when the workers are idle.
+
 ## 5. Search
 
 The layers stay in order, so each worker gets one range. For each order of the workers, the planner looks for the best cut points.
@@ -124,11 +156,29 @@ An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. All r
 - **Order.** The Mac first is 4 to 5 ms faster than the RTX first, because the RTX then runs the head.
 - A plan takes 8 seconds for a short sequence and about 14 seconds for 2,048 tokens.
 
-The planner looks only at the time of the decode steps. The prompt can take much longer on a slow worker. *Example:* a prompt of 2,000 tokens takes 6.7 seconds with 9 of 28 layers of the 7B model on the Mac, and 0.35 seconds on the RTX alone.
+### With a prompt
+
+Plans with `new_tokens=64`. The time of the prompt is the time to the first token, and the total is one `densor.generate` call. The 7B model has the real weights. All times are in milliseconds.
+
+| Model | Prompt | Split | Prompt, predicted | Prompt, measured | Step, predicted | Step, measured | Total, predicted | Total, measured |
+|---|---|---|---|---|---|---|---|---|
+| 7B shape, 40 layers, 20.8 GB, does not fit on one device | 1,000 | Mac 10, RTX 30 (chosen) | 2,684 | 3,228-3,282 | 103 | 105 | 9,150 | 11,409 |
+| 7B, 28 layers | 1,980 | RTX 28 (chosen) | 321 | 343-362 | 21 | 22 | 1,634 | 2,519 |
+| 7B, 28 layers | 1,980 | RTX 22, Mac 6 | 3,555 | 3,514-3,612 | 86 | - | 8,963 | 12,117 |
+
+No weights moved between VRAM and RAM in the two chosen splits.
+
+- **CPU offload** of the 20.8 GB model needs about 800 ms for the prompt and 597 ms per token. The 64 tokens then need about 38 s, and the plan needs 11.4 s. For an answer of fewer than about 9 tokens, CPU offload is faster, because the Mac is slow with a prompt.
+- **Error of the prompt.** The prediction is within 1% for 6 layers on the Mac, 7% too low on the RTX alone, and 18% too low for 10 layers on the Mac. The last value is above the goal of 15%. The Mac needs more time for each layer when the stage is longer than in the test models, and I do not know the reason.
+- **Error of the total.** The measured total is 0.9 to 3.2 s higher. The first steps of a call run from Python, because replay must record them. They need 0.13 to 0.3 s each on the RTX and 0.3 to 0.5 s on both workers. The planner does not count this. A plan with one worker therefore has a smaller additional time than a plan with two.
+- **Time of the plan.** 20 to 24 s with a prompt of 1,000 to 1,980 tokens, and about 14 s without one.
+- **Memory.** Without `new_tokens` the plan for the 20.8 GB model has 31 layers on the RTX. This is too many for a prompt of 1,000 tokens (see *Memory* in section 4). Use `new_tokens` when the prompt is long.
+
 
 ## 7. Errors and compatibility
 
 - When no split fits into Tier-0, the planner raises an error with the bytes that the model needs and the free memory of each worker. It does not return a slow map without a warning.
+- `new_tokens` needs `prompt_tokens`. If `max_tokens` is smaller than both together, the planner raises an error. `PlacementCosts.plan` also raises an error for a prompt length that was not measured.
 - When a worker goes offline during the measurement, the error of the worker reaches the caller, and the temporary tensors are freed.
 - The random weights do not change the random numbers of the caller.
 - Existing `device_map` values do not change their meaning.
@@ -163,4 +213,5 @@ The next steps are a measurement without replay for models that replay does not 
 
 1. Unit tests compare the search with a complete enumeration on small random problems with two to four simulated workers.
 2. A test with local workers applies the returned map and compares tokens with the CPU model.
-3. The runs of section 6 on the RTX 5070 Ti and the Mac M1 Pro.
+3. Unit tests compare the search with a prompt to the complete enumeration, and check that the prompt changes the choice when it should.
+4. The runs of section 6 on the RTX 5070 Ti and the Mac M1 Pro.
