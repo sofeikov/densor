@@ -8,14 +8,17 @@ from unittest import mock
 import torch
 import torch.nn.functional as F
 
+import densor
 from densor.enums import Backend
 from densor.judge.cluster import LocalCluster
 from densor.worker import matmul, ops_llm
+from densor.worker.rpc import DensorWorker
 
 
 def _small_blocks() -> mock._patch_dict:
     """Return a patch that makes the blocks small, so that small matrices need several."""
     sizes = {"_MPS_BLOCK_ROWS": 40, "_MPS_BLOCK_INPUTS": 32, "_MPS_BLOCK_OUTPUTS": 24}
+    sizes |= {"_MPS_BLOCK_MIN_SIDE": 25, "_MPS_BLOCK_MIN_WEIGHT": 1000}
     return mock.patch.dict(vars(matmul), sizes)
 
 
@@ -78,10 +81,16 @@ class BlockProductTests(unittest.TestCase):
             _small_blocks(),
             mock.patch.object(matmul, "_product_in_blocks", side_effect=original) as blocks,
         ):
-            for rows, dtype, calls in ((512, torch.bfloat16, 2), (511, torch.bfloat16, 0), (512, torch.float16, 0)):
-                with self.subTest(rows=rows, dtype=dtype):
+            for rows, dtype, outputs, calls in (
+                (512, torch.bfloat16, 30, 2),
+                (511, torch.bfloat16, 30, 0),
+                (512, torch.float16, 30, 0),
+                (512, torch.bfloat16, 24, 0),
+                (512, torch.bfloat16, 19, 0),
+            ):
+                with self.subTest(rows=rows, dtype=dtype, outputs=outputs):
                     blocks.reset_mock()
-                    x, weight, bias = (torch.randn(*s).to(dtype) for s in ((1, rows, 50), (30, 50), (30,)))
+                    x, weight, bias = (torch.randn(*s).to(dtype) for s in ((1, rows, 50), (outputs, 50), (outputs,)))
                     placed = [t.to("densor:0") for t in (x, weight, bias)]
                     found = [F.linear(placed[0], placed[1]).cpu(), F.linear(placed[0], placed[1], placed[2]).cpu()]
                     for result, expected in zip(
@@ -94,6 +103,85 @@ class BlockProductTests(unittest.TestCase):
                 blocks.reset_mock()
                 matmul.matrix_product(a.repeat(rows, 1), b)
                 self.assertEqual(blocks.call_count, calls)
+
+
+    def test_block_sizes(self) -> None:
+        """A block has the measured sizes, 32 bits, and a weight with contiguous outputs."""
+        a = torch.empty(3000, 9000, dtype=torch.bfloat16, device="meta")
+        stored = torch.empty(5000, 9000, dtype=torch.bfloat16, device="meta")
+        for b in (stored.t(), stored.t().contiguous()):
+            with mock.patch.object(torch, "mm", side_effect=torch.mm) as products:
+                found = matmul._product_in_blocks(a, b, None, beta=1, alpha=1)
+            self.assertEqual(found.shape, (3000, 5000))
+            self.assertEqual(products.call_count, 2 * 2 * 3)
+            for call in products.call_args_list:
+                left, right = call.args
+                self.assertEqual((left.dtype, right.dtype), (torch.float32, torch.float32))
+                self.assertTrue(left.shape[0] <= 2048 and left.shape[1] <= 3584 and right.shape[1] <= 4096)
+                self.assertEqual(right.stride(), (1, right.shape[0]))
+
+    def test_narrow_products_use_pytorch(self) -> None:
+        """Small adapters and gradients of short sequences do not use blocks."""
+        device = mock.Mock(type=Backend.MPS)
+
+        def _uses(rows: int, inputs: int, outputs: int, *, contiguous_outputs: bool = True) -> bool:
+            """Ask for a product on MPS without an MPS device."""
+            stride = (1, inputs) if contiguous_outputs else (outputs, 1)
+            sides = [
+                mock.Mock(shape=(rows, inputs), ndim=2, dtype=torch.bfloat16, device=device),
+                mock.Mock(shape=(inputs, outputs), ndim=2, dtype=torch.bfloat16, device=device),
+            ]
+            sides[1].numel.return_value = inputs * outputs
+            sides[1].stride.side_effect = lambda dim: stride[dim]
+            return matmul._uses_float32_blocks(sides[0], sides[1])
+
+        self.assertTrue(_uses(512, 3584, 18944))
+        self.assertTrue(_uses(512, 3584, 512))
+        self.assertFalse(_uses(511, 3584, 18944))
+        self.assertFalse(_uses(1023, 3584, 18944, contiguous_outputs=False))
+        self.assertTrue(_uses(1024, 3584, 18944, contiguous_outputs=False))
+        for inputs, outputs in ((4096, 8), (8, 4096), (128, 16000), (16000, 256), (512, 1024), (1, 9000), (9000, 1)):
+            self.assertFalse(_uses(8192, inputs, outputs), (inputs, outputs))
+
+    def test_commands_replay_and_experts_use_blocks(self) -> None:
+        """The normal command, the replayed command, and the loop over the experts use blocks and give the right values."""
+        torch.manual_seed(0)
+        x, weight, bias = torch.randn(50, 60).bfloat16(), torch.randn(60, 60).bfloat16() / 60, torch.randn(60).bfloat16()
+        original = matmul._product_in_blocks
+        with (
+            _small_blocks(),
+            mock.patch.object(matmul, "_uses_float32_blocks", return_value=True),
+            mock.patch.object(matmul, "_product_in_blocks", side_effect=original) as blocks,
+            LocalCluster(num_workers=1, device=Backend.CPU),
+        ):
+            state, placed = [x.to("densor:0")], [weight.to("densor:0"), bias.to("densor:0")]
+
+            def _step() -> torch.Tensor:
+                """Run one product without a bias and one with a bias and factors."""
+                state[0] = torch.addmm(placed[1], state[0] @ placed[0], placed[0], beta=0.5, alpha=-2.0)
+                return state[0].cpu()
+
+            expected, replayed = x, 0
+            with densor.StepReplay(_step) as step:
+                for _ in range(8):
+                    blocks.reset_mock()
+                    replayed += step.replaying
+                    found = step()
+                    expected = (0.5 * bias.double() - 2.0 * ((expected.double() @ weight.double()) @ weight.double())).bfloat16()
+                    torch.testing.assert_close(found, expected, rtol=0.05, atol=0.03)
+                    self.assertEqual(blocks.call_count, 2)
+            self.assertGreater(replayed, 1)
+            state.clear()
+            placed.clear()
+        with mock.patch.object(matmul, "_uses_float32_blocks", return_value=True), mock.patch.object(
+            matmul, "_product_in_blocks", side_effect=original
+        ) as blocks:
+            experts = torch.stack([weight, 2 * weight])
+            found = DensorWorker._exec_grouped_mm_kernel(
+                mock.Mock(), x, experts, torch.tensor([20, 50]), None, None, torch.bfloat16
+            )
+            torch.testing.assert_close(found, torch.cat([x[:20] @ weight, x[20:] @ (2 * weight)]), rtol=0.05, atol=0.02)
+            self.assertEqual(blocks.call_count, 2)
 
 
 class SharedHeadsTests(unittest.TestCase):
@@ -112,36 +200,57 @@ class SharedHeadsTests(unittest.TestCase):
                 ("per head", torch.rand(2, 6, count, 20) > 0.3, False),
                 ("additive", torch.randn(count, 20), False),
             ):
-                with self.subTest(count=count, mask=name):
-                    expected = F.scaled_dot_product_attention(q, copies[0], copies[1], attn_mask=mask, is_causal=causal)
-                    found = ops_llm.attention_with_matmul(q, k, v, mask, is_causal=causal)
-                    torch.testing.assert_close(found, expected)
-                    one = ops_llm.attention_with_matmul(q[0], k[0], v[0], None if mask is None or mask.ndim < 4 else mask[0], is_causal=causal)
-                    if name != "additive":
-                        torch.testing.assert_close(one, expected[0])
+                expected = F.scaled_dot_product_attention(q, copies[0], copies[1], attn_mask=mask, is_causal=causal)
+                for kernel in (ops_llm.attention_with_matmul, ops_llm.attention_with_joined_heads):
+                    with self.subTest(count=count, mask=name, kernel=kernel.__name__):
+                        torch.testing.assert_close(kernel(q, k, v, mask, is_causal=causal), expected)
+                        if mask is None or mask.ndim == 4:
+                            one = kernel(q[0], k[0], v[0], None if mask is None else mask[0], is_causal=causal)
+                            torch.testing.assert_close(one, expected[0])
         with self.assertRaises(ValueError):
             ops_llm.attention_with_matmul(torch.randn(1, 6, 2, 8), torch.randn(1, 4, 20, 8), torch.randn(1, 4, 20, 8))
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
     def test_mps_worker_does_not_copy_the_keys(self) -> None:
-        """One new token with shared heads uses the matrix products for each number of keys."""
+        """One new token joins the heads. Many keys use the products, and many queries use the old way."""
         torch.manual_seed(0)
-        original = ops_llm.attention_with_matmul
         with (
             LocalCluster(num_workers=1, device=Backend.MPS),
-            mock.patch.object(ops_llm, "attention_with_matmul", side_effect=original) as products,
+            mock.patch.object(ops_llm, "attention_with_matmul", side_effect=ops_llm.attention_with_matmul) as products,
+            mock.patch.object(ops_llm, "attention_with_joined_heads", side_effect=ops_llm.attention_with_joined_heads) as joined,
         ):
-            for queries, keys, calls in ((1, 30, 1), (1, 1100, 1), (9, 30, 0)):
-                with self.subTest(queries=queries, keys=keys):
-                    products.reset_mock()
-                    q, k, v = (torch.randn(1, h, n, 64).bfloat16() for h, n in ((8, queries), (2, keys), (2, keys)))
-                    placed = [t.to("densor:0") for t in (q, k, v)]
-                    found = F.scaled_dot_product_attention(placed[0], placed[1], placed[2], enable_gqa=True).cpu()
-                    expected = F.scaled_dot_product_attention(
-                        q.float(), k.float().repeat_interleave(4, 1), v.float().repeat_interleave(4, 1)
-                    )
-                    torch.testing.assert_close(found.float(), expected, rtol=0.05, atol=0.02)
-                    self.assertEqual(products.call_count, calls)
+            for queries, keys, calls in ((1, 30, (0, 1)), (2, 1023, (0, 1)), (1, 1024, (1, 0)), (3, 30, (0, 0)), (9, 1100, (0, 0))):
+                for mask in (None, torch.rand(1, 1, queries, keys) > 0.3, torch.randn(1, 1, queries, keys)):
+                    with self.subTest(queries=queries, keys=keys, mask=None if mask is None else mask.dtype):
+                        products.reset_mock()
+                        joined.reset_mock()
+                        q, k, v = (torch.randn(1, h, n, 64).bfloat16() for h, n in ((8, queries), (2, keys), (2, keys)))
+                        placed = [t.to("densor:0") for t in (q, k, v)]
+                        found = F.scaled_dot_product_attention(
+                            placed[0], placed[1], placed[2], None if mask is None else mask.to("densor:0"), enable_gqa=True
+                        ).cpu()
+                        copies = [t.float().repeat_interleave(4, 1) for t in (k, v)]
+                        expected = F.scaled_dot_product_attention(q.float(), copies[0], copies[1], mask)
+                        torch.testing.assert_close(found.float(), expected, rtol=0.05, atol=0.03)
+                        self.assertEqual((products.call_count, joined.call_count), calls)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_unusual_arguments_on_mps(self) -> None:
+        """An empty batch gives an empty result, and a wrong mask gives an error in place of wrong values."""
+
+        def _run(batch: int, keys: int, mask: torch.Tensor | None, causal: bool = False) -> torch.Tensor:
+            """Run attention of eight query heads and two key heads."""
+            q, k = torch.ones(batch, 8, 1, 16, device="mps"), torch.ones(batch, 2, keys, 16, device="mps")
+            return DensorWorker._run_sdpa_core(
+                mock.Mock(), q, k, k, mask, dropout_p=0.0, is_causal=causal, scale=None, enable_gqa=True, seed=None
+            )
+
+        for keys in (30, 1100):
+            self.assertEqual(_run(0, keys, None).shape, (0, 8, 1, 16))
+            with self.assertRaises(ValueError):
+                _run(1, keys, torch.ones(1, keys, dtype=torch.long, device="mps"))
+            with self.assertRaises(ValueError):
+                _run(1, keys, torch.ones(1, keys, dtype=torch.bool, device="mps"), causal=True)
 
 
 if __name__ == "__main__":

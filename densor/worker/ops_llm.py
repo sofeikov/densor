@@ -71,7 +71,8 @@ def attention_with_matmul(
         if heads % groups:
             raise ValueError(f"{heads} query heads cannot share {groups} key heads")
         # All query heads of one key head become one head with more queries, so no key is copied.
-        q = q.reshape(*q.shape[:-3], groups, -1, q.shape[-1])
+        joined = heads // groups * count
+        q = q.reshape(*q.shape[:-3], groups, joined, q.shape[-1])
     factor = scale if scale is not None else 1.0 / math.sqrt(q.shape[-1])
     scores = torch.matmul(q.float() * factor, k.float().transpose(-2, -1))
     if shared:
@@ -83,7 +84,45 @@ def attention_with_matmul(
     weights = torch.softmax(scores, dim=-1).to(v.dtype)
     if not shared:
         return torch.matmul(weights, v)
-    found = torch.matmul(weights.reshape(*weights.shape[:-3], groups, -1, weights.shape[-1]), v)
+    found = torch.matmul(weights.reshape(*weights.shape[:-3], groups, joined, weights.shape[-1]), v)
+    return found.reshape(*found.shape[:-3], heads, count, found.shape[-1])
+
+
+def attention_with_joined_heads(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    *,
+    is_causal: bool = False,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """Run the PyTorch kernel for query heads that share key heads, without copies of the keys.
+
+    All query heads of one key head become one head with more queries. *Example:* 28 query heads with
+    one query and 4 key heads become 4 heads with 7 queries.
+
+    Args:
+        q: Query tensor ``[..., H, L, D]``.
+        k: Key tensor ``[..., G, S, D]``. ``G`` divides ``H``.
+        v: Value tensor with the heads of ``k``.
+        mask: Optional additive or boolean attention mask.
+        is_causal: Whether query ``i`` uses only the keys up to ``i``.
+        scale: Optional factor for the scores.
+
+    Returns:
+        Attention output ``[..., H, L, D]``.
+    """
+    heads, groups, count, keys = q.shape[-3], k.shape[-3], q.shape[-2], k.shape[-2]
+    joined = heads // groups * count
+    if is_causal:
+        mask = torch.ones(count, keys, dtype=torch.bool, device=q.device).tril()
+    if mask is not None:
+        mask = mask.expand(*mask.shape[:-3], heads, count, keys)
+        mask = mask.reshape(*mask.shape[:-3], groups, joined, keys)
+    found = torch.nn.functional.scaled_dot_product_attention(
+        q.reshape(*q.shape[:-3], groups, joined, q.shape[-1]), k, v, attn_mask=mask, scale=scale
+    )
     return found.reshape(*found.shape[:-3], heads, count, found.shape[-1])
 
 
@@ -228,16 +267,28 @@ class _WorkerLlmOpsMixin(_WorkerCore):
         """
         def _invoke() -> torch.Tensor:
             """Invoke SDPA with a ``repeat_interleave`` GQA fallback if unsupported."""
-            shared_heads = enable_gqa and q.ndim >= 3 and k.shape[-3] != q.shape[-3]
-            with_matmul = q.shape[-2] <= _MPS_VECTOR_QUERIES and (k.shape[-2] >= _MPS_VECTOR_KEYS or shared_heads)
-            if q.device.type == Backend.MPS and with_matmul and dropout_p == 0.0:
-                return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
+            additive = mask
+            share = q.shape[-3] // max(k.shape[-3], 1) if enable_gqa and q.ndim >= 3 and k.ndim >= 3 else 1
+            if q.device.type == Backend.MPS:
+                if mask is not None and (is_causal or not (mask.dtype == torch.bool or mask.is_floating_point())):
+                    raise ValueError("Attention needs a boolean or floating-point mask, and no mask with is_causal")
+                if q.numel() == 0:
+                    return q.new_zeros(*q.shape[:-1], v.shape[-1])
+                if q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS and dropout_p == 0.0:
+                    return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
+                if mask is not None and mask.dtype != torch.bool:
+                    # The kernel stops the process if the mask has another type than the queries.
+                    additive = mask.to(q.dtype)
             try:
+                # More joined queries would use another kernel, which is less exact in 16 bits.
+                fits = share > 1 and share * k.shape[-3] == q.shape[-3] and share * q.shape[-2] <= _MPS_VECTOR_QUERIES
+                if q.device.type == Backend.MPS and fits and dropout_p == 0.0:
+                    return attention_with_joined_heads(q, k, v, additive, is_causal=is_causal, scale=scale)
                 return torch.nn.functional.scaled_dot_product_attention(
                     q,
                     k,
                     v,
-                    attn_mask=mask,
+                    attn_mask=additive,
                     dropout_p=dropout_p,
                     is_causal=is_causal,
                     scale=scale,
@@ -253,7 +304,7 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                     q,
                     k_rep,
                     v_rep,
-                    attn_mask=mask,
+                    attn_mask=additive,
                     dropout_p=dropout_p,
                     is_causal=is_causal,
                     scale=scale,

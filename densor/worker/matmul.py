@@ -9,6 +9,9 @@ from ..enums import Backend
 # A bfloat16 product on MPS with at least this number of rows is faster in float32 blocks. The first
 # number is for a weight with contiguous outputs, as in ``Linear``, and the second for other weights.
 _MPS_BLOCK_MIN_ROWS: tuple[int, int] = (512, 1024)
+# In a narrow product, the conversion takes longer than the faster product saves.
+_MPS_BLOCK_MIN_SIDE: int = 512
+_MPS_BLOCK_MIN_WEIGHT: int = 1024 * 1024
 # The product becomes slow for wider blocks, and the number of outputs limits the memory of a block.
 _MPS_BLOCK_ROWS: int = 2048
 _MPS_BLOCK_INPUTS: int = 3584
@@ -31,8 +34,9 @@ def _uses_float32_blocks(a: torch.Tensor, b: torch.Tensor) -> bool:
         and a.dtype == b.dtype == torch.bfloat16
         and a.ndim == b.ndim == 2
         and a.shape[0] >= _MPS_BLOCK_MIN_ROWS[b.stride(0) > b.stride(1)]
-        and a.shape[1] == b.shape[0] > 0
-        and b.shape[1] > 0
+        and a.shape[1] == b.shape[0]
+        and min(b.shape) >= _MPS_BLOCK_MIN_SIDE
+        and b.numel() >= _MPS_BLOCK_MIN_WEIGHT
     )
 
 
@@ -65,6 +69,8 @@ def _product_in_blocks(
                 weight = b[part, columns].t().contiguous().float()
                 product = torch.mm(a[lines, part].float(), weight.t())
                 total = product if total is None else total.add_(product)
+                # The next block uses this memory again.
+                del weight, product
             assert total is not None
             if alpha != 1:
                 total.mul_(alpha)
