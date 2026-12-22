@@ -24,6 +24,7 @@ from .hardware import (
     _is_oom_error,
 )
 from .matmul import matrix_product
+from .metal_attention import metal_attention
 from .store import (
     TierMoveStats,
 )
@@ -275,6 +276,9 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                 if q.numel() == 0:
                     return q.new_zeros(*q.shape[:-1], v.shape[-1])
                 if q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS and dropout_p == 0.0:
+                    found = metal_attention(q, k, v, scale=scale) if mask is None and not is_causal else None
+                    if found is not None:
+                        return found
                     return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
                 if mask is not None and mask.dtype != torch.bool:
                     # The kernel stops the process if the mask has another type than the queries.

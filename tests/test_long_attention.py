@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from densor.enums import Backend
 from densor.judge.cluster import LocalCluster
-from densor.worker import ops_llm
+from densor.worker import metal_attention, ops_llm
 
 
 class LongAttentionTests(unittest.TestCase):
@@ -49,22 +49,93 @@ class LongAttentionTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
     def test_mps_worker_does_not_use_the_fused_kernel(self) -> None:
-        """One query and many keys give the result of the CPU, and other shapes keep the fused kernel."""
+        """Few queries and many keys give the result of the CPU, and other shapes keep the fused kernel."""
         torch.manual_seed(0)
-        original = ops_llm.attention_with_matmul
         with (
             LocalCluster(num_workers=1, device=Backend.MPS),
-            mock.patch.object(ops_llm, "attention_with_matmul", side_effect=original) as safe,
+            mock.patch.object(ops_llm, "attention_with_matmul", side_effect=ops_llm.attention_with_matmul) as products,
+            mock.patch.object(ops_llm, "metal_attention", side_effect=ops_llm.metal_attention) as metal,
         ):
-            for queries, keys, calls in ((1, 1024, 1), (1, 1023, 0), (9, 1024, 0)):
-                with self.subTest(queries=queries, keys=keys):
-                    safe.reset_mock()
-                    q, k, v = (torch.randn(4, 8, n, 64, dtype=torch.bfloat16) for n in (queries, keys, keys))
+            for queries, keys, dtype, masked, calls in (
+                (1, 1024, torch.bfloat16, False, (1, 0)),
+                (8, 1500, torch.float16, False, (1, 0)),
+                (1, 1024, torch.bfloat16, True, (0, 1)),
+                (1, 1024, torch.float32, False, (1, 1)),
+                (1, 1023, torch.bfloat16, False, (0, 0)),
+                (9, 1024, torch.bfloat16, False, (0, 0)),
+            ):
+                with self.subTest(queries=queries, keys=keys, dtype=dtype, masked=masked):
+                    products.reset_mock()
+                    metal.reset_mock()
+                    q, k, v = (torch.randn(4, 8, n, 64, dtype=dtype) for n in (queries, keys, keys))
+                    mask = torch.rand(queries, keys) > 0.5 if masked else None
                     placed = [t.to("densor:0") for t in (q, k, v)]
-                    found = F.scaled_dot_product_attention(placed[0], placed[1], placed[2]).cpu()
-                    expected = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
+                    found = F.scaled_dot_product_attention(
+                        placed[0], placed[1], placed[2], None if mask is None else mask.to("densor:0")
+                    ).cpu()
+                    expected = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), mask)
                     torch.testing.assert_close(found.float(), expected, rtol=0.05, atol=0.02)
-                    self.assertEqual(safe.call_count, calls)
+                    self.assertEqual((metal.call_count, products.call_count), calls)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_metal_kernel_values(self) -> None:
+        """The Metal kernel gives the exact values for shared heads, views, odd sizes, and special numbers."""
+        torch.manual_seed(0)
+        for dtype in (torch.bfloat16, torch.float16):
+            self.assertIsNotNone(metal_attention._library(dtype))
+            for batch, groups, share, queries, dim, width, keys in (
+                (1, 4, 7, 1, 128, 128, 1100),
+                (2, 2, 3, 2, 64, 64, 1025),
+                (1, 1, 1, 8, 100, 7, 9),
+                (3, 2, 1, 1, 256, 256, 40),
+                (1, 3, 2, 3, 1, 1, 1),
+            ):
+                with self.subTest(dtype=dtype, dim=dim, keys=keys):
+                    q = torch.randn(batch, groups * share, queries, dim, dtype=dtype)
+                    k, v = (torch.randn(batch, groups, keys + 5, w + 3, dtype=dtype) for w in (dim, width))
+                    # The keys are a slice, and the values also have another order in memory.
+                    parts = (slice(None), slice(None), slice(2, keys + 2))
+                    k_view = k.to("mps")[(*parts, slice(3, None))]
+                    v_view = v.transpose(1, 2).contiguous().to("mps").transpose(1, 2)[(*parts, slice(0, width))]
+                    k, v = k[(*parts, slice(3, None))], v[(*parts, slice(0, width))]
+                    found = metal_attention.metal_attention(q.to("mps"), k_view, v_view, scale=0.2)
+                    assert found is not None
+                    copies = [t.double().repeat_interleave(share, 1) for t in (k, v)]
+                    expected = F.scaled_dot_product_attention(q.double(), copies[0], copies[1], scale=0.2)
+                    torch.testing.assert_close(found.cpu().double(), expected, rtol=0.02, atol=0.01)
+                    one = metal_attention.metal_attention(q[0].to("mps"), k_view[0], v_view[0], scale=0.2)
+                    assert one is not None
+                    self.assertTrue(torch.equal(one, found[0]))
+        q, k = torch.ones(1, 1, 1, 32).to("mps", torch.bfloat16), torch.ones(1, 1, 50, 32).to("mps", torch.bfloat16)
+        for number, expected in ((float("nan"), float("nan")), (float("-inf"), 1.0)):
+            keys_with_number = k.clone()
+            keys_with_number[0, 0, 3] = number
+            found = metal_attention.metal_attention(q, keys_with_number, k)
+            assert found is not None
+            torch.testing.assert_close(found.cpu().float(), torch.full((1, 1, 1, 32), expected), equal_nan=True)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_metal_kernel_refuses_other_tensors(self) -> None:
+        """Unsupported tensors give no result, so that the matrix products run."""
+
+        def _refused(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+            """Tell if the kernel refuses these tensors."""
+            return metal_attention.metal_attention(q, k, v) is None
+
+        q, k = torch.ones(2, 6, 1, 32).to("mps", torch.bfloat16), torch.ones(2, 3, 40, 32).to("mps", torch.bfloat16)
+        self.assertFalse(_refused(q, k, k))
+        self.assertTrue(_refused(q.float(), k.float(), k.float()))
+        self.assertTrue(_refused(q, k, k.half()))
+        self.assertTrue(_refused(q.cpu(), k.cpu(), k.cpu()))
+        self.assertTrue(_refused(q, k[:1], k[:1]))
+        self.assertTrue(_refused(q[:, :5], k, k))
+        self.assertTrue(_refused(q, k, k[:, :, :39]))
+        self.assertTrue(_refused(q[..., ::2], k[..., ::2], k[..., ::2]))
+        self.assertTrue(_refused(q[:0], k[:0], k[:0]))
+        wide = [t.repeat(1, 1, 1, 9) for t in (q, k)]
+        self.assertTrue(_refused(wide[0], wide[1], wide[1]))
+        long = k.repeat(1, 1, 206, 1)
+        self.assertTrue(_refused(q, long, long))
 
 
 if __name__ == "__main__":

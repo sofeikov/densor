@@ -21,10 +21,26 @@ A timer around each command of the Mac worker (`Qwen/Qwen2.5-7B`, `bfloat16`, 1,
 
 ### 3.1 Attention with shared key heads
 
-`attention_with_matmul` handles attention with at most 8 queries and at least 1,024 keys, because the native kernel of PyTorch 2.8 can give wrong values there. It now does two things differently:
+The worker joins the queries of all heads that share one key head. *Example:* 28 query heads with one query each and 4 key heads become 4 heads with 7 queries each. The keys and values are not copied. A mask for each head is joined in the same way.
 
-- It joins the queries of all heads that share one key head. *Example:* 28 query heads with one query each and 4 key heads become 4 heads with 7 queries each. The key and value tensors are not copied. The scores get their normal shape back before the mask and the softmax.
-- It also runs for fewer than 1,024 keys if heads share keys, because the native kernel needs the copies too.
+Two kernels use this form when there are few queries, as in a step for one token:
+
+| Keys | Kernel | Reason |
+|---|---|---|
+| Fewer than 1,024 | The kernel of PyTorch, if at most 8 queries are joined (`attention_with_joined_heads`) | It is the fastest one, and it gives the same error as with copies. For more than 8 queries, MPS uses another kernel, which is less exact with 16 bits. |
+| 1,024 or more | Matrix products (`attention_with_matmul`) | The kernel of PyTorch 2.8 can give wrong values here. |
+
+Time for one new token, in ms per layer, with 28 query heads and 4 key heads of 128 values:
+
+| Keys | Copies (before) | Joined heads, kernel of PyTorch | Joined heads, matrix products |
+|---|---|---|---|
+| 30 | 0.14 | 0.04 | 0.35 |
+| 400 | 0.63 | 0.05 | 0.31 |
+| 1,023 | 1.49 | 0.10 | 0.34 |
+
+All other cases, such as a prompt or a head that more than 8 queries share, copy the keys as before.
+
+An MPS worker now also raises an error for an integer mask, and for a mask together with `is_causal`. Without this check, the matrix products give wrong values. An additive mask gets the type of the queries, because the kernel of MPS stops the process if the types differ. An empty batch gives an empty result.
 
 ### 3.2 Matrix products in blocks
 
@@ -45,9 +61,11 @@ All other cases call `torch.mm` or `torch.addmm` as before.
 | `float32`, one block | 150 ms |
 | `float32`, blocks of 3,584 inputs | 44 ms |
 
-Blocks also limit the additional memory. One block has at most 2,048 x 3,584 inputs, 3,584 x 4,096 weights, and two results of 2,048 x 4,096. This is less than 200 MB, and the next block uses the same memory again. *Example:* the largest product of the 7B model has a weight of 68 million values. Its full `float32` copy would need 272 MB.
+Blocks also limit the additional memory. One block has at most 2,048 x 3,584 inputs, 3,584 x 4,096 weights, and two results of 2,048 x 4,096. This is about 200 MB, and the next block uses the same memory again. *Example:* the largest product of the 7B model has a weight of 68 million values. Its full `float32` copy would need 272 MB.
 
 **When blocks run.** The conversion of the weight takes time, so blocks need enough rows: 512 rows if the numbers of one output are contiguous, as in a `Linear` layer, and 1,024 rows for the other order. A step for one token always uses the `bfloat16` product.
+
+The weight also needs at least 512 inputs, 512 outputs, and 1,048,576 values. *Example:* a LoRA adapter with 8 inputs has too little work in the product, and blocks would make it two times slower.
 
 ## 4. Results of the product
 
@@ -73,10 +91,11 @@ Five of the six calls gave the same tokens as before. The other call differs fro
 
 - The rules come from measurements on an M1 Pro. A newer chip with `bfloat16` arithmetic can have another best form.
 - Prompts of fewer than 512 tokens keep the old products.
+- A prompt still copies the shared keys, because all its queries are too many for the joined form.
 
 ## 8. Verification
 
-1. `matrix_product` gives the values of a `float64` product within the rounding of `bfloat16`: several shapes around the block borders, transposed views, views with an offset, a bias, `alpha`, and `beta`.
-2. Attention with shared heads gives the values of attention with copied heads: causal, with a boolean mask, with an additive mask, with one mask per head, and with more than one query.
+1. `matrix_product` gives the values of a `float64` product within the rounding of `bfloat16`: several shapes around the block borders, transposed views, views with an offset, a bias, `alpha`, and `beta`. The normal command, a replayed command, and the loop over experts use it. Narrow products do not use blocks.
+2. Attention with shared heads gives the values of attention with copied heads: causal, with a boolean mask, with an additive mask, with one mask per head, and with more than one query. An empty batch and a wrong mask are checked too.
 3. Real weights give the tokens of the version before this change, except where two tokens have almost the same score.
 4. Times for a 7B model and for a model that does not fit on one device.
