@@ -1034,6 +1034,30 @@ class DensorDeviceAlignHook:
         return output
 
 
+class _StageInputHook:
+    """Forward pre-hook that marks the input of a pinned module for the worker of the module."""
+
+    def __init__(self, worker_idx: int) -> None:
+        """Create the hook.
+
+        Args:
+            worker_idx: Worker that holds the weights of the module.
+        """
+        self.worker_idx: int = worker_idx
+
+    def __call__(self, _module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        """Mark the first positional argument.
+
+        Masks and position tables are other arguments. All layers of the worker share their cached copy.
+
+        Args:
+            _module: Module that runs next.
+            args: Positional arguments of the module.
+        """
+        if args:
+            RUNTIME._enter_stage(args[0], self.worker_idx)
+
+
 def _clone_cross_device_tied_weights(
     model: torch.nn.Module,
     normalized_map: Mapping[str, str],
@@ -1283,6 +1307,17 @@ def apply_heterogeneous_dispatch(
         h_post = mod.register_forward_hook(hook.post_forward, with_kwargs=True)
         setattr(mod, _HOOK_HANDLES_ATTR, [h_pre, h_post])
         setattr(mod, _HOOK_STATE_ATTR, hook)
+
+    if cluster is not None and len(cluster.workers) > 1:
+        for mod_name, mod in model.named_modules():
+            target = parse_device_target(normalized[mod_name]) if mod_name in normalized else None
+            if target is None or target.kind != DeviceTargetKind.DENSOR_WORKER or target.worker_spec is None:
+                continue
+            if next(mod.parameters(), None) is None:
+                # For example, a rotary embedding uses only the type of its first argument.
+                continue
+            handle = mod.register_forward_pre_hook(_StageInputHook(resolve_worker_index(target.worker_spec, cluster)))
+            setattr(mod, _HOOK_HANDLES_ATTR, [*getattr(mod, _HOOK_HANDLES_ATTR, []), handle])
 
     setattr(model, "hf_device_map", dict(normalized))  # noqa: B010
     if active_store is not None:
