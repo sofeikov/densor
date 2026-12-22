@@ -227,6 +227,9 @@ Sun Dec 13 19:31:48 2026
         <p>
           <strong>With step trace replay (prototype, greedy decoding, first 48&ndash;64 tokens equal to native):</strong> <code>Qwen/Qwen2.5-0.5B</code> on one RTX worker needs <code>9.4 ms</code> per token (<code>89&ndash;96 ms</code> without replay, <code>6.4 ms</code> native). <code>Qwen/Qwen2.5-7B</code> with 24 layers on the RTX and 4 layers and the head on the Mac needs <code>67&ndash;78 ms</code> (<code>258&ndash;303 ms</code> without replay). CPU offload with the same 24 layers on the RTX needs <code>225 ms</code>, and native CUDA needs <code>20.8 ms</code>. Replay does not help when all 28 layers are on one RTX worker (<code>1,379</code> to <code>1,339 ms</code>), because weights move between Tier-0 and Tier-1 in each step. Replay gives the same tokens as the same placement without it. The RTX and Mac split differs from native at token 81 with and without replay, where the two best logits are one <code>bfloat16</code> step apart.
         </p>
+        <p>
+          <strong>With a model that does not fit on one device:</strong> a 40-layer, <code>20.8 GB</code> model (Qwen2.5-7B with 12 layers repeated) with 26 layers on a 16 GB RTX 5070 Ti and the rest on the Mac M1 Pro. <code>densor.generate</code> needs <code>119 ms</code> per greedy token (<code>394 ms</code> without replay, <code>556 ms</code> with CPU offload), <code>163 ms</code> per sampled token, and <code>180 ms</code> per step for a sampled batch of two. Replay gives bit-equal logits to the same loop and placement without replay.
+        </p>
         <div class="table-wrap">
           <table>
             <thead>

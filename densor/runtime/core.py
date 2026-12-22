@@ -11,7 +11,8 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -780,6 +781,11 @@ class _RuntimeCore:
         """
         cluster = self._get_cluster()
         n_workers = len(cluster.workers)
+        if worker_idx is None and (whole := getattr(self._tls, "whole_on", None)) is not None:
+            stage = self._stage_worker()
+            worker_idx = whole if stage is None else stage
+            if cluster.workers[worker_idx].is_degraded():
+                worker_idx = next(iter(cluster.online_worker_indices()), worker_idx)
         if worker_idx is not None:
             if isinstance(worker_idx, bool) or worker_idx < 0 or worker_idx >= n_workers:
                 raise ValueError(
@@ -842,6 +848,27 @@ class _RuntimeCore:
                 end=int(shape[0]) if len(shape) >= 1 else 0,
             )
         ]
+
+
+    @contextmanager
+    def whole_tensors(self, worker_idx: int) -> Generator[None]:
+        """Keep each new tensor of this thread on one worker.
+
+        Use this while a model with pinned layers runs and all new tensors are its results. For
+        example, a hidden state with two rows is then not split over two workers.
+
+        Args:
+            worker_idx: Worker for new tensors when no stage is active.
+
+        Yields:
+            ``None`` while the rule is active.
+        """
+        before = getattr(self._tls, "whole_on", None)
+        self._tls.whole_on = int(worker_idx)
+        try:
+            yield
+        finally:
+            self._tls.whole_on = before
 
 
     def _stage_worker(self) -> int | None:

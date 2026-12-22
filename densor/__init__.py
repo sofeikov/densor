@@ -65,6 +65,7 @@ from .hf_compat import (
     is_hf_enabled,
     is_peft_enabled,
 )
+from .hf_generate import generate, replay_generate
 from .hf_peft import load_lora_adapter
 from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
@@ -368,6 +369,8 @@ __all__ = [
     "DashboardServer",
     "load_safetensors",
     "from_pretrained",
+    "generate",
+    "replay_generate",
     "install_transformers_from_pretrained_hook",
     "load_and_assign_into_model",
     "prefetch",
