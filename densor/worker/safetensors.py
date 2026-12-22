@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import stat
+import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -35,6 +36,7 @@ from .core import _WorkerCore
 from .hardware import (
     _is_oom_error,
 )
+from .host_memory import HostMemoryError
 from .store import (
     ShardStore,
     TierMoveStats,
@@ -246,6 +248,40 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         except OSError:
             return None
 
+    def _alloc_load_buffer(
+        self, sid: int, shape: tuple[int, ...], dtype: torch.dtype, target_tier: MemoryTier
+    ) -> torch.Tensor:
+        """Allocate the buffer that receives one loaded shard.
+
+        A shard for Tier-0 passes through a host buffer. When the free RAM is too low for it, the
+        shard goes to the device without one.
+
+        Args:
+            sid: Destination shard identifier.
+            shape: Final shard shape.
+            dtype: Final shard dtype.
+            target_tier: Target tier (``TIER0`` or ``TIER1``).
+
+        Returns:
+            Uninitialized host tensor, or a device tensor for Tier-0 when the RAM is too low.
+
+        Raises:
+            HostMemoryError: If a Tier-1 shard does not fit into the free RAM.
+        """
+        if target_tier == MemoryTier.TIER1:
+            with self.lock:
+                return self.store._alloc_tier1_tensor(shape, dtype, protect={sid})
+        try:
+            return self.store._alloc_host_tensor(shape, dtype)
+        except HostMemoryError:
+            pass
+        with self.lock:
+            self.store.evict_for_budget(ShardStore._shape_nbytes(shape, dtype), protect={sid})
+            dev = self._target_device(dtype)
+            return self._run_with_oom_retry_locked(
+                lambda: torch.empty(shape, dtype=dtype, device=dev), protect={sid}
+            )[0]
+
     def _commit_loaded_host_locked(
         self,
         sid: int,
@@ -258,7 +294,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
 
         Args:
             sid: Destination shard identifier.
-            host: Staged CPU tensor with final shape and dtype.
+            host: Staged tensor with final shape and dtype, from :meth:`_alloc_load_buffer`.
             nbytes_out: Output tensor byte footprint.
             target_tier: Target tier (``TIER0`` or ``TIER1``).
             rec_req: Shard metadata dictionary used for OOM fallback placement.
@@ -266,8 +302,9 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         Returns:
             Tuple of ``(actual_tier, movement_stats)``.
         """
+        # A long load is one request, so each shard shows that the worker is not idle.
+        self._last_activity_mono = time.monotonic()
         if target_tier == MemoryTier.TIER1:
-            self.store._make_ram_room(nbytes_out, protect={sid})
             self.store.put_tier1(sid, host, count_direct=True)
             return self.store.tier_of(sid), TierMoveStats()
         stats = self.store.evict_for_budget(nbytes_out, protect={sid})
@@ -330,7 +367,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             return self.store.tier_of(sid), stats
         if target_tier == MemoryTier.TIER1:
             self.store._make_ram_room(nbytes_out, protect={sid})
-        host = self.store._alloc_host_tensor(shape, final_dtype)
+        host = self._alloc_load_buffer(sid, shape, final_dtype, target_tier)
         self.store._copy_tensor_into(host, src_view)
         del src_view
         return self._commit_loaded_host_locked(sid, host, nbytes_out, target_tier, rec_req)
@@ -392,7 +429,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
                 raise
             return MemoryTier.TIER2, TierMoveStats()
 
-        host = self.store._alloc_host_tensor(shape, final_dtype)
+        host = self._alloc_load_buffer(sid, shape, final_dtype, target_tier)
         self.store._copy_tensor_into(host, src_view)
         del src_view
         with self.lock:
@@ -457,7 +494,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             assert tier2_entry.tensor is not None
             dst_tensor = tier2_entry.tensor
         else:
-            dst_host = self.store._alloc_host_tensor(shape, final_dtype)
+            dst_host = self._alloc_load_buffer(sid, shape, final_dtype, target_tier)
             dst_tensor = dst_host
 
         byte_cursor = 0

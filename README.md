@@ -311,7 +311,7 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 .venv/bin/python -m densor.judge --suite eviction --eviction-budget 128MiB
 # Start a worker with explicit Tier-0 VRAM / Tier-1 RAM budgets (CUDA defaults: free VRAM at start minus 384 MiB / 75% RAM; pass 0 to disable):
 #   .venv/bin/python -m densor.worker --vram-budget 128MiB --ram-budget 48GiB
-#   (a CUDA worker always leaves 2 GiB of host RAM free; change it with --ram-reserve 4GiB)
+#   (a CUDA worker takes no Tier-1 or staging RAM below 2 GiB free, or 10% of a small RAM; change it with --ram-reserve 4GiB)
 # Optional wire codecs (both worker and controller opt in via env/connect kwargs):
 #   .venv/bin/python -m densor.worker --compress lz4 --wire-dtype bf16 --staging-pool-bytes 64MiB
 #   DENSOR_WIRE_COMPRESS=lz4 DENSOR_WIRE_DTYPE=bf16 python train.py

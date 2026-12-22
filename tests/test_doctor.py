@@ -200,14 +200,16 @@ def test_live_worker_rtt_throughput_dma_and_zero_leak() -> None:
         assert densor.RUNTIME._cluster is prev_cluster
         assert report.ok is True
 
+        # A busy test machine can be slow enough for a speed warning.
+        measured = (DoctorStatus.PASS, DoctorStatus.WARN)
         w_chk = _check_by_id(report, "cluster.worker.doc-live")
-        assert w_chk.status == DoctorStatus.PASS
+        assert w_chk.status in measured
         assert w_chk.details["rtt_median_ms"] >= 0.0
         assert w_chk.details["tx_mb_s"] > 0.0
         assert w_chk.details["rx_mb_s"] > 0.0
 
         d_chk = _check_by_id(report, "bandwidth.worker.doc-live")
-        assert d_chk.status == DoctorStatus.PASS
+        assert d_chk.status in measured
         assert d_chk.details["h2d_gb_s"] > 0.0
         assert d_chk.details["d2h_gb_s"] > 0.0
 

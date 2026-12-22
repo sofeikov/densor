@@ -262,6 +262,8 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
         self.enterContext(mock.patch.object(pool, "_record_event", return_value=None))
         self.enterContext(mock.patch.object(pool, "_unlock_pages"))
         self.enterContext(mock.patch.object(pool, "_query_free", return_value=None))
+        # The cleanups run in reverse order, so the store closes before the patches end.
+        self.addCleanup(store.close)
         t1 = torch.full((4, 8), 7.0, dtype=torch.float32)
         t2 = torch.full((4, 8), 8.0, dtype=torch.float32)
         t3 = torch.full((4, 8), 9.0, dtype=torch.float32)

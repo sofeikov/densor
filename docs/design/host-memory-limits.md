@@ -50,7 +50,13 @@ A request for a new block must pass two checks. The pool first gives back idle b
 
 *Example:* the machine has 30 GB, the desktop uses 8 GB, and the budget is 23 GB. The worker stops at about 20 GB, because 2 GiB must stay free.
 
-If check 2 fails and Tier-2 is on, the store moves the oldest Tier-1 shards to NVMe. If Tier-2 is off, the worker raises `HostMemoryError`, a `MemoryError`. The message names the needed size, the free RAM, the reserve, and three ways out: fewer layers on this worker, `--nvme-cache-dir`, or a smaller `--ram-reserve`.
+The free RAM does not rise by the exact size of a freed block. So the pool frees idle blocks and reads the value again until check 2 passes or no idle block is left.
+
+If check 2 still fails and Tier-2 is on, the store moves the oldest Tier-1 shard to NVMe and tries again. This happens at the allocation itself, so a block that already exists is never counted twice. If all Tier-1 shards are in use by the current operation, the new shard goes to NVMe.
+
+A shard that is loaded into VRAM needs only a staging buffer. If the RAM is too low for it, the loader writes the shard to the GPU in pieces of 64 MiB, without the buffer. *Example:* a machine with 1.9 GiB of free RAM and 16 GB of free VRAM can still load a 2 GB model.
+
+If Tier-2 is off, a Tier-1 shard that does not fit raises `HostMemoryError`, a `MemoryError`. The message names the needed size, the free RAM, the reserve, and three ways out: fewer layers on this worker, `--nvme-cache-dir`, or a smaller `--ram-reserve`.
 
 `max_memory={"densor:worker:0": None}` now also uses the free RAM and not only the budget.
 
@@ -58,10 +64,14 @@ If check 2 fails and Tier-2 is on, the store moves the oldest Tier-1 shards to N
 
 A copy to the GPU can still run when the last view of the tensor goes away. The pool records a CUDA event on the default stream at that time. It waits for the event before it uses the block again or unlocks it. All copies of the worker use the default stream.
 
+A copy from the GPU to Tier-1 can also still run when the next step starts. The store remembers this and waits for the copies before the CPU reads a Tier-1 shard to write it to NVMe. It also waits when an eviction stops with an error.
+
 ## 6. Threads
 
 - Python can free a tensor at any point, also inside a pool function through the garbage collector. The free function therefore never waits for the pool lock. It puts the block in a queue. The thread that holds the lock empties the queue before it leaves.
 - Loader threads can ask for blocks at the same time. The pool locks pages inside its lock, so the next free-RAM check sees the memory of the block before it.
+- After `close()` of the store, or when the store is gone, the pool gives each returned block back at once. The pool does not keep the store alive.
+- A long load is one request. Each loaded shard counts as activity, so the worker does not give back the staging buffers in the middle of a load.
 - Programs outside the worker can take RAM at any time. The reserve covers this.
 
 ## 7. Compatibility
@@ -73,7 +83,7 @@ A copy to the GPU can still run when the last view of the tensor goes away. The 
 
 ## 8. Verification
 
-1. Unit tests with replaced CUDA calls: exact sizes, reuse, order of event and unlock, idle limit, both limits, free during a pool call, many threads, spill to Tier-2, and the error text.
+1. Unit tests with replaced CUDA calls: exact sizes, reuse, order of event and unlock, idle limit, both limits, free during a pool call, many threads, spill to Tier-2 with a delayed GPU copy, load with low RAM, and the error text.
 2. RTX 5070 Ti: `MemAvailable` falls by the size of the weights and comes back after the free. A split that is too large stops with the error while the reserve is still free. The test uses a large reserve, so the machine keeps most of its RAM.
 3. Decode speed with weights in Tier-1 is not lower than before. The oversized model keeps its time per token.
 
@@ -85,3 +95,5 @@ Results on the RTX 5070 Ti machine (30 GB RAM):
 | Free RAM missing after the free | not measured | 36 MiB |
 | Qwen2.5-7B, `--vram-budget 12GiB`, weights move in each step | 1,350 ms per token | 1,351 ms per token |
 | Largest fall of the free RAM in that run, with 2.2 GB in Tier-1 | 10.8 GB | 6.2 GB |
+| 27 shards (6.4 GB) in VRAM, RAM and NVMe, two rotations through all of them, 1,536 MiB of RAM allowed | not measured | 0 wrong shards, at most 1,524 MiB taken |
+| Qwen2.5-7B with 9 GiB of VRAM, 2.7 GiB in RAM and 2.6 GiB on NVMe | not measured | loads in 3.2 s, correct text |

@@ -39,6 +39,7 @@ from .hardware import (
     _MPS_UNSUPPORTED_DTYPES,
     _is_oom_error,
 )
+from .host_memory import HostMemoryError
 from .replay import ReplayTrace
 from .store import (
     ShardStore,
@@ -597,9 +598,15 @@ class _WorkerCore:
         """
         t = self.store.tier0[sid]
         nbytes = self._nbytes(t)
+        cpu_t: torch.Tensor | None = None
         if self.store.tier1_enabled and self.store.fits_in_tier1(nbytes):
             self.store._make_ram_room(nbytes, protect={sid})
-            cpu_t, _ = self.store._to_tier1_tensor(t)
+            try:
+                cpu_t, _ = self.store._to_tier1_tensor(t, protect={sid})
+            except HostMemoryError:
+                if not self.store.tier2_enabled:
+                    raise
+        if cpu_t is not None:
             self.store.tier0.pop(sid, None)
             self.store._discard_tier2_entry(sid)
             self.store.tier1[sid] = cpu_t

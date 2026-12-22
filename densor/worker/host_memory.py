@@ -107,6 +107,7 @@ class HostMemoryPool:
         self._idle: deque[HostBlock] = deque()
         self._used_bytes: int = 0
         self._idle_bytes: int = 0
+        self._closed: bool = False
         self._warned_unlocked: bool = False
 
     @property
@@ -201,6 +202,14 @@ class HostMemoryPool:
         self._collect()
         return freed
 
+    def close(self) -> None:
+        """Give all idle blocks back, and from now on give each block back when it returns.
+
+        Tensors stay valid. A pool that keeps no idle blocks can end without locked pages.
+        """
+        self._closed = True
+        self.release_idle()
+
     @staticmethod
     def _block_size(nbytes: int) -> int:
         """Round a size up to full pages.
@@ -228,18 +237,19 @@ class HostMemoryPool:
             self._trim_locked(max(0, budget - self._used_bytes - size))
         if self.reserve == 0:
             return
-        free = self._query_free()
-        if free is None or free - size >= self.reserve:
-            return
-        if self._trim_locked(max(0, self._idle_bytes - (self.reserve + size - free))) > 0:
+        while True:
             free = self._query_free()
-        if free is not None and free - size < self.reserve:
-            raise HostMemoryError(
-                f"Not enough free host RAM: this needs {size / _MIB:.1f} MiB, {free / _MIB:.0f} MiB are free, and "
-                f"{self.reserve / _MIB:.0f} MiB must stay free for other programs. The worker holds "
-                f"{(self._used_bytes + self._idle_bytes) / _MIB:.0f} MiB now. Place fewer layers on this worker, "
-                "start it with --nvme-cache-dir, or use a smaller --ram-reserve."
-            )
+            if free is None or free - size >= self.reserve:
+                return
+            # The free RAM does not rise by the exact size of a freed block, so check it again.
+            if self._trim_locked(max(0, self._idle_bytes - (self.reserve + size - free))) == 0:
+                break
+        raise HostMemoryError(
+            f"Not enough free host RAM: this needs {size / _MIB:.1f} MiB, {free / _MIB:.0f} MiB are free, and "
+            f"{self.reserve / _MIB:.0f} MiB must stay free for other programs. The worker holds "
+            f"{(self._used_bytes + self._idle_bytes) / _MIB:.0f} MiB now. Place fewer layers on this worker, "
+            "start it with --nvme-cache-dir, or use a smaller --ram-reserve."
+        )
 
     def _map_block(self, size: int) -> HostBlock:
         """Map a new block and lock its pages.
@@ -333,6 +343,8 @@ class HostMemoryPool:
         while self._returned and self._lock.acquire(blocking=False):
             try:
                 self._take_returned_locked()
+                if self._closed:
+                    self._trim_locked(0)
             finally:
                 self._lock.release()
 
