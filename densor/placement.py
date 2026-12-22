@@ -6,10 +6,11 @@ import copy
 import gc
 import importlib
 import inspect
+import math
 import statistics
 import traceback
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -28,7 +29,7 @@ from .hf_placement import (
 from .hf_quant import resolve_quant_spec
 from .logging_utils import get_logger
 from .protocol import FP8_DTYPES, dtype_to_name
-from .replay import _FREE_GROUP, StepReplay
+from .replay import StepReplay
 from .runtime import RUNTIME
 from .safetensors_loader import _recompute_rope_inv_freq
 from .worker.hardware import DEFAULT_CUDA_VRAM_RESERVE
@@ -41,6 +42,7 @@ _PROMPT_TOKENS: int = 16
 _WARM_STEPS: int = 3
 _TIMED_STEPS: int = 16
 _MAX_RECORDED_STEPS: int = 12
+_MAX_CACHE_TOKENS: int = 4096
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,11 @@ class ModelBlocks:
 class WorkerCosts:
     """Measured cost of one worker, in milliseconds for one decode step.
 
+    ``stage_token_ms`` and ``layer_token_ms`` are the additional times of a stage and of one layer for
+    each token in the cache. ``step_bytes``
+    and ``step_token_bytes`` give the memory for the temporary tensors of a step, which grows with the
+    number of tokens in the cache.
+
     ``excludes`` has the workers that use the same physical memory. A plan uses only one of them.
     """
 
@@ -76,6 +83,10 @@ class WorkerCosts:
     layer_ms: float
     head_ms: float
     message_ms: float
+    stage_token_ms: float = 0.0
+    layer_token_ms: float = 0.0
+    step_bytes: int = 0
+    step_token_bytes: float = 0.0
     excludes: tuple[int, ...] = ()
 
 
@@ -83,7 +94,7 @@ class WorkerCosts:
 class PlacementStage:
     """Consecutive layers ``start`` to ``stop - 1`` on one worker.
 
-    ``used_bytes`` counts the weights, the cache, and the old cache tensors that wait to be freed.
+    ``used_bytes`` counts the weights, the cache, and the temporary tensors of a step.
     """
 
     worker: int
@@ -105,13 +116,18 @@ class PlacementPlan:
 
 @dataclass(frozen=True)
 class StageSample:
-    """Measured stage of a short test model."""
+    """Measured stage of a short test model.
+
+    ``tokens`` is the length of the cache, and ``step_bytes`` is the memory for temporary tensors.
+    """
 
     worker: int
     layers: int
     head: bool
     run_ms: float
     message_ms: float
+    tokens: float = 0.0
+    step_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -129,25 +145,19 @@ class PlacementCosts:
     batch_size: int = 1
     samples: tuple[StageSample, ...] = field(default=(), repr=False)
 
-    def _cache_bytes(self, start: int, stop: int, max_tokens: int) -> int:
-        """Calculate the memory for the cache of some layers.
-
-        A step makes a new cache tensor for each layer. Replay frees the old ones in groups, so the
-        old and the new tensors of some layers are in memory at the same time.
+    def _cached_tokens(self, start: int, stop: int, tokens: float) -> list[float]:
+        """Return how many tokens the cache of some layers holds.
 
         Args:
             start: First layer.
             stop: Layer after the last one.
-            max_tokens: Longest sequence.
+            tokens: Length of the sequence.
 
         Returns:
-            Bytes of the cache and of the old tensors that wait.
+            Number of tokens of each layer.
         """
         windows = self.blocks.layer_windows[start:stop] or (None,) * (stop - start)
-        tokens = [max_tokens if window is None else min(window, max_tokens) for window in windows]
-        # Each layer has two cache tensors, for the keys and the values.
-        waiting = sorted(tokens, reverse=True)[: _FREE_GROUP // 2]
-        return (sum(tokens) + sum(waiting)) * self.cache_token_bytes * self.batch_size
+        return [tokens if window is None else min(window, tokens) for window in windows]
 
     def _worker(self, spec: int | str) -> WorkerCosts:
         """Find a worker by its index or name.
@@ -167,7 +177,7 @@ class PlacementCosts:
         raise ValueError(f"Worker {spec!r} was not measured")
 
     def _stage(
-        self, costs: WorkerCosts, start: int, stop: int, *, first: bool, last: bool, max_tokens: int
+        self, costs: WorkerCosts, start: int, stop: int, *, first: bool, last: bool, tokens: tuple[int, int]
     ) -> PlacementStage:
         """Calculate the time and the memory of one stage.
 
@@ -177,18 +187,24 @@ class PlacementCosts:
             stop: Layer after the last one.
             first: Whether the stage holds the embedding.
             last: Whether the stage holds the norm and the head.
-            max_tokens: Longest sequence, for the size of the cache.
+            tokens: Length of the prompt and of the longest sequence.
 
         Returns:
             Stage.
         """
         blocks = self.blocks
         weights = sum(blocks.layer_bytes[start:stop])
-        cache = self._cache_bytes(start, stop, max_tokens)
+        prompt_tokens, max_tokens = tokens
+        longest = self._cached_tokens(start, stop, max_tokens)
+        cache = int(sum(longest)) * self.cache_token_bytes * self.batch_size
+        cache += costs.step_bytes + math.ceil(costs.step_token_bytes * max(longest, default=0))
         used = weights + cache + (blocks.first_bytes if first else 0) + (blocks.last_bytes if last else 0)
         if first and last:
             used -= blocks.shared_bytes
         run_ms = costs.stage_ms + costs.layer_ms * weights / max(1, self.reference_layer_bytes)
+        # The time grows evenly with the length, so its mean is the time at the mean length.
+        mean = self._cached_tokens(start, stop, (prompt_tokens + max_tokens) / 2)
+        run_ms += costs.stage_token_ms * max(mean, default=0.0) + costs.layer_token_ms * sum(mean)
         run_ms += costs.head_ms if last else 0.0
         return PlacementStage(costs.worker, costs.name, start, stop, used, run_ms + costs.message_ms)
 
@@ -204,16 +220,19 @@ class PlacementCosts:
         device_map = _device_map(self.blocks, [(stage.worker, stage.stop - stage.start) for stage in stages])
         return PlacementPlan(device_map, sum(stage.step_ms for stage in stages), tuple(stages))
 
-    def predict(self, split: Sequence[tuple[int | str, int]], *, max_tokens: int = 2048) -> PlacementPlan:
+    def predict(
+        self, split: Sequence[tuple[int | str, int]], *, max_tokens: int = 2048, prompt_tokens: int = 0
+    ) -> PlacementPlan:
         """Predict the time of a split that the caller chose.
 
         Args:
             split: Worker and number of layers of each stage. For example, ``[("mac", 10), ("rtx", 30)]``.
                 Only the first and the last stage can be without layers.
-            max_tokens: Longest sequence, for the size of the cache.
+            max_tokens: Longest sequence, including the prompt.
+            prompt_tokens: Length of the prompt.
 
         Returns:
-            Plan for this split. It can need more memory than a worker has.
+            Plan for this split, with the mean time from the prompt to the longest sequence. It can need more memory than a worker has.
 
         Raises:
             ValueError: If the split does not have the number of layers of the model.
@@ -230,29 +249,32 @@ class PlacementCosts:
                 count += parts.pop()[1]
             parts.append((costs, count))
         stages: list[PlacementStage] = []
+        tokens = (min(prompt_tokens, max_tokens), max_tokens)
         start = 0
         for pos, (costs, count) in enumerate(parts):
             first, last = pos == 0, pos == len(parts) - 1
-            stages.append(self._stage(costs, start, start + count, first=first, last=last, max_tokens=max_tokens))
+            stages.append(self._stage(costs, start, start + count, first=first, last=last, tokens=tokens))
             start += count
         return self._plan_from(stages)
 
-    def plan(self, *, max_tokens: int = 2048) -> PlacementPlan:
+    def plan(self, *, max_tokens: int = 2048, prompt_tokens: int = 0) -> PlacementPlan:
         """Find the fastest split in which each stage fits into the fast memory of its worker.
 
         Each worker gets at most one stage. The first stage can hold only the embedding, and the
         last stage only the norm and the head.
 
         Args:
-            max_tokens: Longest sequence, for the size of the cache.
+            max_tokens: Longest sequence, including the prompt.
+            prompt_tokens: Length of the prompt.
 
         Returns:
-            Fastest plan.
+            Plan with the shortest mean time from the prompt to the longest sequence.
 
         Raises:
             RuntimeError: If no split fits.
         """
         total = len(self.blocks.layers)
+        tokens = (min(prompt_tokens, max_tokens), max_tokens)
         # A worker also blocks the workers that share its memory.
         bits = {costs.worker: 1 << pos for pos, costs in enumerate(self.workers)}
         blocked = [bits[c.worker] | sum(bits.get(other, 0) for other in c.excludes) for c in self.workers]
@@ -266,12 +288,12 @@ class PlacementCosts:
                     if used & (1 << bit):
                         continue
                     first = not stages
-                    stage = self._stage(costs, start, total, first=first, last=True, max_tokens=max_tokens)
+                    stage = self._stage(costs, start, total, first=first, last=True, tokens=tokens)
                     step_ms = before_ms + stage.step_ms
                     if stage.used_bytes <= costs.capacity_bytes and (best is None or step_ms < best[0]):
                         best = (step_ms, (*stages, stage))
                     for stop in range(start if first else start + 1, total + 1):
-                        stage = self._stage(costs, start, stop, first=first, last=False, max_tokens=max_tokens)
+                        stage = self._stage(costs, start, stop, first=first, last=False, tokens=tokens)
                         if stage.used_bytes > costs.capacity_bytes:
                             break
                         key = (used | blocked[bit], stop)
@@ -281,7 +303,7 @@ class PlacementCosts:
             states = following
         if best is None:
             need = self.blocks.first_bytes + sum(self.blocks.layer_bytes) + self.blocks.last_bytes - self.blocks.shared_bytes
-            need += self._cache_bytes(0, total, max_tokens)
+            need += int(sum(self._cached_tokens(0, total, max_tokens))) * self.cache_token_bytes * self.batch_size
             have = ", ".join(f"{costs.name} {costs.capacity_bytes / 1e9:.1f} GB" for costs in self.workers)
             raise RuntimeError(
                 f"No split fits: the weights and the cache need {need / 1e9:.1f} GB, "
@@ -633,20 +655,40 @@ def _probe_orders(lengths: Mapping[int, tuple[int, int]]) -> list[list[tuple[int
     return orders
 
 
-def solve_worker_costs(samples: Sequence[StageSample]) -> tuple[float, float, float, float]:
+def solve_worker_costs(costs: WorkerCosts, samples: Sequence[StageSample], cache_step_bytes: int) -> WorkerCosts:
     """Calculate the costs of one worker from its measured stages.
 
     Args:
-        samples: Stages of one worker.
+        costs: Worker with its name and its free memory.
+        samples: Stages of this worker.
+        cache_step_bytes: Memory of the temporary tensors for each token, when the samples have only
+            one cache length.
 
     Returns:
-        Milliseconds for a stage, a layer, the head, and the messages.
+        Worker with its costs.
     """
-    rows = torch.tensor([[1.0, float(s.layers), float(s.head)] for s in samples], dtype=torch.float64)
+    lengths = sorted({s.tokens for s in samples})
+    both = len(lengths) > 1
+    rows = [[1.0, float(s.layers), float(s.head)] for s in samples]
+    if both:
+        rows = [[*row, s.tokens / lengths[-1], s.layers * s.tokens / lengths[-1]] for row, s in zip(rows, samples, strict=True)]
     times = torch.tensor([[s.run_ms] for s in samples], dtype=torch.float64)
-    solution = torch.linalg.lstsq(rows, times, driver="gelsd").solution.flatten().clamp(min=0.0)
-    stage_ms, layer_ms, head_ms = (float(v) for v in solution)
-    return stage_ms, layer_ms, head_ms, statistics.median(s.message_ms for s in samples)
+    solution = torch.linalg.lstsq(torch.tensor(rows, dtype=torch.float64), times, driver="gelsd").solution
+    stage_ms, layer_ms, head_ms, *growth = (float(v) for v in solution.flatten().clamp(min=0.0))
+    short = max(s.step_bytes for s in samples if s.tokens == lengths[0])
+    long = max(s.step_bytes for s in samples if s.tokens == lengths[-1])
+    token_bytes = max(0.0, (long - short) / (lengths[-1] - lengths[0])) if both else float(cache_step_bytes)
+    return replace(
+        costs,
+        stage_ms=stage_ms,
+        layer_ms=layer_ms,
+        head_ms=head_ms,
+        message_ms=statistics.median(s.message_ms for s in samples),
+        stage_token_ms=growth[0] / lengths[-1] if both else 0.0,
+        layer_token_ms=growth[1] / lengths[-1] if both else 0.0,
+        step_bytes=max(0, math.ceil(short - token_bytes * lengths[0])),
+        step_token_bytes=token_bytes,
+    )
 
 
 def _copy_without_weights(model: torch.nn.Module) -> torch.nn.Module:
@@ -785,16 +827,44 @@ def _fill_weights(model: torch.nn.Module, device_map: Mapping[str, str]) -> None
     apply_heterogeneous_dispatch(model, device_map)
 
 
+def _lengthen_cache(cache: Any, copies: int) -> bool:
+    """Add copies of the prompt to a cache, which is faster than a long prompt.
+
+    Args:
+        cache: Cache of a model, with the ``update`` method of ``transformers``.
+        copies: Number of copies to add.
+
+    Returns:
+        Whether the cache is longer now.
+    """
+    layers = getattr(cache, "layers", None) or []
+    tensors = [t for layer in layers for t in (getattr(layer, "keys", None), getattr(layer, "values", None))]
+    states = [t for t in tensors if isinstance(t, torch.Tensor) and t.ndim == 4]
+    if not callable(getattr(cache, "update", None)) or not states or len(states) != len(tensors):
+        return False
+    for idx, pair in enumerate(zip(states[::2], states[1::2], strict=True)):
+        # The result of cat stays on the worker of its inputs.
+        cache.update(torch.cat([pair[0]] * copies, dim=2), torch.cat([pair[1]] * copies, dim=2), idx)
+    return True
+
+
 def _time_stages(
-    model: torch.nn.Module, split: Sequence[tuple[int, int]], batch_size: int, vocab_size: int
+    model: torch.nn.Module,
+    split: Sequence[tuple[int, int]],
+    batch_size: int,
+    vocab_size: int,
+    max_tokens: int,
+    spare_layer_bytes: int,
 ) -> tuple[list[StageSample], int]:
-    """Decode some tokens and measure each stage.
+    """Decode some tokens with a short and with a long cache, and measure each stage.
 
     Args:
         model: Test model with weights.
         split: Worker and number of layers of each stage.
         batch_size: Number of sequences.
         vocab_size: Number of token IDs.
+        max_tokens: Length of the long cache.
+        spare_layer_bytes: Free memory for each layer. The long cache is shorter if it does not fit.
 
     Returns:
         Samples and the cache bytes of one layer for one token of one sequence.
@@ -816,46 +886,89 @@ def _time_stages(
         return torch.randint(0, vocab_size, (batch_size, count), generator=generator)
 
     cache_name = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
-    with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
-        out = model(input_ids=_tokens(_PROMPT_TOKENS), use_cache=True)
-        cache = getattr(out, cache_name)
-        cache_bytes = 0
-        layer = cache.layers[0] if getattr(cache, "layers", None) else None
-        for tensor in (getattr(layer, "keys", None), getattr(layer, "values", None)):
-            if isinstance(tensor, torch.Tensor):
-                cache_bytes += int(tensor.numel()) * int(tensor.element_size()) // (_PROMPT_TOKENS * batch_size)
+    samples: list[StageSample] = []
+    cache_bytes = 0
+    copies = 0
+    while True:
+        with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
+            out = model(input_ids=_tokens(_PROMPT_TOKENS), use_cache=True)
+            cache = getattr(out, cache_name)
+            if copies and not _lengthen_cache(cache, copies):
+                logger.info("The planner measures only a short sequence, because it cannot make this cache longer")
+                return samples, cache_bytes
+            if not copies:
+                layer = cache.layers[0] if getattr(cache, "layers", None) else None
+                for tensor in (getattr(layer, "keys", None), getattr(layer, "values", None)):
+                    if isinstance(tensor, torch.Tensor):
+                        cache_bytes += int(tensor.numel()) * int(tensor.element_size()) // (_PROMPT_TOKENS * batch_size)
+            samples.extend(_time_steps(model, cache_name, cache, split, _tokens, _PROMPT_TOKENS * (1 + copies)))
+        # A step needs space for the cache, for its old tensors, and for other temporary tensors.
+        fits = spare_layer_bytes // max(1, 4 * cache_bytes * batch_size)
+        if copies or not cache_bytes or min(max_tokens, fits) < 4 * _PROMPT_TOKENS:
+            return samples, cache_bytes
+        copies = int(min(max_tokens, fits, _MAX_CACHE_TOKENS)) // _PROMPT_TOKENS - 1
 
-        def _step(token: torch.Tensor) -> torch.Tensor:
-            """Decode one token.
 
-            Args:
-                token: Token IDs.
+def _time_steps(
+    model: torch.nn.Module,
+    cache_name: str,
+    cache: Any,
+    split: Sequence[tuple[int, int]],
+    tokens: Callable[[int], torch.Tensor],
+    length: int,
+) -> list[StageSample]:
+    """Decode some tokens with replay and measure each stage.
 
-            Returns:
-                Next token of each sequence.
-            """
-            result = model(input_ids=token, use_cache=True, **{cache_name: cache})
-            return result.logits[:, -1].argmax(dim=-1).cpu()
+    Args:
+        model: Test model with weights.
+        cache_name: Argument of the model for the cache.
+        cache: Cache of all layers. It cannot be used after this.
+        split: Worker and number of layers of each stage.
+        tokens: Function that chooses the tokens of a step.
+        length: Number of tokens in the cache.
 
-        times: list[tuple[list[tuple[int, float]], list[tuple[int, float]]]] = []
-        with StepReplay(_step, max_record=_MAX_RECORDED_STEPS, max_steps=1024) as step:
-            for _ in range(_MAX_RECORDED_STEPS):
-                step(_tokens(1))
-                if step.replaying:
-                    break
-            if not step.replaying:
-                raise RuntimeError(f"The decode step cannot be measured, because replay does not support it: {step.reason}")
-            for turn in range(_WARM_STEPS + _TIMED_STEPS):
-                step(_tokens(1))
-                if turn >= _WARM_STEPS:
-                    times.append((step.segment_ms, step.message_ms))
+    Returns:
+        One sample for each stage.
+
+    Raises:
+        RuntimeError: If replay does not support the model.
+    """
+
+    def _step(token: torch.Tensor) -> torch.Tensor:
+        """Decode one token.
+
+        Args:
+            token: Token IDs.
+
+        Returns:
+            Next token of each sequence.
+        """
+        result = model(input_ids=token, use_cache=True, **{cache_name: cache})
+        return result.logits[:, -1].argmax(dim=-1).cpu()
+
+    times: list[tuple[list[tuple[int, float]], list[tuple[int, float]]]] = []
+    recorded = 0
+    with StepReplay(_step, max_record=_MAX_RECORDED_STEPS, max_steps=1024) as step:
+        while recorded < _MAX_RECORDED_STEPS and not step.replaying:
+            step(tokens(1))
+            recorded += 1
+        if not step.replaying:
+            raise RuntimeError(f"The decode step cannot be measured, because replay does not support it: {step.reason}")
+        for turn in range(_WARM_STEPS + _TIMED_STEPS):
+            step(tokens(1))
+            if turn >= _WARM_STEPS:
+                times.append((step.segment_ms, step.message_ms))
+        step.track_memory = True
+        step(tokens(1))
+        step_bytes = step.segment_bytes
 
     samples: list[StageSample] = []
     for pos, (worker, layers) in enumerate(split):
         run_ms = statistics.median(sum(ms for w, ms in segments if w == worker) for segments, _messages in times)
         message_ms = statistics.median(sum(ms for w, ms in messages if w == worker) for _segments, messages in times)
-        samples.append(StageSample(worker, layers, pos == len(split) - 1, run_ms, message_ms))
-    return samples, cache_bytes
+        used = max((size for w, size in step_bytes if w == worker), default=0)
+        samples.append(StageSample(worker, layers, pos == len(split) - 1, run_ms, message_ms, length, used))
+    return samples
 
 
 def _drop_locals(exc: BaseException) -> None:
@@ -875,16 +988,19 @@ def _drop_locals(exc: BaseException) -> None:
 def measure_placement(
     model: Any,
     *,
+    max_tokens: int = 2048,
     batch_size: int = 1,
     max_memory: Mapping[Any, Any] | None = None,
     dtype: torch.dtype | None = None,
 ) -> PlacementCosts:
     """Measure what a layer, the head, and the messages cost on each worker.
 
-    Short test models with random weights run on the workers. They are freed at the end.
+    Short test models with random weights run on the workers, with a short and with a long cache.
+    They are freed at the end.
 
     Args:
         model: Model, ``transformers`` configuration, or name of a checkpoint. No weights are read.
+        max_tokens: Longest sequence. The long cache of the test has this length, but at most 4096 tokens.
         batch_size: Number of sequences that will run together.
         max_memory: Optional limit for each worker, for example ``{"rtx": "12GiB", "mac": None}``.
             ``None`` as a value is the free memory. Workers that are not in it are not used.
@@ -920,13 +1036,17 @@ def measure_placement(
     vocab_size = int(getattr(embedding, "num_embeddings", 2))
     samples: list[StageSample] = []
     cache_bytes = 0
+    other_bytes = max(blocks.first_bytes, blocks.last_bytes)
+    if len(candidates) == 1:
+        other_bytes = blocks.first_bytes + blocks.last_bytes - blocks.shared_bytes
+    spare = min((c.capacity_bytes - other_bytes) // lengths[c.worker][1] - layer_bytes for c in candidates)
     for split in _probe_orders(lengths):
         test = _test_model(full, list_name, usual, sum(count for _worker, count in split))
         try:
             # The random weights do not change the random numbers of the caller.
             with torch.random.fork_rng(devices=[]):
                 _fill_weights(test, _device_map(model_blocks(test, list_name, after), split))
-                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size)
+                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, max_tokens, spare)
             samples.extend(found)
         except Exception as exc:
             _drop_locals(exc)
@@ -938,9 +1058,10 @@ def measure_placement(
 
     costs: list[WorkerCosts] = []
     for c in candidates:
-        solved = solve_worker_costs([sample for sample in samples if sample.worker == c.worker])
         excludes = tuple(other.worker for other in candidates if _same_memory(c, other))
-        costs.append(WorkerCosts(c.worker, c.name, c.capacity_bytes, *solved, excludes=excludes))
+        empty = WorkerCosts(c.worker, c.name, c.capacity_bytes, 0.0, 0.0, 0.0, 0.0, excludes=excludes)
+        found = [sample for sample in samples if sample.worker == c.worker]
+        costs.append(solve_worker_costs(empty, found, _LONG_STAGE * cache_bytes * batch_size))
     return PlacementCosts(blocks, tuple(costs), layer_bytes, cache_bytes, batch_size, tuple(samples))
 
 
@@ -948,6 +1069,7 @@ def plan_placement(
     model: Any,
     *,
     max_tokens: int = 2048,
+    prompt_tokens: int = 0,
     batch_size: int = 1,
     max_memory: Mapping[Any, Any] | None = None,
     dtype: torch.dtype | None = None,
@@ -958,7 +1080,8 @@ def plan_placement(
 
     Args:
         model: Model, ``transformers`` configuration, or name of a checkpoint. No weights are read.
-        max_tokens: Longest sequence, including the prompt, for the size of the cache.
+        max_tokens: Longest sequence, including the prompt.
+        prompt_tokens: Usual length of the prompt. The plan has the shortest mean time from there to ``max_tokens``.
         batch_size: Number of sequences that will run together.
         max_memory: Optional limit for each worker. Workers that are not in it are not used.
         dtype: Type of the weights, or ``None`` for the type in the configuration.
@@ -971,8 +1094,8 @@ def plan_placement(
         ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
             ``max_memory`` is not valid.
     """
-    costs = measure_placement(model, batch_size=batch_size, max_memory=max_memory, dtype=dtype)
-    return costs.plan(max_tokens=max_tokens)
+    costs = measure_placement(model, max_tokens=max_tokens, batch_size=batch_size, max_memory=max_memory, dtype=dtype)
+    return costs.plan(max_tokens=max_tokens, prompt_tokens=prompt_tokens)
 
 
 __all__ = [

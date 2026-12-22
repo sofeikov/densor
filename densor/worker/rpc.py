@@ -494,7 +494,8 @@ class DensorWorker(
                 if trace is None:
                     raise ValueError(f"Unknown replay trace {req['trace_id']}")
                 sizes = [int(n) for n in req.get("sizes", [])]
-                return trace.run(int(req["segment"]), int(req["step"]), sizes, payload)
+                track = bool(req.get("track_memory", False))
+                return trace.run(int(req["segment"]), int(req["step"]), sizes, payload, track_memory=track)
             if cmd == RpcCommand.REPLAY_DEFINE:
                 # A controller that stopped without REPLAY_DROP leaves its traces behind.
                 live = {key: t for key, t in self.replay_traces.items() if t.session_id in self.sessions}

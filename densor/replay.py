@@ -597,6 +597,8 @@ class StepReplay:
 
     ``segment_ms`` holds the worker index and the worker time of each segment of the last replayed step.
     ``message_ms`` holds the time that the controller waited for each segment in addition to that.
+    When ``track_memory`` is ``True``, ``segment_bytes`` holds the most memory that each segment used
+    in addition to the memory at its start. This makes the step slower.
     """
 
     def __init__(self, step_fn: Callable[..., torch.Tensor], *, max_record: int = 12, max_steps: int = 1 << 20) -> None:
@@ -623,6 +625,8 @@ class StepReplay:
         self._closed: bool = False
         self.segment_ms: list[tuple[int, float]] = []
         self.message_ms: list[tuple[int, float]] = []
+        self.track_memory: bool = False
+        self.segment_bytes: list[tuple[int, int]] = []
 
     @property
     def replaying(self) -> bool:
@@ -769,6 +773,7 @@ class StepReplay:
         now: dict[int, bytes] = {}
         segment_ms: list[tuple[int, float]] = []
         message_ms: list[tuple[int, float]] = []
+        segment_bytes: list[tuple[int, int]] = []
         try:
             for _level, group in itertools.groupby(enumerate(trace.segments), key=lambda item: item[1].level):
                 plans = list(group)
@@ -787,6 +792,8 @@ class StepReplay:
                         "step": self._step,
                         "sizes": [len(d) for d in data],
                     }
+                    if self.track_memory:
+                        req["track_memory"] = True
                     items.append((plan.worker, req, b"".join(data)))
                 started = time.perf_counter()
                 responses = cluster.call_rpc(items, op_name="densor::replay_step")
@@ -795,6 +802,7 @@ class StepReplay:
                     run_ms = float(resp.get("run_ms", 0.0))
                     segment_ms.append((plan.worker, run_ms))
                     message_ms.append((plan.worker, max(0.0, elapsed_ms - run_ms)))
+                    segment_bytes.append((plan.worker, int(resp.get("step_bytes", 0))))
                     offset = 0
                     for pos, size in zip(plan.outputs, resp["sizes"], strict=True):
                         now[pos] = bytes(raw[offset : offset + size])
@@ -810,6 +818,7 @@ class StepReplay:
         self._responses = now
         self.segment_ms = segment_ms
         self.message_ms = message_ms
+        self.segment_bytes = segment_bytes
         assert self._result is not None
         return torch.frombuffer(bytearray(now[trace.result]), dtype=self._result.dtype).view(self._result.shape)
 

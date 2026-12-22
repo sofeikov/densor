@@ -35,6 +35,34 @@ _VOCAB = 53
 _MIB = 1024 * 1024
 
 
+class _Cache:
+    """Cache with the methods of ``transformers`` that the planner uses."""
+
+    def __init__(self, count: int) -> None:
+        """Create an empty cache.
+
+        Args:
+            count: Number of layers.
+        """
+        self.layers: list[Any] = [SimpleNamespace(keys=None, values=None) for _ in range(count)]
+
+    def update(self, keys: torch.Tensor, values: torch.Tensor, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Add tokens to one layer.
+
+        Args:
+            keys: New keys ``[B, H, S, D]``.
+            values: New values.
+            idx: Layer.
+
+        Returns:
+            All keys and values of the layer.
+        """
+        entry = self.layers[idx]
+        entry.keys = keys if entry.keys is None else torch.cat([entry.keys, keys], dim=2)
+        entry.values = values if entry.values is None else torch.cat([entry.values, values], dim=2)
+        return entry.keys, entry.values
+
+
 class _Layer(torch.nn.Module):
     """Attention layer that knows its position in the cache."""
 
@@ -61,11 +89,9 @@ class _Layer(torch.nn.Module):
             New hidden state.
         """
         q, k, v = self.qkv(x).unsqueeze(1).chunk(3, dim=-1)
-        entry = cache.layers[self.layer_idx]
-        first = entry.keys is None
-        entry.keys = k if first else torch.cat([entry.keys, k], dim=2)
-        entry.values = v if first else torch.cat([entry.values, v], dim=2)
-        attended = F.scaled_dot_product_attention(q, entry.keys, entry.values, is_causal=first)
+        first = cache.layers[self.layer_idx].keys is None
+        keys, values = cache.update(k, v, self.layer_idx)
+        attended = F.scaled_dot_product_attention(q, keys, values, is_causal=first)
         return x + self.out(attended.squeeze(1))
 
 
@@ -103,7 +129,7 @@ class _TinyLM(torch.nn.Module):
         """
         if cache is None:
             count = self.config.num_hidden_layers
-            cache = SimpleNamespace(layers=[SimpleNamespace(keys=None, values=None) for _ in range(count)])
+            cache = _Cache(count)
         x = self.model.embed(input_ids.to(self.model.embed.weight.device))
         for layer in self.model.layers:
             x = layer(x, cache)
@@ -214,13 +240,13 @@ class PlacementSearchTests(unittest.TestCase):
     def test_cache_and_tied_weights_count(self) -> None:
         """A longer sequence needs more memory, and a tied head on the same worker needs no copy."""
         blocks = ModelBlocks(("embed",), ("l.0", "l.1"), ("head",), 50, (100, 100), 50, shared_bytes=50)
-        # Each layer needs its cache twice, because a step makes a new tensor before the old one is free.
-        fast = WorkerCosts(0, "fast", 290, 0.0, 1.0, 0.0, 0.0)
+        # A step needs 10 bytes and one more byte for each token.
+        fast = WorkerCosts(0, "fast", 290, 0.0, 1.0, 0.0, 0.0, step_bytes=10, step_token_bytes=1.0)
         slow = WorkerCosts(1, "slow", 1000, 0.0, 9.0, 0.0, 0.0)
         costs = PlacementCosts(blocks, (fast, slow), 100, cache_token_bytes=1)
         self.assertEqual([s.name for s in costs.plan(max_tokens=10).stages], ["fast"])
         self.assertEqual({s.name for s in costs.plan(max_tokens=20).stages}, {"fast", "slow"})
-        self.assertEqual(costs.predict([("fast", 2)], max_tokens=0).stages[0].used_bytes, 250)
+        self.assertEqual(costs.predict([("fast", 2)], max_tokens=0).stages[0].used_bytes, 260)
         with self.assertRaisesRegex(ValueError, "2 layers"):
             costs.predict([("fast", 1)])
         with self.assertRaisesRegex(ValueError, "not measured"):
@@ -233,9 +259,12 @@ class PlacementSearchTests(unittest.TestCase):
         model.config.sliding_window = 16
         blocks = model_blocks(model)
         self.assertEqual(blocks.layer_windows, (16, None, 16))
-        costs = PlacementCosts(blocks, (WorkerCosts(0, "w", 0, 0.0, 1.0, 0.0, 0.0),), 1, cache_token_bytes=1)
-        none, long = (costs.predict([(0, 3)], max_tokens=n).stages[0].used_bytes for n in (0, 1000))
-        self.assertEqual(long - none, 2 * (16 + 1000 + 16))
+        costs = PlacementCosts(blocks, (WorkerCosts(0, "w", 0, 0.0, 0.0, 0.0, 0.0, layer_token_ms=1.0),), 1, cache_token_bytes=1)
+        none, long = (costs.predict([(0, 3)], max_tokens=n) for n in (0, 1000))
+        self.assertEqual(long.stages[0].used_bytes - none.stages[0].used_bytes, 16 + 1000 + 16)
+        # The mean time is the time at the mean length of 500 tokens.
+        self.assertEqual(long.step_ms, 16 + 500 + 16)
+        self.assertEqual(costs.predict([(0, 3)], max_tokens=1000, prompt_tokens=800).step_ms, 16 + 900 + 16)
 
     def test_workers_with_the_same_memory_are_not_added(self) -> None:
         """Two workers that count the same free memory cannot share a model."""
@@ -265,12 +294,18 @@ class PlacementSearchTests(unittest.TestCase):
                 for pos, (w, layers) in enumerate(split):
                     stage, layer, head = truth[w]
                     last = pos == count - 1
-                    samples.append(StageSample(w, layers, last, stage + layers * layer + head * last, 1.5))
+                    for tokens in (20, 2000):
+                        run_ms = stage + 0.004 * tokens + layers * (layer + 0.001 * tokens) + head * last
+                        samples.append(StageSample(w, layers, last, run_ms, 1.5, tokens, 50 + 3 * tokens - 10 * (layers < 6)))
             for w, expected in truth.items():
-                found = solve_worker_costs([s for s in samples if s.worker == w])
+                empty = WorkerCosts(w, f"w{w}", 7, 0.0, 0.0, 0.0, 0.0)
+                found = solve_worker_costs(empty, [s for s in samples if s.worker == w], 0)
                 with self.subTest(count=count, worker=w):
-                    for a, b in zip(found, (*expected, 1.5), strict=True):
+                    times = (found.stage_ms, found.layer_ms, found.head_ms, found.message_ms, found.stage_token_ms, found.layer_token_ms)
+                    for a, b in zip(times, (*expected, 1.5, 0.004, 0.001), strict=True):
                         self.assertAlmostEqual(a, b, places=6)
+                    self.assertAlmostEqual(found.step_token_bytes, 3.0)
+                    self.assertIn(found.step_bytes, (40, 50))
 
     def test_free_memory(self) -> None:
         """A budget is the limit. Without a budget, other programs on a shared memory count too."""
@@ -336,12 +371,15 @@ class PlacementMeasurementTests(unittest.TestCase):
         prompt = torch.tensor([[4, 9, 2]])
         expected = model.decode(prompt, 6)
         with LocalCluster(num_workers=2, device=Backend.CPU):
-            costs = densor.measure_placement(model)
+            costs = densor.measure_placement(model, max_tokens=256)
             gc.collect()
             self.assertEqual(len(densor.RUNTIME._storages), 0)
             self.assertTrue(all(p.device.type == Backend.CPU for p in model.parameters()))
             self.assertEqual(costs.cache_token_bytes, 2 * 16 * 4)
-            self.assertEqual(len(costs.samples), 6)
+            self.assertEqual([s.tokens for s in costs.samples], [16, 16, 256, 256] * 3)
+            # The old and the new cache of a layer exist together, so a longer cache needs more memory in a step.
+            for c in costs.workers:
+                self.assertGreaterEqual(c.step_token_bytes, 2 * 16 * 4)
             self.assertTrue(all(s.run_ms > 0 and s.message_ms > 0 for s in costs.samples))
 
             split = costs.predict([(1, 2), (0, 3)])
@@ -386,14 +424,13 @@ class PlacementMeasurementTests(unittest.TestCase):
         model = _TinyLM(layers=10)
         blocks = model_blocks(model)
         layer = blocks.layer_bytes[0]
-        small = blocks.last_bytes + 4 * layer
-        large = blocks.first_bytes + 9 * layer
+        # The small worker has space for the embedding, the head, and less than three layers.
+        small = blocks.first_bytes + blocks.last_bytes + 3 * layer - 100
         with LocalCluster(num_workers=2, device=Backend.CPU):
-            plan = densor.plan_placement(model, max_tokens=1, max_memory={0: large, 1: small})
-            self.assertEqual({stage.worker for stage in plan.stages}, {0, 1})
-            tight = blocks.first_bytes + blocks.last_bytes + 2 * layer + 3000
-            plan = densor.plan_placement(_TinyLM(layers=2), max_tokens=1, max_memory={0: tight})
-            self.assertEqual([stage.worker for stage in plan.stages], [0])
+            for limits in ({0: "1MiB", 1: small}, {0: small}, {0: 10, 1: small}):
+                with self.subTest(limits=limits):
+                    costs = densor.measure_placement(model, max_tokens=1, max_memory=limits)
+                    self.assertEqual([c.worker for c in costs.workers], [w for w, limit in limits.items() if limit != 10])
 
     def test_local_workers_share_the_memory(self) -> None:
         """Workers on one host are not added, unless the user gives each one a limit."""
