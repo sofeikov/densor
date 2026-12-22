@@ -53,7 +53,7 @@ function mountDispatchTracer(root) {
       cudaWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
       mpsWork: "mmap worker-local safetensors slice -> Tier-0 VRAM / Tier-1 RAM / Tier-2 NVMe",
       stages: [
-        "densor.enable_hf() idempotently patches transformers/accelerate/peft for uniform densor:0, heterogeneous device_map (densor:worker:*, cpu, disk), FP8/BNB/GPTQ/AWQ quantization, PEFT/LoRA, and safe streamed legacy .bin loading; non-densor calls pass through untouched.",
+        "densor.enable_hf() idempotently patches transformers/accelerate/peft for uniform densor:0, heterogeneous device_map (densor:worker:*, cpu, disk; each layer runs on the worker that holds its weights), FP8/BNB/GPTQ/AWQ quantization, PEFT/LoRA, and safe streamed legacy .bin loading; non-densor calls pass through untouched.",
         "Controller reads config + only each .safetensors JSON header/metadata (or subfolder/variant/index; no full-file mmap), plans dim-0 row slices, and instantiates a meta-device skeleton.",
         "Bounded LOAD_SHARDS RPCs (metadata only, no tensor payloads) are dispatched in parallel per worker.",
         "Each worker reads only its assigned dim-0 rows via safetensors.safe_open (or coalesced parallel HTTP Range requests for HTTP/S3/HF URLs) directly into Tier-0/Tier-1/Tier-2; local-only files missing on remote workers fan out via donor/seed P2P scatter.",

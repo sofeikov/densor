@@ -35,7 +35,7 @@ Limits:
 
 - **Pinned tensor:** a tensor that the user placed on one worker. Its `StorageEntry.placement` starts with `Worker(`. *Example:* `model.layers.12.mlp.up_proj.weight` with `device_map` target `densor:worker:1`.
 - **Home worker:** the worker that runs an operation.
-- **Stage worker:** the home worker of the last operation that used a pinned tensor in the current thread. *Example:* after the first `rms_norm` of layer 12, the stage worker is 1.
+- **Stage worker:** the worker of the pinned tensor in the last such operation of the current thread, until the stage ends. *Example:* after the first `rms_norm` of layer 12, the stage worker is 1.
 - **Replica:** a cached copy of a tensor on another worker.
 
 ## 4. Alignment Step
@@ -48,13 +48,13 @@ The step does nothing when the cluster has one worker or when no tensor was ever
 
 The first rule that applies is used:
 
-1. The operation writes into a tensor on one worker: that worker. The write must reach the original tensor.
+1. The operation writes into a tensor on one worker: that worker. The write must reach the original tensor. PyTorch sends `a.add_(b)` as `add(a, b, out=a)`, so an `out=` tensor counts as written in place when it is pinned, is a partial view, or shares storage with an operand. A fresh output buffer does not count.
 2. An operand is pinned: the worker of the largest pinned operand.
 3. All operands are on one worker: that worker. Nothing moves.
-4. A stage worker is set and an operand is on it: the stage worker.
-5. No home worker. The handler runs as before.
+4. An operand is split, and nothing is pinned: the stage worker, if it holds an operand at least as large as each split one. If not, there is no home worker, and the handler runs as before. This keeps a large split table, such as an embedding, split.
+5. Each operand is on one worker, but not on the same one: the worker that needs the fewest bytes moved. The stage worker is preferred when it holds an operand and needs at most 64 KiB, or at most 4 times the bytes of the best worker.
 
-*Example:* `mm(hidden, weight)` has `hidden` on worker 0 and the pinned `weight` on worker 1. Rule 2 selects worker 1. `hidden` moves, and the stage worker becomes 1. The later `add(residual, mlp_out)` has no pinned operand. Rule 4 selects worker 1, and only `residual` moves.
+*Example:* `mm(hidden, weight)` has `hidden` on worker 0 and the pinned `weight` on worker 1. Rule 2 selects worker 1. `hidden` moves, and the stage worker becomes 1. The later `add(residual, mlp_out)` has no pinned operand. Rule 5 selects worker 1, and only `residual` moves. If a user keeps a 1 MB key-value cache on worker 0, attention runs there, and only the small query moves.
 
 ### 4.2 Moving an operand
 
@@ -68,30 +68,44 @@ The first rule that applies is used:
 
 Replicas are stored on the `StorageEntry` of the source. The residual connection, the rotary `cos` and `sin`, and the attention mask are used by several operations of a stage, but each one moves once.
 
-- A replica is freed with its source.
+- A replica is freed with its source, or when the stage ends (section 4.5). A long-lived tensor does not hold extra memory on other workers.
+- A source has at most 8 cached slices. The oldest one is dropped first.
+- An explicit copy between workers does not leave a replica.
 - An operation that writes into a storage drops its replicas first. The operator schema tells which arguments are written, so this includes in-place operations, `out=` arguments, and list arguments of `_foreach` and fused optimizer operations.
 - A rebind of the storage creates a new `StorageEntry`, which has no replicas.
 
 ### 4.4 New tensors
 
-While a stage worker is set, a new tensor goes to the stage worker. Without this rule, each output buffer is allocated on worker 0, freed, and allocated again on worker 1.
+During a stage, a new tensor that would have one shard goes to the stage worker. In cached decode of one sequence, almost all outputs have one row, so they are allocated in the right place.
 
-The stage worker is cleared when the controller reads a tensor value, which ends a decode step. A tensor that the user creates after that is placed as before.
+A tensor that is split by default stays split. The allocation callback cannot tell an output buffer from a tensor that the user creates. If all new tensors went to the stage worker, a second model or the optimizer state could fill that worker. The cost is small: a multi-row output buffer is allocated split, and then replaced on the home worker.
+
+### 4.5 End of a stage
+
+A stage ends for all threads, and all replicas are dropped, when:
+
+- the controller reads a tensor value, which ends a decode step;
+- an operation fails;
+- the runtime connects to a cluster.
+
+The runtime keeps one epoch number. Each thread stores its stage worker together with the epoch, and a stage with an old epoch is ignored. This also ends the stage of the autograd thread.
 
 ## 5. Errors and Concurrency
 
-- The stage worker is thread-local. Two threads that run different models do not affect each other.
+- Each thread has its own stage worker, so two threads can run different models. A value read in one thread also ends the stage of the other. This can cause an extra move, but it does not change results.
+- A worker can report a failed upload after the replica is cached. Replicas are dropped after each error, so the next try sends the data again.
 - A P2P transfer waits for the queued operations of both workers. An error of an earlier operation is raised at that point, as at every synchronization point.
-- When a P2P transfer fails, the controller path is used.
+- When a P2P transfer fails, the controller path is used. Workers that cannot reach each other make each try wait for about 2 seconds. P2P is therefore paused for that group of workers for 30 seconds, and the pause doubles with each new failure, up to 10 minutes. A successful transfer or a new topology ends the pause.
 - Alignment happens below autograd. Gradients go to the original tensors.
 - If the native handler does not support the operation, the CPU fallback gets the original arguments, so its write-back reaches the original tensors.
 
 ## 6. Edge Cases
 
-- **Tied weights:** `lm_head` can share its weight with `embed_tokens` on worker 0. The weight is pinned, so the final hidden state moves back to worker 0. This costs a few KB per token and no extra memory.
+- **Tied weights:** `lm_head` can share its weight with `embed_tokens`. When both have the same target, the final hidden state moves to that worker. When the targets differ, the loader makes a copy, as before.
 - **Batch input:** an input with two or more rows can be split over the workers. It is collected on the home worker when a pinned operation uses it.
 - **Dtype views:** a view with another dtype than its storage is not moved. The handler runs as before.
 - **Write target on several workers:** the operation is not aligned.
+- **Optimizer state:** `zeros_like(param)` follows the default split, not the worker of `param`. Training gives correct results, but the state update still crosses workers.
 
 ## 7. Compatibility
 
@@ -102,5 +116,20 @@ There is no change to the wire format or the worker. Even splits and single-work
 1. **Placement:** in a two-stage model, every compute command of a layer runs on the worker of its weights, and the controller sends no weight.
 2. **Results:** forward, cached decode, and backward results equal the CPU results.
 3. **Replicas:** a tensor used by several operations moves once. A write to the source is visible in the next operation.
-4. **No regression:** an unpinned model sends the same commands as before.
-5. **Real model:** `scripts/benchmark_decode.py --placement pipeline` on two CUDA workers and on the RTX + Mac cluster. Tokens must equal native CUDA with 0 CPU fallbacks.
+4. **No regression:** an unpinned model sends the same commands as before. A second model and optimizer state stay split.
+5. **Faults:** a failed upload does not break the next try, and unreachable peers cost one failed try per pause.
+6. **Real model:** `scripts/benchmark_decode.py --placement pipeline` on two CUDA workers and on the RTX + Mac cluster. Tokens must equal native CUDA with 0 CPU fallbacks.
+
+## 9. Results
+
+Measured with `scripts/benchmark_decode.py` on `Qwen/Qwen2.5-0.5B` (`bfloat16`, 6-token prompt), with 12 layers on each worker. "Before" is the parent change, [worker hot path](worker-hot-path-and-cached-decode.md). All tokens equal native CUDA, with 0 CPU fallbacks.
+
+| Placement | Before, ms/token | After, ms/token | Before, prefill ms | After, prefill ms | Payload per token |
+|---|---|---|---|---|---|
+| Native `cuda:0` | 6.4 | 6.3 | 7.1 | 7.0 | - |
+| One RTX worker | 83-84 | 88 | 157-168 | 163 | < 0.01 MB |
+| Pinned pipeline, two loopback CUDA workers | 698 | 104-109 | 1,210 | 178-184 | 1,260 MB to 0.004 MB |
+| Pinned pipeline, RTX and Mac | 20,106 | 262 | 20,648 | 279 | 1,260 MB to 0.004 MB |
+| Even split, two loopback CUDA workers | 1,597 | 1,619 | 1,700 | 1,658 | 1,976 MB |
+
+The remaining time is Python dispatch on the controller. The one-worker run and the even split have no pinned operands to move, so their differences are measurement noise.

@@ -108,6 +108,9 @@ chmod +x build.sh densor-smi
 # Placements: native, single, pipeline, even. Add --prompt-tokens 512 for a long prompt, --json for JSON:
 .venv/bin/python scripts/benchmark_decode.py --placement native --placement single
 
+# Pin half of the layers to each of two workers. Each layer runs where its weights are:
+.venv/bin/python scripts/benchmark_decode.py --placement native --placement pipeline
+
 # Prove >16 GiB PLE + Transformer + LoRA forward/backward/AdamW under strict mode:
 .venv/bin/python scripts/prove_never_oom_llm.py
 
