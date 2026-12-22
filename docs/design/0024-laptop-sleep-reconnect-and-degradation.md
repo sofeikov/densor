@@ -130,6 +130,9 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
   2. Queries all workers concurrently via `w.probe_info(timeout=timeout, force=force_probe)` (or `w.info()` when `allow_degraded=False`).
 - `heartbeat()` uses `probe_timeout` on `ONLINE` workers and calls `try_reconnect(timeout=probe_timeout)` on `DEGRADED` workers whose backoff timer has elapsed.
 - Heartbeats and reconnect probes use their own thread pool (`_control_pool`). *Example:* eight user threads wait for slow transfers and fill the compute pool. In a shared pool, no heartbeat goes out, the lease ends after 15 s, and the workers free the data of a live session.
+- A reconnect probe always opens its own socket. It never reads from the compute socket, because the reader thread waits there for replies.
+- A failed probe shuts the compute socket down. The last thread that uses the socket closes it (`_release_sock`). If another thread closes it first, the reader can stay blocked and `flush()` does not return.
+- A lost write is always reported. `cluster_info()` shows the worker as degraded and keeps the deferred error for the next read. The P2P setup and the cleanup of temporary P2P shards use `call_rpc(..., flush_first=False)`, so they do not consume the error. *Example:* the link breaks during `x.add_(1)` and the worker rejoins after 0.1 s. `x.cpu()` raises an error and does not return the old values.
 - `probe_degraded(force=False, timeout=None)` probes only degraded workers and returns the names of workers that hot-rejoined.
 - `handle_rejoin_beacon(beacon, allow_endpoint_update=False)` matches a worker by name or endpoint, resets its backoff timer, optionally updates `(host, port)` only when explicitly allowed and HMAC-verified, and triggers an immediate reconnect attempt.
 - `synchronize()` skips degraded workers that have no pending async operations so it does not stall for 60 s (while still raising pending errors or raising `ConnectionError` when every worker is degraded).
@@ -144,6 +147,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 - `_plan_shards()` partitions new tensor allocations across `cluster.online_worker_indices()` when at least one worker is online. Once a sleeping worker hot-rejoins, new allocations automatically expand back across all online workers.
 - `sweep_freed()` and `empty_cache()` skip degraded workers so garbage collection never stalls or fills dead queues.
 - `_heartbeat_loop()` sends the heartbeats and drives `cluster.probe_degraded()` when any worker is degraded. It has its own thread, because the sweeper can wait behind a long operation to send a `FREE`.
+- `_schedule_p2p_reconfigure()` uses its own lock. `connect(lease_ttl_s=...)` holds the runtime lock while it waits for the reply that calls this method.
 - A node-event callback schedules asynchronous `_configure_p2p()` whenever a worker emits `NodeEventKind.REJOINED`.
 - When `rejoin_listen_port` (or `DENSOR_REJOIN_PORT`) is `> 0`, the runtime starts a background `RejoinListener` wired to `cluster.handle_rejoin_beacon(...)`.
 
@@ -214,6 +218,9 @@ Add `tests/test_reconnect_degradation.py` covering:
    - A worker that computes for longer than `probe_timeout` and the lease TTL stays `ONLINE`, keeps its lease, and returns the correct result.
    - A heartbeat after a restart replaces the dead idle compute socket before the next operation.
    - Heartbeats continue while the compute pool is full and while the sweeper is blocked.
+   - A write that is lost in a short network break raises an error after the automatic rejoin.
+   - `connect(lease_ttl_s=...)` returns while a worker is degraded.
+   - `flush()` ends with an error when a probe gives up on a worker that holds a request.
    - `WorkerError` propagates through `densor.cluster_info()` even with `allow_degraded=True`.
 7. P2P `PeerLink` single transparent reconnect on stale socket and `ControllerP2P.configure()` degraded mode + recovery.
 8. `densor-smi` (91-column `DEGRADED` invariants), `device_module.format_status()`, `nvml_shim/state_updater.py` (4 KiB header ordering and degraded counts), and `densor-dashboard` (`/api/cluster`, `/api/events`, topology graph).
