@@ -132,6 +132,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 - Heartbeats and reconnect probes use their own thread pool (`_control_pool`). *Example:* eight user threads wait for slow transfers and fill the compute pool. In a shared pool, no heartbeat goes out, the lease ends after 15 s, and the workers free the data of a live session.
 - A reconnect probe always opens its own socket. It never reads from the compute socket, because the reader thread waits there for replies.
 - A failed probe shuts the compute socket down. The last thread that uses the socket closes it (`_release_sock`). If another thread closes it first, the reader can stay blocked and `flush()` does not return.
+- `PeerLink.close()` shuts the socket down before it takes the send lock. A worker therefore stops at once, also when a peer accepted the connection and does not answer.
 - A lost write is always reported. `cluster_info()` shows the worker as degraded and keeps the deferred error for the next read. The P2P setup and the cleanup of temporary P2P shards use `call_rpc(..., flush_first=False)`, so they do not consume the error. *Example:* the link breaks during `x.add_(1)` and the worker rejoins after 0.1 s. `x.cpu()` raises an error and does not return the old values.
 - `probe_degraded(force=False, timeout=None)` probes only degraded workers and returns the names of workers that hot-rejoined.
 - `handle_rejoin_beacon(beacon, allow_endpoint_update=False)` matches a worker by name or endpoint, resets its backoff timer, optionally updates `(host, port)` only when explicitly allowed and HMAC-verified, and triggers an immediate reconnect attempt.
@@ -221,6 +222,7 @@ Add `tests/test_reconnect_degradation.py` covering:
    - A write that is lost in a short network break raises an error after the automatic rejoin.
    - `connect(lease_ttl_s=...)` returns while a worker is degraded.
    - `flush()` ends with an error when a probe gives up on a worker that holds a request.
+   - A worker shuts down at once while a peer link waits for a silent peer.
    - `WorkerError` propagates through `densor.cluster_info()` even with `allow_degraded=True`.
 7. P2P `PeerLink` single transparent reconnect on stale socket and `ControllerP2P.configure()` degraded mode + recovery.
 8. `densor-smi` (91-column `DEGRADED` invariants), `device_module.format_status()`, `nvml_shim/state_updater.py` (4 KiB header ordering and degraded counts), and `densor-dashboard` (`/api/cluster`, `/api/events`, topology graph).

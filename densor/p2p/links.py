@@ -90,6 +90,7 @@ class PeerLink:
         self.peer_compression: WireCompression = WireCompression.OFF
         self.sock: socket.socket | None = None
         self.send_lock: threading.Lock = threading.Lock()
+        self._handshake_sock: socket.socket | None = None
         self._closed: bool = False
         self.backoff: BackoffPolicy = BackoffPolicy.from_env()
         self.reconnect_count: int = 0
@@ -99,8 +100,18 @@ class PeerLink:
         self._next_retry_mono: float = 0.0
 
     def close(self) -> None:
-        """Close the underlying socket, if open."""
+        """Close the underlying socket, if open.
+
+        A thread can hold ``send_lock`` while it waits for a peer that does not answer. The shutdown
+        wakes that thread, so that this method does not wait for the socket timeout.
+        """
         self._closed = True
+        for active in (self._handshake_sock, self.sock):
+            if active is not None:
+                try:
+                    active.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
         with self.send_lock:
             sock = self.sock
             self.sock = None
@@ -119,7 +130,10 @@ class PeerLink:
         """
         connect_timeout_s = min(self.timeout_s, resolve_connect_timeout_s())
         sock = socket.create_connection((self.host, self.port), timeout=max(0.05, connect_timeout_s))
+        self._handshake_sock = sock
         try:
+            if self._closed:
+                raise OSError(f"P2P link to peer {self.peer_id} is closed")
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             enable_tcp_keepalive(sock)
             sock.settimeout(self.timeout_s)
@@ -153,6 +167,8 @@ class PeerLink:
         except Exception:
             _close_socket_quietly(sock)
             raise
+        finally:
+            self._handshake_sock = None
 
     def connect(self) -> None:
         """Establish the outbound peer connection if not already open.
