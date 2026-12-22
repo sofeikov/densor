@@ -326,7 +326,6 @@ class _QueuedCommand:
     call_site: CallSite | None
     batchable: bool
     sync: bool = False
-    is_heartbeat: bool = False
     attempt: int = 0
     done_event: threading.Event | None = None
     result: tuple[dict[str, Any], bytes] | None = None
@@ -454,6 +453,8 @@ class WorkerClient:
         self._lock: threading.Lock = threading.Lock()
         self._sock_lock: threading.Lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._control_lock: threading.Lock = threading.Lock()
+        self._control_sock: socket.socket | None = None
         self._state_lock: threading.Lock = threading.Lock()
         self._writer_cond: threading.Condition = threading.Condition(self._state_lock)
         self._reader_cond: threading.Condition = threading.Condition(self._state_lock)
@@ -482,6 +483,7 @@ class WorkerClient:
         self.evictions_observed: int = 0
         self.status: WorkerStatus = WorkerStatus.ONLINE
         self.last_seen_at: float | None = None
+        self._last_seen_mono: float = 0.0
         self.degraded_since: float | None = None
         self.last_error: str | None = None
         self.disconnect_count: int = 0
@@ -542,6 +544,7 @@ class WorkerClient:
         if last_wake_at is not None:
             self._last_wake_at = float(last_wake_at)
         self.last_seen_at = now
+        self._last_seen_mono = time.monotonic()
         self.degraded_since = None
         self.last_error = None
         self.reconnect_attempts = 0
@@ -672,6 +675,7 @@ class WorkerClient:
         old_ep = f"{self.host}:{self.port}"
         self.host = new_host
         self.port = new_port
+        self._close_control_sock()
         self._close_current_sock()
         with self._state_lock:
             self._next_retry_mono = 0.0
@@ -709,6 +713,122 @@ class WorkerClient:
                 sock_to_close.close()
             except OSError:
                 pass
+
+    def _close_control_sock(self) -> None:
+        """Close the control connection, if open."""
+        with self._sock_lock:
+            sock = self._control_sock
+            self._control_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+    def _control_call(self, req: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        """Run a payload-free RPC on the control connection of this worker.
+
+        Heartbeats and probes use a connection of their own. A long operation on the compute
+        connection therefore cannot delay them, and a probe that times out does not close the
+        socket that the operation needs.
+
+        Args:
+            req: Command header dictionary.
+            timeout: Limit in seconds for the dial and for each reply.
+
+        Returns:
+            Response header dictionary.
+
+        Raises:
+            WorkerError: If the worker returns an application error.
+            OSError: If the worker cannot be reached or does not answer in time.
+        """
+        started_mono = time.monotonic()
+        redialed = False
+        with self._control_lock:
+            for attempt in range(2):
+                with self._sock_lock:
+                    sock = self._control_sock
+                reused = sock is not None
+                try:
+                    if sock is None:
+                        sock = self._connect(timeout_override=timeout)
+                        with self._sock_lock:
+                            self._control_sock = sock
+                        self._authenticate_on_sock(sock)
+                    sock.settimeout(timeout)
+                    t0 = time.perf_counter()
+                    tx_bytes = send_frame_counted(sock, req, b"")
+                    resp, resp_payload, rx_bytes = recv_frame_counted(sock)
+                    break
+                except _TRANSPORT_ERRORS as exc:
+                    self._close_control_sock()
+                    with self._state_lock:
+                        compute_answered = self._last_seen_mono > started_mono
+                        closed = self._closed
+                    retry = compute_answered if isinstance(exc, TimeoutError) else reused
+                    if attempt == 1 or closed or not retry:
+                        raise
+                    redialed = reused and not isinstance(exc, TimeoutError)
+                except WorkerError:
+                    self._close_control_sock()
+                    raise
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if self._closed:
+            self._close_control_sock()
+        instance_id = resp.get("instance_id")
+        with self._state_lock:
+            restarted = bool(instance_id and self.worker_instance_id and instance_id != self.worker_instance_id)
+            compute_idle = not self._inflight
+        if restarted or (redialed and compute_idle):
+            # The network or the worker dropped the control connection, so the compute
+            # connection is dead too. Close it now, so that the next operation dials again.
+            self._close_current_sock()
+        with self._state_lock:
+            self.last_rtt_ms = round(elapsed_ms, 3)
+            self.tx_bytes_total += tx_bytes
+            self.rx_bytes_total += rx_bytes
+            self.rpc_count += 1
+            self.commands_sent += 1
+        if not resp.get("ok", False):
+            raise WorkerError(
+                self.name,
+                str(resp.get("error", "unknown error")),
+                str(resp.get("traceback", "")),
+                op_name=f"densor::{str(req['cmd']).lower()}",
+            )
+        observer = self.rpc_observer
+        if observer is not None:
+            observer(self.name, RpcCommand(req["cmd"]), 0, len(resp_payload), resp)
+        return resp
+
+    def _mark_unreachable(self, exc: BaseException) -> None:
+        """Mark the worker ``DEGRADED`` and fail its pending operations after a failed probe.
+
+        Args:
+            exc: Transport error raised by the probe.
+        """
+        self._close_control_sock()
+        self._close_current_sock()
+        self._mark_degraded(f"{type(exc).__name__}: {exc}")
+
+    def flush_while_alive(self, probe_timeout: float) -> None:
+        """Drain queued RPCs, and stop waiting only when the worker no longer answers.
+
+        Args:
+            probe_timeout: Seconds between liveness checks, and the limit for each check.
+
+        Raises:
+            OSError: If the worker stops answering before the queue is empty.
+            Exception: Re-raises the first deferred exception observed among async RPCs.
+        """
+        while True:
+            try:
+                self.flush(timeout=probe_timeout)
+                return
+            except TimeoutError:
+                self._control_call({"cmd": RpcCommand.PING}, timeout=probe_timeout)
 
     def _connect(self, timeout_override: float | None = None) -> socket.socket:
         """Open a ``TCP_NODELAY`` socket with TCP keepalive enabled to the worker.
@@ -792,6 +912,7 @@ class WorkerClient:
                 except OSError:
                     pass
             self._session_registered = False
+        self._close_control_sock()
         cur = threading.current_thread()
         if writer is not None and writer.is_alive() and cur is not writer:
             writer.join(timeout=1.0)
@@ -1117,7 +1238,7 @@ class WorkerClient:
             if c.done_event is not None:
                 c.error = exc
                 c.done_event.set()
-            elif record_async and not c.is_heartbeat and self._async_error is None:
+            elif record_async and self._async_error is None:
                 self._async_error = exc
         self._caller_cond.notify_all()
         self._writer_cond.notify_all()
@@ -1518,8 +1639,6 @@ class WorkerClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
-        is_heartbeat: bool = False,
-        wait_timeout: float | None = None,
     ) -> tuple[dict[str, Any], bytes]:
         """Submit a synchronous RPC through the active pipeline and wait for its result.
 
@@ -1528,24 +1647,16 @@ class WorkerClient:
             payload: Optional binary payload bytes.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
-            is_heartbeat: When ``True``, bypass FIFO sequence tracking and async error state.
-            wait_timeout: Optional maximum wait time in seconds before closing the hung socket.
 
         Returns:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
-
-        Raises:
-            TimeoutError: If ``wait_timeout`` expires before the worker responds.
         """
         done_evt = threading.Event()
         with self._state_lock:
             if self._closed:
                 raise ConnectionError(f"WorkerClient {self.name} is closed")
-            if is_heartbeat:
-                cmd_seq = 0
-            else:
-                self._cmd_seq_counter += 1
-                cmd_seq = self._cmd_seq_counter
+            self._cmd_seq_counter += 1
+            cmd_seq = self._cmd_seq_counter
             cmd = _QueuedCommand(
                 cmd_seq=cmd_seq,
                 req=req,
@@ -1554,37 +1665,15 @@ class WorkerClient:
                 call_site=call_site,
                 batchable=False,
                 sync=True,
-                is_heartbeat=is_heartbeat,
                 done_event=done_evt,
             )
-            if is_heartbeat:
-                self._send_queue.appendleft(cmd)
-            else:
-                self._send_queue.append(cmd)
-                if cmd_seq > self._flush_target_seq:
-                    self._flush_target_seq = cmd_seq
+            self._send_queue.append(cmd)
+            if cmd_seq > self._flush_target_seq:
+                self._flush_target_seq = cmd_seq
             self._pending_cmd_count += 1
             self._pending_payload_bytes += len(payload)
             self._writer_cond.notify()
-        if wait_timeout is not None:
-            if not done_evt.wait(timeout=max(0.05, float(wait_timeout))):
-                with self._state_lock:
-                    removed = False
-                    try:
-                        self._send_queue.remove(cmd)
-                        removed = True
-                    except ValueError:
-                        pass
-                    if removed:
-                        self._pending_cmd_count = max(0, self._pending_cmd_count - 1)
-                        self._pending_payload_bytes = max(0, self._pending_payload_bytes - len(payload))
-                if not removed:
-                    self._close_current_sock()
-                raise TimeoutError(
-                    f"Timed out after {wait_timeout:.2f}s waiting for worker {self.name} ({self.host}:{self.port})"
-                )
-        else:
-            done_evt.wait()
+        done_evt.wait()
         if cmd.error is not None:
             raise cmd.error
         assert cmd.result is not None
@@ -1598,8 +1687,6 @@ class WorkerClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
         flush_first: bool = True,
-        is_heartbeat: bool = False,
-        wait_timeout: float | None = None,
     ) -> tuple[dict[str, Any], bytes]:
         """Execute a synchronous RPC via direct socket or the active async pipeline.
 
@@ -1609,14 +1696,12 @@ class WorkerClient:
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
             flush_first: Drain pending async commands before running when ``True``.
-            is_heartbeat: When ``True``, execute out-of-band without disturbing FIFO queues.
-            wait_timeout: Optional bounded wait timeout in seconds.
 
         Returns:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
         """
         if flush_first:
-            self.flush(timeout=wait_timeout)
+            self.flush()
         with self._lock:
             with self._state_lock:
                 use_pipeline = self._pipeline_started
@@ -1632,8 +1717,6 @@ class WorkerClient:
             payload,
             op_name=op_name,
             call_site=call_site,
-            is_heartbeat=is_heartbeat,
-            wait_timeout=wait_timeout,
         )
 
     def register_session(
@@ -1689,7 +1772,7 @@ class WorkerClient:
             raise
 
     def heartbeat(self, *, timeout: float | None = None) -> dict[str, Any] | None:
-        """Send a lightweight lease heartbeat without draining pending async RPCs.
+        """Send a lease heartbeat on the control connection.
 
         Args:
             timeout: Optional bounded wait timeout in seconds (defaults to ``probe_timeout``).
@@ -1715,22 +1798,19 @@ class WorkerClient:
             req["hostname"] = self.hostname
         eff_timeout = float(timeout) if timeout is not None else self.probe_timeout
         try:
-            resp, _ = self._call_direct_or_pipeline(
-                req,
-                op_name="densor::heartbeat",
-                flush_first=False,
-                is_heartbeat=True,
-                wait_timeout=eff_timeout,
-            )
-            return resp
+            resp = self._control_call(req, timeout=max(0.05, eff_timeout))
         except WorkerError as exc:
             if "Unknown RPC command" in exc.remote_error:
                 self._session_supported = False
                 return None
             raise
         except _TRANSPORT_ERRORS as exc:
-            self._mark_degraded(f"{type(exc).__name__}: {exc}")
+            self._mark_unreachable(exc)
             raise
+        with self._state_lock:
+            evt = self._mark_online_locked(instance_id=resp.get("instance_id"), reason="heartbeat_ok")
+        self._emit_status_event(evt)
+        return resp
 
     def unregister_session(self) -> dict[str, Any] | None:
         """Best-effort unregister the current session lease on graceful shutdown.
@@ -2088,25 +2168,16 @@ class WorkerClient:
                 return self._degraded_info_locked("client closed")
             if self.status == WorkerStatus.DEGRADED and not force and time.monotonic() < self._next_retry_mono:
                 return self._degraded_info_locked()
-            use_pipeline = self._pipeline_started
-            has_pending = self._pending_cmd_count > 0
+            needs_reconnect = self.status == WorkerStatus.DEGRADED and self._pending_cmd_count == 0
 
         with self._sock_lock:
-            has_sock = self._sock is not None
+            needs_reconnect = needs_reconnect and self._sock is None
 
-        if use_pipeline and (has_sock or has_pending):
+        if not needs_reconnect:
             try:
-                resp, _ = self._call_via_pipeline(
-                    {"cmd": RpcCommand.INFO},
-                    op_name="densor::info",
-                    is_heartbeat=True,
-                    wait_timeout=eff_timeout,
-                )
-                return self._augment_online_info(resp)
-            except WorkerError:
-                raise
+                return self._augment_online_info(self._control_call({"cmd": RpcCommand.INFO}, timeout=eff_timeout))
             except _TRANSPORT_ERRORS as exc:
-                self._mark_degraded(f"{type(exc).__name__}: {exc}")
+                self._mark_unreachable(exc)
                 return self.degraded_info()
 
         for attempt in range(2):
@@ -2155,7 +2226,12 @@ class WorkerClient:
                     if new_sock is not None:
                         new_sock.settimeout(max(0.05, self.timeout))
                         with self._sock_lock:
-                            self._sock = new_sock
+                            if self._sock is None:
+                                self._sock = new_sock
+                                new_sock = None
+                        if new_sock is not None:
+                            # The writer thread connected first. Keep its socket.
+                            new_sock.close()
                             new_sock = None
                     else:
                         sock.settimeout(max(0.05, self.timeout))
@@ -2704,12 +2780,12 @@ class ClusterClient:
         first_worker_err: WorkerError | None = None
         for w in self.workers:
             try:
-                w.flush(timeout=eff_timeout)
+                w.flush_while_alive(eff_timeout)
             except WorkerError as exc:
                 if first_worker_err is None:
                     first_worker_err = exc
             except _TRANSPORT_ERRORS as exc:
-                w._mark_degraded(f"{type(exc).__name__}: {exc}")
+                w._mark_unreachable(exc)
         if first_worker_err is not None:
             raise first_worker_err
         return self.map_workers(lambda _idx, w: w.probe_info(timeout=eff_timeout, force=force_probe))

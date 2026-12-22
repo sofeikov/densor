@@ -447,6 +447,79 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
             if restarted is not None:
                 _stop_worker(restarted[0], restarted[1], restarted[3], restarted[4])
 
+    def test_busy_worker_stays_online_and_keeps_its_lease(self) -> None:
+        """A worker that computes longer than the probe timeout and lease TTL loses nothing."""
+        w0, s0, p0, t0, stop0 = _start_worker("busy-w0")
+        started = threading.Event()
+
+        def _compute() -> None:
+            with w0.lock:
+                started.set()
+                time.sleep(0.7)
+
+        try:
+            densor.connect(
+                [{"name": "busy-w0", "host": "127.0.0.1", "port": p0}],
+                probe_timeout=0.15,
+                lease_ttl_s=0.4,
+                heartbeat_interval_s=0.05,
+            )
+            x = torch.arange(8.0).to("densor:0")
+            densor.synchronize()
+            assert densor.RUNTIME._cluster is not None
+            wc = densor.RUNTIME._cluster.workers[0]
+            op = threading.Thread(target=_compute)
+            op.start()
+            self.assertTrue(started.wait(2.0))
+            y = x * 2
+            t_start = time.perf_counter()
+            self.assertIsNotNone(wc.heartbeat())
+            row = wc.probe_info()
+            self.assertLess(time.perf_counter() - t_start, 0.4)
+            self.assertEqual(row["status"], WorkerStatus.ONLINE)
+            self.assertTrue(row["busy"])
+
+            # cluster_info() stays a barrier: it waits for the operation of a live worker.
+            info = densor.cluster_info()[0]
+            self.assertFalse(op.is_alive())
+            self.assertEqual(info["status"], WorkerStatus.ONLINE)
+            self.assertFalse(info["busy"])
+            self.assertEqual(info["reaped_sessions"], 0)
+            self.assertEqual(wc.disconnect_count, 0)
+            self.assertTrue(torch.equal(y.cpu(), torch.arange(8.0) * 2))
+            op.join()
+        finally:
+            _reset_runtime()
+            _stop_worker(w0, s0, t0, stop0)
+
+    def test_heartbeat_replaces_a_dead_idle_compute_socket(self) -> None:
+        """After a restart, a heartbeat drops the dead compute socket before the next operation."""
+        w0, s0, p0, t0, stop0 = _start_worker("restart-w0")
+        restarted: tuple[DensorWorker, socket.socket, int, threading.Thread, threading.Event] | None = None
+        try:
+            densor.connect(
+                [{"name": "restart-w0", "host": "127.0.0.1", "port": p0}],
+                probe_timeout=0.5,
+                heartbeat_interval_s=30.0,
+            )
+            assert densor.RUNTIME._cluster is not None
+            wc = densor.RUNTIME._cluster.workers[0]
+            self.assertIsNotNone(wc.heartbeat())
+            _ = (torch.ones(4, device="densor:0") + 1).cpu()
+            densor.RUNTIME.sweep_freed()
+            densor.synchronize()
+            _stop_worker(w0, s0, t0, stop0)
+            restarted = _start_worker("restart-w0", port=p0)
+            self.assertIsNotNone(wc.heartbeat())
+            self.assertEqual(wc.worker_instance_id, restarted[0].instance_id)
+            z = (torch.ones(4, device="densor:0") + 2).cpu()
+            self.assertTrue(torch.equal(z, torch.full((4,), 3.0)))
+            self.assertEqual(wc.disconnect_count, 0)
+        finally:
+            _reset_runtime()
+            if restarted is not None:
+                _stop_worker(restarted[0], restarted[1], restarted[3], restarted[4])
+
     def test_blackholed_socket_times_out_quickly_as_degraded(self) -> None:
         """A listening socket that accepts TCP but never replies marks DEGRADED within probe_timeout."""
         blackhole = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

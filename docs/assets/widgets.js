@@ -71,7 +71,7 @@ function mountDispatchTracer(root) {
         "Python issues 500 elementwise + linear ops on densor:0; O(1) static shapes keep shaperules async fast-path green.",
         "C++ allocates metadata handles and returns immediately; no per-op TCP wait occurs on the controller thread.",
         "WorkerClient._writer_loop lingers up to 200 us (cancelled immediately on flush) and packs <= 64 ops per BATCH frame.",
-        "Wire frames drop >= 10x across Tailscale/SSH while cmd_seq=0 HEARTBEAT frames interleave out-of-band; native densor._net I/O releases the GIL and optional PING-negotiated LZ4/BF16/FP8 codecs shrink large payloads 2x-4x.",
+        "Wire frames drop >= 10x across Tailscale/SSH while HEARTBEAT frames use a separate control connection; native densor._net I/O releases the GIL and optional PING-negotiated LZ4/BF16/FP8 codecs shrink large payloads 2x-4x.",
         "Workers run every BATCH under RLock with stop-on-error failed_index attribution; ClusterClient.flush() drains in parallel on barrier."
       ]
     },

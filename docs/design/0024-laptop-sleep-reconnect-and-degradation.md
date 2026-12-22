@@ -107,11 +107,16 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
   1. Close the stale socket and clear `_session_registered`.
   2. For a single previously online synchronous RPC (`attempt == 0`), perform one fast reconnect retry using `connect_timeout`.
   3. If the retry fails (or an async frame fails), transition to `DEGRADED`, increment `disconnect_count` and `reconnect_attempts`, compute `_next_retry_mono` via `BackoffPolicy`, and emit `NodeEventKind.DEGRADED`.
+- **Control connection:** `heartbeat()`, `probe_info()`, and liveness checks use a second TCP connection per worker (`_control_call`). It is opened on first use and sends `AUTH` when a token is set.
+  - A busy worker is not a degraded worker. The compute connection answers in order, so a probe on it waits behind the running operation. If that probe times out and closes the socket, the operation and its result are lost.
+  - *Example:* A checkpoint load holds the worker for 20 s. The heartbeat still gets an answer in milliseconds, the worker stays `ONLINE`, and the load completes.
+  - When a control RPC fails, the client closes both connections, fails the pending operations, and marks the worker `DEGRADED`.
+  - When a control RPC shows a new `instance_id`, or the idle control connection was dropped and had to be opened again, the client closes the compute connection. The next operation then opens a new one.
 - **Bounded probe (`probe_info(timeout=None, force=False)`):**
   - Uses `effective_timeout = timeout if timeout is not None else self.probe_timeout`.
   - If already `DEGRADED`, `not force`, and `time.monotonic() < _next_retry_mono`, returns `degraded_info()` immediately (sub-millisecond, zero socket I/O).
-  - If the async pipeline is active with an open socket, sends a synchronous `INFO` command and waits at most `effective_timeout`. On timeout, shuts down the hung socket to unblock `_reader_loop`, marks `DEGRADED`, and returns `degraded_info()`.
-  - If no socket is open, dials a direct socket with `effective_timeout`, runs `AUTH` + `REGISTER_SESSION` + `PING` + `INFO`, installs the socket on success, marks `ONLINE` (emitting `NodeEventKind.REJOINED` if previously `DEGRADED`), resets `reconnect_attempts`, increments `reconnect_count`, and returns the enriched `INFO` payload.
+  - Otherwise sends `INFO` on the control connection and waits at most `effective_timeout`. On a transport error, marks the worker `DEGRADED` and returns `degraded_info()`.
+  - If the worker is `DEGRADED` with no open compute socket and no pending operations, dials a direct socket with `effective_timeout`, runs `AUTH` + `REGISTER_SESSION` + `PING` + `INFO`, installs the socket on success, marks `ONLINE` (emitting `NodeEventKind.REJOINED` if previously `DEGRADED`), resets `reconnect_attempts`, increments `reconnect_count`, and returns the enriched `INFO` payload.
   - Application errors (`WorkerError`) are never swallowed or converted into `DEGRADED`.
 - **Helpers:** `degraded_info()`, `try_reconnect(timeout=None, force=False)`, `trigger_reconnect_now()`, `update_endpoint(host, port)`.
 - **Extended `wire_stats()`:** Adds `status`, `degraded`, `disconnect_count`, `reconnect_count`, `reconnect_attempts`, `next_retry_in_s`, `last_seen_at`, `degraded_since`, `last_error`, and `worker_instance_id`.
@@ -121,7 +126,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 - Maintains a bounded ring buffer (`deque(maxlen=100)`) of `NodeTransitionEvent` records returned by `recent_node_events()`.
 - Exposes `online_worker_indices()`, `degraded_worker_indices()`, `is_degraded()`, and `cluster_health() -> ClusterHealth`.
 - `info(allow_degraded=True, timeout=None, force_probe=False)`:
-  1. Flushes all workers so deferred async errors still fire. **Always re-raises `WorkerError`.** When `allow_degraded=True`, transport/timeout errors during flush mark that worker `DEGRADED` and let polling continue.
+  1. Flushes all workers so deferred async errors still fire. While a worker still answers `PING`, the flush keeps waiting for its operations, so `cluster_info()` stays a barrier. **Always re-raises `WorkerError`.** When `allow_degraded=True`, transport/timeout errors during flush mark that worker `DEGRADED` and let polling continue.
   2. Queries all workers concurrently via `w.probe_info(timeout=timeout, force=force_probe)` (or `w.info()` when `allow_degraded=False`).
 - `heartbeat()` uses `probe_timeout` on `ONLINE` workers and calls `try_reconnect(timeout=probe_timeout)` on `DEGRADED` workers whose backoff timer has elapsed.
 - `probe_degraded(force=False, timeout=None)` probes only degraded workers and returns the names of workers that hot-rejoined.
@@ -143,6 +148,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 
 ### DensorWorker
 
+- Answers `HEARTBEAT` and `INFO` while an operation holds the worker lock. `HEARTBEAT` extends the lease without the lock, so the reaper cannot free the tensors of a live controller after a long operation. `INFO` waits 0.1 s for the lock, then reads the counters without it and returns `"busy": true`.
 - Adds `instance_id` (12-hex UUID), `wake_count`, `last_wake_at`, and `record_wake(reason)`.
 - Includes `instance_id`, `wake_count`, and `last_wake_at` in `PING`, `INFO`, and `REGISTER_SESSION` responses. `REGISTER_SESSION` also returns `session_existed` and `existing_shards` so controllers can detect worker restarts.
 - Enables `enable_tcp_keepalive(conn)` on every accepted client socket in `_serve_client()`.
@@ -179,7 +185,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 
 1. **No lock-held callbacks:** `WorkerClient` never invokes `on_status_change` while holding `_state_lock`, and `DensorRuntime` never runs `_configure_p2p()` while holding `_lock` or `_state_lock`.
 2. **Application errors always surface:** `cluster_info(allow_degraded=True)` catches only transport and timeout errors (`ConnectionError`, `OSError`, `TimeoutError`, `EOFError`). It always re-raises `WorkerError` from prior async operations so `DENSOR_DEBUG=1` error attribution and strict sync barriers stay intact.
-3. **Bounded failure latency:** Connect timeouts, probe timeouts, and `done_evt.wait(timeout=...)` guarantee that status/telemetry calls return within `probe_timeout` (default `2.0` s) even against a blackholed socket that accepts TCP connections but never sends bytes.
+3. **Bounded failure latency:** Connect and probe timeouts limit how long status and telemetry calls wait for a worker that does not answer (`probe_timeout`, default `2.0` s), even against a blackholed socket that accepts TCP connections but never sends bytes.
 4. **Safe rejoin beacons:** Unauthenticated UDP beacons only reset backoff and trigger a probe to the worker's already-configured `(host, port)`. They never rewrite a worker's endpoint unless `allow_endpoint_update=True` and HMAC-SHA256 verification succeeds with a non-empty `auth_token` and a fresh timestamp.
 5. **Backward compatibility:** Existing `WorkerStatus.OFFLINE` rendering, 4 KiB NVML header ordering, default 60 s compute RPC timeouts, and `allow_degraded=False` strict `ClusterClient.info()` calls continue to work unchanged.
 
@@ -187,7 +193,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 
 - **Worker restarts with the same port:** `worker_instance_id` changes and `session_existed` returns `False`. The client records the new instance ID, re-registers its session lease, emits `NodeEventKind.REJOINED`, and triggers P2P reconfiguration.
 - **All workers degraded simultaneously:** `cluster_health()` returns `ClusterHealth.OFFLINE`; `cluster_info()` still returns quickly with degraded rows; `_plan_shards()` falls back to the full worker list so subsequent allocations fail fast with a clear `ConnectionError`.
-- **Flaky socket during `probe_info()` while pipeline is busy:** Shutting down the stalled socket unblocks `_reader_loop`, settles in-flight frames with `ConnectionError`, and lets the next retry establish a fresh socket cleanly.
+- **Worker disappears while the pipeline is busy:** The control connection stops answering. Shutting down the compute socket unblocks `_reader_loop`, settles in-flight frames with `ConnectionError`, and lets the next retry establish a fresh socket cleanly.
 - **Zero-value backoff or disabled keepalive:** `DENSOR_KEEPALIVE=0` cleanly skips socket option setup without error.
 
 ## 11. Verification Plan
@@ -204,6 +210,8 @@ Add `tests/test_reconnect_degradation.py` covering:
    - Blackholed listening socket returns `DEGRADED` in `< 1.0` s with `timeout=0.3`.
    - New tensor allocations succeed on surviving online workers during degradation.
    - Restarting the worker triggers automatic reconnect / `densor.reconnect()` / beacon hot-rejoin, re-registers the session, reconfigures P2P, and resumes sharding across both workers.
+   - A worker that computes for longer than `probe_timeout` and the lease TTL stays `ONLINE`, keeps its lease, and returns the correct result.
+   - A heartbeat after a restart replaces the dead idle compute socket before the next operation.
    - `WorkerError` propagates through `densor.cluster_info()` even with `allow_degraded=True`.
 7. P2P `PeerLink` single transparent reconnect on stale socket and `ControllerP2P.configure()` degraded mode + recovery.
 8. `densor-smi` (91-column `DEGRADED` invariants), `device_module.format_status()`, `nvml_shim/state_updater.py` (4 KiB header ordering and degraded counts), and `densor-dashboard` (`/api/cluster`, `/api/events`, topology graph).
