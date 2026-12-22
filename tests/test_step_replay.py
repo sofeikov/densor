@@ -257,11 +257,14 @@ class StepReplayTests(unittest.TestCase):
         with LocalCluster(num_workers=1, device=Backend.CPU):
             x = torch.arange(3.0).to("densor:0")
             zero, flags = torch.zeros(1, dtype=torch.int64), {"n": 0}
+            ones = torch.ones(1, dtype=torch.float64).to("densor:0")
+            count: dict[str, torch.Tensor] = {}
 
             def _float_ramp() -> torch.Tensor:
                 """Upload a float whose bits grow by a constant for four steps."""
                 flags["n"] += 1
-                return (x * torch.tensor(0.75 + 0.25 * flags["n"], dtype=torch.float64).to("densor:0")).cpu()
+                ramp = torch.tensor([0.5 + 0.25 * flags["n"]], dtype=torch.float64)
+                return (ramp.to("densor:0") + ones).cpu()
 
             def _int32_pair() -> torch.Tensor:
                 """Upload two int32 values that share eight bytes."""
@@ -275,10 +278,11 @@ class StepReplayTests(unittest.TestCase):
                 return (x + zero.to("densor:0") + 1000 * bad + flags["n"]).cpu()
 
             def _two_reads() -> torch.Tensor:
-                """Read two flags and return the first one."""
+                """Read two flags and return the first one. The second one changes at step 8."""
+                count["x"] = (x[:1] * 0 if flags["n"] == 0 else count["x"]) + 1
                 flags["n"] += 1
-                first = (x[:1] * 0).cpu()
-                (x[:1] * 0 + int(flags["n"] >= 8)).cpu()
+                first = (count["x"] < 0).cpu()
+                (count["x"] >= 8).cpu()
                 return first
 
             for fn in (_float_ramp, _int32_pair, _constant_index, _two_reads):
