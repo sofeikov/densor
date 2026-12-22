@@ -346,6 +346,20 @@ def _text_config(model: torch.nn.Module) -> Any:
     return get_text_config() if callable(get_text_config) else config
 
 
+def _position_limit(model: torch.nn.Module) -> int | None:
+    """Return the longest sequence of a model.
+
+    Args:
+        model: Model.
+
+    Returns:
+        Number of positions, or ``None`` if the configuration does not have it.
+    """
+    config = _text_config(model)
+    found = [getattr(config, name, None) for name in ("max_position_embeddings", "n_positions", "max_seq_len")]
+    return min((int(value) for value in found if isinstance(value, int) and value > 0), default=None)
+
+
 def _layer_list(model: torch.nn.Module) -> tuple[str, torch.nn.ModuleList]:
     """Find the list of decoder layers.
 
@@ -465,12 +479,16 @@ def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
     which calculates nothing.
 
     Args:
-        model: Short test model without weights.
+        model: Short test model without weights. Its buffers move to the ``meta`` device.
         blocks: Parts of ``model`` in the order in which it defines them.
 
     Returns:
         Whether a part runs after the layers. Parts that did not run are not in it.
     """
+    for module in model.modules():
+        for name, buffer in module._buffers.items():
+            if buffer is not None:
+                module._buffers[name] = buffer.to(Backend.META)
     modules = dict(model.named_modules())
     after: dict[str, bool] = {}
     layers_done = False
@@ -512,24 +530,25 @@ def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
         with torch.no_grad():
             model(input_ids=torch.zeros((1, 2), dtype=torch.int64, device=Backend.META), use_cache=True)
     except Exception as exc:  # noqa: BLE001 - a model can need real values
-        logger.debug("The run order is not known, because the model does not run on meta tensors: %s", exc)
+        logger.warning("The planner uses the order in which the model defines its parts, because it cannot run it: %s", exc)
     finally:
         for handle in handles:
             handle.remove()
     return after
 
 
-def free_fast_memory(info: Mapping[str, Any]) -> int:
+def free_fast_memory(info: Mapping[str, Any], *, use_budget: bool = True) -> int:
     """Return the bytes that a worker can use for a model without moving data to slower memory.
 
     Args:
         info: Entry of ``densor.cluster_info()``.
+        use_budget: Whether the budget of the worker limits the result.
 
     Returns:
         Free bytes.
     """
-    budget = info.get("vram_budget")
-    limit = int(info.get("tier0_total", 0)) if budget is None else int(budget)
+    budget = info.get("vram_budget") if use_budget else None
+    limit = int(info.get("tier0_total" if use_budget else "total_vram", 0)) if budget is None else int(budget)
     free = limit - int(info.get("tier0_shard_bytes", 0))
     if info.get("backend") == Backend.CUDA:
         total = int(info.get("total_vram", 0))
@@ -551,6 +570,7 @@ class _Candidate:
     name: str
     capacity_bytes: int
     memory_id: str | None = None
+    memory_bytes: int = 0
     has_limit: bool = False
 
 
@@ -586,22 +606,30 @@ def _candidates(max_memory: Mapping[Any, Any] | None) -> list[_Candidate]:
                 logger.warning("max_memory of %s is more than its %.1f GB of free fast memory", names[idx], capacity / 1e9)
             capacity = min(capacity, limit)
         has_limit = limit is not None or bool(info.get("explicit_vram_budget"))
-        found.append(_Candidate(idx, names[idx], capacity, info.get("memory_id"), has_limit))
+        memory = free_fast_memory(info, use_budget=False)
+        found.append(_Candidate(idx, names[idx], capacity, info.get("memory_id"), memory, has_limit))
     return found
 
 
-def _same_memory(one: _Candidate, two: _Candidate) -> bool:
-    """Check whether two workers count the same free memory.
+def _excluded_workers(candidate: _Candidate, candidates: Sequence[_Candidate]) -> tuple[int, ...]:
+    """Find the workers that count the same free memory as another one.
+
+    Workers with limits from the user can work together when the memory has space for all these limits.
 
     Args:
-        one: Worker.
-        two: Another worker.
+        candidate: Worker.
+        candidates: All workers.
 
     Returns:
-        Whether a plan can use only one of them. Two workers that both have a limit from the user can work together.
+        Workers that a plan cannot use together with ``candidate``.
     """
-    same = one.memory_id is not None and one.memory_id == two.memory_id
-    return same and one.worker != two.worker and not (one.has_limit and two.has_limit)
+    if candidate.memory_id is None:
+        return ()
+    same = [c for c in candidates if c.memory_id == candidate.memory_id]
+    limited = [c for c in same if c.has_limit]
+    if candidate.has_limit and sum(c.capacity_bytes for c in limited) <= min(c.memory_bytes for c in limited):
+        same = [c for c in same if not c.has_limit]
+    return tuple(c.worker for c in same if c.worker != candidate.worker)
 
 
 def _probe_lengths(candidates: Sequence[_Candidate], blocks: ModelBlocks, layer_bytes: int) -> dict[int, tuple[int, int]]:
@@ -729,9 +757,11 @@ def _meta_model(model: Any, dtype: torch.dtype | None) -> torch.nn.Module:
         Model with parameters on the ``meta`` device.
 
     Raises:
-        ValueError: If the checkpoint is quantized.
+        ValueError: If the checkpoint is quantized, or if ``dtype`` is given for a model.
     """
     if isinstance(model, torch.nn.Module):
+        if dtype is not None:
+            raise ValueError("dtype is for a configuration or the name of a checkpoint. A model has its own types")
         return _copy_without_weights(model)
     transformers = importlib.import_module("transformers")
     config = transformers.AutoConfig.from_pretrained(model) if isinstance(model, str) else model
@@ -866,7 +896,7 @@ def _time_stages(
         split: Worker and number of layers of each stage.
         batch_size: Number of sequences.
         vocab_size: Number of token IDs.
-        max_tokens: Length of the long cache.
+        max_tokens: Longest cache that the model allows.
         spare_layer_bytes: Free memory for each layer. The long cache is shorter if it does not fit.
 
     Returns:
@@ -895,7 +925,9 @@ def _time_stages(
     while True:
         with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
             out = model(input_ids=_tokens(_PROMPT_TOKENS), use_cache=True)
-            cache = getattr(out, cache_name)
+            cache = getattr(out, cache_name, None)
+            if cache is None:
+                raise RuntimeError(f"The decode step cannot be measured, because the model returns no {cache_name}")
             if copies and not _lengthen_cache(cache, copies):
                 logger.info("The planner measures only a short sequence, because it cannot make this cache longer")
                 return samples, cache_bytes
@@ -1007,7 +1039,7 @@ def measure_placement(
         batch_size: Number of sequences that will run together.
         max_memory: Optional limit for each worker, for example ``{"rtx": "12GiB", "mac": None}``.
             ``None`` as a value is the free memory. Workers that are not in it are not used.
-        dtype: Type of the weights, or ``None`` for the type in the configuration.
+        dtype: Type of the weights, or ``None`` for the type in the configuration. A model has its own types.
 
     Returns:
         Costs, for :meth:`PlacementCosts.plan` and :meth:`PlacementCosts.predict`.
@@ -1015,7 +1047,7 @@ def measure_placement(
     Raises:
         RuntimeError: If no worker has space for the test, or if replay does not support the model.
         ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
-            ``max_memory`` is not valid.
+            ``max_memory`` or ``dtype`` is not valid.
     """
     full = _meta_model(model, dtype)
     list_name, _layers = _layer_list(full)
@@ -1039,6 +1071,10 @@ def measure_placement(
     vocab_size = int(getattr(embedding, "num_embeddings", 2))
     samples: list[StageSample] = []
     cache_bytes = 0
+    # The measured steps make the long cache longer.
+    longest = max_tokens
+    if (limit := _position_limit(full)) is not None:
+        longest = min(max_tokens, limit - _MAX_RECORDED_STEPS - _WARM_STEPS - _TIMED_STEPS - 1)
     other_bytes = max(blocks.first_bytes, blocks.last_bytes)
     if len(candidates) == 1:
         other_bytes = blocks.first_bytes + blocks.last_bytes - blocks.shared_bytes
@@ -1049,7 +1085,7 @@ def measure_placement(
             # The random weights do not change the random numbers of the caller.
             with torch.random.fork_rng(devices=[]):
                 _fill_weights(test, _device_map(model_blocks(test, list_name, after), split))
-                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, max_tokens, spare)
+                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, longest, spare)
             samples.extend(found)
         except Exception as exc:
             _drop_locals(exc)
@@ -1061,7 +1097,7 @@ def measure_placement(
 
     costs: list[WorkerCosts] = []
     for c in candidates:
-        excludes = tuple(other.worker for other in candidates if _same_memory(c, other))
+        excludes = _excluded_workers(c, candidates)
         empty = WorkerCosts(c.worker, c.name, c.capacity_bytes, 0.0, 0.0, 0.0, 0.0, excludes=excludes)
         found = [sample for sample in samples if sample.worker == c.worker]
         costs.append(solve_worker_costs(empty, found, _LONG_STAGE * cache_bytes * batch_size))
@@ -1087,7 +1123,7 @@ def plan_placement(
         prompt_tokens: Usual length of the prompt. The plan has the shortest mean time from there to ``max_tokens``.
         batch_size: Number of sequences that will run together.
         max_memory: Optional limit for each worker. Workers that are not in it are not used.
-        dtype: Type of the weights, or ``None`` for the type in the configuration.
+        dtype: Type of the weights, or ``None`` for the type in the configuration. A model has its own types.
 
     Returns:
         Plan with ``device_map``, the predicted ``step_ms``, and its ``stages``.
@@ -1095,7 +1131,7 @@ def plan_placement(
     Raises:
         RuntimeError: If no split fits into the fast memory, or if the model cannot be measured.
         ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
-            ``max_memory`` is not valid.
+            ``max_memory`` or ``dtype`` is not valid.
     """
     costs = measure_placement(model, max_tokens=max_tokens, batch_size=batch_size, max_memory=max_memory, dtype=dtype)
     return costs.plan(max_tokens=max_tokens, prompt_tokens=prompt_tokens)

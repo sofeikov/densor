@@ -87,7 +87,7 @@ A **segment** is the longest command list of one worker that needs no new data f
 The controller also shortens the command list:
 
 - it folds an `ALLOC_EMPTY` into the later command that replaces the shard, even when other commands are between them;
-- it collects `FREE` commands into groups. A later `FREE` is always correct, because shard IDs are not used twice.
+- it collects `FREE` commands into groups of up to 64 shards, and a group waits for at most 16 other commands. A later `FREE` is always correct, because shard IDs are not used twice.
 
 ### 5.1 Direct kernels
 

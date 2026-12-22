@@ -300,6 +300,10 @@ class ReplayTrace:
                     raise _NotInVramError
             return found
 
+        def _used_bytes() -> int:
+            """Return the bytes in Tier-0 and of the results that are not in the store."""
+            return tier0.total_bytes + sum(worker.store.nbytes(t) for t in temporary.values())
+
         for command in segment.commands:
             for owner, key, delta in command.changes:
                 owner[key] += delta
@@ -319,8 +323,7 @@ class ReplayTrace:
                     else:
                         worker._store_shard_locked(out_id, out, req, protect={out_id})
                     if track_memory:
-                        held = sum(worker.store.nbytes(t) for t in temporary.values())
-                        peak_bytes = max(peak_bytes, tier0.total_bytes + held)
+                        peak_bytes = max(peak_bytes, _used_bytes())
                     continue
             if req["cmd"] == RpcCommand.FREE:
                 for sid in req["shard_ids"]:
@@ -342,7 +345,7 @@ class ReplayTrace:
             if command.send:
                 outputs.append(bytes(raw))
             if track_memory:
-                peak_bytes = max(peak_bytes, tier0.total_bytes)
+                peak_bytes = max(peak_bytes, _used_bytes())
         if not outputs:
             worker._sync_device()
         run_ms = (time.perf_counter() - started) * 1000.0

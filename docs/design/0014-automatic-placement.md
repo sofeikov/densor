@@ -45,7 +45,7 @@ Ten layers on the Mac and then 30 layers and the head on the RTX need `(6.2 + 7.
 
 The last line matters on the Mac. *Example:* a 7B layer on the Mac needs 4.1 ms with 16 tokens and about 8 ms with 2,000 tokens. On the RTX the difference is less than 0.1 ms. The time grows evenly, so the mean time from the prompt to the longest sequence is the time at the mean length. The planner looks for the split with the shortest mean time.
 
-A stage is valid when its weights, its KV cache, and the temporary tensors of a step are not larger than the free memory. The cache and the temporary tensors grow with the batch size and the longest sequence. *Example:* replay frees old tensors in groups, so the old and the new cache of some layers are in memory together. The 7B model needs about 9 MB for this with 2,000 tokens.
+A stage is valid when its weights, its KV cache, and the temporary tensors of a step are not larger than the free memory. The cache and the temporary tensors grow with the batch size and the longest sequence. *Example:* replay frees old tensors in groups, so the old and the new cache of some layers are in memory together. A group waits for at most 16 other commands, so this memory does not grow with the number of layers. The 7B model needs about 9 MB for this with 2,000 tokens.
 
 The **free memory** of a worker is the smallest of these values:
 
@@ -54,11 +54,11 @@ The **free memory** of a worker is the smallest of these values:
 - on a Mac or a CPU worker, the free RAM,
 - the limit from `max_memory`.
 
-Two workers can share one memory. *Example:* two CPU workers on one host each see the same free RAM. Each worker reports a `memory_id`, and a plan uses only one worker of each memory. When the user gave both workers a limit, a plan can use both.
+Two workers can share one memory. *Example:* two CPU workers on one host each see the same free RAM. Each worker reports a `memory_id`, and a plan uses only one worker of each memory. When the user gave both workers a limit, and the memory has space for both limits, a plan can use both. The identity of a GPU is its UUID, so it is the same in two containers. Two CPU workers in different containers on one host have different identities, and need `max_memory`.
 
 ### Measurement
 
-`measure_placement` builds short test models with random weights on the workers, and decodes some tokens with step trace replay. Each test model runs with a short cache of 16 tokens and with a long cache of up to 4,096 tokens. The planner makes the long cache from copies of the short one, because a long prompt takes longer. One more step reports the memory of the temporary tensors. Time does not depend on the values of the weights. Each `REPLAY_RUN` returns the time of its stage, and the rest of the waiting time of the controller is the message time.
+`measure_placement` builds short test models with random weights on the workers, and decodes some tokens with step trace replay. Each test model runs with a short cache of 16 tokens and with a long cache of up to 4,096 tokens. The long cache and the measured steps stay below the number of positions in the configuration. *Example:* GPT-2 has a table of 1,024 positions, so its long cache has 992 tokens or less. The planner makes the long cache from copies of the short one, because a long prompt takes longer. One more step reports the memory of the temporary tensors. Time does not depend on the values of the weights. Each `REPLAY_RUN` returns the time of its stage, and the rest of the waiting time of the controller is the message time.
 
 Each worker needs a short and a long stage without the head, and one stage with the head. Each test model uses all workers in a chain, so two workers need only three test models:
 
@@ -104,7 +104,8 @@ An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. All r
 | 3B shape, 36 layers, 6.8 GB | 16 | RTX only (chosen) | 13.9 | 13.7 |
 
 - The 11 splits have a largest error of 3.9%, and the planner puts them in the measured order. Each split ran two or three times, in mixed order.
-- The largest error of all runs is 4.6%, with the slow link.
+- The largest error of the runs in the table is 4.6%, with the slow link.
+- **Repeated plans.** Nine plans for the 40-layer model gave 67 to 75 ms for the chosen split, and the measured time was 72 to 73 ms. Eight of them were within 5%, and one was 8% too low. For the split with 24 layers on the RTX, that one plan was 12% too low, because the Mac has more layers there. All nine chose the same split.
 - CPU offload with `accelerate` needs 488 ms for the 20.8 GB model at its best setting, with 28 layers on the RTX.
 - The time of a stage grows in a straight line from 1 to 24 layers.
 - **Memory limit.** With one layer too many on the RTX, the weights moved in each step and a token needed more than 1,200 ms.

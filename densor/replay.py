@@ -25,6 +25,7 @@ logger = get_logger(__name__)
 
 WINDOW_STEPS: int = 4
 _FREE_GROUP: int = 64
+_FREE_DELAY: int = 16
 _FIXED_KEYS: frozenset[str] = frozenset({"storage_id"})
 _NON_SHARD_ID_KEYS: frozenset[str] = frozenset({"storage_id", "session_id", "owner_pid", "job_id", "peer_id"})
 
@@ -207,7 +208,8 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     """Shorten the commands of a step without changing their results.
 
     An ``ALLOC_EMPTY`` merges into the later command that replaces the shard. ``FREE`` commands are
-    collected into groups.
+    collected into groups. A group ends after a fixed number of shards or of other commands, so the
+    memory that waits does not grow with the length of the step.
 
     Args:
         commands: Recorded commands in order.
@@ -218,10 +220,12 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     out: list[RecordedCommand] = []
     allocs: dict[tuple[int, int], RecordedCommand] = {}
     frees: dict[int, list[int]] = {}
+    waiting: dict[int, int] = {}
 
     def _flush_frees(worker: int) -> None:
         """Add the collected ``FREE`` of one worker."""
         ids = frees.pop(worker, [])
+        waiting.pop(worker, None)
         if ids:
             out.append(RecordedCommand(worker, {"cmd": RpcCommand.FREE, "shard_ids": ids}))
 
@@ -249,6 +253,10 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
             else:
                 req = folded
         out.append(RecordedCommand(c.worker, req, c.payload, c.response))
+        if c.worker in frees:
+            waiting[c.worker] = waiting.get(c.worker, 0) + 1
+            if waiting[c.worker] >= _FREE_DELAY:
+                _flush_frees(c.worker)
     out.extend(allocs.values())
     for worker in list(frees):
         _flush_frees(worker)

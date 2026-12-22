@@ -29,7 +29,7 @@ from densor.placement import (
     model_blocks,
     solve_worker_costs,
 )
-from densor.replay import TraceMismatchError
+from densor.replay import StepReplay, TraceMismatchError
 
 _VOCAB = 53
 _MIB = 1024 * 1024
@@ -151,6 +151,42 @@ class _TinyLM(torch.nn.Module):
             tokens.append(int(out.logits[:, -1].argmax(dim=-1).cpu()))
             out = self(torch.tensor([[tokens[-1]]]), cache=out.cache)
         return tokens
+
+
+class _PositionLM(_TinyLM):
+    """Model with a table of positions, as in GPT-2."""
+
+    def __init__(self, positions: int) -> None:
+        """Create the model.
+
+        Args:
+            positions: Longest sequence.
+        """
+        super().__init__(layers=3)
+        self.config.n_positions = positions
+        self.model.register_buffer("table", torch.randn(positions, 16), persistent=False)
+
+    def forward(self, input_ids: torch.Tensor, cache: Any = None, use_cache: bool = True) -> Any:
+        """Compute logits.
+
+        Args:
+            input_ids: Token IDs.
+            cache: Cache of all layers, or ``None`` for a new one.
+            use_cache: Unused, because the model always uses a cache.
+
+        Returns:
+            Object with ``logits`` and ``cache``.
+        """
+        start = 0 if cache is None else int(cache.layers[0].keys.shape[2])
+        cache = _Cache(self.config.num_hidden_layers) if cache is None else cache
+        table = self.model.table
+        if start + input_ids.shape[1] > table.shape[0]:
+            raise IndexError("index out of range in self")
+        positions = torch.arange(start, start + input_ids.shape[1], device=Backend.CPU).to(table.device)
+        x = self.model.embed(input_ids.to(self.model.embed.weight.device)) + F.embedding(positions, table)
+        for layer in self.model.layers:
+            x = layer(x, cache)
+        return SimpleNamespace(logits=self.head(self.model.norm(x)), cache=cache)
 
 
 def _random_costs(rng: random.Random, workers: int, layers: int) -> PlacementCosts:
@@ -390,6 +426,59 @@ class PlacementMeasurementTests(unittest.TestCase):
                 with densor.RUNTIME.whole_tensors(plan.stages[0].worker):
                     self.assertEqual(placed.decode(prompt, 6), expected)
 
+    def test_position_table_limits_the_long_cache(self) -> None:
+        """The measured steps stay inside the positions of the model."""
+        model: Any = _PositionLM(positions=256)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            for max_tokens in (256, 2048):
+                costs = densor.measure_placement(model, max_tokens=max_tokens)
+                self.assertEqual({s.tokens for s in costs.samples}, {16, 224})
+
+    def test_early_norm_with_a_buffer(self) -> None:
+        """A buffer with values does not stop the run that finds the order."""
+        model: Any = _PositionLM(positions=64)
+        parts = model.model._modules
+        model.model._modules = {"embed": parts["embed"], "norm": parts["norm"], "layers": parts["layers"]}
+        with LocalCluster(num_workers=1, device=Backend.CPU), self.assertNoLogs("densor.placement", "WARNING"):
+            costs = densor.measure_placement(model, max_tokens=8)
+        self.assertEqual(costs.blocks.last, ("model.norm", "head"))
+        self.assertTrue(all(b.device.type == Backend.CPU for b in model.buffers()))
+
+    def test_many_light_layers_fit(self) -> None:
+        """The memory of a step does not grow with the number of layers, also for layers with few operations."""
+        model = _TinyLM(layers=30)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            costs = densor.measure_placement(model, max_tokens=256)
+            plan = costs.plan(max_tokens=256)
+            placed: Any = apply_heterogeneous_dispatch(model, plan.device_map)
+            with densor.RUNTIME.whole_tensors(0), torch.no_grad():
+                out = placed(torch.randint(0, _VOCAB, (1, 200)))
+
+                def _step(token: torch.Tensor) -> torch.Tensor:
+                    """Decode one token.
+
+                    Args:
+                        token: Token IDs.
+
+                    Returns:
+                        Next token.
+                    """
+                    return placed(token, cache=out.cache).logits[:, -1].argmax(dim=-1).cpu()
+
+                with StepReplay(_step) as step:
+                    for number in range(12):
+                        step.track_memory = True
+                        step(torch.tensor([[number * 7 % _VOCAB]]))
+                    self.assertTrue(step.replaying)
+                    used = max(size for _worker, size in step.segment_bytes)
+        found = costs.workers[0]
+        self.assertLessEqual(used, 1.05 * (found.step_bytes + found.step_token_bytes * 256))
+
+    def test_dtype_of_a_model_is_an_error(self) -> None:
+        """The planner does not ignore the argument."""
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            densor.measure_placement(_TinyLM(layers=2), dtype=torch.bfloat16)
+
     def test_unusual_models(self) -> None:
         """Other parts of a model do not change which modules are the layers and where the last norm goes."""
         vision = _TinyLM(layers=12)
@@ -439,6 +528,9 @@ class PlacementMeasurementTests(unittest.TestCase):
             self.assertEqual([c.excludes for c in costs.workers], [(1,), (0,)])
             costs = densor.measure_placement(_TinyLM(layers=2), max_memory={0: "1MiB", 1: "1MiB"})
             self.assertEqual([c.excludes for c in costs.workers], [(), ()])
+            with self.assertLogs("densor.placement", "WARNING"):
+                costs = densor.measure_placement(_TinyLM(layers=2), max_memory={0: "4TiB", 1: "4TiB"})
+            self.assertEqual([c.excludes for c in costs.workers], [(1,), (0,)])
 
     def test_offloaded_model(self) -> None:
         """A model with layers on disk can be planned again."""
