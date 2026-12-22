@@ -6,6 +6,7 @@ import gc
 import itertools
 import json
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ logger = get_logger(__name__)
 
 WINDOW_STEPS: int = 4
 _FREE_GROUP: int = 64
+_FREE_DELAY: int = 16
 _FIXED_KEYS: frozenset[str] = frozenset({"storage_id"})
 _NON_SHARD_ID_KEYS: frozenset[str] = frozenset({"storage_id", "session_id", "owner_pid", "job_id", "peer_id"})
 
@@ -206,7 +208,8 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     """Shorten the commands of a step without changing their results.
 
     An ``ALLOC_EMPTY`` merges into the later command that replaces the shard. ``FREE`` commands are
-    collected into groups.
+    collected into groups. A group ends after a fixed number of shards or of other commands, so the
+    memory that waits does not grow with the length of the step.
 
     Args:
         commands: Recorded commands in order.
@@ -217,10 +220,12 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     out: list[RecordedCommand] = []
     allocs: dict[tuple[int, int], RecordedCommand] = {}
     frees: dict[int, list[int]] = {}
+    waiting: dict[int, int] = {}
 
     def _flush_frees(worker: int) -> None:
         """Add the collected ``FREE`` of one worker."""
         ids = frees.pop(worker, [])
+        waiting.pop(worker, None)
         if ids:
             out.append(RecordedCommand(worker, {"cmd": RpcCommand.FREE, "shard_ids": ids}))
 
@@ -248,6 +253,10 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
             else:
                 req = folded
         out.append(RecordedCommand(c.worker, req, c.payload, c.response))
+        if c.worker in frees:
+            waiting[c.worker] = waiting.get(c.worker, 0) + 1
+            if waiting[c.worker] >= _FREE_DELAY:
+                _flush_frees(c.worker)
     out.extend(allocs.values())
     for worker in list(frees):
         _flush_frees(worker)
@@ -593,6 +602,11 @@ class StepReplay:
     after replay starts.
 
     ``step_fn`` can take CPU tensors, for example the next token. They must keep their shape and type.
+
+    ``segment_ms`` holds the worker index and the worker time of each segment of the last replayed step.
+    ``message_ms`` holds the time that the controller waited for each segment in addition to that.
+    When ``track_memory`` is ``True``, ``segment_bytes`` holds the most memory that each segment used
+    in addition to the memory at its start. This makes the step slower.
     """
 
     def __init__(self, step_fn: Callable[..., torch.Tensor], *, max_record: int = 12, max_steps: int = 1 << 20) -> None:
@@ -617,6 +631,10 @@ class StepReplay:
         self._argument_types: list[tuple[torch.dtype, torch.Size]] = []
         self._shard_range: tuple[int, int] = (0, 0)
         self._closed: bool = False
+        self.segment_ms: list[tuple[int, float]] = []
+        self.message_ms: list[tuple[int, float]] = []
+        self.track_memory: bool = False
+        self.segment_bytes: list[tuple[int, int]] = []
 
     @property
     def replaying(self) -> bool:
@@ -710,7 +728,7 @@ class StepReplay:
                 self._start(cluster, build_trace(self._window))
             except (TraceMismatchError, WorkerError) as exc:
                 self.reason = str(exc)
-                logger.debug("Recorded steps do not start a replay: %s", exc)
+                logger.debug("Recorded steps do not start a replay: %s", self.reason)
         if self._recorded >= self.max_record and self._trace is None:
             self._window = []
             logger.warning("StepReplay runs each step from Python: %s", self.reason)
@@ -761,6 +779,9 @@ class StepReplay:
         cluster = RUNTIME._get_cluster()
         self._step += 1
         now: dict[int, bytes] = {}
+        segment_ms: list[tuple[int, float]] = []
+        message_ms: list[tuple[int, float]] = []
+        segment_bytes: list[tuple[int, int]] = []
         try:
             for _level, group in itertools.groupby(enumerate(trace.segments), key=lambda item: item[1].level):
                 plans = list(group)
@@ -779,9 +800,17 @@ class StepReplay:
                         "step": self._step,
                         "sizes": [len(d) for d in data],
                     }
+                    if self.track_memory:
+                        req["track_memory"] = True
                     items.append((plan.worker, req, b"".join(data)))
+                started = time.perf_counter()
                 responses = cluster.call_rpc(items, op_name="densor::replay_step")
+                elapsed_ms = (time.perf_counter() - started) * 1e3
                 for (_number, plan), (resp, raw) in zip(plans, responses, strict=True):
+                    run_ms = float(resp.get("run_ms", 0.0))
+                    segment_ms.append((plan.worker, run_ms))
+                    message_ms.append((plan.worker, max(0.0, elapsed_ms - run_ms)))
+                    segment_bytes.append((plan.worker, int(resp.get("step_bytes", 0))))
                     offset = 0
                     for pos, size in zip(plan.outputs, resp["sizes"], strict=True):
                         now[pos] = bytes(raw[offset : offset + size])
@@ -795,6 +824,9 @@ class StepReplay:
                 raise
             raise ReplayError(f"Replay step {self._step} failed: {exc}") from exc
         self._responses = now
+        self.segment_ms = segment_ms
+        self.message_ms = message_ms
+        self.segment_bytes = segment_bytes
         assert self._result is not None
         return torch.frombuffer(bytearray(now[trace.result]), dtype=self._result.dtype).view(self._result.shape)
 

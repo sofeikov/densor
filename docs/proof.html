@@ -225,10 +225,30 @@ Sun Dec 13 19:31:48 2026
           Measured with <code>scripts/benchmark_decode.py</code> on <code>Qwen/Qwen2.5-0.5B</code> (<code>bfloat16</code>, 6-token prompt unless noted). "Before" is the same script on the commit before the <a href="https://github.com/sofeikov/densor/blob/main/docs/design/worker-hot-path-and-cached-decode.md">worker hot-path change</a>. "After" includes that change and <a href="https://github.com/sofeikov/densor/blob/main/docs/design/compute-follows-weights.md">compute follows the weights</a>. Every placement ran with 0 fallbacks. After the changes, all runs generate the same tokens as native <code>cuda:0</code>.
         </p>
         <p>
-          <strong>With step trace replay (prototype, greedy decoding, first 48&ndash;64 tokens equal to native):</strong> <code>Qwen/Qwen2.5-0.5B</code> on one RTX worker needs <code>9.4 ms</code> per token (<code>89&ndash;96 ms</code> without replay, <code>6.4 ms</code> native). <code>Qwen/Qwen2.5-7B</code> with 24 layers on the RTX and 4 layers and the head on the Mac needs <code>67&ndash;78 ms</code> (<code>258&ndash;303 ms</code> without replay). CPU offload with the same 24 layers on the RTX needs <code>225 ms</code>, and native CUDA needs <code>20.8 ms</code>. Replay does not help when all 28 layers are on one RTX worker (<code>1,379</code> to <code>1,339 ms</code>), because weights move between Tier-0 and Tier-1 in each step. Replay gives the same tokens as the same placement without it. The RTX and Mac split differs from native at token 81 with and without replay, where the two best logits are one <code>bfloat16</code> step apart.
+          <strong>With step trace replay (prototype, greedy decoding, first 48&ndash;64 tokens equal to native):</strong> <code>Qwen/Qwen2.5-0.5B</code> on one RTX worker needs <code>9.4 ms</code> per token (<code>89&ndash;96 ms</code> without replay, <code>6.4 ms</code> native). <code>Qwen/Qwen2.5-7B</code> with 24 layers on the RTX and 4 layers and the head on the Mac needs <code>67&ndash;78 ms</code> (<code>258&ndash;303 ms</code> without replay). CPU offload with the same 24 layers on the RTX needs <code>225 ms</code>, and native CUDA needs <code>20.8 ms</code>. All 28 layers on one RTX worker need <code>22 ms</code>. Before the default VRAM budget used the free memory, the 15.2 GB of weights did not fit into Tier-0, and a token needed <code>1,340 ms</code> with and without replay. Replay gives the same tokens as the same placement without it. The RTX and Mac split differs from native at token 81 with and without replay, where the two best logits are one <code>bfloat16</code> step apart.
         </p>
         <p>
-          <strong>With a model that does not fit on one device:</strong> a 40-layer, <code>20.8 GB</code> model (Qwen2.5-7B with 12 layers repeated) with 26 layers on a 16 GB RTX 5070 Ti and the rest on the Mac M1 Pro. <code>densor.generate</code> needs <code>119 ms</code> per greedy token (<code>394 ms</code> without replay, <code>556 ms</code> with CPU offload), <code>163 ms</code> per sampled token, and <code>180 ms</code> per step for a sampled batch of two. Replay gives bit-equal logits to the same loop and placement without replay.
+          <strong>With a model that does not fit on one device:</strong> a 40-layer, <code>20.8 GB</code> model (Qwen2.5-7B with 12 layers repeated) with 26 layers on a 16 GB RTX 5070 Ti and the rest on the Mac M1 Pro. <code>densor.generate</code> needs <code>119 ms</code> per greedy token (<code>394 ms</code> without replay, <code>556 ms</code> with CPU offload), <code>163 ms</code> per sampled token, and <code>180 ms</code> per step for a sampled batch of two. Since workers stay awake between segments, a greedy token needs <code>97 ms</code> (<code>120&ndash;125 ms</code> in the same test without polling). Replay gives bit-equal logits to the same loop and placement without replay.
+        </p>
+        <p>
+          <strong>With automatic placement (prototype):</strong> <code>densor.plan_placement</code> puts 9 layers of the same 20.8 GB model on the Mac and 31 layers and the head on the RTX. With real weights this needs <code>74&ndash;77 ms</code> per token. CPU offload needs <code>488 ms</code> at its best setting (28 layers on the RTX). Predicted and measured times, with random weights unless noted:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model</th><th>Prompt</th><th>Split</th><th>Predicted, ms</th><th>Measured, ms</th></tr></thead>
+            <tbody>
+              <tr><td>7B shape, 40 layers, 20.8 GB, real weights</td><td>10 tokens</td><td>Mac 9, RTX 31 (chosen)</td><td>73</td><td>74&ndash;77</td></tr>
+              <tr><td>7B shape, 40 layers, 20.8 GB</td><td>16 tokens</td><td>11 splits, 8 to 30 layers on the RTX</td><td>76&ndash;152</td><td>79&ndash;158 (largest error 3.9%)</td></tr>
+              <tr><td>7B shape, 40 layers, 20.8 GB</td><td>2,000 tokens</td><td>Mac 9, RTX 31 (chosen)</td><td>111</td><td>109</td></tr>
+              <tr><td>7B shape, 40 layers, link with 10 ms more delay</td><td>16 tokens</td><td>Mac 9, RTX 31 (chosen)</td><td>93</td><td>98</td></tr>
+              <tr><td>14B shape, 36 layers, 22.9 GB</td><td>16 tokens</td><td>Mac 11, RTX 25 (chosen)</td><td>86</td><td>85</td></tr>
+              <tr><td>14B shape, 36 layers, 22.9 GB</td><td>4 &times; 1,024 tokens</td><td>Mac 12, RTX 24</td><td>226</td><td>231</td></tr>
+              <tr><td>3B shape, 36 layers, 6.8 GB</td><td>16 tokens</td><td>RTX only (chosen)</td><td>13.9</td><td>13.7</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          The prediction changes a little from one plan to the next. Nine plans for the 20.8 GB model gave <code>67&ndash;75 ms</code> for a measured time of <code>72&ndash;73 ms</code>, and all nine chose the same split.
         </p>
         <div class="table-wrap">
           <table>

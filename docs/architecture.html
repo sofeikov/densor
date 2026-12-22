@@ -133,12 +133,22 @@
           For example, layer 12 of a pinned pipeline has its weights on worker 1. Its first <code>rms_norm</code> moves the hidden state to worker 1, and the rest of the layer sends no tensor data. Clusters without pinned tensors keep the even dim-0 split and skip this step. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/compute-follows-weights.md"><code>docs/design/compute-follows-weights.md</code></a>.
         </p>
 
+        <h3 id="automatic-placement">Automatic layer placement (prototype)</h3>
+        <p>
+          <code>densor.plan_placement(model)</code> chooses which worker runs which layers. It builds short test models with random weights on the workers and decodes some tokens with step trace replay. It does this with a short and with a long cache. The result is the time of a message, a stage, a layer, and the head for each worker, how these times grow with the cache, and the memory for the temporary tensors of a step. Then dynamic programming over the order of the workers and the cut points finds the split with the shortest step in which the weights, the KV cache, and the temporary tensors of each stage fit into Tier-0.
+        </p>
+        <p>
+          The free memory of a worker counts other programs. Each worker reports a <code>memory_id</code> in <code>INFO</code>, and a plan uses only one of the workers that share a memory, unless each one has its own limit and the memory has space for all of them.
+        </p>
+        <p>
+          For example, a 20.8 GB model with 40 layers gets 9 layers on the Mac and then 31 layers and the head on the RTX. The last stage runs the head, which is faster on the RTX. <code>densor.measure_placement(model)</code> returns the measured costs, and <code>costs.predict([("mac", 12), ("rtx", 28)])</code> gives the expected time of a split that you choose.
+        </p>
         <h3 id="step-replay">Step trace replay (prototype)</h3>
         <p>
           Two decode tokens send the same commands in the same order, and each integer that changes grows by a constant. <code>densor.StepReplay(step_fn)</code> records four steps, checks this rule for every field, and stores the trace on the workers with <code>REPLAY_DEFINE</code>. Later steps send one <code>REPLAY_RUN</code> for each segment. A segment is the longest command list of one worker that needs no new data from another worker.
         </p>
         <p>
-          For example, a model with layers 0&ndash;23 on worker 0 and the rest on worker 1 has two segments, so one token needs two messages. Inside a segment, frequent commands call their kernel directly, and results that the segment also frees do not enter the shard store. Steps that do not fit a trace still run from Python. <code>REPLAY_DROP</code> frees the shards that replay created.
+          For example, a model with layers 0&ndash;23 on worker 0 and the rest on worker 1 has two segments, so one token needs two messages. Inside a segment, frequent commands call their kernel directly, and results that the segment also frees do not enter the shard store. Steps that do not fit a trace still run from Python. After each segment, the worker polls for the next message for up to 250 ms and does not sleep, because an idle CPU core lowers its clock and then launches GPU work up to three times slower. <code>REPLAY_DROP</code> frees the shards that replay created.
         </p>
         <p>
           The step function can take CPU tensors, such as the next token. <code>densor.generate(model, ...)</code> uses this for <code>model.generate()</code> of <code>transformers</code>: the controller chooses each token with the usual sampling and processors, and the workers run the model. During this call, the new tensors of a pinned model stay whole on the worker of the current layer, so a batch needs no extra messages.
@@ -245,6 +255,8 @@
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0003-async-dispatch-and-batching.md"><code>docs/design/0003-async-dispatch-and-batching.md</code></a> — Full-duplex async pipelining, flush-aware TCP <code>BATCH</code> coalescing, <code>shaperules</code> data-dependent sync barriers, and legacy-worker fallback.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/compute-follows-weights.md"><code>docs/design/compute-follows-weights.md</code></a> — Operations run on the worker that holds their pinned weights, with cached direct activation moves.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0009-step-trace-replay.md"><code>docs/design/0009-step-trace-replay.md</code></a> — Records a repeated step and runs later steps from the workers, with direct kernels and retry-safe segments.</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0014-automatic-placement.md"><code>docs/design/0014-automatic-placement.md</code></a> — Chooses the layer split from measured costs: short test models, a linear cost model, and an exact search.</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-awake-workers.md"><code>docs/design/replay-awake-workers.md</code></a> — Why workers poll between replay segments, and the time that this saves.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-generate.md"><code>docs/design/replay-generate.md</code></a> — Uses trace replay for <code>model.generate()</code>: the chosen token is an input of each step, so sampling, processors, and streaming work.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/unified-tiered-memory.md"><code>docs/design/unified-tiered-memory.md</code></a> — Two-tier <code>ShardStore</code> (Tier-0 VRAM &harr; Tier-1 pinned host RAM LRU paging, bulk async DMA, and OOM retry recovery).</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/issue-5-llm-core-ops.md"><code>docs/design/issue-5-llm-core-ops.md</code></a> — Native distributed LLM core ops (<code>bmm</code>, <code>layer_norm</code>, <code>rms_norm</code>, <code>softmax</code>, <code>SDPA</code>, <code>cross_entropy</code>, <code>embedding</code>, <code>_fused_adamw_</code>) and <code>densor.strict()</code>.</li>

@@ -79,7 +79,7 @@ Three new commands:
 | Command | Meaning |
 |---|---|
 | `REPLAY_DEFINE` | Store the segments of a trace. The payload is JSON. |
-| `REPLAY_RUN` | Run one segment for step `n`. The payload has the inputs, and the response has the outputs. |
+| `REPLAY_RUN` | Run one segment for step `n`. The payload has the inputs, and the response has the outputs. With `track_memory`, the response also has `step_bytes`, the most memory that the segment used in addition to the memory at its start. |
 | `REPLAY_DROP` | Remove the trace and free the shards in its ID range. |
 
 A **segment** is the longest command list of one worker that needs no new data from another worker. *Example:* the 7B split has two segments: the 24 RTX layers, then the Mac layers with the head. One token needs two messages.
@@ -87,7 +87,7 @@ A **segment** is the longest command list of one worker that needs no new data f
 The controller also shortens the command list:
 
 - it folds an `ALLOC_EMPTY` into the later command that replaces the shard, even when other commands are between them;
-- it collects `FREE` commands into groups. A later `FREE` is always correct, because shard IDs are not used twice.
+- it collects `FREE` commands into groups of up to 64 shards, and a group waits for at most 16 other commands. A later `FREE` is always correct, because shard IDs are not used twice.
 
 ### 5.1 Direct kernels
 

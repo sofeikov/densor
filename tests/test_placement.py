@@ -1,0 +1,645 @@
+"""Tests for the choice of a layer split from measured costs."""
+
+from __future__ import annotations
+
+import gc
+import itertools
+import random
+import tempfile
+import unittest
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+import torch
+import torch.nn.functional as F
+
+import densor
+from densor import placement
+from densor.enums import Backend
+from densor.hf_placement import apply_heterogeneous_dispatch
+from densor.hf_quant import DensorFP8Embedding
+from densor.judge.cluster import LocalCluster
+from densor.placement import (
+    ModelBlocks,
+    PlacementCosts,
+    StageSample,
+    WorkerCosts,
+    _probe_orders,
+    free_fast_memory,
+    model_blocks,
+    solve_worker_costs,
+)
+from densor.replay import StepReplay, TraceMismatchError
+
+_VOCAB = 53
+_MIB = 1024 * 1024
+
+
+class _Cache:
+    """Cache with the methods of ``transformers`` that the planner uses."""
+
+    def __init__(self, count: int) -> None:
+        """Create an empty cache.
+
+        Args:
+            count: Number of layers.
+        """
+        self.layers: list[Any] = [SimpleNamespace(keys=None, values=None) for _ in range(count)]
+
+    def update(self, keys: torch.Tensor, values: torch.Tensor, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Add tokens to one layer.
+
+        Args:
+            keys: New keys ``[B, H, S, D]``.
+            values: New values.
+            idx: Layer.
+
+        Returns:
+            All keys and values of the layer.
+        """
+        entry = self.layers[idx]
+        entry.keys = keys if entry.keys is None else torch.cat([entry.keys, keys], dim=2)
+        entry.values = values if entry.values is None else torch.cat([entry.values, values], dim=2)
+        return entry.keys, entry.values
+
+
+class _Layer(torch.nn.Module):
+    """Attention layer that knows its position in the cache."""
+
+    def __init__(self, dim: int, idx: int) -> None:
+        """Create the layer.
+
+        Args:
+            dim: Hidden size.
+            idx: Position of the layer.
+        """
+        super().__init__()
+        self.layer_idx: int = idx
+        self.qkv: torch.nn.Linear = torch.nn.Linear(dim, 3 * dim)
+        self.out: torch.nn.Linear = torch.nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor, cache: Any) -> torch.Tensor:
+        """Run the layer.
+
+        Args:
+            x: Hidden state ``[B, S, D]``.
+            cache: Cache of all layers.
+
+        Returns:
+            New hidden state.
+        """
+        q, k, v = self.qkv(x).unsqueeze(1).chunk(3, dim=-1)
+        first = cache.layers[self.layer_idx].keys is None
+        keys, values = cache.update(k, v, self.layer_idx)
+        attended = F.scaled_dot_product_attention(q, keys, values, is_causal=first)
+        return x + self.out(attended.squeeze(1))
+
+
+class _TinyLM(torch.nn.Module):
+    """Language model with the interface that the measurement uses."""
+
+    def __init__(self, layers: int = 5, tied: bool = False) -> None:
+        """Create the model with fixed weights.
+
+        Args:
+            layers: Number of layers.
+            tied: Whether the head uses the weights of the embedding.
+        """
+        super().__init__()
+        torch.manual_seed(3)
+        self.config: Any = SimpleNamespace(num_hidden_layers=layers)
+        self.model: Any = torch.nn.Module()
+        self.model.embed = torch.nn.Embedding(_VOCAB, 16)
+        self.model.layers = torch.nn.ModuleList(_Layer(16, i) for i in range(layers))
+        self.model.norm = torch.nn.LayerNorm(16)
+        self.head: torch.nn.Linear = torch.nn.Linear(16, _VOCAB, bias=False)
+        if tied:
+            self.head.weight = self.model.embed.weight
+
+    def forward(self, input_ids: torch.Tensor, cache: Any = None, use_cache: bool = True) -> Any:
+        """Compute logits.
+
+        Args:
+            input_ids: Token IDs.
+            cache: Cache of all layers, or ``None`` for a new one.
+            use_cache: Unused, because the model always uses a cache.
+
+        Returns:
+            Object with ``logits`` and ``cache``.
+        """
+        if cache is None:
+            count = self.config.num_hidden_layers
+            cache = _Cache(count)
+        x = self.model.embed(input_ids.to(self.model.embed.weight.device))
+        for layer in self.model.layers:
+            x = layer(x, cache)
+        return SimpleNamespace(logits=self.head(self.model.norm(x)), cache=cache)
+
+    def decode(self, prompt: torch.Tensor, count: int) -> list[int]:
+        """Choose tokens with the highest score.
+
+        Args:
+            prompt: Token IDs ``[1, S]``.
+            count: Number of new tokens.
+
+        Returns:
+            New tokens.
+        """
+        out = self(prompt)
+        tokens: list[int] = []
+        for _ in range(count):
+            tokens.append(int(out.logits[:, -1].argmax(dim=-1).cpu()))
+            out = self(torch.tensor([[tokens[-1]]]), cache=out.cache)
+        return tokens
+
+
+class _PositionLM(_TinyLM):
+    """Model with a table of positions, as in GPT-2."""
+
+    def __init__(self, positions: int) -> None:
+        """Create the model.
+
+        Args:
+            positions: Longest sequence.
+        """
+        super().__init__(layers=3)
+        self.config.n_positions = positions
+        self.model.register_buffer("table", torch.randn(positions, 16), persistent=False)
+
+    def forward(self, input_ids: torch.Tensor, cache: Any = None, use_cache: bool = True) -> Any:
+        """Compute logits.
+
+        Args:
+            input_ids: Token IDs.
+            cache: Cache of all layers, or ``None`` for a new one.
+            use_cache: Unused, because the model always uses a cache.
+
+        Returns:
+            Object with ``logits`` and ``cache``.
+        """
+        start = 0 if cache is None else int(cache.layers[0].keys.shape[2])
+        cache = _Cache(self.config.num_hidden_layers) if cache is None else cache
+        table = self.model.table
+        if start + input_ids.shape[1] > table.shape[0]:
+            raise IndexError("index out of range in self")
+        positions = torch.arange(start, start + input_ids.shape[1], device=Backend.CPU).to(table.device)
+        x = self.model.embed(input_ids.to(self.model.embed.weight.device)) + F.embedding(positions, table)
+        for layer in self.model.layers:
+            x = layer(x, cache)
+        return SimpleNamespace(logits=self.head(self.model.norm(x)), cache=cache)
+
+
+class _FlagLM(_TinyLM):
+    """Model that reads a value from a buffer in each run."""
+
+    def __init__(self, layers: int) -> None:
+        """Create the model.
+
+        Args:
+            layers: Number of layers.
+        """
+        super().__init__(layers=layers)
+        self.model.register_buffer("flag", torch.tensor(1))
+
+    def forward(self, input_ids: torch.Tensor, cache: Any = None, use_cache: bool = True) -> Any:
+        """Compute logits.
+
+        Args:
+            input_ids: Token IDs.
+            cache: Cache of all layers, or ``None`` for a new one.
+            use_cache: Whether to use a cache.
+
+        Returns:
+            Object with ``logits`` and ``cache``.
+
+        Raises:
+            ValueError: If the flag is not set.
+        """
+        if not int(self.model.flag):
+            raise ValueError("The flag is not set")
+        return super().forward(input_ids, cache, use_cache)
+
+
+def _random_costs(rng: random.Random, workers: int, layers: int) -> PlacementCosts:
+    """Create a random problem.
+
+    Args:
+        rng: Random generator.
+        workers: Number of workers.
+        layers: Number of layers.
+
+    Returns:
+        Costs with limits that some splits exceed.
+    """
+    layer_bytes = tuple(rng.choice((80, 100, 100, 130)) for _ in range(layers))
+    blocks = ModelBlocks(
+        first=("embed",),
+        layers=tuple(f"layers.{i}" for i in range(layers)),
+        last=("norm", "head"),
+        first_bytes=rng.choice((0, 150, 250)),
+        layer_bytes=layer_bytes,
+        last_bytes=rng.choice((0, 150, 250)),
+    )
+    found = tuple(
+        WorkerCosts(
+            worker=idx,
+            name=f"w{idx}",
+            capacity_bytes=rng.randrange(100, 100 * layers + 400),
+            stage_ms=rng.uniform(0.0, 8.0),
+            layer_ms=rng.uniform(0.2, 5.0),
+            head_ms=rng.uniform(0.0, 6.0),
+            message_ms=rng.uniform(0.0, 6.0),
+        )
+        for idx in range(workers)
+    )
+    return PlacementCosts(blocks, found, reference_layer_bytes=100, cache_token_bytes=1)
+
+
+def _best_by_enumeration(costs: PlacementCosts, max_tokens: int) -> float | None:
+    """Try all splits.
+
+    Args:
+        costs: Problem.
+        max_tokens: Longest sequence.
+
+    Returns:
+        Shortest step time of a split that fits, or ``None``.
+    """
+    total = len(costs.blocks.layers)
+    capacity = {w.worker: w.capacity_bytes for w in costs.workers}
+    best: float | None = None
+    for used in range(1, len(costs.workers) + 1):
+        for order in itertools.permutations(capacity, used):
+            for counts in itertools.product(range(total + 1), repeat=used):
+                if sum(counts) != total or 0 in counts[1:-1]:
+                    continue
+                plan = costs.predict(list(zip(order, counts, strict=True)), max_tokens=max_tokens)
+                fits = all(stage.used_bytes <= capacity[stage.worker] for stage in plan.stages)
+                if fits and (best is None or plan.step_ms < best):
+                    best = plan.step_ms
+    return best
+
+
+class PlacementSearchTests(unittest.TestCase):
+    """Tests without workers."""
+
+    def test_search_finds_the_best_split(self) -> None:
+        """The search has the same result as an enumeration of all splits."""
+        rng = random.Random(7)
+        solved = 0
+        for workers, layers, repeats in ((1, 5, 10), (2, 7, 40), (3, 6, 25), (4, 4, 10)):
+            for _ in range(repeats):
+                costs = _random_costs(rng, workers, layers)
+                expected = _best_by_enumeration(costs, max_tokens=10)
+                with self.subTest(costs=costs):
+                    if expected is None:
+                        with self.assertRaisesRegex(RuntimeError, "No split fits"):
+                            costs.plan(max_tokens=10)
+                        continue
+                    solved += 1
+                    plan = costs.plan(max_tokens=10)
+                    self.assertAlmostEqual(plan.step_ms, expected, places=6)
+                    for stage in plan.stages:
+                        self.assertLessEqual(stage.used_bytes, costs.workers[stage.worker].capacity_bytes)
+                    self.assertEqual(set(plan.device_map), {"embed", "norm", "head", *costs.blocks.layers})
+        self.assertGreater(solved, 40)
+
+    def test_cache_and_tied_weights_count(self) -> None:
+        """A longer sequence needs more memory, and a tied head on the same worker needs no copy."""
+        blocks = ModelBlocks(("embed",), ("l.0", "l.1"), ("head",), 50, (100, 100), 50, shared_bytes=50)
+        # A step needs 10 bytes and one more byte for each token.
+        fast = WorkerCosts(0, "fast", 290, 0.0, 1.0, 0.0, 0.0, step_bytes=10, step_token_bytes=1.0)
+        slow = WorkerCosts(1, "slow", 1000, 0.0, 9.0, 0.0, 0.0)
+        costs = PlacementCosts(blocks, (fast, slow), 100, cache_token_bytes=1)
+        self.assertEqual([s.name for s in costs.plan(max_tokens=10).stages], ["fast"])
+        self.assertEqual({s.name for s in costs.plan(max_tokens=20).stages}, {"fast", "slow"})
+        self.assertEqual(costs.predict([("fast", 2)], max_tokens=0).stages[0].used_bytes, 260)
+        with self.assertRaisesRegex(ValueError, "2 layers"):
+            costs.predict([("fast", 1)])
+        with self.assertRaisesRegex(ValueError, "not measured"):
+            costs.predict([("other", 2)])
+
+    def test_sliding_window_limits_the_cache(self) -> None:
+        """A layer with a window keeps only the tokens of the window."""
+        model = _TinyLM(layers=3)
+        model.config.layer_types = ["sliding_attention", "full_attention", "sliding_attention"]
+        model.config.sliding_window = 16
+        blocks = model_blocks(model)
+        self.assertEqual(blocks.layer_windows, (16, None, 16))
+        costs = PlacementCosts(blocks, (WorkerCosts(0, "w", 0, 0.0, 0.0, 0.0, 0.0, layer_token_ms=1.0),), 1, cache_token_bytes=1)
+        none, long = (costs.predict([(0, 3)], max_tokens=n) for n in (0, 1000))
+        self.assertEqual(long.stages[0].used_bytes - none.stages[0].used_bytes, 16 + 1000 + 16)
+        # The mean time is the time at the mean length of 500 tokens.
+        self.assertEqual(long.step_ms, 16 + 500 + 16)
+        self.assertEqual(costs.predict([(0, 3)], max_tokens=1000, prompt_tokens=800).step_ms, 16 + 900 + 16)
+
+    def test_workers_with_the_same_memory_are_not_added(self) -> None:
+        """Two workers that count the same free memory cannot share a model."""
+        blocks = ModelBlocks((), tuple(f"l.{i}" for i in range(4)), (), 0, (100,) * 4, 0)
+        one = WorkerCosts(0, "one", 250, 0.0, 1.0, 0.0, 0.0, excludes=(1,))
+        two = WorkerCosts(1, "two", 250, 0.0, 1.0, 0.0, 0.0, excludes=(0,))
+        other = WorkerCosts(2, "other", 250, 0.0, 9.0, 0.0, 0.0)
+        with self.assertRaisesRegex(RuntimeError, "No split fits.*one 0.0 GB, two"):
+            PlacementCosts(blocks, (one, two), 100, 0).plan()
+        plan = PlacementCosts(blocks, (one, two, other), 100, 0).plan()
+        self.assertEqual(len({s.name for s in plan.stages} & {"one", "two"}), 1)
+        self.assertIn("other", {s.name for s in plan.stages})
+
+    def test_predict_ignores_empty_middle_stages(self) -> None:
+        """Nothing runs on a worker without layers between two others."""
+        costs = _random_costs(random.Random(1), 2, 5)
+        self.assertEqual(costs.predict([(0, 2), (1, 0), (0, 3)]), costs.predict([(0, 5)]))
+        self.assertEqual(len(costs.predict([(0, 0), (1, 5)]).stages), 2)
+
+    def test_measured_stages_give_the_costs(self) -> None:
+        """The test models separate the stage, the layer, and the head of each worker."""
+        for count in range(2, 7):
+            truth = {w: (2.0 + w, 0.5 * (w + 1), 3.0 - 0.4 * w) for w in range(count)}
+            samples: list[StageSample] = []
+            for split in _probe_orders({w: (2, 6 - w % 2) for w in range(count)}):
+                self.assertEqual(sorted(w for w, _n in split), list(range(count)))
+                for pos, (w, layers) in enumerate(split):
+                    stage, layer, head = truth[w]
+                    last = pos == count - 1
+                    for tokens in (20, 2000):
+                        run_ms = stage + 0.004 * tokens + layers * (layer + 0.001 * tokens) + head * last
+                        samples.append(StageSample(w, layers, last, run_ms, 1.5, tokens, 50 + 3 * tokens - 10 * (layers < 6)))
+            for w, expected in truth.items():
+                empty = WorkerCosts(w, f"w{w}", 7, 0.0, 0.0, 0.0, 0.0)
+                found = solve_worker_costs(empty, [s for s in samples if s.worker == w], 0)
+                with self.subTest(count=count, worker=w):
+                    times = (found.stage_ms, found.layer_ms, found.head_ms, found.message_ms, found.stage_token_ms, found.layer_token_ms)
+                    for a, b in zip(times, (*expected, 1.5, 0.004, 0.001), strict=True):
+                        self.assertAlmostEqual(a, b, places=6)
+                    self.assertAlmostEqual(found.step_token_bytes, 3.0)
+                    self.assertIn(found.step_bytes, (40, 50))
+
+    def test_free_memory(self) -> None:
+        """A budget is the limit. Without a budget, other programs on a shared memory count too."""
+        cuda = {"backend": Backend.CUDA, "vram_budget": 100, "tier0_total": 160, "tier0_shard_bytes": 30}
+        self.assertEqual(free_fast_memory(cuda), 70)
+        gpu = {"total_vram": 1600 * _MIB, "torch_reserved": 90 * _MIB, "torch_allocated": 40 * _MIB}
+        busy = {**cuda, **gpu, "vram_budget": 1400 * _MIB, "used_vram": 700 * _MIB, "tier0_shard_bytes": 0}
+        self.assertEqual(free_fast_memory(busy), (900 + 50 - 384) * _MIB)
+        self.assertEqual(free_fast_memory({**busy, "vram_budget": None, "tier0_total": 1600 * _MIB}), (900 + 50 - 384) * _MIB)
+        mac = {"backend": Backend.MPS, "tier0_total": 250, "tier0_shard_bytes": 10, "host_ram_total": 320}
+        self.assertEqual(free_fast_memory({**mac, "host_ram_used": 20}), 240)
+        self.assertEqual(free_fast_memory({**mac, "host_ram_used": 200}), 120)
+
+    def test_blocks_of_a_model(self) -> None:
+        """The blocks are in the order in which the model runs them."""
+        model = _TinyLM(layers=3, tied=True)
+        blocks = model_blocks(model)
+        self.assertEqual(blocks.first, ("model.embed",))
+        self.assertEqual(blocks.layers, tuple(f"model.layers.{i}" for i in range(3)))
+        self.assertEqual(blocks.last, ("model.norm", "head"))
+        self.assertEqual(blocks.shared_bytes, _VOCAB * 16 * 4)
+        with self.assertRaisesRegex(ValueError, "no list of layers"):
+            model_blocks(torch.nn.Linear(2, 2))
+
+    def test_tensors_of_a_container_are_in_the_first_stage(self) -> None:
+        """A parameter or a buffer next to the layers has its own entry."""
+        model = _TinyLM(layers=2)
+        before = model_blocks(model).first_bytes
+        model.model.register_buffer("scale", torch.ones(3), persistent=False)
+        model.model.newline = torch.nn.Parameter(torch.ones(5))
+        blocks = model_blocks(model)
+        self.assertEqual(set(blocks.first), {"model.embed", "model.scale", "model.newline"})
+        self.assertEqual(blocks.first_bytes, before + 8 * 4)
+
+    def test_quantized_checkpoint_is_an_error(self) -> None:
+        """The structure of a quantized checkpoint is not known from its configuration."""
+        config = SimpleNamespace(quantization_config={"quant_method": "bitsandbytes", "load_in_4bit": True})
+        with (
+            mock.patch("densor.placement.importlib.import_module", return_value=mock.MagicMock()),
+            self.assertRaisesRegex(ValueError, "quantized"),
+        ):
+            densor.measure_placement(config)
+
+
+def _no_trace(_steps: Any) -> None:
+    """Reject the recorded steps.
+
+    Args:
+        _steps: Recorded steps.
+
+    Raises:
+        TraceMismatchError: Always.
+    """
+    raise TraceMismatchError("no rule fits")
+
+
+class PlacementMeasurementTests(unittest.TestCase):
+    """Tests with local workers."""
+
+    def test_plan_runs_with_the_same_tokens(self) -> None:
+        """The plan of a real measurement places the model, and the tokens do not change."""
+        model = _TinyLM()
+        prompt = torch.tensor([[4, 9, 2]])
+        expected = model.decode(prompt, 6)
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            costs = densor.measure_placement(model, max_tokens=256)
+            gc.collect()
+            self.assertEqual(len(densor.RUNTIME._storages), 0)
+            self.assertTrue(all(p.device.type == Backend.CPU for p in model.parameters()))
+            self.assertEqual(costs.cache_token_bytes, 2 * 16 * 4)
+            self.assertEqual([s.tokens for s in costs.samples], [16, 16, 256, 256] * 3)
+            # The old and the new cache of a layer exist together, so a longer cache needs more memory in a step.
+            for c in costs.workers:
+                self.assertGreaterEqual(c.step_token_bytes, 2 * 16 * 4)
+            self.assertTrue(all(s.run_ms > 0 and s.message_ms > 0 for s in costs.samples))
+
+            split = costs.predict([(1, 2), (0, 3)])
+            self.assertEqual(split.device_map["model.embed"], "densor:worker:1")
+            self.assertEqual(split.device_map["head"], "densor:worker:0")
+            for plan in (split, costs.plan(max_tokens=32)):
+                placed: Any = apply_heterogeneous_dispatch(_TinyLM(), plan.device_map)
+                with densor.RUNTIME.whole_tensors(plan.stages[0].worker):
+                    self.assertEqual(placed.decode(prompt, 6), expected)
+
+    def test_position_table_limits_the_long_cache(self) -> None:
+        """The measured steps stay inside the positions of the model."""
+        model: Any = _PositionLM(positions=256)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            for max_tokens in (256, 2048):
+                costs = densor.measure_placement(model, max_tokens=max_tokens)
+                self.assertEqual({s.tokens for s in costs.samples}, {16, 224})
+
+    def test_early_norm_with_a_buffer(self) -> None:
+        """A buffer with values does not stop the run that finds the order."""
+        model: Any = _PositionLM(positions=64)
+        parts = model.model._modules
+        model.model._modules = {"embed": parts["embed"], "norm": parts["norm"], "layers": parts["layers"]}
+        with LocalCluster(num_workers=1, device=Backend.CPU), self.assertNoLogs("densor.placement", "WARNING"):
+            costs = densor.measure_placement(model, max_tokens=8)
+        self.assertEqual(costs.blocks.last, ("model.norm", "head"))
+        self.assertTrue(all(b.device.type == Backend.CPU for b in model.buffers()))
+
+    def test_too_few_positions_is_an_error(self) -> None:
+        """The measured steps do not run past the last position."""
+        with LocalCluster(num_workers=1, device=Backend.CPU), self.assertRaisesRegex(ValueError, "47 positions"):
+            densor.measure_placement(_PositionLM(positions=47), max_tokens=8)
+
+    def test_limits_that_fit_into_the_host_memory(self) -> None:
+        """Workers with limits work together when the RAM has space for both limits."""
+        limits = {0: "6GiB", 1: "6GiB"}
+        for free_gib, excludes in ((56, [(), ()]), (10, [(1,), (0,)])):
+            ram = ((64 - free_gib) << 30, 64 << 30)
+            with (
+                self.subTest(free_gib=free_gib),
+                mock.patch("densor.worker._query_host_ram", return_value=ram),
+                LocalCluster(num_workers=2, device=Backend.CPU),
+            ):
+                costs = densor.measure_placement(_TinyLM(layers=2), max_memory=limits)
+                self.assertEqual([c.excludes for c in costs.workers], excludes)
+
+    def test_early_norm_with_a_value_in_a_buffer(self) -> None:
+        """A model can read a value from a buffer in the run that finds the order."""
+        model: Any = _FlagLM(layers=2)
+        parts = model.model._modules
+        model.model._modules = {"embed": parts["embed"], "norm": parts["norm"], "layers": parts["layers"]}
+        model = placement._copy_without_weights(model)
+        blocks = placement.model_blocks(model)
+        self.assertIn("model.norm", blocks.first)
+        self.assertTrue(placement._run_order(model, blocks)["model.norm"])
+
+    def test_many_light_layers_fit(self) -> None:
+        """The memory of a step does not grow with the number of layers, also for layers with few operations."""
+        model = _TinyLM(layers=30)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            costs = densor.measure_placement(model, max_tokens=256)
+            plan = costs.plan(max_tokens=256)
+            placed: Any = apply_heterogeneous_dispatch(model, plan.device_map)
+            with densor.RUNTIME.whole_tensors(0), torch.no_grad():
+                out = placed(torch.randint(0, _VOCAB, (1, 200)))
+
+                def _step(token: torch.Tensor) -> torch.Tensor:
+                    """Decode one token.
+
+                    Args:
+                        token: Token IDs.
+
+                    Returns:
+                        Next token.
+                    """
+                    return placed(token, cache=out.cache).logits[:, -1].argmax(dim=-1).cpu()
+
+                with StepReplay(_step) as step:
+                    for number in range(12):
+                        step.track_memory = True
+                        step(torch.tensor([[number * 7 % _VOCAB]]))
+                    self.assertTrue(step.replaying)
+                    used = max(size for _worker, size in step.segment_bytes)
+        found = costs.workers[0]
+        self.assertLessEqual(used, 1.05 * (found.step_bytes + found.step_token_bytes * 256))
+
+    def test_dtype_of_a_model_is_an_error(self) -> None:
+        """The planner does not ignore the argument."""
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            densor.measure_placement(_TinyLM(layers=2), dtype=torch.bfloat16)
+
+    def test_unusual_models(self) -> None:
+        """Other parts of a model do not change which modules are the layers and where the last norm goes."""
+        vision = _TinyLM(layers=12)
+        vision.vision = torch.nn.ModuleList(torch.nn.Linear(16, 60) for _ in range(12))
+        early_norm = _TinyLM()
+        parts = early_norm.model._modules
+        early_norm.model._modules = {"embed": parts["embed"], "norm": parts["norm"], "layers": parts["layers"]}
+        extra = _TinyLM()
+        extra.model.register_buffer("scale", torch.ones(3), persistent=False)
+        extra.model.newline = torch.nn.Parameter(torch.ones(5))
+        self.assertEqual(model_blocks(early_norm).first, ("model.embed", "model.norm"))
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            for name, model in (("vision", vision), ("early norm", early_norm), ("extra", extra)):
+                with self.subTest(model=name):
+                    plan = densor.plan_placement(model, max_tokens=8)
+                    self.assertIn("model.layers.0", plan.device_map)
+            costs = densor.measure_placement(early_norm)
+            self.assertEqual(costs.blocks.last, ("model.norm", "head"))
+
+    def test_planning_does_not_change_random_numbers(self) -> None:
+        """A script with a seed gets the same numbers with and without the planner."""
+        model = _TinyLM(layers=2)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            torch.manual_seed(5)
+            expected = torch.rand(3)
+            torch.manual_seed(5)
+            densor.measure_placement(model)
+            torch.testing.assert_close(torch.rand(3), expected, rtol=0, atol=0)
+
+    def test_small_worker_is_used(self) -> None:
+        """A worker that cannot hold the embedding and the head together can still get layers."""
+        model = _TinyLM(layers=10)
+        blocks = model_blocks(model)
+        layer = blocks.layer_bytes[0]
+        # The small worker has space for the embedding, the head, and less than three layers.
+        small = blocks.first_bytes + blocks.last_bytes + 3 * layer - 100
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            for limits in ({0: "1MiB", 1: small}, {0: small}, {0: 10, 1: small}):
+                with self.subTest(limits=limits):
+                    costs = densor.measure_placement(model, max_tokens=1, max_memory=limits)
+                    self.assertEqual([c.worker for c in costs.workers], [w for w, limit in limits.items() if limit != 10])
+
+    def test_local_workers_share_the_memory(self) -> None:
+        """Workers on one host are not added, unless the user gives each one a limit."""
+        ram = mock.patch("densor.worker._query_host_ram", return_value=(54 << 30, 64 << 30))
+        with ram, LocalCluster(num_workers=2, device=Backend.CPU):
+            costs = densor.measure_placement(_TinyLM(layers=2))
+            self.assertEqual([c.excludes for c in costs.workers], [(1,), (0,)])
+            costs = densor.measure_placement(_TinyLM(layers=2), max_memory={0: "1MiB", 1: "1MiB"})
+            self.assertEqual([c.excludes for c in costs.workers], [(), ()])
+            with self.assertLogs("densor.placement", "WARNING"):
+                costs = densor.measure_placement(_TinyLM(layers=2), max_memory={0: "4TiB", 1: "4TiB"})
+            self.assertEqual([c.excludes for c in costs.workers], [(1,), (0,)])
+
+    def test_offloaded_model(self) -> None:
+        """A model with layers on disk can be planned again."""
+        model: Any = _TinyLM()
+        with LocalCluster(num_workers=1, device=Backend.CPU), tempfile.TemporaryDirectory() as folder:
+            device_map = {"": "densor:worker:0", "model.layers.0": "disk"}
+            apply_heterogeneous_dispatch(model, device_map, offload_dir=folder)
+            plan = densor.plan_placement(model, max_tokens=8)
+            self.assertEqual(len(plan.stages), 1)
+
+    def test_fp8_embedding(self) -> None:
+        """Weights with FP8 values are random too, so replay can follow the token."""
+        model: Any = _TinyLM(layers=2)
+        model.model.embed = DensorFP8Embedding(_VOCAB, 16)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            self.assertEqual(len(densor.plan_placement(model, max_tokens=8).stages), 1)
+
+    def test_memory_limits(self) -> None:
+        """Limits select the workers, and a limit that is too small is an error."""
+        model = _TinyLM()
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            plan = densor.plan_placement(model, max_tokens=8, max_memory={1: "1MiB"})
+            self.assertEqual([stage.worker for stage in plan.stages], [1])
+            name = densor.RUNTIME._get_cluster().workers[0].name
+            free = free_fast_memory(densor.cluster_info()[0])
+            with self.assertLogs("densor.placement", "WARNING"):
+                costs = densor.measure_placement(model, max_memory={name: "4TiB"})
+            self.assertLess(costs.workers[0].capacity_bytes, 2 * free)
+            with self.assertRaisesRegex(RuntimeError, "enough free fast memory"):
+                densor.plan_placement(model, max_memory={0: 10, "densor:worker:1": 10})
+            with self.assertRaisesRegex(ValueError, "not a densor worker"):
+                densor.plan_placement(model, max_memory={"cuda:0": "1GiB"})
+
+    def test_a_model_without_replay_is_an_error_and_frees_its_memory(self) -> None:
+        """The reason of the replay reaches the caller."""
+        with (
+            LocalCluster(num_workers=1, device=Backend.CPU),
+            mock.patch("densor.replay.build_trace", side_effect=_no_trace),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no rule fits"):
+                try:
+                    densor.measure_placement(_TinyLM(layers=2))
+                except RuntimeError:
+                    # The memory is free while the error is still alive.
+                    gc.collect()
+                    self.assertEqual(len(densor.RUNTIME._storages), 0)
+                    raise
+
+
+if __name__ == "__main__":
+    unittest.main()

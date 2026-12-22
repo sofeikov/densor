@@ -1,0 +1,1177 @@
+"""Choose the worker of each model layer from measured costs."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import gc
+import importlib
+import inspect
+import math
+import statistics
+import traceback
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import torch
+
+from .enums import Backend
+from .hf_placement import (
+    _OFFLOAD_STORE_ATTR,
+    _clear_existing_device_hooks,
+    _estimate_module_bytes,
+    _parse_memory_budget_bytes,
+    apply_heterogeneous_dispatch,
+    parse_device_target,
+    resolve_key_target,
+    resolve_worker_index,
+)
+from .hf_quant import resolve_quant_spec
+from .logging_utils import get_logger
+from .protocol import FP8_DTYPES, dtype_to_name
+from .replay import StepReplay
+from .runtime import RUNTIME
+from .safetensors_loader import _recompute_rope_inv_freq
+from .worker.hardware import DEFAULT_CUDA_VRAM_RESERVE
+
+logger = get_logger(__name__)
+
+_SHORT_STAGE: int = 2
+_LONG_STAGE: int = 6
+_PROMPT_TOKENS: int = 16
+_WARM_STEPS: int = 3
+_TIMED_STEPS: int = 16
+_MAX_RECORDED_STEPS: int = 12
+_MAX_CACHE_TOKENS: int = 4096
+
+
+@dataclass(frozen=True)
+class ModelBlocks:
+    """Parts of a model in the order in which they run.
+
+    For example, Qwen2 has the embedding in ``first``, one entry in ``layers`` for each decoder
+    layer, and the norm and the head in ``last``. ``layer_windows`` has the most tokens that the
+    cache of a layer keeps, or ``None`` for a layer that keeps all tokens. It can be empty.
+    """
+
+    first: tuple[str, ...]
+    layers: tuple[str, ...]
+    last: tuple[str, ...]
+    first_bytes: int
+    layer_bytes: tuple[int, ...]
+    last_bytes: int
+    shared_bytes: int = 0
+    layer_windows: tuple[int | None, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkerCosts:
+    """Measured cost of one worker, in milliseconds for one decode step.
+
+    ``stage_token_ms`` and ``layer_token_ms`` are the additional times of a stage and of one layer for
+    each token in the cache. ``step_bytes``
+    and ``step_token_bytes`` give the memory for the temporary tensors of a step, which grows with the
+    number of tokens in the cache.
+
+    ``excludes`` has the workers that use the same physical memory. A plan uses only one of them.
+    """
+
+    worker: int
+    name: str
+    capacity_bytes: int
+    stage_ms: float
+    layer_ms: float
+    head_ms: float
+    message_ms: float
+    stage_token_ms: float = 0.0
+    layer_token_ms: float = 0.0
+    step_bytes: int = 0
+    step_token_bytes: float = 0.0
+    excludes: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class PlacementStage:
+    """Consecutive layers ``start`` to ``stop - 1`` on one worker.
+
+    ``used_bytes`` counts the weights, the cache, and the temporary tensors of a step.
+    """
+
+    worker: int
+    name: str
+    start: int
+    stop: int
+    used_bytes: int
+    step_ms: float
+
+
+@dataclass(frozen=True)
+class PlacementPlan:
+    """Chosen ``device_map`` with its predicted time for one decode step."""
+
+    device_map: dict[str, str]
+    step_ms: float
+    stages: tuple[PlacementStage, ...]
+
+
+@dataclass(frozen=True)
+class StageSample:
+    """Measured stage of a short test model.
+
+    ``tokens`` is the length of the cache, and ``step_bytes`` is the memory for temporary tensors.
+    """
+
+    worker: int
+    layers: int
+    head: bool
+    run_ms: float
+    message_ms: float
+    tokens: float = 0.0
+    step_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class PlacementCosts:
+    """Costs of a model on the connected workers.
+
+    ``cache_token_bytes`` is the size of the key-value cache of one layer for one token of one
+    sequence. ``batch_size`` is the batch size of the measurement.
+    """
+
+    blocks: ModelBlocks
+    workers: tuple[WorkerCosts, ...]
+    reference_layer_bytes: int
+    cache_token_bytes: int
+    batch_size: int = 1
+    samples: tuple[StageSample, ...] = field(default=(), repr=False)
+
+    def _cached_tokens(self, start: int, stop: int, tokens: float) -> list[float]:
+        """Return how many tokens the cache of some layers holds.
+
+        Args:
+            start: First layer.
+            stop: Layer after the last one.
+            tokens: Length of the sequence.
+
+        Returns:
+            Number of tokens of each layer.
+        """
+        windows = self.blocks.layer_windows[start:stop] or (None,) * (stop - start)
+        return [tokens if window is None else min(window, tokens) for window in windows]
+
+    def _worker(self, spec: int | str) -> WorkerCosts:
+        """Find a worker by its index or name.
+
+        Args:
+            spec: Worker index or name.
+
+        Returns:
+            Costs of the worker.
+
+        Raises:
+            ValueError: If the worker was not measured.
+        """
+        for costs in self.workers:
+            if spec in (costs.worker, costs.name):
+                return costs
+        raise ValueError(f"Worker {spec!r} was not measured")
+
+    def _stage(
+        self, costs: WorkerCosts, start: int, stop: int, *, first: bool, last: bool, tokens: tuple[int, int]
+    ) -> PlacementStage:
+        """Calculate the time and the memory of one stage.
+
+        Args:
+            costs: Worker of the stage.
+            start: First layer.
+            stop: Layer after the last one.
+            first: Whether the stage holds the embedding.
+            last: Whether the stage holds the norm and the head.
+            tokens: Length of the prompt and of the longest sequence.
+
+        Returns:
+            Stage.
+        """
+        blocks = self.blocks
+        weights = sum(blocks.layer_bytes[start:stop])
+        prompt_tokens, max_tokens = tokens
+        longest = self._cached_tokens(start, stop, max_tokens)
+        cache = int(sum(longest)) * self.cache_token_bytes * self.batch_size
+        cache += costs.step_bytes + math.ceil(costs.step_token_bytes * max(longest, default=0))
+        used = weights + cache + (blocks.first_bytes if first else 0) + (blocks.last_bytes if last else 0)
+        if first and last:
+            used -= blocks.shared_bytes
+        run_ms = costs.stage_ms + costs.layer_ms * weights / max(1, self.reference_layer_bytes)
+        # The time grows evenly with the length, so its mean is the time at the mean length.
+        mean = self._cached_tokens(start, stop, (prompt_tokens + max_tokens) / 2)
+        run_ms += costs.stage_token_ms * max(mean, default=0.0) + costs.layer_token_ms * sum(mean)
+        run_ms += costs.head_ms if last else 0.0
+        return PlacementStage(costs.worker, costs.name, start, stop, used, run_ms + costs.message_ms)
+
+    def _plan_from(self, stages: Sequence[PlacementStage]) -> PlacementPlan:
+        """Create the plan for a list of stages.
+
+        Args:
+            stages: Stages in the order of the layers.
+
+        Returns:
+            Plan with the ``device_map``.
+        """
+        device_map = _device_map(self.blocks, [(stage.worker, stage.stop - stage.start) for stage in stages])
+        return PlacementPlan(device_map, sum(stage.step_ms for stage in stages), tuple(stages))
+
+    def predict(
+        self, split: Sequence[tuple[int | str, int]], *, max_tokens: int = 2048, prompt_tokens: int = 0
+    ) -> PlacementPlan:
+        """Predict the time of a split that the caller chose.
+
+        Args:
+            split: Worker and number of layers of each stage. For example, ``[("mac", 10), ("rtx", 30)]``.
+                Only the first and the last stage can be without layers.
+            max_tokens: Longest sequence, including the prompt.
+            prompt_tokens: Length of the prompt.
+
+        Returns:
+            Plan for this split, with the mean time from the prompt to the longest sequence. It can need more memory than a worker has.
+
+        Raises:
+            ValueError: If the split does not have the number of layers of the model.
+        """
+        total = len(self.blocks.layers)
+        if not split or sum(count for _worker, count in split) != total or any(count < 0 for _worker, count in split):
+            raise ValueError(f"The split must have {total} layers")
+        parts: list[tuple[WorkerCosts, int]] = []
+        for pos, (spec, count) in enumerate(split):
+            costs = self._worker(spec)
+            if count == 0 and 0 < pos < len(split) - 1:
+                continue
+            if parts and parts[-1][0] is costs:
+                count += parts.pop()[1]
+            parts.append((costs, count))
+        stages: list[PlacementStage] = []
+        tokens = (min(prompt_tokens, max_tokens), max_tokens)
+        start = 0
+        for pos, (costs, count) in enumerate(parts):
+            first, last = pos == 0, pos == len(parts) - 1
+            stages.append(self._stage(costs, start, start + count, first=first, last=last, tokens=tokens))
+            start += count
+        return self._plan_from(stages)
+
+    def plan(self, *, max_tokens: int = 2048, prompt_tokens: int = 0) -> PlacementPlan:
+        """Find the fastest split in which each stage fits into the fast memory of its worker.
+
+        Each worker gets at most one stage. The first stage can hold only the embedding, and the
+        last stage only the norm and the head.
+
+        Args:
+            max_tokens: Longest sequence, including the prompt.
+            prompt_tokens: Length of the prompt.
+
+        Returns:
+            Plan with the shortest mean time from the prompt to the longest sequence.
+
+        Raises:
+            RuntimeError: If no split fits.
+        """
+        total = len(self.blocks.layers)
+        tokens = (min(prompt_tokens, max_tokens), max_tokens)
+        # A worker also blocks the workers that share its memory.
+        bits = {costs.worker: 1 << pos for pos, costs in enumerate(self.workers)}
+        blocked = [bits[c.worker] | sum(bits.get(other, 0) for other in c.excludes) for c in self.workers]
+        # The key is (set of blocked workers, number of placed layers). Stages that hold the head end a split.
+        states: dict[tuple[int, int], tuple[float, tuple[PlacementStage, ...]]] = {(0, 0): (0.0, ())}
+        best: tuple[float, tuple[PlacementStage, ...]] | None = None
+        for _depth in range(len(self.workers)):
+            following: dict[tuple[int, int], tuple[float, tuple[PlacementStage, ...]]] = {}
+            for (used, start), (before_ms, stages) in states.items():
+                for bit, costs in enumerate(self.workers):
+                    if used & (1 << bit):
+                        continue
+                    first = not stages
+                    stage = self._stage(costs, start, total, first=first, last=True, tokens=tokens)
+                    step_ms = before_ms + stage.step_ms
+                    if stage.used_bytes <= costs.capacity_bytes and (best is None or step_ms < best[0]):
+                        best = (step_ms, (*stages, stage))
+                    for stop in range(start if first else start + 1, total + 1):
+                        stage = self._stage(costs, start, stop, first=first, last=False, tokens=tokens)
+                        if stage.used_bytes > costs.capacity_bytes:
+                            break
+                        key = (used | blocked[bit], stop)
+                        step_ms = before_ms + stage.step_ms
+                        if key not in following or step_ms < following[key][0]:
+                            following[key] = (step_ms, (*stages, stage))
+            states = following
+        if best is None:
+            need = self.blocks.first_bytes + sum(self.blocks.layer_bytes) + self.blocks.last_bytes - self.blocks.shared_bytes
+            need += int(sum(self._cached_tokens(0, total, max_tokens))) * self.cache_token_bytes * self.batch_size
+            have = ", ".join(f"{costs.name} {costs.capacity_bytes / 1e9:.1f} GB" for costs in self.workers)
+            raise RuntimeError(
+                f"No split fits: the weights and the cache need {need / 1e9:.1f} GB, "
+                f"and the workers have this free fast memory: {have}"
+            )
+        return self._plan_from(best[1])
+
+
+def _device_map(blocks: ModelBlocks, split: Sequence[tuple[int, int]]) -> dict[str, str]:
+    """Write a split as a ``device_map``.
+
+    Args:
+        blocks: Parts of the model.
+        split: Worker and number of layers of each stage.
+
+    Returns:
+        Target of each block.
+    """
+    targets = [f"{Backend.DENSOR}:worker:{worker}" for worker, _count in split]
+    layer_targets = [target for target, (_worker, count) in zip(targets, split, strict=True) for _ in range(count)]
+    return {
+        **dict.fromkeys(blocks.first, targets[0]),
+        **dict(zip(blocks.layers, layer_targets, strict=True)),
+        **dict.fromkeys(blocks.last, targets[-1]),
+    }
+
+
+def _text_config(model: torch.nn.Module) -> Any:
+    """Return the configuration of the decoder.
+
+    Args:
+        model: Model.
+
+    Returns:
+        Text part of the configuration, or ``None``.
+    """
+    config = getattr(model, "config", None)
+    get_text_config = getattr(config, "get_text_config", None)
+    return get_text_config() if callable(get_text_config) else config
+
+
+def _position_limit(model: torch.nn.Module) -> int | None:
+    """Return the longest sequence of a model.
+
+    Args:
+        model: Model.
+
+    Returns:
+        Number of positions, or ``None`` if the configuration does not have it.
+    """
+    config = _text_config(model)
+    found = [getattr(config, name, None) for name in ("max_position_embeddings", "n_positions", "max_seq_len")]
+    return min((int(value) for value in found if isinstance(value, int) and value > 0), default=None)
+
+
+def _layer_list(model: torch.nn.Module) -> tuple[str, torch.nn.ModuleList]:
+    """Find the list of decoder layers.
+
+    This is the list with the number of layers in the configuration. If there is no such list, or
+    more than one, it is the list with the most weights.
+
+    Args:
+        model: Model.
+
+    Returns:
+        Name and module of the list.
+
+    Raises:
+        ValueError: If the model has no module list with weights.
+    """
+    lists = [(name, module) for name, module in model.named_modules() if isinstance(module, torch.nn.ModuleList)]
+    lists = [(name, module) for name, module in lists if _estimate_module_bytes(module) > 0]
+    if not lists:
+        raise ValueError(f"{type(model).__name__} has no list of layers")
+    count = getattr(_text_config(model), "num_hidden_layers", None)
+    expected = [(name, module) for name, module in lists if len(module) == count]
+    return max(expected or lists, key=lambda item: _estimate_module_bytes(item[1]))
+
+
+def _layer_windows(model: torch.nn.Module, count: int) -> tuple[int | None, ...]:
+    """Read how many tokens the cache of each layer keeps.
+
+    Args:
+        model: Model.
+        count: Number of layers.
+
+    Returns:
+        Limit of each layer, or ``None`` for a layer that keeps all tokens.
+    """
+    config = _text_config(model)
+    types, window = getattr(config, "layer_types", None), getattr(config, "sliding_window", None)
+    if not isinstance(types, (list, tuple)) or len(types) != count or not window:
+        return (None,) * count
+    return tuple(int(window) if kind == "sliding_attention" else None for kind in types)
+
+
+def model_blocks(
+    model: torch.nn.Module, list_name: str | None = None, after: Mapping[str, bool] | None = None
+) -> ModelBlocks:
+    """Divide a model into the parts before the layers, the layers, and the parts after them.
+
+    Args:
+        model: Model. It can be on the ``meta`` device.
+        list_name: Name of the list of layers, or ``None`` to find it.
+        after: Whether a part runs after the layers. The order in the model decides for other parts.
+
+    Returns:
+        Blocks with their sizes.
+    """
+    if list_name is None:
+        list_name, _layers = _layer_list(model)
+    layers = model.get_submodule(list_name)
+    assert isinstance(layers, torch.nn.ModuleList)
+    first: list[tuple[str, list[torch.Tensor]]] = []
+    last: list[tuple[str, list[torch.Tensor]]] = []
+
+    def _walk(prefix: str, module: torch.nn.Module) -> None:
+        """Collect the largest modules that do not contain the layer list.
+
+        Args:
+            prefix: Name of ``module`` with a dot at its end, or an empty string.
+            module: Module that contains the layer list.
+        """
+        for name, tensor in (*module._parameters.items(), *module._buffers.items()):
+            if tensor is not None:
+                first.append((f"{prefix}{name}", [tensor]))
+        passed = False
+        for name, child in module.named_children():
+            full = f"{prefix}{name}"
+            if full == list_name:
+                passed = True
+            elif list_name.startswith(f"{full}."):
+                _walk(f"{full}.", child)
+                passed = True
+            else:
+                # A rotary embedding has no weights and is used before the first layer.
+                is_last = passed and bool(list(child.parameters()))
+                if after is not None:
+                    is_last = after.get(full, is_last)
+                (last if is_last else first).append((full, [*child.parameters(), *child.buffers()]))
+
+    _walk("", model)
+
+    def _sizes(parts: Sequence[tuple[str, list[torch.Tensor]]]) -> dict[int, int]:
+        """Return the size of each parameter and buffer.
+
+        Args:
+            parts: Names and tensors.
+
+        Returns:
+            Bytes by the identity of the tensor.
+        """
+        return {id(t): int(t.numel()) * int(t.element_size()) for _name, tensors in parts for t in tensors}
+
+    first_sizes, last_sizes = _sizes(first), _sizes(last)
+    return ModelBlocks(
+        first=tuple(name for name, _tensors in first),
+        layers=tuple(f"{list_name}.{idx}" for idx in range(len(layers))),
+        last=tuple(name for name, _tensors in last),
+        first_bytes=sum(first_sizes.values()),
+        layer_bytes=tuple(_estimate_module_bytes(layer) for layer in layers),
+        last_bytes=sum(last_sizes.values()),
+        shared_bytes=sum(size for key, size in last_sizes.items() if key in first_sizes),
+        layer_windows=_layer_windows(model, len(layers)),
+    )
+
+
+def _run_order(model: torch.nn.Module, blocks: ModelBlocks) -> dict[str, bool]:
+    """Find which parts of a model run after its layers.
+
+    A model can define its last norm before the layers. This runs a prompt on the ``meta`` device,
+    which calculates nothing.
+
+    Args:
+        model: Short test model without weights. Its buffers can move to the ``meta`` device.
+        blocks: Parts of ``model`` in the order in which it defines them.
+
+    Returns:
+        Whether a part runs after the layers. Parts that did not run are not in it.
+    """
+    modules = dict(model.named_modules())
+    after: dict[str, bool] = {}
+    layers_done = False
+
+    def _layer_hook(_module: torch.nn.Module, _args: Any) -> None:
+        """Remember that the layers started.
+
+        Args:
+            _module: Layer.
+            _args: Unused.
+        """
+        nonlocal layers_done
+        layers_done = True
+
+    def _part_hook(name: str) -> Any:
+        """Create the hook of one part.
+
+        Args:
+            name: Name of the part.
+
+        Returns:
+            Hook that records the first call.
+        """
+
+        def _hook(_module: torch.nn.Module, _args: Any) -> None:
+            """Remember whether the layers ran before this part.
+
+            Args:
+                _module: Part of the model.
+                _args: Unused.
+            """
+            after.setdefault(name, layers_done)
+
+        return _hook
+
+    handles = [modules[blocks.layers[-1]].register_forward_pre_hook(_layer_hook)]
+    handles += [modules[n].register_forward_pre_hook(_part_hook(n)) for n in (*blocks.first, *blocks.last) if n in modules]
+    buffers = [(m, name, b) for m in model.modules() for name, b in m._buffers.items() if b is not None]
+    error: Exception | None = None
+    try:
+        # Most models calculate with their buffers, which must be on the same device. Some read a value from a buffer.
+        for device in (Backend.META, None):
+            for module, name, buffer in buffers:
+                module._buffers[name] = buffer if device is None else buffer.to(device)
+            after.clear()
+            layers_done = False
+            try:
+                with torch.no_grad():
+                    model(input_ids=torch.zeros((1, 2), dtype=torch.int64, device=Backend.META), use_cache=True)
+                return after
+            except Exception as exc:  # noqa: BLE001 - a model can need real values
+                error = error or exc
+        logger.warning(
+            "The planner uses the order in which the model defines its parts, because it cannot run it: %s", error
+        )
+    finally:
+        for handle in handles:
+            handle.remove()
+    return after
+
+
+def _free_physical_memory(info: Mapping[str, Any]) -> int | None:
+    """Return the free bytes of the memory that holds the fast tier of a worker.
+
+    Args:
+        info: Entry of ``densor.cluster_info()``.
+
+    Returns:
+        Free bytes without the reserve, or ``None`` if the worker does not report them.
+    """
+    if info.get("backend") == Backend.CUDA:
+        total = int(info.get("total_vram", 0))
+        # Other programs can use the same GPU. The allocator of the worker can use its own free blocks again.
+        unused = int(info.get("torch_reserved", 0)) - int(info.get("torch_allocated", 0))
+        free = total - int(info.get("used_vram", 0)) + max(0, unused) - DEFAULT_CUDA_VRAM_RESERVE
+    else:
+        # The GPU of a Mac and a CPU worker share the memory with all other programs.
+        total = int(info.get("host_ram_total", 0))
+        free = total - int(info.get("host_ram_used", 0))
+    return max(0, free) if total > 0 else None
+
+
+def free_fast_memory(info: Mapping[str, Any]) -> int:
+    """Return the bytes that a worker can use for a model without moving data to slower memory.
+
+    Args:
+        info: Entry of ``densor.cluster_info()``.
+
+    Returns:
+        Free bytes.
+    """
+    budget = info.get("vram_budget")
+    limit = int(info.get("tier0_total", 0)) if budget is None else int(budget)
+    free = limit - int(info.get("tier0_shard_bytes", 0))
+    physical = _free_physical_memory(info)
+    return max(0, free if physical is None else min(free, physical))
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    """Worker that a plan can use."""
+
+    worker: int
+    name: str
+    capacity_bytes: int
+    memory_id: str | None = None
+    memory_bytes: int = 0
+    has_limit: bool = False
+
+
+def _candidates(max_memory: Mapping[Any, Any] | None) -> list[_Candidate]:
+    """List the workers that a plan can use.
+
+    Args:
+        max_memory: Optional limit for each worker. Workers that are not in it are not used.
+
+    Returns:
+        Workers with their free bytes.
+
+    Raises:
+        ValueError: If ``max_memory`` names a target that is not a worker.
+    """
+    cluster = RUNTIME._get_cluster()
+    names = [str(worker.name) for worker in cluster.workers]
+    limits: dict[int, int | None] = {} if max_memory is not None else dict.fromkeys(range(len(names)))
+    for key, value in (max_memory or {}).items():
+        # The default name of a worker is "host:port".
+        is_target = isinstance(key, str) and ":" in key and key not in names
+        spec = parse_device_target(key).worker_spec if is_target else key
+        if spec is None:
+            raise ValueError(f"max_memory entry {key!r} is not a densor worker")
+        limits[resolve_worker_index(spec, cluster)] = None if value is None else _parse_memory_budget_bytes(value)
+    found: list[_Candidate] = []
+    for idx, info in enumerate(RUNTIME.cluster_info()):
+        if idx not in limits:
+            continue
+        capacity, limit = free_fast_memory(info), limits[idx]
+        if limit is not None:
+            if limit > capacity:
+                logger.warning("max_memory of %s is more than its %.1f GB of free fast memory", names[idx], capacity / 1e9)
+            capacity = min(capacity, limit)
+        has_limit = limit is not None or bool(info.get("explicit_vram_budget"))
+        physical = _free_physical_memory(info)
+        memory = capacity if physical is None else physical
+        found.append(_Candidate(idx, names[idx], capacity, info.get("memory_id"), memory, has_limit))
+    return found
+
+
+def _excluded_workers(candidate: _Candidate, candidates: Sequence[_Candidate]) -> tuple[int, ...]:
+    """Find the workers that count the same free memory as another one.
+
+    Workers with limits from the user can work together when the memory has space for all these limits.
+
+    Args:
+        candidate: Worker.
+        candidates: All workers.
+
+    Returns:
+        Workers that a plan cannot use together with ``candidate``.
+    """
+    if candidate.memory_id is None:
+        return ()
+    same = [c for c in candidates if c.memory_id == candidate.memory_id]
+    limited = [c for c in same if c.has_limit]
+    if candidate.has_limit and sum(c.capacity_bytes for c in limited) <= min(c.memory_bytes for c in limited):
+        same = [c for c in same if not c.has_limit]
+    return tuple(c.worker for c in same if c.worker != candidate.worker)
+
+
+def _probe_lengths(candidates: Sequence[_Candidate], blocks: ModelBlocks, layer_bytes: int) -> dict[int, tuple[int, int]]:
+    """Choose the number of layers of the short and the long stage of each worker.
+
+    Args:
+        candidates: Workers.
+        blocks: Parts of the model.
+        layer_bytes: Size of one layer.
+
+    Returns:
+        Short and long stage by worker. Workers without space for two layers are not in it.
+    """
+    # In a chain, a stage holds the embedding or the head. A single worker holds both.
+    chain = max(blocks.first_bytes, blocks.last_bytes)
+    single = blocks.first_bytes + blocks.last_bytes - blocks.shared_bytes
+    lengths: dict[int, tuple[int, int]] = {}
+    for other_bytes in (chain, single):
+        fits = {c.worker: (c.capacity_bytes - other_bytes) // max(1, layer_bytes) for c in candidates}
+        lengths = {w: (min(_SHORT_STAGE, n - 1), min(_LONG_STAGE, n)) for w, n in fits.items() if n >= 2}
+        if len(lengths) != 1:
+            break
+        candidates = [c for c in candidates if c.worker in lengths]
+    return lengths
+
+
+def _probe_orders(lengths: Mapping[int, tuple[int, int]]) -> list[list[tuple[int, int]]]:
+    """Choose short test models that separate the costs of each worker.
+
+    Each worker has a stage with few and with many layers, and with and without the head.
+
+    Args:
+        lengths: Number of layers of the short and the long stage by worker.
+
+    Returns:
+        One list of ``(worker, layers)`` for each test model.
+    """
+    workers = list(lengths)
+    count = len(workers)
+    if count == 1:
+        return [[(workers[0], layers)] for layers in lengths[workers[0]]]
+    if count == 2:
+        one, two = workers
+        (one_short, one_long), (two_short, two_long) = lengths[one], lengths[two]
+        return [[(one, one_short), (two, two_long)], [(two, two_short), (one, one_long)], [(one, one_long), (two, two_short)]]
+    # Each worker is last in one turn. In its other turns it needs both lengths, so three workers need one more.
+    turns = count + 1 if count == 3 else count
+    orders: list[list[tuple[int, int]]] = []
+    for turn in range(turns):
+        shift = turn % count
+        orders.append([(worker, lengths[worker][turn % 2]) for worker in (*workers[shift:], *workers[:shift])])
+    return orders
+
+
+def solve_worker_costs(costs: WorkerCosts, samples: Sequence[StageSample], cache_step_bytes: int) -> WorkerCosts:
+    """Calculate the costs of one worker from its measured stages.
+
+    Args:
+        costs: Worker with its name and its free memory.
+        samples: Stages of this worker.
+        cache_step_bytes: Memory of the temporary tensors for each token, when the samples have only
+            one cache length.
+
+    Returns:
+        Worker with its costs.
+    """
+    lengths = sorted({s.tokens for s in samples})
+    both = len(lengths) > 1
+    rows = [[1.0, float(s.layers), float(s.head)] for s in samples]
+    if both:
+        rows = [[*row, s.tokens / lengths[-1], s.layers * s.tokens / lengths[-1]] for row, s in zip(rows, samples, strict=True)]
+    times = torch.tensor([[s.run_ms] for s in samples], dtype=torch.float64)
+    solution = torch.linalg.lstsq(torch.tensor(rows, dtype=torch.float64), times, driver="gelsd").solution
+    stage_ms, layer_ms, head_ms, *growth = (float(v) for v in solution.flatten().clamp(min=0.0))
+    short = max(s.step_bytes for s in samples if s.tokens == lengths[0])
+    long = max(s.step_bytes for s in samples if s.tokens == lengths[-1])
+    token_bytes = max(0.0, (long - short) / (lengths[-1] - lengths[0])) if both else float(cache_step_bytes)
+    return replace(
+        costs,
+        stage_ms=stage_ms,
+        layer_ms=layer_ms,
+        head_ms=head_ms,
+        message_ms=statistics.median(s.message_ms for s in samples),
+        stage_token_ms=growth[0] / lengths[-1] if both else 0.0,
+        layer_token_ms=growth[1] / lengths[-1] if both else 0.0,
+        step_bytes=max(0, math.ceil(short - token_bytes * lengths[0])),
+        step_token_bytes=token_bytes,
+    )
+
+
+def _copy_without_weights(model: torch.nn.Module) -> torch.nn.Module:
+    """Copy the structure of a model, with parameters on the ``meta`` device.
+
+    Args:
+        model: Model with or without weights.
+
+    Returns:
+        New model. Tied parameters stay tied.
+    """
+    memo: dict[int, Any] = {}
+    for param in model.parameters():
+        empty = torch.empty(tuple(param.shape), dtype=param.dtype, device=Backend.META)
+        memo[id(param)] = torch.nn.Parameter(empty, requires_grad=False)
+    for buffer in model.buffers():
+        memo[id(buffer)] = buffer if buffer.device.type == Backend.META else buffer.detach().cpu()
+    store = getattr(model, _OFFLOAD_STORE_ATTR, None)
+    if store is not None:
+        # The store has open files and a lock. The copy does not read weights.
+        memo[id(store)] = store
+    new = copy.deepcopy(model, memo)
+    _clear_existing_device_hooks(new)
+    for name in (_OFFLOAD_STORE_ATTR, "hf_device_map"):
+        new.__dict__.pop(name, None)
+    return new.eval()
+
+
+def _meta_model(model: Any, dtype: torch.dtype | None) -> torch.nn.Module:
+    """Create the structure of a model without weights.
+
+    Args:
+        model: Model, ``transformers`` configuration, or name of a checkpoint.
+        dtype: Type of the weights, or ``None`` for the type in the configuration.
+
+    Returns:
+        Model with parameters on the ``meta`` device.
+
+    Raises:
+        ValueError: If the checkpoint is quantized, or if ``dtype`` is given for a model.
+    """
+    if isinstance(model, torch.nn.Module):
+        if dtype is not None:
+            raise ValueError("dtype is for a configuration or the name of a checkpoint. A model has its own types")
+        return _copy_without_weights(model)
+    transformers = importlib.import_module("transformers")
+    config = transformers.AutoConfig.from_pretrained(model) if isinstance(model, str) else model
+    if resolve_quant_spec(config, {}) is not None:
+        raise ValueError("The planner cannot size a quantized checkpoint from its name or configuration. Use a device_map")
+    dtype = dtype or getattr(config, "dtype", None) or torch.bfloat16
+    with torch.device(Backend.META):
+        return transformers.AutoModelForCausalLM.from_config(copy.deepcopy(config), dtype=dtype).eval()
+
+
+def _usual_layer(blocks: ModelBlocks) -> int:
+    """Find a layer with the most common size.
+
+    Args:
+        blocks: Parts of the model.
+
+    Returns:
+        Index of the first such layer.
+    """
+    return blocks.layer_bytes.index(statistics.mode(blocks.layer_bytes))
+
+
+def _test_model(model: torch.nn.Module, list_name: str, layer: int, count: int) -> torch.nn.Module:
+    """Create a short model from copies of one layer.
+
+    Args:
+        model: Model without weights.
+        list_name: Name of the list of layers.
+        layer: Layer to copy.
+        count: Number of layers.
+
+    Returns:
+        New model without weights.
+    """
+    new = _copy_without_weights(model)
+    layers = new.get_submodule(list_name)
+    assert isinstance(layers, torch.nn.ModuleList)
+    source = layers[layer]
+    copies = [_copy_without_weights(source) for _ in range(count)]
+    for idx, item in enumerate(copies):
+        for module in item.modules():
+            if hasattr(module, "layer_idx"):
+                setattr(module, "layer_idx", idx)  # noqa: B010
+    del layers[:]
+    layers.extend(copies)
+    configs = {id(c): c for m in new.modules() if (c := getattr(m, "config", None)) is not None}
+    for config in configs.values():
+        types = getattr(config, "layer_types", None)
+        if isinstance(types, (list, tuple)) and layer < len(types):
+            # Some configurations calculate this value from the number of layers.
+            with contextlib.suppress(AttributeError):
+                config.layer_types = [types[layer]] * count
+        if hasattr(config, "num_hidden_layers"):
+            config.num_hidden_layers = count
+    return new
+
+
+def _fill_weights(model: torch.nn.Module, device_map: Mapping[str, str]) -> None:
+    """Create random weights on the workers and place the buffers.
+
+    Args:
+        model: Model without weights.
+        device_map: Target of each block.
+    """
+    cluster = RUNTIME._get_cluster()
+    memo: dict[tuple[int, int], torch.nn.Parameter] = {}
+    cpu = torch.device(Backend.CPU)
+    init_module = getattr(model, "_init_weights", None)
+    for prefix, module in model.named_modules():
+        for name, param in list(module._parameters.items()):
+            if param is None:
+                continue
+            target = resolve_key_target(f"{prefix}.{name}" if prefix else name, device_map)
+            worker = resolve_worker_index(target.worker_spec if target.worker_spec is not None else 0, cluster)
+            key = (id(param), worker)
+            if key not in memo:
+                shape = tuple(int(d) for d in param.shape)
+                shards = RUNTIME._plan_shards(shape, worker_idx=worker)
+                weight = RUNTIME._wrap_shards(shape, param.dtype, shards, placement=f"Worker({cluster.workers[worker].name})")
+                RUNTIME._alloc_shards(RUNTIME._get_entry(weight).storage_id, shape, dtype_to_name(param.dtype), shards)
+                if param.dtype in FP8_DTYPES:
+                    with RUNTIME.whole_tensors(worker):
+                        weight.copy_(torch.empty(shape, dtype=torch.float32, device=Backend.DENSOR).normal_(0.0, 0.02))
+                elif param.dtype.is_floating_point:
+                    weight.normal_(0.0, 0.02)
+                else:
+                    weight.zero_()
+                memo[key] = torch.nn.Parameter(weight, requires_grad=False)
+            module._parameters[name] = memo[key]
+        for name, buffer in list(module._buffers.items()):
+            if buffer is None or buffer.device.type != Backend.META or _recompute_rope_inv_freq(module, name, cpu, cpu):
+                continue
+            module._buffers[name] = torch.zeros(tuple(buffer.shape), dtype=buffer.dtype)
+            if callable(init_module) and not list(module.parameters(recurse=False)):
+                init_module(module)
+    apply_heterogeneous_dispatch(model, device_map)
+
+
+def _lengthen_cache(cache: Any, copies: int) -> bool:
+    """Add copies of the prompt to a cache, which is faster than a long prompt.
+
+    Args:
+        cache: Cache of a model, with the ``update`` method of ``transformers``.
+        copies: Number of copies to add.
+
+    Returns:
+        Whether the cache is longer now.
+    """
+    layers = getattr(cache, "layers", None) or []
+    tensors = [t for layer in layers for t in (getattr(layer, "keys", None), getattr(layer, "values", None))]
+    states = [t for t in tensors if isinstance(t, torch.Tensor) and t.ndim == 4]
+    if not callable(getattr(cache, "update", None)) or not states or len(states) != len(tensors):
+        return False
+    for idx, pair in enumerate(zip(states[::2], states[1::2], strict=True)):
+        # The result of cat stays on the worker of its inputs.
+        cache.update(torch.cat([pair[0]] * copies, dim=2), torch.cat([pair[1]] * copies, dim=2), idx)
+    return True
+
+
+def _time_stages(
+    model: torch.nn.Module,
+    split: Sequence[tuple[int, int]],
+    batch_size: int,
+    vocab_size: int,
+    max_tokens: int,
+    spare_layer_bytes: int,
+) -> tuple[list[StageSample], int]:
+    """Decode some tokens with a short and with a long cache, and measure each stage.
+
+    Args:
+        model: Test model with weights.
+        split: Worker and number of layers of each stage.
+        batch_size: Number of sequences.
+        vocab_size: Number of token IDs.
+        max_tokens: Longest cache that the model allows.
+        spare_layer_bytes: Free memory for each layer. The long cache is shorter if it does not fit.
+
+    Returns:
+        Samples and the cache bytes of one layer for one token of one sequence.
+
+    Raises:
+        RuntimeError: If replay does not support the model.
+    """
+    generator = torch.Generator().manual_seed(0)
+
+    def _tokens(count: int) -> torch.Tensor:
+        """Choose random tokens. A constant token would look like a fixed value to the replay.
+
+        Args:
+            count: Number of tokens of each sequence.
+
+        Returns:
+            Token IDs.
+        """
+        return torch.randint(0, vocab_size, (batch_size, count), generator=generator)
+
+    cache_name = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
+    samples: list[StageSample] = []
+    cache_bytes = 0
+    copies = 0
+    while True:
+        with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
+            out = model(input_ids=_tokens(_PROMPT_TOKENS), use_cache=True)
+            cache = getattr(out, cache_name, None)
+            if cache is None:
+                raise RuntimeError(f"The decode step cannot be measured, because the model returns no {cache_name}")
+            if copies and not _lengthen_cache(cache, copies):
+                logger.info("The planner measures only a short sequence, because it cannot make this cache longer")
+                return samples, cache_bytes
+            if not copies:
+                layer = cache.layers[0] if getattr(cache, "layers", None) else None
+                for tensor in (getattr(layer, "keys", None), getattr(layer, "values", None)):
+                    if isinstance(tensor, torch.Tensor):
+                        cache_bytes += int(tensor.numel()) * int(tensor.element_size()) // (_PROMPT_TOKENS * batch_size)
+            samples.extend(_time_steps(model, cache_name, cache, split, _tokens, _PROMPT_TOKENS * (1 + copies)))
+        # A step needs space for the cache, for its old tensors, and for other temporary tensors.
+        fits = spare_layer_bytes // max(1, 4 * cache_bytes * batch_size)
+        if copies or not cache_bytes or min(max_tokens, fits) < 4 * _PROMPT_TOKENS:
+            return samples, cache_bytes
+        copies = int(min(max_tokens, fits, _MAX_CACHE_TOKENS)) // _PROMPT_TOKENS - 1
+
+
+def _time_steps(
+    model: torch.nn.Module,
+    cache_name: str,
+    cache: Any,
+    split: Sequence[tuple[int, int]],
+    tokens: Callable[[int], torch.Tensor],
+    length: int,
+) -> list[StageSample]:
+    """Decode some tokens with replay and measure each stage.
+
+    Args:
+        model: Test model with weights.
+        cache_name: Argument of the model for the cache.
+        cache: Cache of all layers. It cannot be used after this.
+        split: Worker and number of layers of each stage.
+        tokens: Function that chooses the tokens of a step.
+        length: Number of tokens in the cache.
+
+    Returns:
+        One sample for each stage.
+
+    Raises:
+        RuntimeError: If replay does not support the model.
+    """
+
+    def _step(token: torch.Tensor) -> torch.Tensor:
+        """Decode one token.
+
+        Args:
+            token: Token IDs.
+
+        Returns:
+            Next token of each sequence.
+        """
+        result = model(input_ids=token, use_cache=True, **{cache_name: cache})
+        return result.logits[:, -1].argmax(dim=-1).cpu()
+
+    times: list[tuple[list[tuple[int, float]], list[tuple[int, float]]]] = []
+    recorded = 0
+    with StepReplay(_step, max_record=_MAX_RECORDED_STEPS, max_steps=1024) as step:
+        while recorded < _MAX_RECORDED_STEPS and not step.replaying:
+            step(tokens(1))
+            recorded += 1
+        if not step.replaying:
+            raise RuntimeError(f"The decode step cannot be measured, because replay does not support it: {step.reason}")
+        for turn in range(_WARM_STEPS + _TIMED_STEPS):
+            step(tokens(1))
+            if turn >= _WARM_STEPS:
+                times.append((step.segment_ms, step.message_ms))
+        step.track_memory = True
+        step(tokens(1))
+        step_bytes = step.segment_bytes
+
+    samples: list[StageSample] = []
+    for pos, (worker, layers) in enumerate(split):
+        run_ms = statistics.median(sum(ms for w, ms in segments if w == worker) for segments, _messages in times)
+        message_ms = statistics.median(sum(ms for w, ms in messages if w == worker) for _segments, messages in times)
+        used = max((size for w, size in step_bytes if w == worker), default=0)
+        samples.append(StageSample(worker, layers, pos == len(split) - 1, run_ms, message_ms, length, used))
+    return samples
+
+
+def _drop_locals(exc: BaseException) -> None:
+    """Free the tensors that the traceback of an error keeps.
+
+    Args:
+        exc: Error of a measurement.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        current = current.__cause__ or current.__context__
+
+
+def measure_placement(
+    model: Any,
+    *,
+    max_tokens: int = 2048,
+    batch_size: int = 1,
+    max_memory: Mapping[Any, Any] | None = None,
+    dtype: torch.dtype | None = None,
+) -> PlacementCosts:
+    """Measure what a layer, the head, and the messages cost on each worker.
+
+    Short test models with random weights run on the workers, with a short and with a long cache.
+    They are freed at the end.
+
+    Args:
+        model: Model, ``transformers`` configuration, or name of a checkpoint. No weights are read.
+        max_tokens: Longest sequence. The long cache of the test has this length, but at most 4096 tokens.
+        batch_size: Number of sequences that will run together.
+        max_memory: Optional limit for each worker, for example ``{"rtx": "12GiB", "mac": None}``.
+            ``None`` as a value is the free memory. Workers that are not in it are not used.
+        dtype: Type of the weights, or ``None`` for the type in the configuration. A model has its own types.
+
+    Returns:
+        Costs, for :meth:`PlacementCosts.plan` and :meth:`PlacementCosts.predict`.
+
+    Raises:
+        RuntimeError: If no worker has space for the test, or if replay does not support the model.
+        ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
+            ``max_memory`` or ``dtype`` is not valid.
+    """
+    full = _meta_model(model, dtype)
+    list_name, _layers = _layer_list(full)
+    blocks = model_blocks(full, list_name)
+    usual = _usual_layer(blocks)
+    layer_bytes = blocks.layer_bytes[usual]
+    short = _test_model(full, list_name, usual, 1)
+    after = _run_order(short, model_blocks(short, list_name))
+    blocks = model_blocks(full, list_name, after)
+
+    candidates = _candidates(max_memory)
+    lengths = _probe_lengths(candidates, blocks, layer_bytes)
+    small = ", ".join(f"{c.name} ({c.capacity_bytes / 1e9:.1f} GB)" for c in candidates if c.worker not in lengths)
+    if not lengths:
+        raise RuntimeError(f"No worker has enough free fast memory for a short test model: {small}")
+    if small:
+        logger.warning("These workers are not used, because they have too little free fast memory: %s", small)
+    candidates = [c for c in candidates if c.worker in lengths]
+
+    embedding = next((m for m in full.modules() if hasattr(m, "num_embeddings")), None)
+    vocab_size = int(getattr(embedding, "num_embeddings", 2))
+    samples: list[StageSample] = []
+    cache_bytes = 0
+    # The measured steps make the long cache longer.
+    longest = max_tokens
+    if (limit := _position_limit(full)) is not None:
+        measured = _MAX_RECORDED_STEPS + _WARM_STEPS + _TIMED_STEPS + 1
+        if limit < _PROMPT_TOKENS + measured:
+            raise ValueError(
+                f"The model has {limit} positions, and the measurement needs {_PROMPT_TOKENS + measured} or more"
+            )
+        longest = min(max_tokens, limit - measured)
+    other_bytes = max(blocks.first_bytes, blocks.last_bytes)
+    if len(candidates) == 1:
+        other_bytes = blocks.first_bytes + blocks.last_bytes - blocks.shared_bytes
+    spare = min((c.capacity_bytes - other_bytes) // lengths[c.worker][1] - layer_bytes for c in candidates)
+    for split in _probe_orders(lengths):
+        test = _test_model(full, list_name, usual, sum(count for _worker, count in split))
+        try:
+            # The random weights do not change the random numbers of the caller.
+            with torch.random.fork_rng(devices=[]):
+                _fill_weights(test, _device_map(model_blocks(test, list_name, after), split))
+                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, longest, spare)
+            samples.extend(found)
+        except Exception as exc:
+            _drop_locals(exc)
+            raise
+        finally:
+            del test
+            gc.collect()
+            RUNTIME.synchronize()
+
+    costs: list[WorkerCosts] = []
+    for c in candidates:
+        excludes = _excluded_workers(c, candidates)
+        empty = WorkerCosts(c.worker, c.name, c.capacity_bytes, 0.0, 0.0, 0.0, 0.0, excludes=excludes)
+        found = [sample for sample in samples if sample.worker == c.worker]
+        costs.append(solve_worker_costs(empty, found, _LONG_STAGE * cache_bytes * batch_size))
+    return PlacementCosts(blocks, tuple(costs), layer_bytes, cache_bytes, batch_size, tuple(samples))
+
+
+def plan_placement(
+    model: Any,
+    *,
+    max_tokens: int = 2048,
+    prompt_tokens: int = 0,
+    batch_size: int = 1,
+    max_memory: Mapping[Any, Any] | None = None,
+    dtype: torch.dtype | None = None,
+) -> PlacementPlan:
+    """Find the fastest ``device_map`` for the decode steps of a model.
+
+    This measures the workers with short test models, which takes some seconds.
+
+    Args:
+        model: Model, ``transformers`` configuration, or name of a checkpoint. No weights are read.
+        max_tokens: Longest sequence, including the prompt.
+        prompt_tokens: Usual length of the prompt. The plan has the shortest mean time from there to ``max_tokens``.
+        batch_size: Number of sequences that will run together.
+        max_memory: Optional limit for each worker. Workers that are not in it are not used.
+        dtype: Type of the weights, or ``None`` for the type in the configuration. A model has its own types.
+
+    Returns:
+        Plan with ``device_map``, the predicted ``step_ms``, and its ``stages``.
+
+    Raises:
+        RuntimeError: If no split fits into the fast memory, or if the model cannot be measured.
+        ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
+            ``max_memory`` or ``dtype`` is not valid.
+    """
+    costs = measure_placement(model, max_tokens=max_tokens, batch_size=batch_size, max_memory=max_memory, dtype=dtype)
+    return costs.plan(max_tokens=max_tokens, prompt_tokens=prompt_tokens)
+
+
+__all__ = [
+    "ModelBlocks",
+    "PlacementCosts",
+    "PlacementPlan",
+    "PlacementStage",
+    "StageSample",
+    "WorkerCosts",
+    "measure_placement",
+    "model_blocks",
+    "plan_placement",
+]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import select
 import socket
 import time
 import traceback
@@ -56,6 +57,38 @@ from .store import (
 from .telemetry import _WorkerTelemetryMixin
 
 logger = get_logger(__name__)
+
+_DEFAULT_REPLAY_POLL_MS: float = 250.0
+
+
+def _replay_poll_seconds() -> float:
+    """Return how long a worker polls for the next message of a replay before it sleeps.
+
+    Returns:
+        Seconds from ``DENSOR_REPLAY_POLL_MS``, or the default for a missing or invalid value.
+    """
+    raw = os.environ.get("DENSOR_REPLAY_POLL_MS", "").strip()
+    try:
+        return max(0.0, float(raw)) / 1000.0 if raw else _DEFAULT_REPLAY_POLL_MS / 1000.0
+    except ValueError:
+        return _DEFAULT_REPLAY_POLL_MS / 1000.0
+
+
+def _poll_until_readable(conn: socket.socket, seconds: float) -> None:
+    """Wait for data without letting the CPU sleep.
+
+    An idle CPU core lowers its clock. The next replay segment then launches its GPU work up to three
+    times slower.
+
+    Args:
+        conn: Client socket.
+        seconds: Time after which the caller waits in the normal way.
+    """
+    poller = select.poll()
+    poller.register(conn, select.POLLIN)
+    end = time.perf_counter() + seconds
+    while not poller.poll(0) and time.perf_counter() < end:
+        pass
 
 
 class DensorWorker(
@@ -461,7 +494,8 @@ class DensorWorker(
                 if trace is None:
                     raise ValueError(f"Unknown replay trace {req['trace_id']}")
                 sizes = [int(n) for n in req.get("sizes", [])]
-                return trace.run(int(req["segment"]), int(req["step"]), sizes, payload)
+                track = bool(req.get("track_memory", False))
+                return trace.run(int(req["segment"]), int(req["step"]), sizes, payload, track_memory=track)
             if cmd == RpcCommand.REPLAY_DEFINE:
                 # A controller that stopped without REPLAY_DROP leaves its traces behind.
                 live = {key: t for key, t in self.replay_traces.items() if t.session_id in self.sessions}
@@ -1528,7 +1562,11 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
         enable_tcp_keepalive(conn)
         frame_idx = 0
         authenticated = worker.auth_token is None
+        poll_seconds = _replay_poll_seconds() if hasattr(select, "poll") else 0.0
+        poll_next = False
         while True:
+            if poll_next:
+                _poll_until_readable(conn, poll_seconds)
             try:
                 req, payload = recv_raw_frame(conn)
             except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
@@ -1562,6 +1600,7 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
                 break
             frame_idx += 1
             seq = req.get("seq")
+            poll_next = poll_seconds > 0 and req.get("cmd") == RpcCommand.REPLAY_RUN.value
             if req.get("cmd") == RpcCommand.AUTH.value:
                 if worker.auth_token is not None and not worker._verify_auth_token(req.get("token")):
                     logger.warning("Closing worker connection %s: invalid AUTH token", conn_id)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -243,7 +244,9 @@ class ReplayTrace:
             segments[int(key)] = ReplaySegment(commands)
         return cls(worker, segments, session_id)
 
-    def run(self, segment_id: int, step: int, sizes: list[int], payload: bytes) -> tuple[dict[str, Any], bytes]:
+    def run(
+        self, segment_id: int, step: int, sizes: list[int], payload: bytes, *, track_memory: bool = False
+    ) -> tuple[dict[str, Any], bytes]:
         """Run one segment for one step.
 
         A request for the last finished step returns the stored response, because the client sends a
@@ -254,6 +257,8 @@ class ReplayTrace:
             step: Step number. It must be the next step of the segment.
             sizes: Byte size of each input in ``payload``.
             payload: Joined inputs from the controller.
+            track_memory: Whether the response has the largest number of bytes that the segment
+                used in addition to the bytes at its start.
 
         Returns:
             Tuple of ``(response_header_dict, joined_outputs)``.
@@ -272,6 +277,7 @@ class ReplayTrace:
         for size in sizes:
             inputs.append(bytes(view[offset : offset + size]))
             offset += size
+        started = time.perf_counter()
         # A failed segment must not run again, so the step counts from here.
         segment.step = step
         segment.last_response = None
@@ -280,6 +286,7 @@ class ReplayTrace:
         temporary: dict[int, torch.Tensor] = {}
         worker = self.worker
         tier0 = worker.store.tier0
+        start_bytes = peak_bytes = tier0.total_bytes
 
         def _load(sid: int) -> torch.Tensor:
             """Return a shard in Tier-0."""
@@ -292,6 +299,10 @@ class ReplayTrace:
                 if found is None:
                     raise _NotInVramError
             return found
+
+        def _used_bytes() -> int:
+            """Return the bytes in Tier-0 and of the results that are not in the store."""
+            return tier0.total_bytes + sum(worker.store.nbytes(t) for t in temporary.values())
 
         for command in segment.commands:
             for owner, key, delta in command.changes:
@@ -309,8 +320,12 @@ class ReplayTrace:
                     out_id = req[_OUTPUT_KEYS[req["cmd"]]]
                     if command.temporary:
                         temporary[out_id] = out
+                        # The result replaces a shard that an earlier command put in the store.
+                        worker._remove_shard_locked(out_id)
                     else:
                         worker._store_shard_locked(out_id, out, req, protect={out_id})
+                    if track_memory:
+                        peak_bytes = max(peak_bytes, _used_bytes())
                     continue
             if req["cmd"] == RpcCommand.FREE:
                 for sid in req["shard_ids"]:
@@ -331,7 +346,15 @@ class ReplayTrace:
                 self.kept[command.keep] = bytes(raw)
             if command.send:
                 outputs.append(bytes(raw))
-        segment.last_response = ({"ok": True, "sizes": [len(o) for o in outputs]}, b"".join(outputs))
+            if track_memory:
+                peak_bytes = max(peak_bytes, _used_bytes())
+        if not outputs:
+            worker._sync_device()
+        run_ms = (time.perf_counter() - started) * 1000.0
+        header: dict[str, Any] = {"ok": True, "sizes": [len(o) for o in outputs], "run_ms": run_ms}
+        if track_memory:
+            header["step_bytes"] = peak_bytes - start_bytes
+        segment.last_response = (header, b"".join(outputs))
         return segment.last_response
 
 

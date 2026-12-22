@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
+import uuid
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from typing import Any
@@ -45,6 +47,25 @@ class _WorkerTelemetryMixin(_WorkerCore):
                 continue
         self.lock.acquire()
         return self._collect_info(busy=False)
+
+    def _memory_id(self) -> str:
+        """Name the physical memory that holds Tier-0.
+
+        Two workers with the same value share this memory. The value is the same after a restart.
+
+        Returns:
+            Identity of a GPU with its own memory, or of the host. Two containers on one host have the
+            same identity only for a GPU.
+        """
+        if self.backend == Backend.CUDA:
+            try:
+                return f"gpu/{torch.cuda.get_device_properties(self.device).uuid}"
+            except (AssertionError, AttributeError, RuntimeError):
+                logger.debug("The GPU has no identity, so its name on this host is used")
+        node = uuid.getnode()
+        # Python returns a random number with this bit when it finds no network address.
+        host = platform.node() if node >> 40 & 1 else f"{platform.node()}-{node:012x}"
+        return f"{host}/{self.device if self.backend == Backend.CUDA else 'ram'}"
 
     @contextmanager
     def _release_lock_on_exit(self) -> Generator[None]:
@@ -233,6 +254,8 @@ class _WorkerTelemetryMixin(_WorkerCore):
             "tier2_prefetch_bytes": tier2_prefetch_bytes,
             "direct_tier2_allocs": direct_tier2_allocs,
             "vram_budget": vram_budget,
+            "explicit_vram_budget": explicit_vram_budget,
+            "memory_id": self._memory_id(),
             "ram_budget": ram_budget,
             "evictions": evictions,
             "promotions": promotions,
