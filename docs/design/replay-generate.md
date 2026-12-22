@@ -71,7 +71,7 @@ The normal loop of `transformers` runs, with one warning that tells the reason, 
 - `inputs_embeds`;
 - inputs on densor together with logits processors, because these processors keep tensors on the device of the inputs. `densor.generate` moves the inputs to the CPU first.
 
-If the model gives steps that do not fit a trace, `StepReplay` calls the model from Python for all steps. The result is the same.
+If the model gives steps that do not fit a trace, `StepReplay` calls the model from Python for all steps. The result is the same. *Example:* a mixture-of-experts model with `experts_implementation="eager"` reads the chosen experts in Python. The default of `transformers` replays ([replay for mixture-of-experts models](moe-replay.md)).
 
 ## 6. Limits
 

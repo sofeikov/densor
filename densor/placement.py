@@ -42,6 +42,9 @@ _SHORT_STAGE: int = 2
 _LONG_STAGE: int = 6
 _PROMPT_TOKENS: int = 16
 _WARM_STEPS: int = 3
+_EMPTY_SYNCS: int = 4
+# A prompt up to this length runs without a shorter one before it.
+_SHORT_PROMPT: int = 64
 _TIMED_STEPS: int = 16
 _MAX_RECORDED_STEPS: int = 12
 _MAX_CACHE_TOKENS: int = 4096
@@ -802,13 +805,16 @@ def _excluded_workers(candidate: _Candidate, candidates: Sequence[_Candidate]) -
     return tuple(c.worker for c in same if c.worker != candidate.worker)
 
 
-def _probe_lengths(candidates: Sequence[_Candidate], blocks: ModelBlocks, layer_bytes: int) -> dict[int, tuple[int, int]]:
+def _probe_lengths(
+    candidates: Sequence[_Candidate], blocks: ModelBlocks, layer_bytes: int, *, prompt: bool = False
+) -> dict[int, tuple[int, int]]:
     """Choose the number of layers of the short and the long stage of each worker.
 
     Args:
         candidates: Workers.
         blocks: Parts of the model.
         layer_bytes: Size of one layer.
+        prompt: Keep the space of one layer free for a prompt, if a worker has space for three layers.
 
     Returns:
         Short and long stage by worker. Workers without space for two layers are not in it.
@@ -819,6 +825,8 @@ def _probe_lengths(candidates: Sequence[_Candidate], blocks: ModelBlocks, layer_
     lengths: dict[int, tuple[int, int]] = {}
     for other_bytes in (chain, single):
         fits = {c.worker: (c.capacity_bytes - other_bytes) // max(1, layer_bytes) for c in candidates}
+        if prompt:
+            fits = {w: n - 1 if n >= 3 else n for w, n in fits.items()}
         lengths = {w: (min(_SHORT_STAGE, n - 1), min(_LONG_STAGE, n)) for w, n in fits.items() if n >= 2}
         if len(lengths) != 1:
             break
@@ -1237,11 +1245,12 @@ def _time_prompt(
     split: Sequence[tuple[int, int]],
     input_ids: torch.Tensor,
     cache_token_bytes: int,
+    window: int | None = None,
 ) -> list[PromptSample]:
     """Run one prompt and measure each stage.
 
     The prompt runs one time, because the first run of a new length is slower on some devices, and a
-    real prompt also has a new length.
+    real prompt also has a new length. So ``input_ids`` must have a length that did not run before.
 
     Args:
         model: Test model with weights. It must have run before.
@@ -1249,6 +1258,7 @@ def _time_prompt(
         split: Worker and number of layers of each stage.
         input_ids: Token IDs of the prompt.
         cache_token_bytes: Cache of one layer for one token of one sequence.
+        window: Number of tokens that the cache of a layer keeps, or ``None`` for all.
 
     Returns:
         One sample for each stage.
@@ -1256,20 +1266,22 @@ def _time_prompt(
     layers = model.get_submodule(list_name)
     assert isinstance(layers, torch.nn.ModuleList)
     marks: list[float] = []
+    cluster = RUNTIME._get_cluster()
 
-    def _mark(*_args: Any) -> None:
-        """Wait for all work and read the clock.
+    def _mark(worker: int) -> None:
+        """Wait for the work of one worker and read the clock. Other workers can be slow or busy.
 
         Args:
-            _args: Module and its arguments.
+            worker: Worker index.
         """
-        RUNTIME.synchronize()
+        cluster.workers[worker].call({"cmd": RpcCommand.SYNC})
         marks.append(time.perf_counter())
 
-    def _receive(worker: int) -> Callable[[torch.nn.Module, tuple[Any, ...]], None]:
+    def _receive(source: int, worker: int) -> Callable[[torch.nn.Module, tuple[Any, ...]], None]:
         """Create a hook that moves the input of a stage and reads the clock before and after.
 
         Args:
+            source: Worker of the stage before.
             worker: Worker of the stage.
 
         Returns:
@@ -1283,10 +1295,10 @@ def _time_prompt(
                 _module: First layer of the stage.
                 args: Positional arguments of the layer.
             """
-            _mark()
+            _mark(source)
             if args and isinstance(args[0], torch.Tensor) and args[0].device.type == Backend.DENSOR:
                 RUNTIME._tensor_on_worker(args[0], worker)
-            _mark()
+            _mark(worker)
 
         return _hook
 
@@ -1294,13 +1306,21 @@ def _time_prompt(
     start = 0
     for pos, (worker, count) in enumerate(split):
         if pos:
-            handles.append(layers[start].register_forward_pre_hook(_receive(worker)))
+            handles.append(layers[start].register_forward_pre_hook(_receive(split[pos - 1][0], worker)))
         start += count
     keep = {"logits_to_keep": 1} if "logits_to_keep" in inspect.signature(model.forward).parameters else {}
     workers = [worker for worker, _count in split]
     try:
         before = _memory_peaks(workers)
-        _mark()
+        # The time of an empty SYNC is not a part of a stage or of a message.
+        sync_ms: dict[int, float] = {}
+        for worker in workers:
+            _mark(worker)
+            for _ in range(_EMPTY_SYNCS):
+                _mark(worker)
+            sync_ms[worker] = min(b - a for a, b in zip(marks, marks[1:], strict=False)) * 1e3
+            marks.clear()
+        _mark(workers[0])
         with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
             out = model(input_ids=input_ids, use_cache=True, **keep)
             out.logits[:, -1].argmax(dim=-1).cpu()
@@ -1311,14 +1331,48 @@ def _time_prompt(
             handle.remove()
     samples: list[PromptSample] = []
     for pos, (worker, count) in enumerate(split):
-        message_ms = (marks[2 * pos] - marks[2 * pos - 1]) * 1e3 if pos else None
-        run_ms = (marks[2 * pos + 1] - marks[2 * pos]) * 1e3
-        start_bytes = before[worker]
-        used = after[worker]["peak"] - start_bytes["device"] - count * cache_token_bytes * int(input_ids.numel())
-        overhead = start_bytes["device"] / max(1, start_bytes["tier0"]) - 1.0
         last = pos == len(split) - 1
+        message_ms = max(0.0, (marks[2 * pos] - marks[2 * pos - 1]) * 1e3 - sync_ms[worker]) if pos else None
+        run_ms = max(0.0, (marks[2 * pos + 1] - marks[2 * pos]) * 1e3 - (0.0 if last else sync_ms[worker]))
+        start_bytes = before[worker]
+        rows, tokens = input_ids.shape
+        kept = rows * (tokens if window is None else min(window, tokens))
+        used = after[worker]["peak"] - start_bytes["device"] - count * cache_token_bytes * kept
+        overhead = start_bytes["device"] / max(1, start_bytes["tier0"]) - 1.0
         samples.append(PromptSample(worker, count, last, run_ms, message_ms, max(0, used), max(0.0, overhead)))
     return samples
+
+
+def _longer_prompt(short: PromptSample, long: PromptSample, ratio: float) -> PromptSample:
+    """Calculate a stage for a prompt that is longer than the measured one.
+
+    A part of the time does not grow with the prompt, for example the time to send the commands. So the
+    result is on a line through two measurements, and is not a multiple of one of them.
+
+    Args:
+        short: Sample of a short prompt.
+        long: Sample of the longest measured prompt, for the same stage.
+        ratio: Distance from the short to the wanted length, divided by the distance between the two.
+
+    Returns:
+        Sample for the wanted length.
+    """
+
+    def _line(start: float, end: float) -> float:
+        """Follow the line to the wanted length.
+
+        Args:
+            start: Value of the short prompt.
+            end: Value of the long prompt.
+
+        Returns:
+            Value that is not smaller than ``end``.
+        """
+        return max(end, start + (end - start) * ratio)
+
+    message_ms = None if long.message_ms is None else _line(short.message_ms or 0.0, long.message_ms)
+    step_bytes = math.ceil(_line(short.step_bytes, long.step_bytes))
+    return replace(long, run_ms=_line(short.run_ms, long.run_ms), message_ms=message_ms, step_bytes=step_bytes)
 
 
 def _drop_locals(exc: BaseException) -> None:
@@ -1362,21 +1416,22 @@ def measure_placement(
         Costs, for :meth:`PlacementCosts.plan` and :meth:`PlacementCosts.predict`.
 
     Raises:
-        RuntimeError: If no worker has space for the test, or if replay does not support the model.
+        RuntimeError: If no worker has space for the test, if a worker has too little free memory for a
+            prompt, or if replay does not support the model.
         ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
-            ``max_memory`` or ``dtype`` is not valid.
+            ``max_memory`` or ``dtype`` is not valid, or if the prompt is longer than the model allows.
     """
     full = _meta_model(model, dtype)
     list_name, _layers = _layer_list(full)
     blocks = model_blocks(full, list_name)
     usual = _usual_layer(blocks)
     layer_bytes = blocks.layer_bytes[usual]
-    short = _test_model(full, list_name, usual, 1)
-    after = _run_order(short, model_blocks(short, list_name))
+    single = _test_model(full, list_name, usual, 1)
+    after = _run_order(single, model_blocks(single, list_name))
     blocks = model_blocks(full, list_name, after)
 
     candidates = _candidates(max_memory)
-    lengths = _probe_lengths(candidates, blocks, layer_bytes)
+    lengths = _probe_lengths(candidates, blocks, layer_bytes, prompt=prompt_tokens > 0)
     small = ", ".join(f"{c.name} ({c.capacity_bytes / 1e9:.1f} GB)" for c in candidates if c.worker not in lengths)
     if not lengths:
         raise RuntimeError(f"No worker has enough free fast memory for a short test model: {small}")
@@ -1390,6 +1445,7 @@ def measure_placement(
     prompts: list[PromptSample] = []
     prompt_length = 0
     cache_bytes = 0
+    window = blocks.layer_windows[usual] if blocks.layer_windows else None
     # The measured steps make the long cache longer.
     longest = max_tokens
     if (limit := _position_limit(full)) is not None:
@@ -1399,11 +1455,14 @@ def measure_placement(
                 f"The model has {limit} positions, and the measurement needs {_PROMPT_TOKENS + measured} or more"
             )
         longest = min(max_tokens, limit - measured)
+        if prompt_tokens > limit:
+            raise ValueError(f"The model has {limit} positions, but the prompt has {prompt_tokens} tokens")
     other_bytes = max(blocks.first_bytes, blocks.last_bytes)
     if len(candidates) == 1:
         other_bytes = blocks.first_bytes + blocks.last_bytes - blocks.shared_bytes
     spare = min((c.capacity_bytes - other_bytes) // lengths[c.worker][1] - layer_bytes for c in candidates)
-    for split in _probe_orders(lengths):
+    orders = _probe_orders(lengths)
+    for turn, split in enumerate(orders):
         test = _test_model(full, list_name, usual, sum(count for _worker, count in split))
         try:
             # The random weights do not change the random numbers of the caller.
@@ -1411,16 +1470,34 @@ def measure_placement(
                 _fill_weights(test, _device_map(model_blocks(test, list_name, after), split))
                 found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, longest, spare)
                 if prompt_tokens > 0:
-                    # The memory of a short prompt shows how long a prompt can be.
-                    ids = torch.randint(0, vocab_size, (batch_size, max(_PROMPT_TOKENS, prompt_tokens)))
-                    short = _time_prompt(test, list_name, split, ids[:, :_PROMPT_TOKENS], cache_bytes)
+                    # The first run of a length is slower on some devices. Each test model gets another
+                    # length, so that this time is in all samples.
+                    ids = torch.randint(0, vocab_size, (batch_size, prompt_tokens + len(orders)))
+                    short: list[PromptSample] = []
+                    short_length = _PROMPT_TOKENS + 1 + turn
+                    if prompt_tokens > _SHORT_PROMPT:
+                        short = _time_prompt(test, list_name, split, ids[:, :short_length], cache_bytes, window)
                     if not prompt_length:
-                        layers = min(count for _short, count in lengths.values())
-                        token_bytes = 2 * max(s.step_bytes for s in short) // _PROMPT_TOKENS
-                        token_bytes += layers * cache_bytes * batch_size
-                        prompt_length = min(prompt_tokens, _MAX_CACHE_TOKENS, limit or prompt_tokens)
-                        prompt_length = max(1, min(prompt_length, spare * layers // max(1, token_bytes)))
-                    prompts.extend(_time_prompt(test, list_name, split, ids[:, :prompt_length], cache_bytes))
+                        prompt_length = min(prompt_tokens + len(orders) - 1, _MAX_CACHE_TOKENS, limit or _MAX_CACHE_TOKENS)
+                        if short:
+                            # The memory of the short prompt shows how long a prompt can be.
+                            layers = min(count for _short, count in lengths.values())
+                            token_bytes = 2 * max(s.step_bytes for s in short) // short_length
+                            token_bytes += layers * cache_bytes * batch_size
+                            fits = spare * layers // max(1, token_bytes)
+                            if fits < min(prompt_length, _SHORT_PROMPT + len(orders)):
+                                least = min(candidates, key=lambda c: (c.capacity_bytes - other_bytes) // lengths[c.worker][1])
+                                raise RuntimeError(
+                                    f"Worker {least.name} has too little free fast memory to measure a prompt of "
+                                    f"{prompt_tokens} tokens. Leave it out with max_memory, or plan without new_tokens"
+                                )
+                            prompt_length = min(prompt_length, fits)
+                    length = max(1, prompt_length - turn)
+                    long = _time_prompt(test, list_name, split, ids[:, :length], cache_bytes, window)
+                    if prompt_tokens > length and short:
+                        ratio = (prompt_tokens - short_length) / (length - short_length)
+                        long = [_longer_prompt(a, b, ratio) for a, b in zip(short, long, strict=True)]
+                    prompts.extend(long)
             samples.extend(found)
         except Exception as exc:
             _drop_locals(exc)
@@ -1438,10 +1515,6 @@ def measure_placement(
         solved = solve_worker_costs(empty, found, _LONG_STAGE * cache_bytes * batch_size)
         if prompts:
             prompt = solve_prompt_costs([sample for sample in prompts if sample.worker == c.worker])
-            if (scale := prompt_tokens / prompt_length) > 1:
-                values = (prompt.stage_ms, prompt.layer_ms, prompt.head_ms, prompt.message_ms)
-                times = (scale * value for value in values)
-                prompt = PromptCosts(*times, math.ceil(scale * prompt.step_bytes), prompt.weight_overhead)
             solved = replace(solved, prompt=prompt)
         costs.append(solved)
     if prompts and prompt_length < prompt_tokens:
@@ -1493,7 +1566,7 @@ def plan_placement(
     Raises:
         RuntimeError: If no split fits into the fast memory, or if the model cannot be measured.
         ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
-            ``max_memory`` or ``dtype`` is not valid.
+            ``max_memory`` or ``dtype`` is not valid, or if the lengths do not match each other or the model.
     """
     longest = _longest_sequence(max_tokens, prompt_tokens, new_tokens)
     costs = measure_placement(

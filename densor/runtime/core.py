@@ -2005,6 +2005,22 @@ class _RuntimeCore:
         return out_entry.shards
 
 
+    def _shard_on_worker(self, t: torch.Tensor, worker_idx: int) -> dict[str, Any] | None:
+        """Find the shard of a tensor that is whole on one worker.
+
+        Args:
+            t: Source tensor (densor or CPU).
+            worker_idx: Worker that must hold all elements of ``t``.
+
+        Returns:
+            Shard view, or ``None`` if ``t`` is on another device, on another worker, or split.
+        """
+        views = self._resolve_shard_views(t) if _is_densor(t) else None
+        if views is None or len(views) != 1 or int(views[0]["shard"].worker_idx) != worker_idx:
+            return None
+        return views[0]
+
+
     def _pack_worker_tensor_arg(
         self,
         t: torch.Tensor,
@@ -2024,13 +2040,12 @@ class _RuntimeCore:
             Tuple of ``(descriptor_dict, payload_bytes, storage_ids_used)``.
         """
         if _is_densor(t):
-            views = self._resolve_shard_views(t)
-            sid = self._get_entry(t).storage_id
-            if views is not None and len(views) == 1 and int(views[0]["shard"].worker_idx) == worker_idx:
-                if row_start is None and row_end is None:
-                    return {"id": views[0]["shard"].shard_id, "view": views[0]["view"]}, b"", {sid}
-                if int(views[0]["start"]) == row_start and int(views[0]["end"]) == row_end:
-                    return {"id": views[0]["shard"].shard_id, "view": views[0]["view"]}, b"", {sid}
+            local = self._shard_on_worker(t, worker_idx)
+            if local is not None and (
+                (row_start is None and row_end is None)
+                or (int(local["start"]) == row_start and int(local["end"]) == row_end)
+            ):
+                return {"id": local["shard"].shard_id, "view": local["view"]}, b"", {self._get_entry(t).storage_id}
             cpu_t = self._gather_cpu_tensor(t)
             sids: set[int] = set()
         else:

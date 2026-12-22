@@ -96,11 +96,15 @@ A forward pass on the `meta` device finds which parts run after the layers. *Exa
 
 The layers of the test model are copies of the most common layer. A layer of another size gets a time in proportion to its bytes.
 
-With `new_tokens`, each test model also runs one prompt after its decode steps. It has the length that the caller gave, because the time does not grow evenly with the length. The prompt runs only one time: the first run with a new length is slower on some devices, and a real prompt also has a new length. A hook waits for all work at the start of each stage and moves the input of the stage between two reads of the clock. This gives the message time and the run time of each stage.
+With `new_tokens`, each test model also runs one prompt after its decode steps. It has about the length that the caller gave, because the time does not grow evenly with the length. The first run with a new length is slower on some devices, and a real prompt also has a new length. So each test model runs the prompt one time, and each one uses another length. *Example:* for 1,000 tokens and three test models, the lengths are 1,002, 1,001, and 1,000. With the same length in all models, only the first model would have the additional time, and the fit would give a wrong time for a layer.
 
-A short prompt of 16 tokens runs first. Its memory shows how long the measured prompt can be. If the wanted prompt is too long for the test, the planner measures a shorter one, multiplies the times, and logs a warning.
+A hook waits for the work of the last worker at the start of each stage, and moves the input of the stage between two reads of the clock. This gives the message time and the run time of each stage. The time of an empty `SYNC` is subtracted. Other workers in the cluster have no effect.
 
-The fit for the prompt gives no negative costs. A worker with an older version does not report its memory use. The plan then counts only the weights and the cache.
+For a prompt of more than 64 tokens, a prompt of 17 to 19 tokens runs first. Its memory shows how long the measured prompt can be, and the long stages keep the space of one layer free. If the wanted prompt is too long for the test, the planner measures a shorter one and logs a warning. The result is then on a line through the short and the long measurement, because a part of the time does not grow with the prompt. If a worker has no space for a prompt of 64 tokens, the planner raises an error with the name of the worker.
+
+The fit for the prompt gives no negative costs. A worker with an older version does not report its memory use. The plan then counts only the weights, the cache, and the temporary tensors of a decode step.
+
+The largest memory use is one number for each worker, and not for each session. Other programs that use the same worker during the measurement change it, so run the planner when the workers are idle.
 
 ## 5. Search
 
@@ -171,9 +175,10 @@ The planner must become generic. It has no rule for one model family: it reads t
 
 | Result | Families |
 |---|---|
-| Same tokens | Llama, Mistral, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba |
+| Same tokens | Llama, Mistral, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba, Mixtral, Qwen3-MoE |
 | Error, replay does not follow the cache of a sliding window | Gemma 2, Gemma 3, Mistral with a window |
-| Error, replay does not follow the choice of experts | Mixtral, Qwen3-MoE |
+
+Mixtral and Qwen3-MoE gave an error before the choice of experts stayed on the worker ([replay for mixture-of-experts models](moe-replay.md)). That document also lists other families with experts. The planner uses the `experts_implementation` of the configuration that it gets.
 
 These assumptions remain:
 

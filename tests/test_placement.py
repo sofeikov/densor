@@ -376,6 +376,10 @@ class PlacementSearchTests(unittest.TestCase):
         for a, b in zip((found.stage_ms, found.layer_ms, found.head_ms, found.message_ms), (7.0, 3.0, 5.0, 4.0), strict=True):
             self.assertAlmostEqual(a, b, places=6)
         self.assertEqual(found.step_bytes, 60)
+        # A slower first run that is in all stages belongs to the stage, and does not change the layer.
+        slower = solve_prompt_costs([replace(s, run_ms=s.run_ms + 50.0) for s in samples[:3]])
+        self.assertAlmostEqual(slower.stage_ms, 57.0, places=6)
+        self.assertAlmostEqual(slower.layer_ms, 3.0, places=6)
         noisy = solve_prompt_costs([replace(samples[0], run_ms=2232.0), replace(samples[1], run_ms=88.0), replace(samples[2], run_ms=81.0)])
         self.assertTrue(all(v >= 0.0 for v in (noisy.stage_ms, noisy.layer_ms, noisy.head_ms)))
 
@@ -555,6 +559,50 @@ class PlacementMeasurementTests(unittest.TestCase):
             self.assertAlmostEqual(plan.total_ms, plan.prompt_ms + 7 * plan.step_ms, places=6)
             with self.assertRaisesRegex(ValueError, "max_tokens is 10"):
                 densor.plan_placement(_TinyLM(), prompt_tokens=8, new_tokens=8, max_tokens=10)
+
+    def test_each_test_model_runs_a_new_prompt_length(self) -> None:
+        """A slower first run is in all samples, and other workers and a window do not change the bytes."""
+        shapes: list[tuple[int, int | None]] = []
+        real = placement._time_prompt
+
+        def _spy(*args: Any) -> list[PromptSample]:
+            """Remember the length of the prompt.
+
+            Args:
+                args: Arguments of the measurement.
+
+            Returns:
+                Samples.
+            """
+            shapes.append((int(args[3].shape[1]), args[5]))
+            return real(*args)
+
+        with LocalCluster(num_workers=2, device=Backend.CPU), mock.patch.object(placement, "_time_prompt", _spy):
+            densor.measure_placement(_TinyLM(), max_tokens=64, prompt_tokens=100)
+            self.assertEqual([length for length, _window in shapes], [17, 102, 18, 101, 19, 100])
+            shapes.clear()
+            densor.measure_placement(_TinyLM(), max_tokens=64, prompt_tokens=8)
+            self.assertEqual(shapes, [(10, None), (9, None), (8, None)])
+
+    def test_longer_prompt_is_on_a_line(self) -> None:
+        """The fixed part of the time does not grow with the prompt."""
+        short = PromptSample(0, 2, True, 50.0 + 20, 30.0 + 2, 200)
+        long = PromptSample(0, 2, True, 50.0 + 100, 30.0 + 10, 1000)
+        found = placement._longer_prompt(short, long, (1000 - 20) / (100 - 20))
+        self.assertAlmostEqual(found.run_ms, 1050.0)
+        self.assertAlmostEqual(found.message_ms or 0.0, 130.0)
+        self.assertEqual(found.step_bytes, 10000)
+
+    def test_little_memory_for_a_prompt(self) -> None:
+        """A worker without space for a prompt gives an error with its name, and not a wrong time."""
+        model = _TinyLM()
+        blocks = model_blocks(model)
+        size = max(blocks.first_bytes, blocks.last_bytes) + 2 * blocks.layer_bytes[0]
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            with self.assertRaisesRegex(RuntimeError, "judge-cpu-1 has too little"):
+                densor.measure_placement(model, max_tokens=8, prompt_tokens=1000, max_memory={0: None, 1: size + 40_000})
+            with self.assertRaisesRegex(ValueError, "256 positions"):
+                densor.measure_placement(_PositionLM(positions=256), max_tokens=8, prompt_tokens=257)
 
     def test_position_table_limits_the_long_cache(self) -> None:
         """The measured steps stay inside the positions of the model."""
