@@ -126,7 +126,7 @@
           <li><strong>Direct moves:</strong> activations go from worker to worker with <code>SEND_SHARD</code>/<code>RECV_SHARD</code>. When P2P is not available, the controller relays them.</li>
           <li><strong>One move per stage:</strong> the copy is cached on its source. A write to the source drops the copy. All copies are dropped when the controller reads a value, for example at the end of a decode step.</li>
           <li><strong>New tensors:</strong> a tensor with one shard goes to the worker of the last pinned operation, so the KV cache of a sequence stays with its layer. A tensor that is split by default stays split.</li>
-          <li><strong>Input of a module:</strong> the first argument of a module with its own <code>device_map</code> entry moves before the module starts. Operations without a weight, such as the first half of an RMS norm, then also run on the new worker, and the hidden state crosses the link once. With gradients, the original input stays in use.</li>
+          <li><strong>Input of a module:</strong> a module with its own <code>device_map</code> entry marks its first argument. The first operation that reads all of this input moves it, and the rest of the stage uses the same copy. Operations without a weight, such as the first half of an RMS norm, then also run on the new worker, and the hidden state crosses the link once.</li>
           <li><strong>Unreachable peers:</strong> after a failed direct transfer, the controller relays the data for 30 seconds before the next try. The pause doubles with each failure, up to 10 minutes.</li>
           <li><strong>In-place writes:</strong> the operation runs where the written tensor is. A pinned weight never moves.</li>
         </ul>

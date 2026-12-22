@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import weakref
 from functools import cache
 from typing import Any
@@ -137,7 +138,10 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             return stage
         sizes = [min(t.numel() * t.element_size(), e.nbytes) for t, e in zip(tensors, entries, strict=True)]
         homes = [int(e.shards[0].worker_idx) if len(e.shards) == 1 else None for e in entries]
-        if len(tensors) == 1:
+        if all(e is entries[0] for e in entries):
+            whole = tensors[0].numel() == _num_elements(entries[0].base_shape)
+            if whole and homes[0] is not None and stage is not None and entries[0].next_stage == stage:
+                return stage
             return homes[0]
         if None in homes:
             # Do not collect a large split tensor, such as an embedding table, on one worker.
@@ -321,44 +325,35 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         # A read operand can share its storage with a written one.
         self._drop_replicas(written_ids)
         if op_name in _COPY_OPS:
-            # An explicit copy already keeps the values on the destination worker.
+            # An explicit copy already keeps the values on the destination worker. The other operations
+            # of a stage still need its input.
             for t in reads:
-                with self._replica_lock:
-                    self._get_entry(t).replicas.clear()
+                entry = self._get_entry(t)
+                if entry.next_stage != home:
+                    with self._replica_lock:
+                        entry.replicas.clear()
         return tuple(
             arg if idx in written_idx else _map_nested(arg, lambda t: moved.get(id(t), t))
             for idx, arg in enumerate(args)
         )
 
-    def _enter_stage(self, x: Any, worker_idx: int) -> Any:
-        """Make a worker the stage worker and move the input of its next module there.
+    def _enter_stage(self, x: Any, worker_idx: int) -> None:
+        """Make a worker the stage worker, and mark the input of its next module.
 
-        Without this, each use of the input before the first weight runs on the previous worker. The
-        input and the result of these operations then both cross the link.
+        Without the mark, each operation that uses only the input runs on the previous worker. The
+        input and the result of these operations then both cross the link. A marked input moves when
+        an operation reads all of it, and the operations of the stage share this replica.
 
         Args:
             x: First argument of the module.
             worker_idx: Worker that holds the weights of the module.
-
-        Returns:
-            Copy of ``x`` on ``worker_idx``. ``x`` itself when it is not a whole tensor on another
-            worker, or when it needs a gradient.
         """
         if not self._alignment_active():
-            return x
+            return
         self._set_stage(worker_idx)
-        if not _is_densor(x) or x.numel() == 0 or (x.requires_grad and torch.is_grad_enabled()):
-            return x
-        try:
-            entry = self._get_entry(x)
-        except KeyError:
-            return x
-        if entry.pinned or len(entry.shards) != 1 or int(entry.shards[0].worker_idx) == worker_idx:
-            return x
-        if dtype_to_name(x.dtype) != entry.dtype_name:
-            return x
-        # The module can write to its input, so this copy is not a cached replica of ``x``.
-        return self._copy_to_worker(x.detach(), worker_idx)
+        if _is_densor(x) and x.numel() > 0:
+            with contextlib.suppress(KeyError):
+                self._get_entry(x).next_stage = worker_idx
 
     def _tensor_on_worker(self, t: torch.Tensor, worker_idx: int) -> torch.Tensor:
         """Return a copy of ``t`` on one worker, from the replica cache when possible.

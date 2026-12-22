@@ -302,6 +302,7 @@ class StorageEntry:
     created_at: float = 0.0
     replicas: dict[ReplicaKey, torch.Tensor] = field(default_factory=dict)
     writes: int = 0
+    next_stage: int | None = None
 
     @property
     def pinned(self) -> bool:

@@ -331,7 +331,36 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         self.assertEqual([len(m._forward_pre_hooks) for m in placed.children()], hooks)
         with torch.no_grad():
             x = torch.arange(4.0)
-            torch.testing.assert_close(placed(x.to("densor:0")).cpu(), model(x.clone()))
+            want_x, got_x = x.clone(), x.to("densor:0")
+            want, got = model(want_x), placed(got_x)
+            torch.testing.assert_close(got.cpu(), want)
+            # The caller can see the write, as without the hook.
+            torch.testing.assert_close(got_x.cpu(), want_x)
+
+    def test_input_that_is_not_read_does_not_move(self) -> None:
+        """A module that uses only a part of its input moves only this part."""
+
+        class _First(torch.nn.Linear):
+            """Layer that uses only the first row."""
+
+            def forward(self, input: torch.Tensor) -> torch.Tensor:
+                """Calculate the result of the first row.
+
+                Args:
+                    input: Rows.
+
+                Returns:
+                    One row.
+                """
+                return super().forward(input[:1])
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), _First(4, 2))
+        placed = apply_heterogeneous_dispatch(copy.deepcopy(model), {"0": "densor:worker:0", "1": "densor:worker:1"})
+        runtime = densor.RUNTIME
+        x = torch.randn(6, 4)
+        with torch.no_grad(), mock.patch.object(runtime, "_copy_to_worker", wraps=runtime._copy_to_worker) as moves:
+            torch.testing.assert_close(placed(x.to("densor:0")).cpu(), model(x))
+        self.assertEqual([tuple(call.args[0].shape) for call in moves.call_args_list if call.args[1] == 1], [(1, 4)])
 
     def test_training_step_matches_cpu(self) -> None:
         """Check gradients and one optimizer step across the stage boundary."""
