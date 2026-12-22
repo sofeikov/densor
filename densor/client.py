@@ -301,6 +301,23 @@ def resolve_max_inflight_bytes(explicit: int | None = None) -> int:
         return _DEFAULT_MAX_INFLIGHT_BYTES
 
 
+# A worker answers a load request after it has read all bytes. This is the slowest expected source.
+_MIN_READ_BYTES_PER_S: float = 4e6
+
+
+def reply_timeout(req: dict[str, Any], base: float) -> float:
+    """Return how long the client waits for the reply to a command.
+
+    Args:
+        req: Command header. ``read_bytes`` is the number of bytes that the worker must read first.
+        base: Timeout of a command without ``read_bytes``.
+
+    Returns:
+        Timeout in seconds.
+    """
+    return base + float(req.get("read_bytes", 0)) / _MIN_READ_BYTES_PER_S
+
+
 @dataclass
 class _QueuedCommand:
     """Internal queued RPC awaiting serialization onto a worker socket."""
@@ -330,23 +347,6 @@ class _InflightFrame:
     tx_bytes: int
     payload_bytes: int
     sent_at: float
-
-
-# A worker answers a load request after it has read all bytes. This is the slowest expected source.
-_MIN_READ_BYTES_PER_S: float = 4e6
-
-
-def reply_timeout(req: dict[str, Any], base: float) -> float:
-    """Return how long the client waits for the reply to a command.
-
-    Args:
-        req: Command header. ``read_bytes`` is the number of bytes that the worker must read first.
-        base: Timeout of a command without ``read_bytes``.
-
-    Returns:
-        Timeout in seconds.
-    """
-    return base + float(req.get("read_bytes", 0)) / _MIN_READ_BYTES_PER_S
 
 
 class WorkerClient:
