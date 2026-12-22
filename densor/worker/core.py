@@ -51,6 +51,8 @@ logger = get_logger(__name__)
 
 _T = TypeVar("_T")
 
+IDLE_RELEASE_MIN_BYTES: int = 1024 * 1024
+
 
 _CONN_COUNTER = itertools.count(1)
 
@@ -84,6 +86,7 @@ class _WorkerCore:
         ram_budget: int | None = None,
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.5,
+        idle_release_s: float = 1.0,
         nvme_cache_dir: str | Path | None = None,
         nvme_budget: int | None = None,
         nvme_arena_bytes: int | None = None,
@@ -111,6 +114,7 @@ class _WorkerCore:
                 default; ``0`` disables Tier-1 offloading).
             default_lease_ttl_s: Default controller session lease TTL in seconds.
             reap_interval_s: Background reaper polling interval in seconds.
+            idle_release_s: Idle time in seconds before freed memory returns to the driver.
             nvme_cache_dir: Optional NVMe cache directory enabling Tier-2 mmap spill.
             nvme_budget: Optional Tier-2 NVMe capacity cap in bytes.
             nvme_arena_bytes: Optional Tier-2 NVMe arena file size in bytes (defaults
@@ -162,6 +166,9 @@ class _WorkerCore:
         self._p2p_scratch_sids: set[int] = set()
         self.default_lease_ttl_s: float = max(0.05, float(default_lease_ttl_s))
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
+        self.idle_release_s: float = max(0.0, float(idle_release_s))
+        self._last_activity_mono: float = time.monotonic()
+        self._unreleased_bytes: int = 0
         self.allowed_load_roots: tuple[Path, ...] | None = (
             tuple(Path(r).expanduser().resolve() for r in allowed_load_roots)
             if allowed_load_roots is not None
@@ -875,7 +882,8 @@ class _WorkerCore:
         req = req or {}
         src_meta = self.shard_meta.get(src_sid) if src_sid is not None else None
         prev_meta = self.shard_meta.get(sid)
-        base_meta = src_meta or prev_meta or {}
+        # An allocated output keeps its own identity when a result replaces its data.
+        base_meta = prev_meta or src_meta or {}
         session_id = req.get("session_id", base_meta.get("session_id"))
         owner_pid = req.get("owner_pid", base_meta.get("owner_pid"))
         self.shard_meta[sid] = {
@@ -1268,6 +1276,7 @@ class _WorkerCore:
 
     def _release_gpu_memory_locked(self) -> None:
         """Run Python GC, synchronize, and flush backend driver allocator caches."""
+        self._unreleased_bytes = 0
         gc.collect()
         self._sync_device()
         self._empty_cache()
@@ -1286,7 +1295,24 @@ class _WorkerCore:
         nbytes = self.store.discard(sid)
         self.shard_meta.pop(sid, None)
         self.tier1_shards.discard(sid)
+        if nbytes is not None:
+            self._unreleased_bytes += nbytes
         return nbytes
+
+
+    def _release_idle_memory(self) -> bool:
+        """Return freed memory to the driver when the worker is idle.
+
+        Returns:
+            ``True`` when a release ran.
+        """
+        with self.lock:
+            if self._unreleased_bytes < IDLE_RELEASE_MIN_BYTES:
+                return False
+            if time.monotonic() - self._last_activity_mono < self.idle_release_s:
+                return False
+            self._release_gpu_memory_locked()
+            return True
 
 
     def _free_session_shards_locked(
@@ -1408,7 +1434,7 @@ class _WorkerCore:
 
 
     def _reaper_loop(self) -> None:
-        """Periodically wake up and reap expired controller session leases."""
+        """Periodically reap expired session leases and release idle memory."""
         while not self._stop_event.is_set():
             wait_s = self.reap_interval_s
             with self.lock:
@@ -1424,6 +1450,10 @@ class _WorkerCore:
                 self.reap_expired_sessions()
             except Exception:
                 pass
+            try:
+                self._release_idle_memory()
+            except Exception:
+                logger.exception("Worker %s failed to release idle memory", self.name)
 
 
     def _target_device(self, dtype: torch.dtype) -> torch.device:
@@ -1482,7 +1512,8 @@ class _WorkerCore:
             for d in shape:
                 numel *= d
             return src.reshape(-1)[offset : offset + numel].reshape(shape)
-        return src.as_strided(shape, tuple(int(s) for s in stride), offset)
+        # as_strided counts from the start of the storage, so keep the offset of the shard itself.
+        return src.as_strided(shape, tuple(int(s) for s in stride), int(src.storage_offset()) + offset)
 
 
     @staticmethod
@@ -1673,6 +1704,27 @@ class _WorkerCore:
             force_tier1=(self._is_host_tier_locked(out_id)),
             count_direct_tier1=False,
         )
+
+
+    @staticmethod
+    def _owned_copy(x: torch.Tensor, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """Convert ``x`` into a contiguous tensor that never shares storage with it.
+
+        Args:
+            x: Source tensor or view.
+            dtype: Target dtype.
+            device: Target device.
+
+        Returns:
+            Contiguous tensor with its own storage.
+        """
+        if device.type == Backend.CPU and x.device.type != Backend.CPU:
+            out = x.to(device=device).to(dtype=dtype).contiguous()
+        else:
+            out = x.to(dtype=dtype).to(device=device).contiguous()
+        if out.device == x.device and out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr():
+            out = out.clone()
+        return out
 
 
     def _shard_for_exec(

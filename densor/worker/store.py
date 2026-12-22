@@ -14,7 +14,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import torch
 
@@ -42,6 +42,10 @@ _FALLOC_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
         getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
     }
 )
+
+
+_V = TypeVar("_V")
+_MISSING: Any = object()
 
 
 def _align_up(size: int, align: int = _TIER2_SLICE_ALIGN) -> int:
@@ -507,6 +511,102 @@ class Tier2Entry:
                 pass
 
 
+class ByteCountedTier(OrderedDict[int, _V], Generic[_V]):
+    """LRU-ordered shard map that keeps an exact running total of its entry sizes.
+
+    The size of an entry is read once, when it is inserted. Shards never change size
+    in place, so the total always equals a full scan.
+    """
+
+    def __init__(self, size_fn: Callable[[_V], int]) -> None:
+        """Create an empty tier.
+
+        Args:
+            size_fn: Function returning the byte size of one entry.
+        """
+        super().__init__()
+        self._size_fn: Callable[[_V], int] = size_fn
+        self._sizes: dict[int, int] = {}
+        self._total_bytes: int = 0
+
+    @property
+    def total_bytes(self) -> int:
+        """Return the byte size of all entries in constant time.
+
+        Returns:
+            Sum of entry sizes in bytes.
+        """
+        return self._total_bytes
+
+    def __setitem__(self, sid: int, value: _V) -> None:
+        """Insert or replace an entry and update the running total.
+
+        Args:
+            sid: Shard identifier.
+            value: Entry to store.
+        """
+        nbytes = self._size_fn(value)
+        super().__setitem__(sid, value)
+        self._total_bytes += nbytes - self._sizes.get(sid, 0)
+        self._sizes[sid] = nbytes
+
+    def __delitem__(self, sid: int) -> None:
+        """Delete an entry and update the running total.
+
+        Args:
+            sid: Shard identifier.
+
+        Raises:
+            KeyError: If ``sid`` is absent.
+        """
+        super().__delitem__(sid)
+        self._total_bytes -= self._sizes.pop(sid)
+
+    def pop(self, key: int, default: Any = _MISSING) -> Any:
+        """Remove and return an entry.
+
+        Args:
+            key: Shard identifier.
+            default: Value returned when ``key`` is absent.
+
+        Returns:
+            Removed entry, or ``default``.
+
+        Raises:
+            KeyError: If ``key`` is absent and no default is given.
+        """
+        if key not in self:
+            if default is _MISSING:
+                raise KeyError(key)
+            return default
+        value = self[key]
+        del self[key]
+        return value
+
+    def popitem(self, last: bool = True) -> tuple[int, _V]:
+        """Remove and return the newest or oldest entry.
+
+        Args:
+            last: Remove the most recently used entry when ``True``, else the oldest.
+
+        Returns:
+            Tuple of ``(shard_id, entry)``.
+
+        Raises:
+            KeyError: If the tier is empty.
+        """
+        if not self:
+            raise KeyError("tier is empty")
+        sid = next(reversed(self)) if last else next(iter(self))
+        return sid, self.pop(sid)
+
+    def clear(self) -> None:
+        """Remove all entries and reset the running total."""
+        super().clear()
+        self._sizes.clear()
+        self._total_bytes = 0
+
+
 class ShardStore(MutableMapping[int, torch.Tensor]):
     """Three-tier LRU shard store managing Tier-0 VRAM, Tier-1 RAM, and optional Tier-2 NVMe."""
 
@@ -629,9 +729,9 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             self.vram_budget = None
             self.ram_budget = rb if (rb is not None and self.backend == Backend.CPU) else None
 
-        self.tier0: OrderedDict[int, torch.Tensor] = OrderedDict()
-        self.tier1: OrderedDict[int, torch.Tensor] = OrderedDict()
-        self.tier2: dict[int, Tier2Entry] = {}
+        self.tier0: ByteCountedTier[torch.Tensor] = ByteCountedTier(self.nbytes)
+        self.tier1: ByteCountedTier[torch.Tensor] = ByteCountedTier(self.nbytes)
+        self.tier2: ByteCountedTier[Tier2Entry] = ByteCountedTier(lambda entry: int(entry.nbytes))
         self.evictions: int = 0
         self.promotions: int = 0
         self.tier0_to_tier1_bytes: int = 0
@@ -766,7 +866,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Returns:
             Sum of Tier-0 shard bytes.
         """
-        return sum(self.nbytes(t) for t in self.tier0.values())
+        return self.tier0.total_bytes
 
     def tier1_bytes(self) -> int:
         """Return total byte footprint of shards offloaded to Tier-1.
@@ -774,7 +874,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Returns:
             Sum of Tier-1 shard bytes.
         """
-        return sum(self.nbytes(t) for t in self.tier1.values())
+        return self.tier1.total_bytes
 
     def tier2_bytes(self) -> int:
         """Return total byte footprint of shards backed by Tier-2 NVMe mappings.
@@ -782,7 +882,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Returns:
             Sum of Tier-2 shard bytes.
         """
-        return sum(entry.nbytes for entry in self.tier2.values())
+        return self.tier2.total_bytes
 
     def tier2_arena_count(self) -> int:
         """Return the number of active Tier-2 NVMe arena files.
@@ -974,21 +1074,31 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 f"Tier-2 NVMe budget exceeded: tier2_used={cur} + need={add_bytes} > nvme_budget={self.nvme_budget}"
             )
 
-    def _cuda_available_vram(self) -> int | None:
-        """Query free CUDA driver memory plus cached PyTorch allocator headroom.
+    def _cuda_lacks_vram(self, need_bytes: int) -> bool:
+        """Return whether ``need_bytes`` exceeds free driver memory plus allocator headroom.
+
+        The driver query costs a few microseconds. The PyTorch statistics query is much
+        slower, so it runs only when driver memory alone is not enough.
+
+        Args:
+            need_bytes: Bytes required in Tier-0.
 
         Returns:
-            Estimated available CUDA VRAM in bytes, or ``None`` for non-CUDA backends.
+            ``True`` when a CUDA device cannot provide ``need_bytes``. Always ``False`` for
+            other backends and when the query fails.
         """
         if self.backend != Backend.CUDA:
-            return None
+            return False
         try:
-            free_b, _ = torch.cuda.mem_get_info(self.device)
-            alloc_b = int(torch.cuda.memory_allocated(self.device))
-            res_b = int(torch.cuda.memory_reserved(self.device))
-            return int(free_b) + max(0, res_b - alloc_b)
+            free_b = int(torch.cuda.mem_get_info(self.device)[0])
+            if free_b >= need_bytes:
+                return False
+            stats = torch.cuda.memory_stats_as_nested_dict(self.device)
+            reserved = int(stats["reserved_bytes"]["all"]["current"])
+            allocated = int(stats["allocated_bytes"]["all"]["current"])
+            return free_b + max(0, reserved - allocated) < need_bytes
         except Exception:
-            return None
+            return False
 
     def _to_tier1_tensor(self, tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
         """Copy ``tensor`` into Tier-1 host RAM, preferring single-copy pinned DMA on CUDA.
@@ -1427,11 +1537,12 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
 
         while True:
             over_budget = used + need_bytes > self.vram_budget
-            cuda_short = False
-            if not over_budget and not self.explicit_vram_budget and need_bytes > 0 and self.backend == Backend.CUDA:
-                avail = self._cuda_available_vram()
-                if avail is not None and avail < need_bytes:
-                    cuda_short = True
+            cuda_short = (
+                not over_budget
+                and not self.explicit_vram_budget
+                and need_bytes > 0
+                and self._cuda_lacks_vram(need_bytes)
+            )
             if not over_budget and not cuda_short:
                 break
             step = self.evict_one_lru(protect=prot, sync_and_clear=False)

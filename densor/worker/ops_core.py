@@ -122,9 +122,7 @@ class _WorkerCoreOpsMixin(_WorkerCore):
         if op == UnaryOp.CAST:
             target_dt = name_to_dtype(req["dtype"])
             target_dev = torch.device(Backend.CPU) if cpu_target else self._target_device(target_dt)
-            if target_dev.type == Backend.CPU and x.device.type != Backend.CPU:
-                return x.to(device=target_dev).to(dtype=target_dt)
-            return x.to(dtype=target_dt).to(device=target_dev)
+            return self._owned_copy(x, target_dt, target_dev)
         if op == UnaryOp.EQ_SCALAR:
             return torch.eq(x, req["scalar"])
         if op == UnaryOp.NE_SCALAR:
@@ -290,7 +288,7 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             in_host = self._is_host_tier_locked(src_id)
             if in_host or (self.store.host_tier_enabled and not self.store.fits_in_tier0(est_out_bytes)):
                 x_cpu = self._shard_for_exec(src_id, in_view, cpu_only=True)
-                out = x_cpu.to(dtype=target_dt).contiguous()
+                out = self._owned_copy(x_cpu, target_dt, x_cpu.device)
                 keep_host = self.store.host_tier_enabled and not self.store.fits_in_tier0(self._nbytes(out))
                 return self._store_and_resp_locked(
                     dst_id,
@@ -307,10 +305,7 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             target_dev = self._target_device(target_dt)
 
             def _run_copy_view() -> torch.Tensor:
-                cur_x = self._shard_for_exec(src_id, in_view)
-                if target_dev.type == Backend.CPU and cur_x.device.type != Backend.CPU:
-                    return cur_x.to(device=target_dev).to(dtype=target_dt).contiguous()
-                return cur_x.to(dtype=target_dt).to(device=target_dev).contiguous()
+                return self._owned_copy(self._shard_for_exec(src_id, in_view), target_dt, target_dev)
 
             try:
                 out, oom_stats = self._run_with_oom_retry_locked(_run_copy_view, protect={src_id, dst_id})
@@ -318,7 +313,8 @@ class _WorkerCoreOpsMixin(_WorkerCore):
                 return self._store_and_resp_locked(dst_id, out, req, src_sid=src_id, protect={src_id}, stats=stats)
             except Exception as exc:
                 if self.store.host_tier_enabled and _is_oom_error(exc):
-                    out = self._shard_for_exec(src_id, in_view, cpu_only=True).to(dtype=target_dt).contiguous()
+                    x_cpu = self._shard_for_exec(src_id, in_view, cpu_only=True)
+                    out = self._owned_copy(x_cpu, target_dt, x_cpu.device)
                     return self._store_and_resp_locked(
                         dst_id,
                         out,

@@ -220,6 +220,29 @@ Sun Dec 13 19:31:48 2026
           Tier-0 &harr; Tier-1 pinned DDR5 DMA on RTX 5070 Ti (256 MiB shard): <code>118.88 ms</code> evict phase, <code>280.71 ms</code> promote + evict (<strong>3.56 GiB/s</strong> combined DMA). Note: in the v0.2 snapshot, native <code>cuda:0</code> / <code>mps:0</code> Transformer baselines ran in isolated subprocesses due to PyTorch's <code>opt_ready_stream &amp;&amp; opt_parent_stream</code> assertion when <code>PrivateUse1</code> was registered; issue <code>#45</code> fixed same-process co-tenancy via <code>cotenant_run_backward</code> so <code>scripts/benchmark_overhead.py</code> now runs native baselines directly in-process.
         </p>
 
+        <h2 id="cached-decode">KV-cached decode</h2>
+        <p>
+          Measured with <code>scripts/benchmark_decode.py</code> on <code>Qwen/Qwen2.5-0.5B</code> (<code>bfloat16</code>, 6-token prompt unless noted). "Before" is the same script on the commit before the <a href="https://github.com/sofeikov/densor/blob/main/docs/design/worker-hot-path-and-cached-decode.md">worker hot-path change</a>. Every placement ran with 0 fallbacks. After the change, all runs on the Ubuntu host generate the same tokens as native <code>cuda:0</code>.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Placement</th><th>Before, ms/token</th><th>After, ms/token</th><th>Before, prefill ms</th><th>After, prefill ms</th><th>Payload per token</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Native <code>cuda:0</code></td><td class="mono">6.4</td><td class="mono">6.4</td><td class="mono">7.3</td><td class="mono">7.1</td><td class="mono">&mdash;</td></tr>
+              <tr><td>One RTX 5070 Ti worker</td><td class="mono">626.4</td><td class="mono">83&ndash;84</td><td class="mono">639.7</td><td class="mono">157&ndash;168</td><td class="mono">&lt; 0.01 MB</td></tr>
+              <tr><td>One RTX 5070 Ti worker, 512-token prompt</td><td class="mono">638.3</td><td class="mono">82.5</td><td class="mono">9,573.0</td><td class="mono">89&ndash;167</td><td class="mono">&lt; 0.01 MB</td></tr>
+              <tr><td>Pinned pipeline, two loopback CUDA workers</td><td class="mono">1,149.6</td><td class="mono">698.3</td><td class="mono">1,207.7</td><td class="mono">1,210.3</td><td class="mono">1,260 MB</td></tr>
+              <tr><td>Even dim-0 split, two loopback CUDA workers</td><td class="mono">2,570.4</td><td class="mono">1,597.0</td><td class="mono">2,552.0</td><td class="mono">1,700.0</td><td class="mono">1,976 MB</td></tr>
+              <tr><td>Pinned pipeline, RTX + Mac M1 Pro</td><td class="mono">&mdash;</td><td class="mono">20,106</td><td class="mono">&mdash;</td><td class="mono">20,648</td><td class="mono">1,260 MB</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="font-size:.9rem;color:var(--muted)">
+          On one worker, the remaining time is Python dispatch on the controller, not GPU work. Split placements still move weights through the controller for each token, so the network sets their speed. The RTX + Mac row is a single cached step, and its tokens were not compared with native.
+        </p>
+
         <h2 id="qwen-diagnostic">Real Qwen Bring-Up &amp; v0.3 Blocker Diagnostic</h2>
         <p>
           Audited live on Ubuntu via <code>scripts/diagnose_qwen.py</code>:

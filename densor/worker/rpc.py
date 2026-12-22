@@ -15,6 +15,7 @@ from .. import p2p, transport
 from ..enums import (
     NON_BATCHABLE_COMMANDS,
     P2P_JOB_COMMANDS,
+    PASSIVE_COMMANDS,
     Backend,
     BinaryOp,
     InplaceInitOp,
@@ -265,6 +266,48 @@ class DensorWorker(
         return resp
 
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+        """Execute one RPC request and record worker activity for the idle memory release.
+
+        Args:
+            req: Parsed JSON command dictionary containing ``"cmd"`` and arguments.
+            payload: Optional binary tensor payload accompanying ``req``.
+
+        Returns:
+            Tuple of ``(response_header_dict, response_payload_bytes)``.
+
+        Raises:
+            ValueError: If the command or any required argument is invalid.
+        """
+        try:
+            return self._handle_command(req, payload)
+        except Exception:
+            if "alloc_shape" in req:
+                self._restore_folded_alloc(req)
+            raise
+        finally:
+            if req.get("cmd") not in PASSIVE_COMMANDS:
+                self._last_activity_mono = time.monotonic()
+
+    def _restore_folded_alloc(self, req: dict[str, Any]) -> None:
+        """Create the empty output shard that a failed command was going to replace.
+
+        The client drops ``ALLOC_EMPTY`` when the next command replaces the shard. If that
+        command fails, the controller still holds a tensor for the shard, so it must exist.
+
+        Args:
+            req: Failed request with ``alloc_shape`` and ``alloc_dtype``.
+        """
+        sid = int(req["out_id"] if "out_id" in req else req["dst_id"])
+        meta = {key: req[key] for key in ("storage_id", "session_id", "owner_pid", "start", "end") if key in req}
+        try:
+            with self.lock:
+                if sid not in self.store:
+                    alloc = {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": sid, "shape": req["alloc_shape"], "dtype": req["alloc_dtype"]}
+                    self._handle_command({**alloc, **meta}, b"")
+        except Exception:
+            logger.exception("Worker %s could not restore output shard %d", self.name, sid)
+
+    def _handle_command(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Dispatch a single decoded RPC request and return response header and payload.
 
         Args:
@@ -655,14 +698,13 @@ class DensorWorker(
 
             if cmd == RpcCommand.FREE:
                 freed = 0
-                freed_bytes = 0
                 shard_ids = req.get("shard_ids", [])
                 for sid in shard_ids:
-                    nbytes = self._remove_shard_locked(int(sid))
-                    if nbytes is not None:
+                    if self._remove_shard_locked(int(sid)) is not None:
                         freed += 1
-                        freed_bytes += nbytes
-                if len(shard_ids) == 0 or req.get("empty_cache") or freed_bytes >= 1024 * 1024:
+                # Freed blocks stay in the allocator for reuse. The reaper thread returns them
+                # to the driver once the worker is idle (see _release_idle_memory).
+                if len(shard_ids) == 0 or req.get("empty_cache"):
                     self._release_gpu_memory_locked()
                 return {"ok": True, "freed": freed}, b""
 
@@ -859,8 +901,10 @@ class DensorWorker(
                 else:
                     assert b_id is not None
                     src_sid = int(b_id)
-                ref_tensor = a_mat if a_mat is not None else b_mat
-                assert ref_tensor is not None
+                ref_tensor = max(
+                    (m for m in (a_mat, b_mat) if m is not None),
+                    key=lambda m: m.numel(),
+                )
                 est_out_bytes = 0 if ((inplace and a_id is not None and out_id == int(a_id)) or out_view is not None) else self._nbytes(ref_tensor)
                 est_need = est_out_bytes + (len(payload) if (a_id is None or b_id is None) else 0)
 
@@ -921,6 +965,12 @@ class DensorWorker(
                         cur_b = self._materialize_view(self.shards[int(b_id)], b_view)
                     else:
                         cur_b = None
+                    if self.backend == Backend.MPS:
+                        # Some MPS integer kernels ignore the storage offset of a 0-D operand.
+                        if cur_a is not None and cur_a.ndim == 0 and not inplace:
+                            cur_a = cur_a.clone()
+                        if cur_b is not None and cur_b.ndim == 0:
+                            cur_b = cur_b.clone()
                     if cur_a is None:
                         assert cur_b is not None
                         cur_a = unpack_tensor(payload, req["a_shape"], req["a_dtype"]).to(device=cur_b.device)
