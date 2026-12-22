@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -17,17 +19,56 @@ from .core import _WorkerCore
 
 logger = get_logger(__name__)
 
+_INFO_LOCK_WAIT_S = 0.1
+_INFO_UNLOCKED_ATTEMPTS = 3
+
 
 class _WorkerTelemetryMixin(_WorkerCore):
     """Telemetry snapshot mixin for ``DensorWorker``."""
 
     def _info(self) -> dict[str, Any]:
-        """Collect comprehensive memory, tiering, session, and OS telemetry.
+        """Collect telemetry without waiting for a long operation to release the worker lock.
+
+        An operation can hold the lock for many seconds. After a short wait, the counters are
+        read without the lock and the result has ``"busy": True``.
 
         Returns:
             Dictionary returned in response to ``INFO`` RPCs.
         """
-        with self.lock:
+        if self.lock.acquire(timeout=_INFO_LOCK_WAIT_S):
+            return self._collect_info(busy=False)
+        for _ in range(_INFO_UNLOCKED_ATTEMPTS):
+            try:
+                return self._collect_info(busy=True)
+            except (KeyError, RuntimeError):
+                # A container changed while it was read.
+                continue
+        self.lock.acquire()
+        return self._collect_info(busy=False)
+
+    @contextmanager
+    def _release_lock_on_exit(self) -> Generator[None]:
+        """Release the already acquired worker lock when the block ends.
+
+        Yields:
+            Control to the block that needs the lock.
+        """
+        try:
+            yield
+        finally:
+            self.lock.release()
+
+    def _collect_info(self, *, busy: bool) -> dict[str, Any]:
+        """Collect comprehensive memory, tiering, session, and OS telemetry.
+
+        Args:
+            busy: ``False`` when the caller acquired the worker lock, which this method then
+                releases. ``True`` to read the counters without the lock.
+
+        Returns:
+            Telemetry dictionary.
+        """
+        with nullcontext() if busy else self._release_lock_on_exit():
             tier1_used = 0
             tier2_used = 0
             tier0_shard_bytes = 0
@@ -228,6 +269,10 @@ class _WorkerTelemetryMixin(_WorkerCore):
                 "host": self.advertise_host,
                 "port": self.advertise_port,
             },
+            "instance_id": self.instance_id,
+            "wake_count": int(self.wake_count),
+            "last_wake_at": self.last_wake_at,
+            "busy": busy,
             "pid": os.getpid(),
         }
 

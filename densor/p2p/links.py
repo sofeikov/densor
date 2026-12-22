@@ -5,11 +5,13 @@ from __future__ import annotations
 import hmac
 import socket
 import threading
+import time
 from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Any
 
 from .. import protocol, transport
 from ..enums import P2PAlgorithm, PeerFrameKind, WireCompression, WireDtype
+from ..resilience import BackoffPolicy, enable_tcp_keepalive, resolve_connect_timeout_s
 from .config import (
     p2p_disabled,
     resolve_p2p_algo,
@@ -88,11 +90,28 @@ class PeerLink:
         self.peer_compression: WireCompression = WireCompression.OFF
         self.sock: socket.socket | None = None
         self.send_lock: threading.Lock = threading.Lock()
+        self._handshake_sock: socket.socket | None = None
         self._closed: bool = False
+        self.backoff: BackoffPolicy = BackoffPolicy.from_env()
+        self.reconnect_count: int = 0
+        self.degraded: bool = False
+        self.last_error: str | None = None
+        self._reconnect_attempts: int = 0
+        self._next_retry_mono: float = 0.0
 
     def close(self) -> None:
-        """Close the underlying socket, if open."""
+        """Close the underlying socket, if open.
+
+        A thread can hold ``send_lock`` while it waits for a peer that does not answer. The shutdown
+        wakes that thread, so that this method does not wait for the socket timeout.
+        """
         self._closed = True
+        for active in (self._handshake_sock, self.sock):
+            if active is not None:
+                try:
+                    active.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
         with self.send_lock:
             sock = self.sock
             self.sock = None
@@ -100,7 +119,7 @@ class PeerLink:
                 _close_socket_quietly(sock, shutdown=True)
 
     def _connect_locked(self) -> socket.socket:
-        """Dial the peer, perform the authenticated handshake, and return the socket.
+        """Dial the peer with keepalive and bounded connect timeout, then handshake.
 
         Returns:
             Connected socket after a successful handshake.
@@ -109,9 +128,14 @@ class PeerLink:
             OSError: If connection or handshake fails.
             ValueError: If the peer rejects the handshake.
         """
-        sock = socket.create_connection((self.host, self.port), timeout=self.timeout_s)
+        connect_timeout_s = min(self.timeout_s, resolve_connect_timeout_s())
+        sock = socket.create_connection((self.host, self.port), timeout=max(0.05, connect_timeout_s))
+        self._handshake_sock = sock
         try:
+            if self._closed:
+                raise OSError(f"P2P link to peer {self.peer_id} is closed")
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            enable_tcp_keepalive(sock)
             sock.settimeout(self.timeout_s)
             hello = {
                 "cmd": PeerFrameKind.HELLO.value,
@@ -135,10 +159,19 @@ class PeerLink:
                 self.peer_compression = self.compression
             else:
                 self.peer_compression = WireCompression.OFF
+            self.degraded = False
+            self.last_error = None
+            self._reconnect_attempts = 0
+            self._next_retry_mono = 0.0
             return sock
+        except EOFError as exc:
+            _close_socket_quietly(sock)
+            raise ConnectionError(f"Peer {self.peer_id} closed the connection during the handshake") from exc
         except Exception:
             _close_socket_quietly(sock)
             raise
+        finally:
+            self._handshake_sock = None
 
     def connect(self) -> None:
         """Establish the outbound peer connection if not already open.
@@ -152,8 +185,35 @@ class PeerLink:
             if self.sock is None:
                 self.sock = self._connect_locked()
 
+    def connect_with_backoff(self, *, force: bool = False) -> bool:
+        """Attempt to connect while respecting exponential backoff cooldowns.
+
+        Args:
+            force: Bypass backoff timer and dial immediately when ``True``.
+
+        Returns:
+            ``True`` if the link is connected, otherwise ``False``.
+        """
+        with self.send_lock:
+            if self._closed:
+                return False
+            if self.sock is not None:
+                return True
+            if not force and time.monotonic() < self._next_retry_mono:
+                return False
+            try:
+                self.sock = self._connect_locked()
+                self.reconnect_count += 1
+                return True
+            except (OSError, ValueError) as exc:
+                self.degraded = True
+                self.last_error = str(exc)
+                self._reconnect_attempts += 1
+                self._next_retry_mono = time.monotonic() + self.backoff.compute_delay(self._reconnect_attempts)
+                return False
+
     def send(self, header: dict[str, Any], payload: Any) -> int:
-        """Send one framed peer message, connecting lazily if needed.
+        """Send one framed peer message, transparently reconnecting once on stale socket.
 
         Args:
             header: JSON-serializable frame header.
@@ -163,13 +223,21 @@ class PeerLink:
             Total wire bytes transmitted.
 
         Raises:
-            OSError: If the link cannot connect or the write fails.
+            OSError: If the link cannot connect or the write fails after reconnect.
         """
         with self.send_lock:
             if self._closed:
                 raise OSError(f"P2P link to peer {self.peer_id} is closed")
+            was_existing = self.sock is not None
             if self.sock is None:
-                self.sock = self._connect_locked()
+                try:
+                    self.sock = self._connect_locked()
+                except (OSError, ValueError) as exc:
+                    self.degraded = True
+                    self.last_error = str(exc)
+                    self._reconnect_attempts += 1
+                    self._next_retry_mono = time.monotonic() + self.backoff.compute_delay(self._reconnect_attempts)
+                    raise
             wire_header = dict(header)
             wire_payload = payload
             if (
@@ -185,14 +253,38 @@ class PeerLink:
                     wire_dtype=WireDtype.OFF,
                     min_bytes=self.compress_min_bytes,
                 )
-            try:
-                return protocol.send_frame_counted(self.sock, wire_header, wire_payload)
-            except OSError:
-                handle = self.sock
-                self.sock = None
-                if handle is not None:
-                    _close_socket_quietly(handle)
-                raise
+            for attempt in range(2):
+                sock = self.sock
+                if sock is None:
+                    try:
+                        sock = self._connect_locked()
+                        self.sock = sock
+                        self.reconnect_count += 1
+                    except (OSError, ValueError) as exc:
+                        self.degraded = True
+                        self.last_error = str(exc)
+                        self._reconnect_attempts += 1
+                        self._next_retry_mono = time.monotonic() + self.backoff.compute_delay(self._reconnect_attempts)
+                        raise
+                try:
+                    sent = protocol.send_frame_counted(sock, wire_header, wire_payload)
+                    self.degraded = False
+                    self.last_error = None
+                    return sent
+                except OSError as exc:
+                    handle = self.sock
+                    self.sock = None
+                    if handle is not None:
+                        _close_socket_quietly(handle)
+                    if attempt == 0 and was_existing and not self._closed:
+                        was_existing = False
+                        continue
+                    self.degraded = True
+                    self.last_error = str(exc)
+                    self._reconnect_attempts += 1
+                    self._next_retry_mono = time.monotonic() + self.backoff.compute_delay(self._reconnect_attempts)
+                    raise
+            raise OSError(f"P2P send failed to peer {self.peer_id}")
 
 
 class PeerTable:
@@ -399,6 +491,9 @@ class PeerTable:
                         "host": info.get("host"),
                         "port": info.get("port"),
                         "connected": bool(link is not None and link.sock is not None),
+                        "reconnect_count": int(link.reconnect_count) if link is not None else 0,
+                        "degraded": bool(link.degraded) if link is not None else False,
+                        "last_error": link.last_error if link is not None else None,
                     }
                 )
             return {
@@ -667,6 +762,7 @@ class PeerTable:
             error: Human-readable rejection reason.
         """
         try:
+            enable_tcp_keepalive(sock)
             sock.settimeout(min(_HANDSHAKE_TIMEOUT_S, self.timeout_s))
             protocol.send_frame(
                 sock,
@@ -738,6 +834,7 @@ class PeerTable:
             raise ValueError(err_msg)
 
         try:
+            enable_tcp_keepalive(sock)
             sock.settimeout(min(_HANDSHAKE_TIMEOUT_S, self.timeout_s))
             protocol.send_frame(sock, ack, b"")
             # Poll with a bounded read timeout so epoch changes or close_all()

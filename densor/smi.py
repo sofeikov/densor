@@ -18,7 +18,7 @@ import typer
 
 from .cli_utils import run_typer_cli
 from .client import WorkerClient
-from .enums import Backend, ClusterMode, WorkerStatus
+from .enums import Backend, ClusterHealth, ClusterMode, WorkerStatus
 from .logging_utils import configure_logging, get_logger
 from .runtime import discover_endpoints
 
@@ -228,8 +228,52 @@ def _normalize_worker_info(ep: dict[str, Any], raw: dict[str, Any]) -> dict[str,
         "ioreg_alloc_bytes": _as_int(raw.get("ioreg_alloc")),
         "p2p": raw.get("p2p"),
         "p2p_endpoint": raw.get("p2p_endpoint"),
+        "last_seen_at": raw.get("last_seen_at"),
+        "degraded_since": None,
+        "reconnect_attempts": 0,
+        "reconnect_count": _as_int(raw.get("reconnect_count")),
+        "next_retry_in_s": None,
+        "wake_count": _as_int(raw.get("wake_count")),
         "error": None,
     }
+
+
+def _degraded_worker_info(
+    ep: dict[str, Any],
+    error: str,
+    *,
+    raw: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct a degraded worker telemetry row when polling fails or times out.
+
+    Args:
+        ep: Configured endpoint dictionary (``name``, ``host``, ``port``).
+        error: Exception or error message captured during polling.
+        raw: Optional partial metadata dictionary returned by ``WorkerClient.probe_info``.
+
+    Returns:
+        Normalized degraded worker telemetry row dictionary.
+    """
+    row = _offline_worker_info(ep, error)
+    row["status"] = WorkerStatus.DEGRADED
+    src = raw or {}
+    raw_backend = src.get("backend")
+    if raw_backend is not None:
+        try:
+            row["backend"] = Backend(str(raw_backend).lower())
+        except ValueError:
+            row["backend"] = Backend.OFFLINE
+    if src.get("device_name"):
+        row["device_name"] = str(src["device_name"])
+    else:
+        row["device_name"] = "Worker Degraded"
+    row["last_seen_at"] = src.get("last_seen_at")
+    row["degraded_since"] = src.get("degraded_since")
+    row["reconnect_attempts"] = _as_int(src.get("reconnect_attempts"))
+    row["reconnect_count"] = _as_int(src.get("reconnect_count"))
+    row["next_retry_in_s"] = src.get("next_retry_in_s")
+    row["wake_count"] = _as_int(src.get("wake_count"))
+    return row
 
 
 def _offline_worker_info(ep: dict[str, Any], error: str) -> dict[str, Any]:
@@ -326,6 +370,8 @@ class ClusterPoller:
                 int(ep["port"]),
                 name=str(ep["name"]) if ep.get("name") is not None else None,
                 timeout=self.timeout,
+                connect_timeout=self.timeout,
+                probe_timeout=self.timeout,
                 auth_token=str(ep["auth_token"]) if ep.get("auth_token") is not None else None,
             )
             for ep in endpoints
@@ -342,19 +388,23 @@ class ClusterPoller:
             idx: Index into ``self.endpoints`` and ``self.clients``.
 
         Returns:
-            Normalized online or offline worker telemetry dictionary.
+            Normalized online or degraded worker telemetry dictionary.
         """
         ep = self.endpoints[idx]
         client = self.clients[idx]
         t0 = time.perf_counter()
         try:
-            raw = client.info()
+            raw = client.probe_info(timeout=self.timeout, force=True)
             rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            if raw.get("status") == WorkerStatus.DEGRADED:
+                row = _degraded_worker_info(ep, str(raw.get("error") or "unreachable"), raw=raw)
+                row["rtt_ms"] = None
+                return row
             row = _normalize_worker_info(ep, raw)
             row["rtt_ms"] = rtt_ms
             return row
         except Exception as exc:
-            row = _offline_worker_info(ep, str(exc))
+            row = _degraded_worker_info(ep, str(exc), raw=client.degraded_info(str(exc)))
             row["rtt_ms"] = None
             return row
 
@@ -553,6 +603,18 @@ def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[W
         Aggregated unified device summary dictionary.
     """
     active = [r for r in rows if r.get("status") in active_statuses]
+    configured_nodes = sum(1 for r in rows if r.get("status") != WorkerStatus.LOCAL)
+    degraded_nodes = sum(
+        1 for r in rows if r.get("status") in (WorkerStatus.DEGRADED, WorkerStatus.OFFLINE)
+    )
+    if WorkerStatus.LOCAL in active_statuses and len(active) > 0 and configured_nodes == 0:
+        cluster_health = ClusterHealth.LOCAL
+    elif configured_nodes == 0 or (len(active) == 0 and degraded_nodes > 0):
+        cluster_health = ClusterHealth.OFFLINE
+    elif degraded_nodes > 0:
+        cluster_health = ClusterHealth.DEGRADED
+    else:
+        cluster_health = ClusterHealth.HEALTHY
     tier0_total = sum(_as_int(r.get("tier0_total_bytes")) for r in active)
     tier0_used = sum(_as_int(r.get("tier0_used_bytes")) for r in active)
     tier1_total = sum(_as_int(r.get("tier1_total_bytes")) for r in active)
@@ -580,7 +642,9 @@ def _compute_unified_totals(rows: list[dict[str, Any]], active_statuses: tuple[W
         "torch_allocated_bytes": sum(_as_int(r.get("torch_allocated_bytes")) for r in active),
         "shard_bytes": sum(_as_int(r.get("shard_bytes")) for r in active),
         "active_nodes": len(active),
-        "configured_nodes": sum(1 for r in rows if r.get("status") != WorkerStatus.LOCAL),
+        "configured_nodes": configured_nodes,
+        "degraded_nodes": degraded_nodes,
+        "cluster_health": cluster_health,
     }
 
 
@@ -603,13 +667,17 @@ def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
             w_backend = Backend(str(w.get("backend") or Backend.UNKNOWN).lower())
         except ValueError:
             w_backend = Backend.UNKNOWN
+        try:
+            w_status = WorkerStatus(str(w.get("status") or WorkerStatus.ONLINE).lower())
+        except ValueError:
+            w_status = WorkerStatus.ONLINE
         workers.append(
             {
                 "name": w.get("name") or f"worker-{idx}",
                 "endpoint": w.get("endpoint") or "state-file",
                 "host": "state-file",
                 "port": 0,
-                "status": WorkerStatus.ONLINE,
+                "status": w_status,
                 "backend": w_backend,
                 "device_name": str(w.get("device_name") or w.get("backend") or "Unknown"),
                 "pid": w.get("pid"),
@@ -636,7 +704,7 @@ def load_snapshot_from_state_file(state_path: str | Path) -> dict[str, Any]:
                 "util_gpu": min(max(_as_int(w.get("util_gpu", raw.get("util_gpu"))), 0), 100),
                 "ioreg_in_use_bytes": _as_int(w.get("ioreg_in_use")),
                 "ioreg_alloc_bytes": _as_int(w.get("ioreg_alloc")),
-                "error": None,
+                "error": w.get("error"),
             }
         )
 
@@ -938,6 +1006,8 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
         mode_desc = "LOCAL MPS"
     elif mode == ClusterMode.STATE_FILE:
         mode_desc = f"STATE-FILE ({active_nodes} nodes)"
+    elif configured_nodes > 0 and active_nodes < configured_nodes:
+        mode_desc = f"CLUSTER ({active_nodes}/{configured_nodes} online, DEGRADED)"
     else:
         mode_desc = f"CLUSTER ({active_nodes}/{configured_nodes} online)"
 
@@ -968,6 +1038,19 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
             col2_l2 = _trunc(str(w.get("error") or "unreachable"), 22)
             col3_l1 = "OFFLINE"
             col3_l2 = "Check worker/net"
+        elif status == WorkerStatus.DEGRADED:
+            col1_l2 = f"     {_trunc(f'{w_name} ({endpoint})', 34)}"
+            col2_l1 = "N/A"
+            col2_l2 = _trunc(str(w.get("error") or "unreachable"), 22)
+            col3_l1 = "DEGRADED"
+            attempt = _as_int(w.get("reconnect_attempts"))
+            retry_in = w.get("next_retry_in_s")
+            if attempt > 0 and isinstance(retry_in, (int, float)) and retry_in > 0:
+                col3_l2 = _trunc(f"retry #{attempt} / {retry_in:.1f}s", 20)
+            elif attempt > 0:
+                col3_l2 = _trunc(f"retry #{attempt}...", 20)
+            else:
+                col3_l2 = "Reconnecting..."
         else:
             sh_label = f"sh:{shards}"
             left_space = 39 - 5 - 1 - len(sh_label)
@@ -1004,7 +1087,7 @@ def render_table(snapshot: dict[str, Any], now_str: str | None = None) -> str:
 
         lines.append(_format_row(col1_l1, col2_l1, col3_l1))
         lines.append(_format_row(col1_l2, col2_l2, col3_l2))
-        if status != WorkerStatus.OFFLINE and (
+        if status not in (WorkerStatus.OFFLINE, WorkerStatus.DEGRADED) and (
             bool(w.get("tier2_enabled"))
             or _as_int(w.get("tier2_total_bytes")) > 0
             or _as_int(w.get("tier2_used_bytes")) > 0

@@ -135,6 +135,11 @@
 .topo-edge.online {
   stroke: color-mix(in srgb, var(--ink-soft) 55%, transparent);
 }
+.topo-edge.degraded {
+  stroke: var(--warn);
+  stroke-dasharray: 5 4;
+  opacity: 0.9;
+}
 .topo-edge.offline {
   stroke: var(--bad);
   stroke-dasharray: 5 4;
@@ -148,6 +153,9 @@
 .topo-arrow-fill.online {
   fill: color-mix(in srgb, var(--ink-soft) 75%, transparent);
 }
+.topo-arrow-fill.degraded {
+  fill: var(--warn);
+}
 .topo-arrow-fill.offline {
   fill: var(--bad);
 }
@@ -159,6 +167,10 @@
   fill: var(--bg-raised);
   stroke: var(--rule-strong);
   stroke-width: 1;
+}
+.topo-edge-pill.degraded {
+  fill: var(--warn-soft);
+  stroke: var(--warn);
 }
 .topo-edge-pill.offline {
   fill: var(--bad-soft);
@@ -173,6 +185,9 @@
   font-size: 10.5px;
   font-weight: 600;
   fill: var(--ink-soft);
+}
+.topo-edge-text.degraded {
+  fill: var(--warn);
 }
 .topo-edge-text.offline {
   fill: var(--bad);
@@ -196,6 +211,11 @@
 .topo-node-card.mps {
   stroke: color-mix(in srgb, var(--np) 55%, var(--rule-strong));
 }
+.topo-node-card.degraded {
+  fill: color-mix(in srgb, var(--warn-soft) 30%, var(--bg-raised));
+  stroke: var(--warn);
+  stroke-dasharray: 5 3;
+}
 .topo-node-card.offline {
   fill: color-mix(in srgb, var(--bad-soft) 30%, var(--bg-raised));
   stroke: var(--bad);
@@ -216,6 +236,7 @@
 .topo-dot.cuda { fill: var(--good); }
 .topo-dot.mps { fill: var(--np); }
 .topo-dot.cpu { fill: var(--cc); }
+.topo-dot.degraded { fill: var(--warn); }
 .topo-dot.offline { fill: var(--bad); }
 
 .topo-node-title {
@@ -234,6 +255,10 @@
   font-size: 10.5px;
   fill: var(--ink-soft);
 }
+.topo-node-meta.degraded {
+  fill: var(--warn);
+  font-weight: 600;
+}
 .topo-node-meta.offline {
   fill: var(--bad);
   font-weight: 600;
@@ -243,6 +268,7 @@
 .topo-badge-bg.cuda { fill: var(--good-soft); }
 .topo-badge-bg.mps { fill: var(--np-soft); }
 .topo-badge-bg.cpu { fill: var(--cc-soft); }
+.topo-badge-bg.degraded { fill: var(--warn-soft); }
 .topo-badge-bg.offline { fill: var(--bad-soft); }
 
 .topo-badge-txt {
@@ -254,6 +280,7 @@
 .topo-badge-txt.cuda { fill: var(--good); }
 .topo-badge-txt.mps { fill: var(--np); }
 .topo-badge-txt.cpu { fill: var(--cc); }
+.topo-badge-txt.degraded { fill: var(--warn); }
 .topo-badge-txt.offline { fill: var(--bad); }
 
 .topo-mem-track {

@@ -6,6 +6,7 @@ import gc
 import itertools
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -134,6 +135,9 @@ class _WorkerCore:
         self.name: str = name
         self.device: torch.device = device
         self.backend: Backend = Backend(device.type)
+        self.instance_id: str = uuid.uuid4().hex[:12]
+        self.wake_count: int = 0
+        self.last_wake_at: float | None = None
         self.advertise_host: str | None = advertise_host
         self.advertise_port: int | None = advertise_port
         self.wire_compress: WireCompression = transport.resolve_wire_compression(wire_compress)
@@ -242,6 +246,22 @@ class _WorkerCore:
             "compression": [self.wire_compress.value] if self.wire_compress != WireCompression.OFF else [],
             "wire_dtypes": [self.wire_dtype.value] if self.wire_dtype != WireDtype.OFF else [],
         }
+
+    def record_wake(self, reason: str = "sleep_wake") -> int:
+        """Record a detected sleep/wake or network-roaming transition.
+
+        Args:
+            reason: Short wake trigger description.
+
+        Returns:
+            Updated cumulative wake count.
+        """
+        with self.lock:
+            self.wake_count += 1
+            self.last_wake_at = time.time()
+            count = self.wake_count
+        logger.info("Worker %s detected wake event #%d (%s)", self.name, count, reason)
+        return count
 
 
     @property

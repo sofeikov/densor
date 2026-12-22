@@ -30,13 +30,22 @@ export function KpiGrid({ cluster, ops }: KpiGridProps) {
 
   const active = Number(unified?.active_nodes ?? 0);
   const configured = Number(unified?.configured_nodes ?? workers.length);
+  const degraded = Number(unified?.degraded_nodes ?? 0);
   const avgRtt =
     unified?.avg_rtt_ms !== undefined && unified?.avg_rtt_ms !== null
       ? `${unified.avg_rtt_ms} ms`
       : "--";
 
-  const nodesVal = cluster ? `${active} / ${configured} online` : "--";
-  const nodesSub = cluster ? `Avg worker RTT: ${avgRtt}` : "Waiting for telemetry";
+  const nodesVal = cluster
+    ? degraded > 0
+      ? `${active} / ${configured} online (DEGRADED)`
+      : `${active} / ${configured} online`
+    : "--";
+  const nodesSub = cluster
+    ? degraded > 0
+      ? `${degraded} degraded · Avg RTT: ${avgRtt}`
+      : `Avg worker RTT: ${avgRtt}`
+    : "Waiting for telemetry";
 
   const evictions = Number(unified?.evictions ?? 0);
   const numShards = Number(unified?.num_shards ?? 0);

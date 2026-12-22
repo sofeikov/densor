@@ -17,6 +17,7 @@ from .enums import (
     Backend,
     BinaryOp,
     CheckpointFormat,
+    ClusterHealth,
     ClusterMode,
     DeviceTargetKind,
     DoctorCategory,
@@ -25,6 +26,7 @@ from .enums import (
     InplaceInitOp,
     MatmulOp,
     MemoryTier,
+    NodeEventKind,
     OpPath,
     P2PAlgorithm,
     P2PCollectiveOp,
@@ -122,6 +124,11 @@ def connect(
     wire_dtype: WireDtype | str | None = None,
     staging_pool_bytes: int | str | None = None,
     auth_token: str | None = None,
+    connect_timeout: float | None = None,
+    probe_timeout: float | None = None,
+    reconnect_initial_s: float | None = None,
+    reconnect_max_s: float | None = None,
+    rejoin_listen_port: int | None = None,
 ) -> None:
     """Connect explicitly to the given worker endpoints or auto-discover a cluster.
 
@@ -134,6 +141,11 @@ def connect(
         wire_dtype: Optional lossy wire dtype mode (``off``, ``bf16``, ``fp8_e4m3fn``, ``fp8_e5m2``).
         staging_pool_bytes: Optional native staging buffer pool budget in bytes.
         auth_token: Optional shared secret for worker RPC authentication (defaults to ``DENSOR_AUTH_TOKEN``).
+        connect_timeout: Optional bounded TCP dial timeout in seconds.
+        probe_timeout: Optional bounded liveness/``INFO`` probe timeout in seconds.
+        reconnect_initial_s: Optional initial exponential reconnect backoff in seconds.
+        reconnect_max_s: Optional maximum exponential reconnect backoff in seconds.
+        rejoin_listen_port: Optional UDP port to listen for worker rejoin beacons.
     """
     RUNTIME.connect(
         endpoints,
@@ -144,16 +156,53 @@ def connect(
         wire_dtype=wire_dtype,
         staging_pool_bytes=staging_pool_bytes,
         auth_token=auth_token,
+        connect_timeout=connect_timeout,
+        probe_timeout=probe_timeout,
+        reconnect_initial_s=reconnect_initial_s,
+        reconnect_max_s=reconnect_max_s,
+        rejoin_listen_port=rejoin_listen_port,
     )
 
 
-def cluster_info() -> list[dict[str, Any]]:
-    """Return live VRAM and shard telemetry from all connected GPU workers.
+def cluster_info(
+    *,
+    allow_degraded: bool = True,
+    timeout: float | None = None,
+    force_probe: bool = False,
+) -> list[dict[str, Any]]:
+    """Return live VRAM and shard telemetry from all configured GPU workers.
+
+    Args:
+        allow_degraded: Return ``WorkerStatus.DEGRADED`` rows for unreachable workers
+            instead of hanging or raising transport errors.
+        timeout: Optional bounded per-worker probe timeout in seconds.
+        force_probe: Bypass exponential backoff cooldowns and probe immediately.
 
     Returns:
         List of per-worker telemetry dictionaries.
     """
-    return RUNTIME.cluster_info()
+    return RUNTIME.cluster_info(
+        allow_degraded=allow_degraded,
+        timeout=timeout,
+        force_probe=force_probe,
+    )
+
+
+def reconnect(
+    *,
+    force: bool = True,
+    timeout: float | None = None,
+) -> list[str]:
+    """Probe degraded workers immediately and return any names that rejoined.
+
+    Args:
+        force: Bypass exponential backoff cooldowns when ``True``.
+        timeout: Optional bounded probe timeout in seconds.
+
+    Returns:
+        Names of workers that transitioned back to ``WorkerStatus.ONLINE``.
+    """
+    return RUNTIME.reconnect(force=force, timeout=timeout)
 
 
 def synchronize() -> None:
@@ -255,6 +304,7 @@ __all__ = [
     "Backend",
     "BinaryOp",
     "CheckpointFormat",
+    "ClusterHealth",
     "ClusterMode",
     "DeviceTargetKind",
     "DoctorCategory",
@@ -265,6 +315,7 @@ __all__ = [
     "InplaceInitOp",
     "MatmulOp",
     "MemoryTier",
+    "NodeEventKind",
     "OpPath",
     "P2PAlgorithm",
     "P2PCollectiveOp",
@@ -295,6 +346,7 @@ __all__ = [
     "collectives",
     "connect",
     "cluster_info",
+    "reconnect",
     "doctor",
     "synchronize",
     "empty_cache",

@@ -101,13 +101,22 @@ class ControllerP2P:
         if not workers:
             self.ready = False
             return False
+        online_fn = getattr(self.cluster, "online_worker_indices", None)
+        if callable(online_fn):
+            online_indices = list(online_fn())
+            if len(online_indices) < 2 and len(workers) >= 2:
+                self.ready = False
+                self.last_error = f"Only {len(online_indices)}/{len(workers)} workers online; deferring P2P configure"
+                return False
         token = uuid.uuid4().hex + uuid.uuid4().hex
         n = len(workers)
         advertised: dict[int, tuple[str | None, int | None]] = {}
         max_worker_epoch = 0
         try:
             status_items = [(idx, {"cmd": RpcCommand.P2P_STATUS}, b"") for idx in range(n)]
-            status_results = self.cluster.call_rpc(status_items, op_name="densor::p2p_status")
+            # This can run on a background thread, which must not consume the deferred error of a user
+            # operation.
+            status_results = self.cluster.call_rpc(status_items, op_name="densor::p2p_status", flush_first=False)
             self.stats["controller_payload_bytes"] += sum(len(payload) for _resp, payload in status_results)
             for idx, (status_resp, _payload) in enumerate(status_results):
                 if status_resp.get("ok", True):
@@ -170,7 +179,7 @@ class ControllerP2P:
         self.stats["configure_calls"] += 1
         self.stats["controller_payload_bytes"] += sum(len(payload) for _, _, payload in items)
         try:
-            results = self.cluster.call_rpc(items, op_name="densor::p2p_configure")
+            results = self.cluster.call_rpc(items, op_name="densor::p2p_configure", flush_first=False)
         except Exception as exc:
             self.ready = False
             self.last_error = str(exc)

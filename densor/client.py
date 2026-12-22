@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -20,12 +20,24 @@ from . import transport
 from .enums import (
     NON_BATCHABLE_COMMANDS,
     SESSION_LIFECYCLE_COMMANDS,
+    Backend,
+    ClusterHealth,
+    NodeEventKind,
     RpcCommand,
     WireCompression,
     WireDtype,
+    WorkerStatus,
 )
 from .logging_utils import get_logger
 from .protocol import recv_frame_counted, send_frame_counted
+from .resilience import (
+    BackoffPolicy,
+    KeepaliveConfig,
+    NodeTransitionEvent,
+    enable_tcp_keepalive,
+    resolve_connect_timeout_s,
+    resolve_probe_timeout_s,
+)
 
 logger = get_logger(__name__)
 
@@ -214,6 +226,8 @@ class WorkerError(RuntimeError):
 
 
 RpcObserver = Callable[[str, RpcCommand, int, int, dict[str, Any]], None]
+StatusChangeCallback = Callable[[NodeTransitionEvent], None]
+_TRANSPORT_ERRORS = (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ConnectionError)
 
 _DEFAULT_BATCH_MAX_SIZE = 64
 _DEFAULT_BATCH_LINGER_US = 200.0
@@ -329,7 +343,6 @@ class _QueuedCommand:
     call_site: CallSite | None
     batchable: bool
     sync: bool = False
-    is_heartbeat: bool = False
     attempt: int = 0
     done_event: threading.Event | None = None
     result: tuple[dict[str, Any], bytes] | None = None
@@ -375,6 +388,11 @@ class WorkerClient:
         p2p_host: str | None = None,
         p2p_port: int | None = None,
         auth_token: str | None = None,
+        connect_timeout: float | None = None,
+        probe_timeout: float | None = None,
+        backoff: BackoffPolicy | None = None,
+        keepalive: KeepaliveConfig | None = None,
+        on_status_change: StatusChangeCallback | None = None,
     ) -> None:
         """Initialize a TCP client targeting a single :class:`DensorWorker`.
 
@@ -382,7 +400,7 @@ class WorkerClient:
             host: Worker hostname or IP address.
             port: Worker TCP port.
             name: Optional worker display name (defaults to ``host:port``).
-            timeout: Socket timeout in seconds.
+            timeout: Socket timeout in seconds for compute RPCs.
             rpc_observer: Optional callback invoked after each completed RPC.
             session_id: Optional controller session lease identifier.
             lease_ttl_s: Session lease TTL in seconds.
@@ -400,6 +418,11 @@ class WorkerClient:
             p2p_port: Optional peer-reachable port override for direct P2P links.
             auth_token: Optional shared secret sent via frame-0 ``AUTH`` handshake
                 (defaults to ``DENSOR_AUTH_TOKEN`` when ``None``).
+            connect_timeout: Optional bounded TCP dial timeout in seconds.
+            probe_timeout: Optional bounded liveness/``INFO`` probe timeout in seconds.
+            backoff: Optional exponential reconnect :class:`BackoffPolicy`.
+            keepalive: Optional OS TCP :class:`KeepaliveConfig`.
+            on_status_change: Optional callback fired on ``ONLINE``/``DEGRADED`` transitions.
         """
         self.host: str = host
         self.port: int = int(port)
@@ -407,7 +430,20 @@ class WorkerClient:
         self.p2p_port: int | None = int(p2p_port) if p2p_port is not None else None
         self.name: str = name or f"{host}:{port}"
         self.auth_token: str | None = resolve_auth_token(auth_token)
-        self.timeout: float = timeout
+        self.timeout: float = float(timeout)
+        self.connect_timeout: float = resolve_connect_timeout_s(
+            connect_timeout if connect_timeout is not None else None
+        )
+        self.probe_timeout: float = resolve_probe_timeout_s(
+            probe_timeout if probe_timeout is not None else None
+        )
+        if connect_timeout is None and self.timeout < self.connect_timeout:
+            self.connect_timeout = max(0.05, self.timeout)
+        if probe_timeout is None and self.timeout < self.probe_timeout:
+            self.probe_timeout = max(0.05, self.timeout)
+        self.backoff: BackoffPolicy = backoff if backoff is not None else BackoffPolicy.from_env()
+        self.keepalive: KeepaliveConfig = keepalive if keepalive is not None else KeepaliveConfig.from_env()
+        self._on_status_change: StatusChangeCallback | None = on_status_change
         self.rpc_observer: RpcObserver | None = rpc_observer
         self.session_id: str | None = session_id
         self.lease_ttl_s: float = max(0.05, float(lease_ttl_s))
@@ -428,12 +464,15 @@ class WorkerClient:
         self._neg_wire_compress: WireCompression = WireCompression.OFF
         self._neg_wire_dtype: WireDtype = WireDtype.OFF
         self._session_supported: bool = True
+        self._sending_sock: socket.socket | None = None
         self._session_registered: bool = False
         self._batch_supported: bool = True
         self._batch_confirmed: bool = False
         self._lock: threading.Lock = threading.Lock()
         self._sock_lock: threading.Lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._control_lock: threading.Lock = threading.Lock()
+        self._control_sock: socket.socket | None = None
         self._state_lock: threading.Lock = threading.Lock()
         self._writer_cond: threading.Condition = threading.Condition(self._state_lock)
         self._reader_cond: threading.Condition = threading.Condition(self._state_lock)
@@ -460,20 +499,399 @@ class WorkerClient:
         self.batches_sent: int = 0
         self.batched_commands: int = 0
         self.evictions_observed: int = 0
+        self.status: WorkerStatus = WorkerStatus.ONLINE
+        self.last_seen_at: float | None = None
+        self._last_seen_mono: float = 0.0
+        self.degraded_since: float | None = None
+        self.last_error: str | None = None
+        self.disconnect_count: int = 0
+        self.reconnect_count: int = 0
+        self.reconnect_attempts: int = 0
+        self._next_retry_mono: float = 0.0
+        self.next_retry_at: float | None = None
+        self.worker_instance_id: str | None = None
+        self._wake_count: int = 0
+        self._last_wake_at: float | None = None
+        self._last_good_info: dict[str, Any] | None = None
+        self._last_backend: Backend | None = None
+        self._last_device_name: str | None = None
+        self._local_event_seq: int = 0
 
-    def _connect(self) -> socket.socket:
-        """Open a ``TCP_NODELAY`` socket connection to the worker.
+    def _emit_status_event(self, event: NodeTransitionEvent | None) -> None:
+        """Invoke the optional status-change callback outside internal locks.
+
+        Args:
+            event: Transition event to dispatch, or ``None`` for no-op.
+        """
+        if event is None:
+            return
+        cb = self._on_status_change
+        if cb is not None:
+            try:
+                cb(event)
+            except Exception as exc:
+                logger.warning("WorkerClient %s status callback failed: %s", self.name, exc)
+
+    def _mark_online_locked(
+        self,
+        *,
+        instance_id: str | None = None,
+        wake_count: int | None = None,
+        last_wake_at: float | None = None,
+        reason: str = "connected",
+    ) -> NodeTransitionEvent | None:
+        """Mark this client ``ONLINE`` under ``_state_lock`` and return any transition event.
+
+        Args:
+            instance_id: Optional worker process instance ID observed on handshake/INFO.
+            wake_count: Optional cumulative worker wake count.
+            last_wake_at: Optional Unix timestamp of the worker's last detected wake.
+            reason: Short description for any emitted transition event.
+
+        Returns:
+            :class:`NodeTransitionEvent` when transitioning from ``DEGRADED`` or restarting,
+            otherwise ``None``.
+        """
+        now = time.time()
+        prev_status = self.status
+        prev_instance = self.worker_instance_id
+        if instance_id:
+            self.worker_instance_id = str(instance_id)
+        if wake_count is not None:
+            self._wake_count = int(wake_count)
+        if last_wake_at is not None:
+            self._last_wake_at = float(last_wake_at)
+        self.last_seen_at = now
+        self._last_seen_mono = time.monotonic()
+        self.degraded_since = None
+        self.last_error = None
+        self.reconnect_attempts = 0
+        self._next_retry_mono = 0.0
+        self.next_retry_at = None
+        self.status = WorkerStatus.ONLINE
+
+        restarted = (
+            prev_instance is not None
+            and instance_id is not None
+            and str(instance_id) != prev_instance
+        )
+        if prev_status == WorkerStatus.DEGRADED or restarted:
+            self.reconnect_count += 1
+            self._local_event_seq += 1
+            return NodeTransitionEvent(
+                seq=self._local_event_seq,
+                timestamp=now,
+                worker_name=self.name,
+                endpoint=f"{self.host}:{self.port}",
+                kind=NodeEventKind.REJOINED,
+                previous_status=prev_status,
+                status=WorkerStatus.ONLINE,
+                reason="worker_restarted" if restarted and prev_status != WorkerStatus.DEGRADED else reason,
+                attempt=0,
+                next_retry_in_s=None,
+                worker_instance_id=self.worker_instance_id,
+            )
+        return None
+
+    def _mark_degraded_locked(self, reason: str) -> NodeTransitionEvent:
+        """Mark this client ``DEGRADED`` under ``_state_lock`` and advance reconnect backoff.
+
+        Args:
+            reason: Concise failure description.
+
+        Returns:
+            Transition event to emit outside ``_state_lock``.
+        """
+        now = time.time()
+        mono = time.monotonic()
+        prev_status = self.status
+        concise = reason.strip().splitlines()[0] if reason.strip() else "unreachable"
+        if len(concise) > 160:
+            concise = concise[:157] + "..."
+        if prev_status != WorkerStatus.DEGRADED:
+            self.disconnect_count += 1
+            self.degraded_since = now
+            self.reconnect_attempts = 1
+            kind = NodeEventKind.DEGRADED
+        else:
+            self.reconnect_attempts += 1
+            kind = NodeEventKind.RECONNECTING
+        delay_s = self.backoff.compute_delay(self.reconnect_attempts)
+        self._next_retry_mono = mono + delay_s
+        self.next_retry_at = now + delay_s
+        self.last_error = concise
+        self.status = WorkerStatus.DEGRADED
+        self._local_event_seq += 1
+        return NodeTransitionEvent(
+            seq=self._local_event_seq,
+            timestamp=now,
+            worker_name=self.name,
+            endpoint=f"{self.host}:{self.port}",
+            kind=kind,
+            previous_status=prev_status,
+            status=WorkerStatus.DEGRADED,
+            reason=concise,
+            attempt=self.reconnect_attempts,
+            next_retry_in_s=round(delay_s, 3),
+            worker_instance_id=self.worker_instance_id,
+        )
+
+    def _mark_degraded(self, reason: str) -> NodeTransitionEvent:
+        """Thread-safely mark this client ``DEGRADED`` and emit its transition event.
+
+        Args:
+            reason: Concise failure reason string.
+
+        Returns:
+            Emitted :class:`NodeTransitionEvent`.
+        """
+        with self._state_lock:
+            evt = self._mark_degraded_locked(reason)
+        self._emit_status_event(evt)
+        return evt
+
+    def is_degraded(self) -> bool:
+        """Return whether this worker is currently marked ``DEGRADED``.
+
+        Returns:
+            ``True`` when ``self.status == WorkerStatus.DEGRADED``.
+        """
+        with self._state_lock:
+            return self.status == WorkerStatus.DEGRADED
+
+    def next_retry_in_s(self) -> float:
+        """Return remaining seconds until the next automatic reconnect probe.
+
+        Returns:
+            Non-negative seconds remaining, or ``0.0`` when ready to probe immediately.
+        """
+        with self._state_lock:
+            if self.status != WorkerStatus.DEGRADED:
+                return 0.0
+            return round(max(0.0, self._next_retry_mono - time.monotonic()), 3)
+
+    def trigger_reconnect_now(self) -> None:
+        """Clear the reconnect backoff deadline so the next probe runs immediately."""
+        with self._state_lock:
+            self._next_retry_mono = 0.0
+            self.next_retry_at = time.time() if self.status == WorkerStatus.DEGRADED else None
+
+    def update_endpoint(self, host: str, port: int) -> NodeTransitionEvent | None:
+        """Update this worker's target ``(host, port)`` and close any stale socket.
+
+        Args:
+            host: New hostname or IP address.
+            port: New TCP port number.
+
+        Returns:
+            :class:`NodeTransitionEvent` when the endpoint changed, otherwise ``None``.
+        """
+        new_host = str(host)
+        new_port = int(port)
+        if new_host == self.host and new_port == self.port:
+            return None
+        old_ep = f"{self.host}:{self.port}"
+        self.host = new_host
+        self.port = new_port
+        self._close_control_sock()
+        self._close_current_sock()
+        with self._state_lock:
+            self._next_retry_mono = 0.0
+            self.next_retry_at = time.time() if self.status == WorkerStatus.DEGRADED else None
+            self._local_event_seq += 1
+            evt = NodeTransitionEvent(
+                seq=self._local_event_seq,
+                timestamp=time.time(),
+                worker_name=self.name,
+                endpoint=f"{new_host}:{new_port}",
+                kind=NodeEventKind.ENDPOINT_UPDATED,
+                previous_status=self.status,
+                status=self.status,
+                reason=f"{old_ep} -> {new_host}:{new_port}",
+                attempt=self.reconnect_attempts,
+                next_retry_in_s=0.0,
+                worker_instance_id=self.worker_instance_id,
+            )
+        self._emit_status_event(evt)
+        return evt
+
+    def _close_current_sock(self) -> None:
+        """Close and clear the currently cached socket without closing the client."""
+        sock_to_close: socket.socket | None = None
+        with self._sock_lock:
+            sock_to_close = self._sock
+            self._sock = None
+            self._session_registered = False
+        if sock_to_close is not None:
+            self._release_sock(sock_to_close)
+
+    def _release_sock(self, sock: socket.socket) -> None:
+        """Shut down a compute socket, and close it when no pipeline thread uses it.
+
+        A thread that waits on a socket does not always wake when another thread closes it. The
+        shutdown wakes the thread. That thread then calls this method again, which closes the socket.
+
+        Args:
+            sock: Compute socket that is no longer in ``self._sock``.
+        """
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        with self._state_lock:
+            in_use = self._sending_sock is sock or any(f.sock is sock for f in self._inflight)
+        if not in_use:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _close_control_sock(self) -> None:
+        """Close the control connection, if open."""
+        with self._sock_lock:
+            sock = self._control_sock
+            self._control_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+    def _control_call(self, req: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        """Run a payload-free RPC on the control connection of this worker.
+
+        Heartbeats and probes use a connection of their own. A long operation on the compute
+        connection therefore cannot delay them, and a probe that times out does not close the
+        socket that the operation needs.
+
+        Args:
+            req: Command header dictionary.
+            timeout: Limit in seconds for the dial and for each reply.
+
+        Returns:
+            Response header dictionary.
+
+        Raises:
+            WorkerError: If the worker returns an application error.
+            OSError: If the worker cannot be reached or does not answer in time.
+        """
+        started_mono = time.monotonic()
+        redialed = False
+        with self._control_lock:
+            for attempt in range(2):
+                with self._sock_lock:
+                    sock = self._control_sock
+                reused = sock is not None
+                try:
+                    if sock is None:
+                        sock = self._connect(timeout_override=timeout)
+                        with self._sock_lock:
+                            self._control_sock = sock
+                        self._authenticate_on_sock(sock)
+                    sock.settimeout(timeout)
+                    t0 = time.perf_counter()
+                    tx_bytes = send_frame_counted(sock, req, b"")
+                    resp, resp_payload, rx_bytes = recv_frame_counted(sock)
+                    break
+                except _TRANSPORT_ERRORS as exc:
+                    self._close_control_sock()
+                    with self._state_lock:
+                        compute_answered = self._last_seen_mono > started_mono
+                        closed = self._closed
+                    retry = compute_answered if isinstance(exc, TimeoutError) else reused
+                    if attempt == 1 or closed or not retry:
+                        raise
+                    redialed = reused and not isinstance(exc, TimeoutError)
+                except WorkerError:
+                    self._close_control_sock()
+                    raise
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if self._closed:
+            self._close_control_sock()
+        instance_id = resp.get("instance_id")
+        with self._state_lock:
+            restarted = bool(instance_id and self.worker_instance_id and instance_id != self.worker_instance_id)
+            compute_idle = not self._inflight
+        if restarted or (redialed and compute_idle):
+            # The network or the worker dropped the control connection, so the compute
+            # connection is dead too. Close it now, so that the next operation dials again.
+            self._close_current_sock()
+        with self._state_lock:
+            self.last_rtt_ms = round(elapsed_ms, 3)
+            self.tx_bytes_total += tx_bytes
+            self.rx_bytes_total += rx_bytes
+            self.rpc_count += 1
+            self.commands_sent += 1
+        if not resp.get("ok", False):
+            raise WorkerError(
+                self.name,
+                str(resp.get("error", "unknown error")),
+                str(resp.get("traceback", "")),
+                op_name=f"densor::{str(req['cmd']).lower()}",
+            )
+        observer = self.rpc_observer
+        if observer is not None:
+            observer(self.name, RpcCommand(req["cmd"]), 0, len(resp_payload), resp)
+        return resp
+
+    def _mark_unreachable(self, exc: BaseException) -> None:
+        """Mark the worker ``DEGRADED`` and fail its pending operations after a failed probe.
+
+        Args:
+            exc: Transport error raised by the probe.
+        """
+        self._close_control_sock()
+        self._close_current_sock()
+        self._mark_degraded(f"{type(exc).__name__}: {exc}")
+
+    def _keep_async_error(self, exc: Exception) -> None:
+        """Record a deferred error again after a call that reports it in another way.
+
+        Args:
+            exc: Error of a queued RPC that the next ``flush()`` must raise.
+        """
+        with self._state_lock:
+            if self._async_error is None:
+                self._async_error = exc
+
+    def flush_while_alive(self, probe_timeout: float) -> None:
+        """Drain queued RPCs, and stop waiting only when the worker no longer answers.
+
+        Args:
+            probe_timeout: Seconds between liveness checks, and the limit for each check.
+
+        Raises:
+            OSError: If the worker stops answering before the queue is empty.
+            Exception: Re-raises the first deferred exception observed among async RPCs.
+        """
+        while True:
+            try:
+                self.flush(timeout=probe_timeout)
+                return
+            except TimeoutError:
+                self._control_call({"cmd": RpcCommand.PING}, timeout=probe_timeout)
+
+    def _connect(self, timeout_override: float | None = None) -> socket.socket:
+        """Open a ``TCP_NODELAY`` socket with TCP keepalive enabled to the worker.
+
+        Args:
+            timeout_override: Optional bounded timeout applied to both connect and socket I/O.
 
         Returns:
             Connected :class:`socket.socket` instance.
         """
-        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        dial_timeout = float(timeout_override) if timeout_override is not None else self.connect_timeout
+        sock = socket.create_connection((self.host, self.port), timeout=max(0.05, dial_timeout))
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if hasattr(socket, "SO_NOSIGPIPE"):
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_NOSIGPIPE, 1)
             except OSError:
                 pass
+        enable_tcp_keepalive(sock, self.keepalive)
+        io_timeout = float(timeout_override) if timeout_override is not None else self.timeout
+        sock.settimeout(max(0.05, io_timeout))
         return sock
 
     def _ensure_pipeline(self) -> None:
@@ -536,6 +954,7 @@ class WorkerClient:
                 except OSError:
                     pass
             self._session_registered = False
+        self._close_control_sock()
         cur = threading.current_thread()
         if writer is not None and writer.is_alive() and cur is not writer:
             writer.join(timeout=1.0)
@@ -608,6 +1027,14 @@ class WorkerClient:
             self.commands_sent += 1
         if resp.get("ok", False):
             self._session_registered = True
+            with self._state_lock:
+                evt = self._mark_online_locked(
+                    instance_id=resp.get("instance_id"),
+                    wake_count=resp.get("wake_count"),
+                    last_wake_at=resp.get("last_wake_at"),
+                    reason="session_registered",
+                )
+            self._emit_status_event(evt)
             observer = self.rpc_observer
             if observer is not None:
                 observer(self.name, RpcCommand.REGISTER_SESSION, 0, len(resp_payload), resp)
@@ -653,6 +1080,14 @@ class WorkerClient:
                 str(resp.get("traceback", "")),
                 op_name="densor::ping",
             )
+        with self._state_lock:
+            evt = self._mark_online_locked(
+                instance_id=resp.get("instance_id"),
+                wake_count=resp.get("wake_count"),
+                last_wake_at=resp.get("last_wake_at"),
+                reason="ping_ok",
+            )
+        self._emit_status_event(evt)
         if not isinstance(caps, dict):
             return
         compressions = caps.get("compression", [])
@@ -761,6 +1196,14 @@ class WorkerClient:
                         op_name=op_name,
                         call_site=call_site,
                     )
+                with self._state_lock:
+                    online_evt = self._mark_online_locked(
+                        instance_id=resp.get("instance_id"),
+                        wake_count=resp.get("wake_count"),
+                        last_wake_at=resp.get("last_wake_at"),
+                        reason="rpc_ok",
+                    )
+                self._emit_status_event(online_evt)
                 if req.get("cmd") == RpcCommand.REGISTER_SESSION:
                     self._session_registered = True
                 observer = self.rpc_observer
@@ -773,7 +1216,7 @@ class WorkerClient:
                         resp,
                     )
                 return resp, resp_payload
-            except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+            except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
                 last_exc = exc
                 with self._sock_lock:
                     if self._sock is not None:
@@ -784,6 +1227,7 @@ class WorkerClient:
                         self._sock = None
                     self._session_registered = False
                 if attempt == 1:
+                    self._mark_degraded(f"{type(last_exc).__name__}: {last_exc}")
                     raise ConnectionError(
                         f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {last_exc}"
                     ) from exc
@@ -837,7 +1281,7 @@ class WorkerClient:
             if c.done_event is not None:
                 c.error = exc
                 c.done_event.set()
-            elif record_async and not c.is_heartbeat and self._async_error is None:
+            elif record_async and self._async_error is None:
                 self._async_error = exc
         self._caller_cond.notify_all()
         self._writer_cond.notify_all()
@@ -916,24 +1360,27 @@ class WorkerClient:
                     ):
                         self._register_session_on_sock(new_sock)
                     self._probe_wire_on_sock(new_sock)
-                except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+                except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
                     if new_sock is not None:
                         try:
                             new_sock.close()
                         except OSError:
                             pass
+                    deg_evt: NodeTransitionEvent | None = None
                     with self._state_lock:
                         if len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
                             cmds[0].attempt = 1
                             self._send_queue.appendleft(cmds[0])
                             self._writer_cond.notify()
                         else:
+                            deg_evt = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
                             self._settle_cmds_error_locked(
                                 cmds,
                                 ConnectionError(
                                     f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
                                 ),
                             )
+                    self._emit_status_event(deg_evt)
                     continue
                 except Exception as exc:
                     if new_sock is not None:
@@ -961,8 +1408,11 @@ class WorkerClient:
                         pass
                     break
                 with self._sock_lock:
-                    self._sock = new_sock
+                    replaced, self._sock = self._sock, new_sock
                     sock = new_sock
+                if replaced is not None:
+                    # A reconnect probe connected at the same time.
+                    replaced.close()
 
             with self._state_lock:
                 self._wire_seq_counter += 1
@@ -1006,29 +1456,33 @@ class WorkerClient:
                 continue
 
             t0 = time.perf_counter()
+            with self._state_lock:
+                self._sending_sock = sock
             try:
                 tx_bytes = send_frame_counted(sock, wire_req, wire_payload)
-            except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+            except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
                 with self._sock_lock:
                     if self._sock is sock:
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
                         self._sock = None
                         self._session_registered = False
+                with self._state_lock:
+                    self._sending_sock = None
+                self._release_sock(sock)
+                deg_evt_send: NodeTransitionEvent | None = None
                 with self._state_lock:
                     if len(self._inflight) == 0 and len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
                         cmds[0].attempt = 1
                         self._send_queue.appendleft(cmds[0])
                         self._writer_cond.notify()
                     else:
+                        deg_evt_send = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
                         self._settle_cmds_error_locked(
                             cmds,
                             ConnectionError(
                                 f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
                             ),
                         )
+                self._emit_status_event(deg_evt_send)
                 continue
             except Exception as exc:
                 logger.warning("WorkerClient %s failed to send frame: %s", self.name, exc)
@@ -1036,14 +1490,9 @@ class WorkerClient:
                     if self._sock is sock:
                         self._sock = None
                         self._session_registered = False
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
+                with self._state_lock:
+                    self._sending_sock = None
+                self._release_sock(sock)
                 with self._state_lock:
                     self._settle_cmds_error_locked(cmds, exc)
                 continue
@@ -1058,6 +1507,7 @@ class WorkerClient:
                 sent_at=t0,
             )
             with self._state_lock:
+                self._sending_sock = None
                 self._inflight.append(frame)
                 self._reader_cond.notify()
 
@@ -1074,15 +1524,12 @@ class WorkerClient:
             try:
                 frame.sock.settimeout(max(reply_timeout(c.req, self.timeout) for c in frame.cmds))
                 resp, resp_payload, rx_bytes = recv_frame_counted(frame.sock)
-            except (EOFError, OSError, BrokenPipeError, ConnectionResetError) as exc:
+            except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
                 with self._sock_lock:
                     if self._sock is frame.sock:
-                        try:
-                            frame.sock.close()
-                        except OSError:
-                            pass
                         self._sock = None
                         self._session_registered = False
+                deg_evt_recv: NodeTransitionEvent | None = None
                 with self._state_lock:
                     popped: list[_InflightFrame] = []
                     while self._inflight and self._inflight[0].sock is frame.sock:
@@ -1100,12 +1547,15 @@ class WorkerClient:
                         self._writer_cond.notify_all()
                         self._reader_cond.notify_all()
                     else:
+                        deg_evt_recv = self._mark_degraded_locked(f"{type(exc).__name__}: {exc}")
                         conn_err = ConnectionError(
                             f"Failed to reach densor worker {self.name} ({self.host}:{self.port}): {exc}"
                         )
                         for f in popped:
                             self._settle_cmds_error_locked(f.cmds, conn_err)
                         self._writer_cond.notify_all()
+                self._release_sock(frame.sock)
+                self._emit_status_event(deg_evt_recv)
                 continue
             except Exception as exc:
                 logger.warning("WorkerClient %s failed to receive/decode frame: %s", self.name, exc)
@@ -1113,14 +1563,6 @@ class WorkerClient:
                     if self._sock is frame.sock:
                         self._sock = None
                         self._session_registered = False
-                    try:
-                        frame.sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    try:
-                        frame.sock.close()
-                    except OSError:
-                        pass
                 with self._state_lock:
                     popped_err: list[_InflightFrame] = []
                     while self._inflight and self._inflight[0].sock is frame.sock:
@@ -1130,6 +1572,7 @@ class WorkerClient:
                     for f in popped_err:
                         self._settle_cmds_error_locked(f.cmds, exc)
                     self._writer_cond.notify_all()
+                self._release_sock(frame.sock)
                 continue
 
             elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
@@ -1177,8 +1620,17 @@ class WorkerClient:
                     self._batch_confirmed = True
                     self._writer_cond.notify_all()
                 if ok:
+                    online_evt_reader = self._mark_online_locked(
+                        instance_id=resp.get("instance_id"),
+                        wake_count=resp.get("wake_count"),
+                        last_wake_at=resp.get("last_wake_at"),
+                        reason="rpc_ok",
+                    )
                     observer = self.rpc_observer
+                else:
+                    online_evt_reader = None
 
+            self._emit_status_event(online_evt_reader)
             if observer is not None:
                 try:
                     observer(
@@ -1221,7 +1673,6 @@ class WorkerClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
-        is_heartbeat: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         """Submit a synchronous RPC through the active pipeline and wait for its result.
 
@@ -1230,7 +1681,6 @@ class WorkerClient:
             payload: Optional binary payload bytes.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
-            is_heartbeat: When ``True``, bypass FIFO sequence tracking and async error state.
 
         Returns:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
@@ -1239,11 +1689,8 @@ class WorkerClient:
         with self._state_lock:
             if self._closed:
                 raise ConnectionError(f"WorkerClient {self.name} is closed")
-            if is_heartbeat:
-                cmd_seq = 0
-            else:
-                self._cmd_seq_counter += 1
-                cmd_seq = self._cmd_seq_counter
+            self._cmd_seq_counter += 1
+            cmd_seq = self._cmd_seq_counter
             cmd = _QueuedCommand(
                 cmd_seq=cmd_seq,
                 req=req,
@@ -1252,15 +1699,11 @@ class WorkerClient:
                 call_site=call_site,
                 batchable=False,
                 sync=True,
-                is_heartbeat=is_heartbeat,
                 done_event=done_evt,
             )
-            if is_heartbeat:
-                self._send_queue.appendleft(cmd)
-            else:
-                self._send_queue.append(cmd)
-                if cmd_seq > self._flush_target_seq:
-                    self._flush_target_seq = cmd_seq
+            self._send_queue.append(cmd)
+            if cmd_seq > self._flush_target_seq:
+                self._flush_target_seq = cmd_seq
             self._pending_cmd_count += 1
             self._pending_payload_bytes += len(payload)
             self._writer_cond.notify()
@@ -1278,7 +1721,6 @@ class WorkerClient:
         op_name: str | None = None,
         call_site: CallSite | None = None,
         flush_first: bool = True,
-        is_heartbeat: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         """Execute a synchronous RPC via direct socket or the active async pipeline.
 
@@ -1288,7 +1730,6 @@ class WorkerClient:
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
             flush_first: Drain pending async commands before running when ``True``.
-            is_heartbeat: When ``True``, execute out-of-band without disturbing FIFO queues.
 
         Returns:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
@@ -1310,7 +1751,6 @@ class WorkerClient:
             payload,
             op_name=op_name,
             call_site=call_site,
-            is_heartbeat=is_heartbeat,
         )
 
     def register_session(
@@ -1365,8 +1805,11 @@ class WorkerClient:
                 return None
             raise
 
-    def heartbeat(self) -> dict[str, Any] | None:
-        """Send a lightweight lease heartbeat without draining pending async RPCs.
+    def heartbeat(self, *, timeout: float | None = None) -> dict[str, Any] | None:
+        """Send a lease heartbeat on the control connection.
+
+        Args:
+            timeout: Optional bounded wait timeout in seconds (defaults to ``probe_timeout``).
 
         Returns:
             Worker response header dictionary, or ``None`` if unsupported/unset.
@@ -1387,19 +1830,21 @@ class WorkerClient:
             req["owner_pid"] = self.owner_pid
         if self.hostname is not None:
             req["hostname"] = self.hostname
+        eff_timeout = float(timeout) if timeout is not None else self.probe_timeout
         try:
-            resp, _ = self._call_direct_or_pipeline(
-                req,
-                op_name="densor::heartbeat",
-                flush_first=False,
-                is_heartbeat=True,
-            )
-            return resp
+            resp = self._control_call(req, timeout=max(0.05, eff_timeout))
         except WorkerError as exc:
             if "Unknown RPC command" in exc.remote_error:
                 self._session_supported = False
                 return None
             raise
+        except _TRANSPORT_ERRORS as exc:
+            self._mark_unreachable(exc)
+            raise
+        with self._state_lock:
+            evt = self._mark_online_locked(instance_id=resp.get("instance_id"), reason="heartbeat_ok")
+        self._emit_status_event(evt)
+        return resp
 
     def unregister_session(self) -> dict[str, Any] | None:
         """Best-effort unregister the current session lease on graceful shutdown.
@@ -1435,15 +1880,27 @@ class WorkerClient:
         return round((time.perf_counter() - t0) * 1000.0, 2)
 
     def wire_stats(self) -> dict[str, Any]:
-        """Return cumulative RPC, batching, RTT, bandwidth, and eviction statistics.
+        """Return cumulative RPC, batching, RTT, bandwidth, eviction, and health statistics.
 
         Returns:
-            Dictionary of client-observed network telemetry.
+            Dictionary of client-observed network and resilience telemetry.
         """
         with self._state_lock:
+            is_deg = self.status == WorkerStatus.DEGRADED
+            retry_in = round(max(0.0, self._next_retry_mono - time.monotonic()), 3) if is_deg else 0.0
             return {
                 "name": self.name,
                 "endpoint": f"{self.host}:{self.port}",
+                "status": self.status,
+                "degraded": is_deg,
+                "disconnect_count": self.disconnect_count,
+                "reconnect_count": self.reconnect_count,
+                "reconnect_attempts": self.reconnect_attempts,
+                "next_retry_in_s": retry_in if is_deg else None,
+                "last_seen_at": self.last_seen_at,
+                "degraded_since": self.degraded_since,
+                "last_error": self.last_error,
+                "worker_instance_id": self.worker_instance_id,
                 "rtt_ms": self.last_rtt_ms,
                 "bandwidth_mb_s": self.last_bandwidth_mb_s,
                 "tx_bytes_total": self.tx_bytes_total,
@@ -1524,17 +1981,34 @@ class WorkerClient:
                 self._writer_cond.notify()
             return target
 
-    def flush(self) -> None:
+    def flush(self, timeout: float | None = None) -> None:
         """Drain all queued async RPCs for this worker and surface any deferred error.
 
+        Args:
+            timeout: Optional maximum seconds to wait before raising ``TimeoutError``.
+
         Raises:
+            TimeoutError: If ``timeout`` expires before pending RPCs complete.
             Exception: Re-raises the first deferred exception observed among async RPCs.
         """
         target_seq = self.request_flush()
+        deadline = (time.monotonic() + max(0.05, float(timeout))) if timeout is not None else None
         with self._state_lock:
             if self._pipeline_started:
                 while not self._closed and self._completed_cmd_seq < target_seq:
-                    self._caller_cond.wait(timeout=0.5)
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            err_on_to = self._async_error
+                            self._async_error = None
+                            if err_on_to is not None:
+                                raise err_on_to
+                            raise TimeoutError(
+                                f"Timed out flushing pending RPCs on worker {self.name} ({self.host}:{self.port})"
+                            )
+                        self._caller_cond.wait(timeout=min(0.5, rem))
+                    else:
+                        self._caller_cond.wait(timeout=0.5)
             err = self._async_error
             self._async_error = None
         if err is not None:
@@ -1547,14 +2021,17 @@ class WorkerClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
+        flush_first: bool = True,
     ) -> tuple[dict[str, Any], bytes]:
-        """Flush queued async RPCs and execute a synchronous RPC.
+        """Execute a synchronous RPC after all queued async RPCs.
 
         Args:
             req: Command header dictionary.
             payload: Optional binary payload bytes.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
+            flush_first: Raise a deferred error of an earlier async RPC first. When ``False``, such
+                an error stays recorded for the next ``flush()``. The command order is the same.
 
         Returns:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
@@ -1565,18 +2042,235 @@ class WorkerClient:
             payload,
             op_name=op_name,
             call_site=resolved_site,
-            flush_first=True,
+            flush_first=flush_first,
         )
+
+    def _augment_online_info(self, resp: dict[str, Any]) -> dict[str, Any]:
+        """Cache and enrich a successful worker ``INFO`` response with health metadata.
+
+        Args:
+            resp: Raw worker ``INFO`` response dictionary.
+
+        Returns:
+            Enriched telemetry dictionary marked ``WorkerStatus.ONLINE``.
+        """
+        out = dict(resp)
+        out["endpoint"] = f"{self.host}:{self.port}"
+        out.setdefault("name", self.name)
+        raw_backend = out.get("backend")
+        with self._state_lock:
+            evt = self._mark_online_locked(
+                instance_id=out.get("instance_id"),
+                wake_count=out.get("wake_count"),
+                last_wake_at=out.get("last_wake_at"),
+                reason="info_ok",
+            )
+            if raw_backend is not None:
+                try:
+                    self._last_backend = Backend(str(raw_backend).lower())
+                except ValueError:
+                    pass
+            if out.get("device_name"):
+                self._last_device_name = str(out["device_name"])
+            out["status"] = WorkerStatus.ONLINE
+            out["degraded"] = False
+            out["last_seen_at"] = self.last_seen_at
+            out["degraded_since"] = None
+            out["reconnect_attempts"] = 0
+            out["reconnect_count"] = self.reconnect_count
+            out["disconnect_count"] = self.disconnect_count
+            out["next_retry_in_s"] = None
+            out["worker_instance_id"] = self.worker_instance_id
+            out["error"] = None
+            self._last_good_info = dict(out)
+        self._emit_status_event(evt)
+        return out
+
+    def _degraded_info_locked(self, error: str | None = None) -> dict[str, Any]:
+        """Build a degraded telemetry dictionary while holding ``_state_lock``.
+
+        Args:
+            error: Optional override error text.
+
+        Returns:
+            Telemetry dictionary matching ``INFO`` keys with ``status=WorkerStatus.DEGRADED``.
+        """
+        retry_in = round(max(0.0, self._next_retry_mono - time.monotonic()), 3)
+        err_msg = error if error is not None else (self.last_error or "unreachable")
+        backend = self._last_backend if self._last_backend is not None else Backend.OFFLINE
+        dev_name = self._last_device_name or "Worker Degraded"
+        return {
+            "ok": False,
+            "name": self.name,
+            "endpoint": f"{self.host}:{self.port}",
+            "status": WorkerStatus.DEGRADED,
+            "degraded": True,
+            "backend": backend,
+            "device_name": dev_name,
+            "auth_enabled": self.auth_token is not None,
+            "total_vram": 0,
+            "used_vram": 0,
+            "tier0_total": 0,
+            "tier0_used": 0,
+            "tier0_shard_bytes": 0,
+            "tier0_shards": 0,
+            "tier1_total": 0,
+            "tier1_used": 0,
+            "tier1_shards": 0,
+            "tier1_pinned_bytes": 0,
+            "tier1_enabled": False,
+            "tier2_total": 0,
+            "tier2_used": 0,
+            "tier2_shards": 0,
+            "tier2_enabled": False,
+            "tier2_arenas": 0,
+            "tier2_arena_bytes": 0,
+            "tier2_spills": 0,
+            "tier2_promotions": 0,
+            "tier2_prefetches": 0,
+            "evictions": 0,
+            "promotions": 0,
+            "host_ram_total": 0,
+            "host_ram_used": 0,
+            "driver_vram": 0,
+            "torch_allocated": 0,
+            "torch_reserved": 0,
+            "shard_bytes": 0,
+            "num_shards": 0,
+            "session_count": 0,
+            "sessions": [],
+            "util_gpu": 0,
+            "ioreg_in_use": 0,
+            "ioreg_alloc": 0,
+            "error": err_msg,
+            "last_seen_at": self.last_seen_at,
+            "degraded_since": self.degraded_since,
+            "reconnect_attempts": self.reconnect_attempts,
+            "reconnect_count": self.reconnect_count,
+            "disconnect_count": self.disconnect_count,
+            "next_retry_in_s": retry_in,
+            "worker_instance_id": self.worker_instance_id,
+            "wake_count": self._wake_count,
+            "last_wake_at": self._last_wake_at,
+            "pid": None,
+        }
+
+    def degraded_info(self, error: str | None = None) -> dict[str, Any]:
+        """Construct a non-blocking telemetry dictionary representing a degraded worker.
+
+        Args:
+            error: Optional override error text.
+
+        Returns:
+            Telemetry dictionary matching ``INFO`` keys with ``status=WorkerStatus.DEGRADED``.
+        """
+        with self._state_lock:
+            return self._degraded_info_locked(error)
 
     def info(self) -> dict[str, Any]:
         """Query live memory, tiering, and session telemetry via an ``INFO`` RPC.
 
         Returns:
-            Worker telemetry dictionary augmented with ``"endpoint"``.
+            Worker telemetry dictionary augmented with ``"endpoint"`` and health fields.
         """
         resp, _ = self.call({"cmd": RpcCommand.INFO})
-        resp["endpoint"] = f"{self.host}:{self.port}"
-        return resp
+        return self._augment_online_info(resp)
+
+    def probe_info(
+        self,
+        timeout: float | None = None,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Probe worker ``INFO`` with a bounded timeout, returning degraded status on failure.
+
+        If the worker is already ``DEGRADED`` and within its exponential backoff window
+        (and ``force`` is ``False``), returns :meth:`degraded_info` immediately without
+        opening a socket. Application-level :class:`WorkerError` exceptions are always
+        re-raised so sync-barrier error propagation stays intact.
+
+        Args:
+            timeout: Optional bounded probe timeout in seconds (defaults to ``probe_timeout``).
+            force: Ignore backoff cooldown and attempt a probe immediately when ``True``.
+
+        Returns:
+            Enriched online ``INFO`` dictionary or :meth:`degraded_info` dictionary.
+
+        Raises:
+            WorkerError: If the worker executes the RPC and returns an application error.
+        """
+        eff_timeout = max(0.05, float(timeout) if timeout is not None else self.probe_timeout)
+        with self._state_lock:
+            if self._closed:
+                return self._degraded_info_locked("client closed")
+            if self.status == WorkerStatus.DEGRADED and not force and time.monotonic() < self._next_retry_mono:
+                return self._degraded_info_locked()
+            needs_reconnect = self.status == WorkerStatus.DEGRADED and self._pending_cmd_count == 0
+
+        with self._sock_lock:
+            needs_reconnect = needs_reconnect and self._sock is None
+
+        if not needs_reconnect:
+            try:
+                return self._augment_online_info(self._control_call({"cmd": RpcCommand.INFO}, timeout=eff_timeout))
+            except _TRANSPORT_ERRORS as exc:
+                self._mark_unreachable(exc)
+                return self.degraded_info()
+
+        new_sock: socket.socket | None = None
+        try:
+            new_sock = self._connect(timeout_override=eff_timeout)
+            self._session_registered = False
+            self._authenticate_on_sock(new_sock)
+            if self.session_id is not None and self._session_supported:
+                self._register_session_on_sock(new_sock)
+            self._probe_wire_on_sock(new_sock)
+            t0 = time.perf_counter()
+            tx_bytes = send_frame_counted(new_sock, {"cmd": RpcCommand.INFO}, b"")
+            resp, _resp_payload, rx_bytes = recv_frame_counted(new_sock)
+            elapsed_s = max(time.perf_counter() - t0, 1e-9)
+            with self._state_lock:
+                self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
+                self.tx_bytes_total += tx_bytes
+                self.rx_bytes_total += rx_bytes
+                self.rpc_count += 1
+                self.commands_sent += 1
+            if not resp.get("ok", False):
+                raise WorkerError(
+                    self.name,
+                    str(resp.get("error", "INFO failed")),
+                    str(resp.get("traceback", "")),
+                    op_name="densor::info",
+                )
+            new_sock.settimeout(max(0.05, self.timeout))
+            with self._sock_lock:
+                # The writer thread can connect first. Its socket stays, and this one is closed.
+                # The probe never reads from it, because the reader thread waits there for replies.
+                if self._sock is None:
+                    self._sock, new_sock = new_sock, None
+            return self._augment_online_info(resp)
+        except _TRANSPORT_ERRORS as exc:
+            self._mark_degraded(f"{type(exc).__name__}: {exc}")
+            return self.degraded_info()
+        finally:
+            if new_sock is not None:
+                new_sock.close()
+
+    def try_reconnect(self, *, timeout: float | None = None, force: bool = False) -> bool:
+        """Attempt to reconnect and re-register this worker's session if degraded.
+
+        Args:
+            timeout: Optional bounded probe timeout in seconds.
+            force: Bypass backoff timer and probe immediately when ``True``.
+
+        Returns:
+            ``True`` if the worker is now ``ONLINE``, otherwise ``False``.
+        """
+        try:
+            res = self.probe_info(timeout=timeout, force=force)
+            return res.get("status") == WorkerStatus.ONLINE
+        except WorkerError:
+            return False
 
 
 class ClusterClient:
@@ -1597,6 +2291,12 @@ class ClusterClient:
         wire_dtype: WireDtype | str | None = None,
         staging_pool_bytes: int | str | None = None,
         auth_token: str | None = None,
+        timeout: float = 60.0,
+        connect_timeout: float | None = None,
+        probe_timeout: float | None = None,
+        backoff: BackoffPolicy | None = None,
+        keepalive: KeepaliveConfig | None = None,
+        on_node_event: StatusChangeCallback | None = None,
     ) -> None:
         """Initialize a cluster fan-out client across all worker endpoints.
 
@@ -1614,6 +2314,12 @@ class ClusterClient:
             staging_pool_bytes: Optional native staging pool budget override.
             auth_token: Optional default shared secret for worker RPC authentication
                 (overridden by per-endpoint ``"auth_token"`` when present).
+            timeout: Compute RPC socket timeout in seconds.
+            connect_timeout: Optional bounded TCP dial timeout in seconds.
+            probe_timeout: Optional bounded liveness/``INFO`` probe timeout in seconds.
+            backoff: Optional exponential reconnect :class:`BackoffPolicy`.
+            keepalive: Optional OS TCP :class:`KeepaliveConfig`.
+            on_node_event: Optional callback notified on worker state transitions.
 
         Raises:
             ValueError: If ``endpoints`` is empty.
@@ -1621,17 +2327,26 @@ class ClusterClient:
         if not endpoints:
             raise ValueError("ClusterClient requires at least one worker endpoint")
         self._rpc_observer: RpcObserver | None = rpc_observer
+        self._on_node_event: StatusChangeCallback | None = on_node_event
+        self._event_lock: threading.Lock = threading.Lock()
+        self._event_seq: int = 0
+        self._node_events: deque[NodeTransitionEvent] = deque(maxlen=100)
         self._p2p_controller: Any = None
         self.session_id: str | None = session_id
         self.lease_ttl_s: float = max(0.05, float(lease_ttl_s))
         self.ephemeral: bool = bool(ephemeral)
         self.owner_pid: int | None = owner_pid
         self.hostname: str | None = hostname
+        self.backoff: BackoffPolicy = backoff if backoff is not None else BackoffPolicy.from_env()
+        self.keepalive: KeepaliveConfig = keepalive if keepalive is not None else KeepaliveConfig.from_env()
+        self.connect_timeout: float = resolve_connect_timeout_s(connect_timeout)
+        self.probe_timeout: float = resolve_probe_timeout_s(probe_timeout)
         self.workers: list[WorkerClient] = [
             WorkerClient(
                 str(ep["host"]),
                 int(ep["port"]),
                 name=str(ep["name"]) if ep.get("name") is not None else None,
+                timeout=timeout,
                 rpc_observer=rpc_observer,
                 session_id=session_id,
                 lease_ttl_s=self.lease_ttl_s,
@@ -1644,6 +2359,11 @@ class ClusterClient:
                 p2p_host=str(ep["p2p_host"]) if ep.get("p2p_host") is not None else None,
                 p2p_port=int(ep["p2p_port"]) if ep.get("p2p_port") is not None else None,
                 auth_token=str(ep["auth_token"]) if ep.get("auth_token") is not None else auth_token,
+                connect_timeout=self.connect_timeout,
+                probe_timeout=self.probe_timeout,
+                backoff=self.backoff,
+                keepalive=self.keepalive,
+                on_status_change=self._record_node_event,
             )
             for ep in endpoints
         ]
@@ -1651,8 +2371,104 @@ class ClusterClient:
             max_workers=max(2, len(self.workers) * 2),
             thread_name_prefix="densor-rpc",
         )
+        # Heartbeats and reconnect probes must not wait behind blocked compute RPCs.
+        self._control_pool: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=max(2, len(self.workers) * 2),
+            thread_name_prefix="densor-control",
+        )
         if self.session_id is not None and auto_register:
             self.register_session(best_effort=True)
+
+    def _record_node_event(self, event: NodeTransitionEvent) -> None:
+        """Record a worker transition event and forward it to ``on_node_event``.
+
+        Args:
+            event: Worker transition event emitted by a :class:`WorkerClient`.
+        """
+        with self._event_lock:
+            self._event_seq += 1
+            numbered = NodeTransitionEvent(
+                seq=self._event_seq,
+                timestamp=event.timestamp,
+                worker_name=event.worker_name,
+                endpoint=event.endpoint,
+                kind=event.kind,
+                previous_status=event.previous_status,
+                status=event.status,
+                reason=event.reason,
+                attempt=event.attempt,
+                next_retry_in_s=event.next_retry_in_s,
+                worker_instance_id=event.worker_instance_id,
+            )
+            self._node_events.append(numbered)
+        cb = self._on_node_event
+        if cb is not None:
+            try:
+                cb(numbered)
+            except Exception as exc:
+                logger.warning("ClusterClient on_node_event callback failed: %s", exc)
+
+    def set_node_event_callback(self, callback: StatusChangeCallback | None) -> None:
+        """Set or clear the cluster-level worker transition event callback.
+
+        Args:
+            callback: Callable receiving :class:`NodeTransitionEvent`, or ``None``.
+        """
+        self._on_node_event = callback
+
+    def recent_node_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent worker state transition events newest-first.
+
+        Args:
+            limit: Maximum number of events to return.
+
+        Returns:
+            List of serialized :class:`NodeTransitionEvent` dictionaries.
+        """
+        with self._event_lock:
+            items = list(self._node_events)
+        items.reverse()
+        if limit >= 0:
+            items = items[:limit]
+        return [e.to_dict() for e in items]
+
+    def online_worker_indices(self) -> list[int]:
+        """Return indices of workers currently in ``WorkerStatus.ONLINE``.
+
+        Returns:
+            Ordered list of online worker indices.
+        """
+        return [idx for idx, w in enumerate(self.workers) if not w.is_degraded()]
+
+    def degraded_worker_indices(self) -> list[int]:
+        """Return indices of workers currently in ``WorkerStatus.DEGRADED``.
+
+        Returns:
+            Ordered list of degraded worker indices.
+        """
+        return [idx for idx, w in enumerate(self.workers) if w.is_degraded()]
+
+    def is_degraded(self) -> bool:
+        """Return whether at least one worker is currently ``DEGRADED``.
+
+        Returns:
+            ``True`` when any worker is degraded.
+        """
+        return any(w.is_degraded() for w in self.workers)
+
+    def cluster_health(self) -> ClusterHealth:
+        """Return the aggregate :class:`ClusterHealth` across all configured workers.
+
+        Returns:
+            ``HEALTHY``, ``DEGRADED``, or ``OFFLINE`` depending on online counts.
+        """
+        n_total = len(self.workers)
+        n_online = len(self.online_worker_indices())
+        if n_total == 0 or n_online == 0:
+            return ClusterHealth.OFFLINE
+        if n_online < n_total:
+            return ClusterHealth.DEGRADED
+        return ClusterHealth.HEALTHY
 
     def register_session(self, *, best_effort: bool = False) -> list[dict[str, Any] | None]:
         """Register the controller session across all workers in parallel.
@@ -1683,28 +2499,109 @@ class ClusterClient:
         return self.map_workers(_reg)
 
     def heartbeat(self) -> int:
-        """Send lease heartbeats to all workers and count acknowledgements.
+        """Send lease heartbeats to online workers and probe degraded workers due for retry.
 
         Returns:
-            Number of workers that acknowledged the heartbeat.
+            Number of workers that acknowledged the heartbeat or reconnected.
         """
         def _hb(_idx: int, w: WorkerClient) -> int:
-            """Send a heartbeat to one worker.
+            """Send a heartbeat or due reconnect probe to one worker.
 
             Args:
                 _idx: Worker index.
                 w: Target worker client.
 
             Returns:
-                ``1`` if acknowledged, otherwise ``0``.
+                ``1`` if acknowledged/reconnected, otherwise ``0``.
             """
+            if w.is_degraded():
+                return 1 if w.try_reconnect(timeout=self.probe_timeout, force=False) else 0
             try:
-                resp = w.heartbeat()
+                resp = w.heartbeat(timeout=self.probe_timeout)
                 return 1 if resp is not None else 0
-            except (ConnectionError, OSError, WorkerError):
+            except (ConnectionError, OSError, TimeoutError, WorkerError):
                 return 0
 
-        return sum(self.map_workers(_hb))
+        return sum(self.map_workers(_hb, pool=self._control_pool))
+
+    def probe_degraded(
+        self,
+        *,
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> list[str]:
+        """Probe degraded workers and return the names of any that hot-rejoined.
+
+        Args:
+            force: Ignore exponential backoff timers when ``True``.
+            timeout: Optional bounded probe timeout in seconds.
+
+        Returns:
+            List of worker names that transitioned back to ``WorkerStatus.ONLINE``.
+        """
+        targets = self.degraded_worker_indices()
+        if not targets:
+            return []
+        eff_timeout = float(timeout) if timeout is not None else self.probe_timeout
+
+        def _probe(w: WorkerClient) -> str | None:
+            """Attempt a reconnect probe on one degraded worker.
+
+            Args:
+                w: Target degraded worker client.
+
+            Returns:
+                Worker name if reconnected, otherwise ``None``.
+            """
+            return w.name if w.try_reconnect(timeout=eff_timeout, force=force) else None
+
+        results = self.map_subset([(idx, _probe) for idx in targets], pool=self._control_pool)
+        return [name for name in results if name is not None]
+
+    def handle_rejoin_beacon(
+        self,
+        beacon: dict[str, Any],
+        *,
+        allow_endpoint_update: bool = False,
+    ) -> bool:
+        """Process a verified worker rejoin beacon as a reconnect wake hint.
+
+        Args:
+            beacon: Verified beacon dictionary containing ``worker_name`` and optional ``host``/``port``.
+            allow_endpoint_update: Allow updating the worker's target ``(host, port)`` only when
+                the caller has authenticated the beacon and explicitly opted in.
+
+        Returns:
+            ``True`` if the matched worker is now ``ONLINE``, otherwise ``False``.
+        """
+        target_name = str(beacon.get("worker_name") or "").strip()
+        target_port = beacon.get("port")
+        target_host = beacon.get("host")
+        matched: WorkerClient | None = None
+        for w in self.workers:
+            if target_name and w.name == target_name:
+                matched = w
+                break
+        if matched is None and target_port is not None:
+            try:
+                p_int = int(target_port)
+            except (TypeError, ValueError):
+                p_int = -1
+            for w in self.workers:
+                if w.port == p_int:
+                    matched = w
+                    break
+        if matched is None:
+            return False
+
+        if allow_endpoint_update and target_host and target_port is not None:
+            try:
+                matched.update_endpoint(str(target_host), int(target_port))
+            except (TypeError, ValueError):
+                pass
+        else:
+            matched.trigger_reconnect_now()
+        return matched.try_reconnect(timeout=self.probe_timeout, force=True)
 
     def unregister_session(self) -> None:
         """Best-effort unregister the active session across all workers."""
@@ -1750,25 +2647,33 @@ class ClusterClient:
         """
         return {f"{w.host}:{w.port}": w.wire_stats() for w in self.workers}
 
-    def map_workers(self, fn: Callable[[int, WorkerClient], T]) -> list[T]:
+    def map_workers(self, fn: Callable[[int, WorkerClient], T], *, pool: ThreadPoolExecutor | None = None) -> list[T]:
         """Execute ``fn(idx, client)`` across all workers and gather results.
 
         Args:
             fn: Callable accepting ``(worker_index, worker_client)``.
+            pool: Optional thread pool that replaces the default compute pool.
 
         Returns:
             Ordered list of per-worker return values.
         """
         if len(self.workers) == 1:
             return [fn(0, self.workers[0])]
-        futures = [self._pool.submit(fn, idx, w) for idx, w in enumerate(self.workers)]
+        executor = pool if pool is not None else self._pool
+        futures = [executor.submit(fn, idx, w) for idx, w in enumerate(self.workers)]
         return _await_all_futures(futures)
 
-    def map_subset(self, tasks: list[tuple[int, Callable[[WorkerClient], T]]]) -> list[T]:
+    def map_subset(
+        self,
+        tasks: Sequence[tuple[int, Callable[[WorkerClient], T]]],
+        *,
+        pool: ThreadPoolExecutor | None = None,
+    ) -> list[T]:
         """Execute targeted callables on a subset of worker indices.
 
         Args:
             tasks: List of ``(worker_idx, fn)`` pairs.
+            pool: Optional thread pool that replaces the default compute pool.
 
         Returns:
             Ordered list of task return values.
@@ -1776,7 +2681,8 @@ class ClusterClient:
         if len(tasks) == 1:
             idx, fn = tasks[0]
             return [fn(self.workers[idx])]
-        futures = [self._pool.submit(fn, self.workers[idx]) for idx, fn in tasks]
+        executor = pool if pool is not None else self._pool
+        futures = [executor.submit(fn, self.workers[idx]) for idx, fn in tasks]
         return _await_all_futures(futures)
 
     def enqueue_rpc(
@@ -1808,6 +2714,7 @@ class ClusterClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
+        flush_first: bool = True,
     ) -> list[tuple[dict[str, Any], bytes]]:
         """Execute synchronous RPCs across targeted workers in parallel.
 
@@ -1815,6 +2722,7 @@ class ClusterClient:
             items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
+            flush_first: Raise deferred errors of earlier async RPCs first.
 
         Returns:
             Ordered list of ``(resp_header, resp_payload)`` tuples.
@@ -1828,6 +2736,7 @@ class ClusterClient:
                     payload,
                     op_name=op_name,
                     call_site=resolved_site,
+                    flush_first=flush_first,
                 )
             ]
         futures = [
@@ -1837,6 +2746,7 @@ class ClusterClient:
                 payload,
                 op_name=op_name,
                 call_site=resolved_site,
+                flush_first=flush_first,
             )
             for w_idx, req, payload in items
         ]
@@ -1860,25 +2770,71 @@ class ClusterClient:
         if first_exc is not None:
             raise first_exc
 
-    def info(self) -> list[dict[str, Any]]:
+    def info(
+        self,
+        *,
+        allow_degraded: bool = True,
+        timeout: float | None = None,
+        force_probe: bool = False,
+    ) -> list[dict[str, Any]]:
         """Flush pending async queues and fetch live ``INFO`` telemetry from all workers.
+
+        Application-level :class:`WorkerError` exceptions raised during flush or RPC
+        execution are always propagated so sync-barrier error semantics remain intact.
+        When ``allow_degraded`` is ``True``, transport and timeout failures return
+        structured ``WorkerStatus.DEGRADED`` rows instead of hanging for 60 seconds.
+
+        Args:
+            allow_degraded: Return degraded rows for unreachable workers when ``True``.
+            timeout: Optional bounded per-worker probe timeout in seconds.
+            force_probe: Ignore backoff cooldowns and probe degraded workers immediately.
 
         Returns:
             List of per-worker telemetry dictionaries.
         """
-        self.flush()
-        return self.map_workers(lambda _idx, w: w.info())
+        eff_timeout = float(timeout) if timeout is not None else self.probe_timeout
+        if not allow_degraded:
+            self.flush()
+            return self.map_workers(lambda _idx, w: w.info())
+
+        for w in self.workers:
+            w.request_flush()
+        first_worker_err: WorkerError | None = None
+        for w in self.workers:
+            try:
+                w.flush_while_alive(eff_timeout)
+            except WorkerError as exc:
+                if first_worker_err is None:
+                    first_worker_err = exc
+            except _TRANSPORT_ERRORS as exc:
+                w._mark_unreachable(exc)
+                # The row only shows a degraded worker. The next read must still report lost writes.
+                w._keep_async_error(exc)
+        if first_worker_err is not None:
+            raise first_worker_err
+        return self.map_workers(lambda _idx, w: w.probe_info(timeout=eff_timeout, force=force_probe))
 
     def synchronize(self) -> None:
-        """Flush async queues and issue ``SYNC`` barriers on all workers."""
+        """Flush async queues and issue ``SYNC`` barriers on online workers.
+
+        Raises:
+            ConnectionError: If every configured worker is degraded/unreachable.
+        """
         self.flush()
-        self.map_workers(lambda _idx, w: w.call({"cmd": RpcCommand.SYNC}))
+        online = self.online_worker_indices()
+        if not online:
+            raise ConnectionError("All densor workers are currently degraded/unreachable")
+        if len(online) == len(self.workers):
+            self.map_workers(lambda _idx, w: w.call({"cmd": RpcCommand.SYNC}))
+            return
+        self.map_subset([(idx, lambda w: w.call({"cmd": RpcCommand.SYNC})) for idx in online])
 
     def close(self) -> None:
         """Close all worker clients and shut down the cluster thread pool."""
         for w in self.workers:
             w.close()
         self._pool.shutdown(wait=False)
+        self._control_pool.shutdown(wait=False)
 
 
 def _await_all_futures(futures: list[Future[T]]) -> list[T]:

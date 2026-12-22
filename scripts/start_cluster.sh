@@ -21,13 +21,16 @@ nohup "$ROOT_DIR/.venv/bin/python" -m densor.worker \
     </dev/null >/tmp/densor_mac_worker.log 2>&1 &
 echo $! > "$HOME/.densor/mac_worker.pid"
 
-echo "[2/5] Opening SSH reverse tunnel (${REMOTE_HOST}:${MAC_PORT} -> Mac:${MAC_PORT})..."
-ssh -fN \
-    -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=15 \
-    -o ServerAliveCountMax=3 \
-    -R "${MAC_PORT}:127.0.0.1:${MAC_PORT}" \
-    "$REMOTE_HOST" </dev/null >/dev/null 2>&1
+echo "[2/5] Starting supervised SSH reverse tunnel (${REMOTE_HOST}:${MAC_PORT} -> Mac:${MAC_PORT})..."
+nohup "$ROOT_DIR/.venv/bin/python" -m densor tunnel \
+    --remote "$REMOTE_HOST" \
+    --reverse "${MAC_PORT}:127.0.0.1:${MAC_PORT}" \
+    --worker-name mac-mps \
+    --worker-port "$MAC_PORT" \
+    --rejoin-host "$REMOTE_IP" \
+    --pid-file "$HOME/.densor/tunnel.pid" \
+    </dev/null >/tmp/densor_tunnel.log 2>&1 &
+sleep 1.0
 
 echo "[3/5] Syncing source files to ${REMOTE_HOST}:~/densor..."
 rsync -az \
@@ -83,7 +86,7 @@ EOF
     echo \$! > ~/.densor/cuda_worker.pid
 
     ${REMOTE_AUTH_ENV}PYTHONPATH=~/densor nohup ~/densor/.venv/bin/python ~/densor/nvml_shim/state_updater.py \
-        --interval 0.35 </dev/null >/tmp/densor_state_updater.log 2>&1 &
+        --interval 0.35 --timeout 2.0 </dev/null >/tmp/densor_state_updater.log 2>&1 &
     echo \$! > ~/.densor/state_updater.pid
 '"
 

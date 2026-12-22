@@ -8,6 +8,7 @@ import typer
 
 from .cli_utils import run_typer_cli
 from .diagnostics import doctor_command
+from .resilience import tunnel_command
 
 app = typer.Typer(
     help="Densor distributed heterogeneous PyTorch backend CLI.",
@@ -26,6 +27,10 @@ app.command(
     "doctor",
     help="Run Densor environment, ABI, cluster, bandwidth, and NVML diagnostics.",
 )(doctor_command)
+app.command(
+    "tunnel",
+    help="Supervise an auto-reconnecting SSH tunnel with sleep/wake recovery.",
+)(tunnel_command)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

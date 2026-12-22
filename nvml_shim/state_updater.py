@@ -14,6 +14,7 @@ import typer
 
 from densor.cli_utils import run_typer_cli
 from densor.client import ClusterClient
+from densor.enums import ClusterHealth, WorkerStatus
 from densor.logging_utils import configure_logging, get_logger
 from densor.runtime import discover_endpoints
 
@@ -57,17 +58,32 @@ def build_cluster_state_payload(
     Returns:
         JSON-serializable dictionary matching ``shim_overrides.c`` expectations.
     """
-    tier0_total = sum(_worker_int(i, "tier0_total", "total_vram") for i in infos)
-    tier0_used = sum(_worker_int(i, "tier0_used", "used_vram") for i in infos)
-    tier1_total = sum(_worker_int(i, "tier1_total") for i in infos)
-    tier1_used = sum(_worker_int(i, "tier1_used") for i in infos)
-    tier2_total = sum(_worker_int(i, "tier2_total") for i in infos)
-    tier2_used = sum(_worker_int(i, "tier2_used") for i in infos)
-    evictions = sum(_worker_int(i, "evictions") for i in infos)
-    promotions = sum(_worker_int(i, "promotions") for i in infos)
+    online_infos = [
+        i
+        for i in infos
+        if i.get("status", WorkerStatus.ONLINE) in (WorkerStatus.ONLINE, WorkerStatus.LOCAL)
+    ]
+    configured_nodes = len(infos)
+    online_nodes = len(online_infos)
+    degraded_nodes = configured_nodes - online_nodes
+    if configured_nodes == 0 or online_nodes == 0:
+        cluster_health = ClusterHealth.OFFLINE
+    elif degraded_nodes > 0:
+        cluster_health = ClusterHealth.DEGRADED
+    else:
+        cluster_health = ClusterHealth.HEALTHY
+
+    tier0_total = sum(_worker_int(i, "tier0_total", "total_vram") for i in online_infos)
+    tier0_used = sum(_worker_int(i, "tier0_used", "used_vram") for i in online_infos)
+    tier1_total = sum(_worker_int(i, "tier1_total") for i in online_infos)
+    tier1_used = sum(_worker_int(i, "tier1_used") for i in online_infos)
+    tier2_total = sum(_worker_int(i, "tier2_total") for i in online_infos)
+    tier2_used = sum(_worker_int(i, "tier2_used") for i in online_infos)
+    evictions = sum(_worker_int(i, "evictions") for i in online_infos)
+    promotions = sum(_worker_int(i, "promotions") for i in online_infos)
     total_bytes = tier0_total + tier1_total + tier2_total
     used_bytes = tier0_used + tier1_used + tier2_used
-    util_gpu = max((int(i.get("util_gpu", 0) or 0) for i in infos), default=0)
+    util_gpu = max((int(i.get("util_gpu", 0) or 0) for i in online_infos), default=0)
 
     # Keep top-level summary fields before "workers" so shim_overrides.c's 4 KiB buffer captures them.
     return {
@@ -84,11 +100,17 @@ def build_cluster_state_payload(
         "promotions": promotions,
         "util_gpu": util_gpu,
         "updated_at": time.time() if now is None else float(now),
+        "online_nodes": online_nodes,
+        "configured_nodes": configured_nodes,
+        "degraded_nodes": degraded_nodes,
+        "cluster_health": cluster_health.value,
         "workers": [
             {
                 "name": i.get("name"),
                 "backend": i.get("backend"),
                 "device_name": i.get("device_name"),
+                "status": str(i.get("status", WorkerStatus.ONLINE)),
+                "error": i.get("error"),
                 "total_vram": i.get("total_vram"),
                 "used_vram": i.get("used_vram"),
                 "tier0_total": _worker_int(i, "tier0_total", "total_vram"),
@@ -120,6 +142,10 @@ def run_state_updater(
         float,
         typer.Option("--interval", help="Polling interval in seconds."),
     ] = 0.5,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="Per-worker probe timeout in seconds."),
+    ] = 2.0,
     log_level: Annotated[
         str,
         typer.Option(
@@ -134,12 +160,13 @@ def run_state_updater(
     Args:
         out: Destination JSON path read by ``libnvidia-ml.so.1``.
         interval: Polling period in seconds.
+        timeout: Per-worker probe timeout in seconds.
         log_level: Logging severity level name.
     """
     configure_logging(level=log_level)
     tmp_path = out.with_suffix(".json.tmp")
     cluster: ClusterClient | None = None
-    logger.info("Starting NVML state updater writing to %s every %.2fs", out, interval)
+    logger.info("Starting NVML state updater writing to %s every %.2fs (timeout=%.2fs)", out, interval, timeout)
 
     try:
         while True:
@@ -148,9 +175,14 @@ def run_state_updater(
                 if cluster is None or len(cluster.workers) != len(endpoints):
                     if cluster is not None:
                         cluster.close()
-                    cluster = ClusterClient(endpoints)
+                    cluster = ClusterClient(
+                        endpoints,
+                        timeout=timeout,
+                        connect_timeout=timeout,
+                        probe_timeout=timeout,
+                    )
 
-                infos = cluster.info()
+                infos = cluster.info(allow_degraded=True, timeout=timeout)
                 payload = build_cluster_state_payload(infos)
                 tmp_path.write_text(json.dumps(payload), encoding="utf-8")
                 os.replace(tmp_path, out)

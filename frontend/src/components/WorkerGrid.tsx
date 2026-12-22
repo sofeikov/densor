@@ -23,7 +23,9 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
       className="grid gap-3 grid-cols-[repeat(auto-fit,minmax(340px,1fr))]"
     >
       {workers.map((wk) => {
+        const isDegraded = wk.status === "degraded";
         const isOffline = wk.status === "offline";
+        const isUnavailable = isOffline || isDegraded;
         const backend = String(wk.backend || "cpu").toLowerCase();
         const t0Used = Number(wk.tier0_used_bytes ?? 0);
         const t0Tot = Number(wk.tier0_total_bytes ?? 0);
@@ -61,17 +63,19 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
           <article
             key={`${wk.name}-${wk.endpoint}`}
             className={`rounded-[10px] p-3.5 flex flex-col gap-2.5 border ${
-              isOffline
-                ? "border-bad/45 bg-bad-soft/25"
-                : "border-rule bg-bg"
+              isDegraded
+                ? "border-warn/50 bg-warn-soft/25"
+                : isOffline
+                  ? "border-bad/45 bg-bad-soft/25"
+                  : "border-rule bg-bg"
             }`}
           >
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="font-bold text-[15px] flex items-center gap-2">
                   <span>{wk.name}</span>
-                  <Badge variant={backendBadgeVariant(backend, isOffline)}>
-                    {backend.toUpperCase()}
+                  <Badge variant={backendBadgeVariant(backend, isOffline, isDegraded)}>
+                    {isDegraded ? "DEGRADED" : backend.toUpperCase()}
                   </Badge>
                   {tier2Enabled && <Badge variant="warn">Tier-2 NVMe</Badge>}
                   {Number(wk.evictions ?? 0) > 0 && (
@@ -92,9 +96,22 @@ export function WorkerGrid({ workers }: WorkerGridProps) {
               </div>
             </div>
 
-            {isOffline ? (
-              <div className="font-mono text-xs text-bad">
-                Offline: {wk.error || "unreachable"}
+            {isUnavailable ? (
+              <div className={`font-mono text-xs ${isDegraded ? "text-warn" : "text-bad"}`}>
+                <div>
+                  {isDegraded ? "Degraded" : "Offline"}: {wk.error || "unreachable"}
+                </div>
+                {isDegraded && (
+                  <div className="text-[11px] text-muted mt-1 tabular-nums">
+                    Retry attempt #{wk.reconnect_attempts ?? 0}
+                    {wk.next_retry_in_s !== null && wk.next_retry_in_s !== undefined && wk.next_retry_in_s > 0
+                      ? ` · next probe in ${wk.next_retry_in_s.toFixed(1)}s`
+                      : " · reconnecting..."}
+                    {Number(wk.reconnect_count ?? 0) > 0
+                      ? ` · prior reconnects: ${wk.reconnect_count}`
+                      : ""}
+                  </div>
+                )}
               </div>
             ) : (
               <>

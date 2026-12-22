@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from ..client import WorkerClient, WorkerError
 from ..enums import (
     Backend,
     MemoryTier,
+    NodeEventKind,
     OpPath,
     ProbeAction,
     RpcCommand,
@@ -60,6 +62,8 @@ def _telemetry_source(backend: Backend | str, status: WorkerStatus | str) -> Tel
     """
     if status == WorkerStatus.OFFLINE:
         return TelemetrySource.OFFLINE
+    if status == WorkerStatus.DEGRADED:
+        return TelemetrySource.DEGRADED
     b = str(backend).lower()
     if b == Backend.CUDA:
         return TelemetrySource.NVIDIA_SMI
@@ -101,6 +105,9 @@ class DashboardState:
         self._poller: ClusterPoller | None = None
         self._poller_key: str | None = None
         self._probe_tensors: list[torch.Tensor] = []
+        self._last_worker_statuses: dict[str, WorkerStatus] = {}
+        self._node_events: deque[dict[str, Any]] = deque(maxlen=50)
+        self._node_event_seq: int = 0
 
     def request_shutdown(self) -> None:
         """Signal any active SSE generators to exit promptly."""
@@ -219,6 +226,36 @@ class DashboardState:
             w["tx_bytes_total"] = int(rs.get("tx_bytes_total", 0)) + int(ps.get("tx_bytes_total", 0))
             w["rx_bytes_total"] = int(rs.get("rx_bytes_total", 0)) + int(ps.get("rx_bytes_total", 0))
             w["telemetry_source"] = _telemetry_source(str(w.get("backend") or ""), str(w.get("status") or ""))
+            w_name = str(w.get("name") or ep or "worker")
+            try:
+                cur_status = WorkerStatus(str(w.get("status") or WorkerStatus.OFFLINE))
+            except ValueError:
+                cur_status = WorkerStatus.OFFLINE
+            with self._lock:
+                prev_status = self._last_worker_statuses.get(ep or w_name)
+                self._last_worker_statuses[ep or w_name] = cur_status
+                if prev_status is not None and prev_status != cur_status:
+                    self._node_event_seq += 1
+                    evt_kind = (
+                        NodeEventKind.REJOINED
+                        if cur_status == WorkerStatus.ONLINE
+                        else NodeEventKind.DEGRADED
+                    )
+                    self._node_events.append(
+                        {
+                            "seq": self._node_event_seq,
+                            "timestamp": time.time(),
+                            "worker_name": w_name,
+                            "endpoint": ep,
+                            "kind": evt_kind,
+                            "previous_status": prev_status,
+                            "status": cur_status,
+                            "reason": str(w.get("error") or ("reconnected" if evt_kind == NodeEventKind.REJOINED else "unreachable")),
+                            "attempt": int(w.get("reconnect_attempts") or 0),
+                            "next_retry_in_s": w.get("next_retry_in_s"),
+                            "worker_instance_id": w.get("worker_instance_id"),
+                        }
+                    )
 
         unified = snapshot.setdefault("unified", {})
         unified["avg_rtt_ms"] = round(sum(rtts) / len(rtts), 2) if rtts else None
@@ -226,6 +263,13 @@ class DashboardState:
         unified["tx_bytes_total"] = tx_total
         unified["rx_bytes_total"] = rx_total
         snapshot["topology"] = self.build_topology(snapshot.get("workers", []))
+        merged_events: list[dict[str, Any]] = []
+        if self.runtime._cluster is not None:
+            merged_events.extend(self.runtime._cluster.recent_node_events(limit=20))
+        with self._lock:
+            merged_events.extend(reversed(self._node_events))
+        merged_events.sort(key=lambda e: float(e.get("timestamp") or 0.0), reverse=True)
+        snapshot["events"] = merged_events[:25]
         return snapshot
 
     def build_topology(self, workers: list[dict[str, Any]]) -> dict[str, Any]:
@@ -284,7 +328,7 @@ class DashboardState:
             p2p_self_id = int(raw_self_id) if raw_self_id is not None and int(p2p_info.get("epoch") or 0) > 0 else idx
             src_p2p_ids.append(p2p_self_id)
             worker_ids_by_p2p_id[p2p_self_id] = w_id
-            worker_online_by_p2p_id[p2p_self_id] = w_status != WorkerStatus.OFFLINE
+            worker_online_by_p2p_id[p2p_self_id] = w_status not in (WorkerStatus.OFFLINE, WorkerStatus.DEGRADED)
             worker_hosts_by_p2p_id[p2p_self_id] = host
             raw_peers = p2p_info.get("peers")
             if isinstance(raw_peers, list):
@@ -345,7 +389,11 @@ class DashboardState:
                     "target": w_id,
                     "kind": TopologyEdgeKind.CONTROL,
                     "bidirectional": True,
-                    "status": WorkerStatus.OFFLINE if w_status == WorkerStatus.OFFLINE else WorkerStatus.ONLINE,
+                    "status": (
+                        WorkerStatus.DEGRADED
+                        if w_status == WorkerStatus.DEGRADED
+                        else (WorkerStatus.OFFLINE if w_status == WorkerStatus.OFFLINE else WorkerStatus.ONLINE)
+                    ),
                     "rtt_ms": w.get("rtt_ms"),
                     "bandwidth_mb_s": w.get("bandwidth_mb_s"),
                     "transport": transport,
@@ -428,6 +476,8 @@ class DashboardState:
             """
             client: WorkerClient = poller.clients[idx]
             ep_meta = poller.endpoints[idx]
+            if client.is_degraded():
+                return None
             try:
                 resp, _ = client.call({"cmd": RpcCommand.LIST_SHARDS})
                 resp.setdefault("worker", ep_meta["name"])
