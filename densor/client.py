@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import torch
 
@@ -2304,6 +2304,22 @@ class WorkerClient:
             return False
 
 
+class RpcRecorder(Protocol):
+    """Receiver of the commands that a ``ClusterClient`` sends."""
+
+    def record(
+        self,
+        items: list[tuple[int, dict[str, Any], bytes]],
+        responses: list[tuple[dict[str, Any], bytes]] | None = None,
+    ) -> None:
+        """Record commands in the order of the calls.
+
+        Args:
+            items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
+            responses: Response of each item, or ``None`` for queued commands.
+        """
+
+
 class ClusterClient:
     """Manages connections to all heterogeneous densor workers."""
 
@@ -2398,6 +2414,7 @@ class ClusterClient:
             )
             for ep in endpoints
         ]
+        self.recorder: RpcRecorder | None = None
         self._pool: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=max(2, len(self.workers) * 2),
             thread_name_prefix="densor-rpc",
@@ -2731,6 +2748,9 @@ class ClusterClient:
             call_site: Optional originating Python call site.
         """
         resolved_site = call_site if call_site is not None else capture_call_site()
+        recorder = self.recorder
+        if recorder is not None:
+            recorder.record(items)
         for w_idx, req, payload in items:
             self.workers[w_idx].enqueue(
                 req,
@@ -2759,6 +2779,15 @@ class ClusterClient:
             Ordered list of ``(resp_header, resp_payload)`` tuples.
         """
         resolved_site = call_site if call_site is not None else capture_call_site()
+        recorder = self.recorder
+        if recorder is not None:
+            self.recorder = None
+            try:
+                responses = self.call_rpc(items, op_name=op_name, call_site=resolved_site, flush_first=flush_first)
+            finally:
+                self.recorder = recorder
+            recorder.record(items, responses)
+            return responses
         if len(items) == 1:
             w_idx, req, payload = items[0]
             return [

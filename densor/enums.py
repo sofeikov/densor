@@ -81,6 +81,9 @@ class RpcCommand(StrEnum):
     SCATTER_ADD = "SCATTER_ADD"
     SEARCHSORTED = "SEARCHSORTED"
     LOAD_SHARDS = "LOAD_SHARDS"
+    REPLAY_DEFINE = "REPLAY_DEFINE"
+    REPLAY_RUN = "REPLAY_RUN"
+    REPLAY_DROP = "REPLAY_DROP"
     PREFETCH = "PREFETCH"
     P2P_CONFIGURE = "P2P_CONFIGURE"
     P2P_STATUS = "P2P_STATUS"
@@ -147,6 +150,9 @@ NON_BATCHABLE_COMMANDS: frozenset[RpcCommand] = frozenset(
         RpcCommand.P2P_STATUS,
         RpcCommand.P2P_WAIT,
         RpcCommand.P2P_ABORT,
+        RpcCommand.REPLAY_DEFINE,
+        RpcCommand.REPLAY_RUN,
+        RpcCommand.REPLAY_DROP,
         *P2P_JOB_COMMANDS,
     }
 )

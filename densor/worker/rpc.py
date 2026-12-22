@@ -47,6 +47,7 @@ from .hardware import (
 from .ops_core import _WorkerCoreOpsMixin
 from .ops_llm import _WorkerLlmOpsMixin
 from .ops_qwen4 import _WorkerQwen4OpsMixin
+from .replay import ReplayTrace
 from .safetensors import _WorkerSafetensorsMixin
 from .store import (
     ShardStore,
@@ -454,6 +455,25 @@ class DensorWorker(
                     completed += 1
                 batch_resp: dict[str, Any] = {"ok": True, "batch": True, "count": completed, **agg_stats}
                 return batch_resp, b""
+
+            if cmd == RpcCommand.REPLAY_RUN:
+                trace = self.replay_traces.get(str(req["trace_id"]))
+                if trace is None:
+                    raise ValueError(f"Unknown replay trace {req['trace_id']}")
+                sizes = [int(n) for n in req.get("sizes", [])]
+                return trace.run(int(req["segment"]), int(req["step"]), sizes, payload)
+            if cmd == RpcCommand.REPLAY_DEFINE:
+                # A controller that stopped without REPLAY_DROP leaves its traces behind.
+                live = {key: t for key, t in self.replay_traces.items() if t.session_id in self.sessions}
+                live[str(req["trace_id"])] = ReplayTrace.from_payload(self, payload, str(req.get("session_id", "")))
+                self.replay_traces = live
+                return {"ok": True}, b""
+            if cmd == RpcCommand.REPLAY_DROP:
+                dropped = self.replay_traces.pop(str(req["trace_id"]), None)
+                first, last = (int(n) for n in req["shard_range"])
+                left = [sid for sid in list(self.shards) if first <= sid < last]
+                freed = sum(self._remove_shard_locked(sid) is not None for sid in left)
+                return {"ok": True, "dropped": dropped is not None, "freed": freed}, b""
 
             if cmd == RpcCommand.PREFETCH:
                 raw_ids = req.get("shard_ids", [])

@@ -39,6 +39,7 @@ from .hardware import (
     _MPS_UNSUPPORTED_DTYPES,
     _is_oom_error,
 )
+from .replay import ReplayTrace
 from .store import (
     ShardStore,
     TierMoveStats,
@@ -168,6 +169,7 @@ class _WorkerCore:
         self.reap_interval_s: float = max(0.02, float(reap_interval_s))
         self.idle_release_s: float = max(0.0, float(idle_release_s))
         self._last_activity_mono: float = time.monotonic()
+        self.replay_traces: dict[str, ReplayTrace] = {}
         self._unreleased_bytes: int = 0
         self.allowed_load_roots: tuple[Path, ...] | None = (
             tuple(Path(r).expanduser().resolve() for r in allowed_load_roots)

@@ -66,6 +66,8 @@ If no rule fits, the steps do not fit a trace.
 
 *Example:* the token ID that the last `GET` of step `n` returns is the payload of the embedding lookup in step `n+1`.
 
+A step can also read a shard that the step before already read. The recorder removes this second `GET` when the shard ID and the bytes are equal in every step. *Example:* the step reads the new token to return it, and the next step reads it again for the embedding lookup. Without this rule, each token needs one more round trip.
+
 A response that Python reads but that no command uses can control a branch, for example `if mask.all()`. If it was constant, replay checks it in each step and raises `ReplayError` when it changes. If it was not constant, the steps do not fit.
 
 ## 5. Trace on the workers
@@ -85,6 +87,18 @@ The controller also shortens the command list:
 - it folds an `ALLOC_EMPTY` into the later command that replaces the shard, even when other commands are between them;
 - it collects `FREE` commands into groups. A later `FREE` is always correct, because shard IDs are not used twice.
 
+### 5.1 Direct kernels
+
+A normal command checks free memory, tiers, and metadata, and refreshes the session. This costs about 48 us for each command, more than the GPU launch. In a segment, the worker knows which results the same segment frees. It keeps them in a table and not in the shard store.
+
+`UNARY`, `BINARY`, `MM`, `CAT`, `REDUCE_TO_SHARD`, `COPY_VIEW`, and `SDPA_FWD` have a direct kernel that calls the same helper as the command handler. The normal handler runs the command in these cases:
+
+- the command works in place, writes through a view, or carries a payload;
+- an operand is not in Tier-0;
+- the kernel runs out of memory.
+
+*Example:* the matrix product of an MLP layer goes into the table, and its `FREE` removes it. The new key cache stays after the segment, so it goes into the store.
+
 A worker keeps the request dictionaries and adds the step sizes in place, so it parses no JSON during replay.
 
 ## 6. Errors and concurrency
@@ -100,6 +114,7 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 - A step must do the same operations each time. A sliding-window cache that becomes full after the recording changes the operations, and replay does not see it.
 - Sampling on the controller does not fit, because no response contains the sampled token. Greedy decoding fits.
 - A payload source is found by equal bytes, not by tracking. Four recorded steps make a false match very unlikely, but not impossible.
+- Temporary results of direct kernels do not count for the VRAM budget and are not in the shard list. For one decoded token they are small.
 - Workers without the new commands return an error for `REPLAY_DEFINE`. `StepReplay` then stays with `decode_one`.
 
 ## 8. Verification
@@ -110,3 +125,17 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 4. A repeated `REPLAY_RUN` returns the same response and runs once.
 5. `close()` leaves no shard of the trace on a worker.
 6. Qwen2.5-0.5B and Qwen2.5-7B on the RTX alone and on RTX and Mac: tokens equal native CUDA, with ms per token before and after.
+
+## 9. Results
+
+`bfloat16`, greedy decoding, medians in ms per token. In every row all tokens were equal to native CUDA (48 tokens for 0.5B, 64 for 7B).
+
+| Model and placement | Without replay | With replay | Native `cuda:0` |
+|---|---|---|---|
+| Qwen2.5-0.5B, one RTX worker | 89-96 | 9.4 | 6.4 |
+| Qwen2.5-7B, 24 layers on RTX, 4 layers and head on Mac | 258-303 | 67-78 | 20.8 |
+| Qwen2.5-7B, all layers on one RTX worker | 1,379 | 1,339 | 20.8 |
+
+- For comparison, `accelerate` with the same 24 layers on the RTX and the rest in CPU memory needs 225 ms.
+- The 7B split ran three times. Other programs were using the Mac, with a load average up to 20. In the longest run (200 tokens), the RTX segment took 28 ms, the Mac segment took 41 ms, and the messages took about 8 ms.
+- In the last row the weights almost fill the card, and the worker moves weights between Tier-0 and Tier-1 in each step. Replay does not change that. Prefetch and a better eviction order ([#9](https://github.com/sofeikov/densor/issues/9)) address it.

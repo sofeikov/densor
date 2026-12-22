@@ -69,6 +69,7 @@ from .hf_peft import load_lora_adapter
 from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
 from .profiler import ProfileResult, profile
+from .replay import ReplayError, StepReplay
 from .runtime import RUNTIME, StrictFallbackError, _StrictModeGuard
 from .safetensors_loader import (
     load_and_assign_into_model,
@@ -324,6 +325,7 @@ __all__ = [
     "ProbeAction",
     "QuantMethod",
     "ReduceOp",
+    "ReplayError",
     "RpcCommand",
     "SafetensorsDtype",
     "SafetensorsScatterMode",
@@ -331,6 +333,7 @@ __all__ = [
     "SessionStatus",
     "ShardSource",
     "ShardTierSummary",
+    "StepReplay",
     "StrictMode",
     "TelemetrySource",
     "TernaryOp",

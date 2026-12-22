@@ -1,0 +1,337 @@
+"""Tests for recording a repeated step and running it from the workers."""
+
+from __future__ import annotations
+
+import copy
+import unittest
+from typing import Any
+from unittest import mock
+
+import torch
+import torch.nn.functional as F
+
+import densor
+from densor.client import ClusterClient
+from densor.enums import Backend, RpcCommand
+from densor.hf_placement import apply_heterogeneous_dispatch
+from densor.judge.cluster import LocalCluster
+from densor.replay import RecordedCommand, fold_step
+
+_VOCAB = 97
+
+
+class _Layer(torch.nn.Module):
+    """Attention layer with a key-value cache that grows."""
+
+    def __init__(self, dim: int) -> None:
+        """Create the layer.
+
+        Args:
+            dim: Hidden size.
+        """
+        super().__init__()
+        self.q: torch.nn.Linear = torch.nn.Linear(dim, dim)
+        self.k: torch.nn.Linear = torch.nn.Linear(dim, dim)
+        self.v: torch.nn.Linear = torch.nn.Linear(dim, dim)
+        self.up: torch.nn.Linear = torch.nn.Linear(dim, 2 * dim, bias=False)
+        self.down: torch.nn.Linear = torch.nn.Linear(2 * dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor, past: tuple[torch.Tensor, torch.Tensor] | None) -> tuple[torch.Tensor, Any]:
+        """Run the layer.
+
+        Args:
+            x: Hidden state ``[B, S, D]``.
+            past: Cached keys and values.
+
+        Returns:
+            Hidden state and the new cache.
+        """
+        q, k, v = (f(x).unsqueeze(1) for f in (self.q, self.k, self.v))
+        if past is not None:
+            k, v = torch.cat([past[0], k], dim=2), torch.cat([past[1], v], dim=2)
+        x = x + F.scaled_dot_product_attention(q, k, v, is_causal=past is None).squeeze(1)
+        return x + self.down(F.silu(self.up(x))), (k, v)
+
+
+class _Decoder(torch.nn.Module):
+    """Small language model whose tokens depend on the position."""
+
+    def __init__(self) -> None:
+        """Create the model with fixed weights."""
+        super().__init__()
+        torch.manual_seed(3)
+        self.embed: torch.nn.Embedding = torch.nn.Embedding(_VOCAB, 16)
+        self.layers: torch.nn.ModuleList = torch.nn.ModuleList(_Layer(16) for _ in range(4))
+        self.head: torch.nn.Linear = torch.nn.Linear(16, _VOCAB, bias=False)
+
+    def forward(self, ids: torch.Tensor, cache: list[Any] | None) -> tuple[torch.Tensor, list[Any]]:
+        """Compute logits.
+
+        Args:
+            ids: Token IDs ``[B, S]``.
+            cache: Cached keys and values of each layer.
+
+        Returns:
+            Logits and the new cache.
+        """
+        start = 0 if cache is None else cache[0][0].shape[2]
+        pos = torch.arange(start, start + ids.shape[1], device=ids.device).to(torch.float32)
+        x = self.embed(ids) + torch.sin(pos * 0.7).unsqueeze(-1)
+        new: list[Any] = []
+        for i, layer in enumerate(self.layers):
+            x, kv = layer(x, None if cache is None else cache[i])
+            new.append(kv)
+        return self.head(x), new
+
+
+class _Greedy:
+    """Step function that decodes one token."""
+
+    def __init__(self, model: torch.nn.Module, device: str) -> None:
+        """Start with a fixed prompt.
+
+        Args:
+            model: Language model.
+            device: Device of the token IDs.
+        """
+        self.model: torch.nn.Module = model
+        self.ids: torch.Tensor = torch.tensor([[5, 11, 2, 60, 7]]).to(device)
+        self.cache: list[Any] | None = None
+        self.calls: int = 0
+
+    def __call__(self) -> torch.Tensor:
+        """Decode one token.
+
+        Returns:
+            Token ID as a CPU tensor.
+        """
+        self.calls += 1
+        with torch.no_grad():
+            logits, self.cache = self.model(self.ids, self.cache)
+            self.ids = logits[:, -1, :].argmax(-1, keepdim=True)
+        return self.ids.cpu()
+
+
+def _placed(model: _Decoder, workers: int) -> torch.nn.Module:
+    """Place a copy of the model on the workers.
+
+    Args:
+        model: CPU model.
+        workers: Number of workers.
+
+    Returns:
+        Placed model.
+    """
+    last = workers - 1
+    device_map = {"embed": "densor:worker:0", "head": f"densor:worker:{last}"}
+    device_map |= {f"layers.{i}": f"densor:worker:{0 if i < 2 else last}" for i in range(4)}
+    placed = apply_heterogeneous_dispatch(copy.deepcopy(model), device_map)
+    assert isinstance(placed, torch.nn.Module)
+    return placed
+
+
+def _shard_ids(cluster: LocalCluster) -> list[set[int]]:
+    """Return the shard IDs on each worker.
+
+    Args:
+        cluster: Running cluster.
+
+    Returns:
+        One set for each worker.
+    """
+    densor.RUNTIME.sweep_freed()
+    densor.synchronize()
+    return [set(w.shards) for w in cluster.workers]
+
+
+class StepReplayTests(unittest.TestCase):
+    """End-to-end tests on CPU workers."""
+
+    def test_tokens_match_and_only_segments_are_sent(self) -> None:
+        """Replay gives the CPU tokens, sends one message per segment, and frees its shards."""
+        model = _Decoder()
+        reference = _Greedy(model, "cpu")
+        expected = [int(reference()) for _ in range(40)]
+        self.assertGreater(len(set(expected)), 5)
+        for workers in (1, 2):
+            with self.subTest(workers=workers), LocalCluster(num_workers=workers, device=Backend.CPU) as cluster:
+                placed = _placed(model, workers)
+                before = _shard_ids(cluster)
+                step_fn = _Greedy(placed, "densor:0")
+                sent: list[str] = []
+                original = ClusterClient.call_rpc
+
+                def _spy(self: ClusterClient, items: list[Any], _original: Any = original, _sent: list[str] = sent, **kw: Any) -> Any:
+                    """Record the commands of synchronous calls."""
+                    _sent.extend(str(req["cmd"]) for _, req, _ in items)
+                    return _original(self, items, **kw)
+
+                with densor.StepReplay(step_fn) as step:
+                    tokens: list[int] = []
+                    while not step.replaying:
+                        self.assertLess(len(tokens), 12, step.reason)
+                        tokens.append(int(step()))
+                    calls = step_fn.calls
+                    assert step._trace is not None
+                    segments = len(step._trace.segments)
+                    self.assertLessEqual(segments, 1 if workers == 1 else 3)
+                    with mock.patch.object(ClusterClient, "call_rpc", _spy), mock.patch.object(ClusterClient, "enqueue_rpc") as enqueue:
+                        tokens += [int(step()) for _ in range(40 - len(tokens))]
+                    enqueue.assert_not_called()
+                self.assertEqual(tokens, expected)
+                self.assertEqual(step_fn.calls, calls)
+                self.assertEqual(sent, [RpcCommand.REPLAY_RUN] * (segments * (40 - calls)))
+                del step_fn, step
+                self.assertEqual(_shard_ids(cluster), before)
+                self.assertFalse(any(w.replay_traces for w in cluster.workers))
+
+    def test_other_tensors_stay_valid_during_replay(self) -> None:
+        """Tensors created while replay is active do not share shard IDs with it."""
+        model = _Decoder()
+        reference = _Greedy(model, "cpu")
+        expected = [int(reference()) for _ in range(20)]
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            with densor.StepReplay(_Greedy(_placed(model, 1), "densor:0")) as step:
+                tokens: list[int] = []
+                others: list[torch.Tensor] = []
+                for i in range(20):
+                    tokens.append(int(step()))
+                    if step.replaying:
+                        others.append(torch.full((3,), float(i)).to("densor:0") + 1)
+            self.assertEqual(tokens, expected)
+            self.assertGreater(len(others), 5)
+            first = 20 - len(others)
+            for i, t in enumerate(others):
+                self.assertEqual(t.cpu().tolist(), [first + i + 1.0] * 3)
+
+    def test_steps_without_a_trace_run_from_python(self) -> None:
+        """Controller sampling and changing operations never start a replay and stay correct."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            state: dict[str, Any] = {"x": torch.ones(4).to("densor:0"), "n": 0}
+            generator = torch.Generator().manual_seed(1)
+
+            def _sampled() -> torch.Tensor:
+                """Add noise that only the controller knows."""
+                state["x"] = state["x"] + torch.rand(4, generator=generator).to("densor:0")
+                return state["x"].cpu()
+
+            def _changing() -> torch.Tensor:
+                """Use one more operation in each step."""
+                state["n"] += 1
+                x: torch.Tensor = state["x"]
+                for _ in range(state["n"]):
+                    x = x * 0.5
+                return x.cpu()
+
+            for fn in (_sampled, _changing):
+                with self.subTest(fn=fn.__name__), densor.StepReplay(fn, max_record=6) as step:
+                    for _ in range(8):
+                        step()
+                        self.assertFalse(step.replaying)
+                    self.assertTrue(step.reason)
+
+    def test_changed_guard_value_raises(self) -> None:
+        """A value that Python reads for a branch is checked in each replayed step."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            state = {"x": torch.zeros(1).to("densor:0")}
+
+            def _branching() -> torch.Tensor:
+                """Count up and take another path from 8 on."""
+                state["x"] = state["x"] + 1
+                if bool((state["x"] < 8).item()):
+                    return state["x"].cpu()
+                return (state["x"] * 100).cpu()
+
+            step = densor.StepReplay(_branching)
+            values = [float(step()) for _ in range(7)]
+            self.assertTrue(step.replaying)
+            self.assertEqual(values, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+            with self.assertRaisesRegex(densor.ReplayError, "changed"):
+                step()
+            with self.assertRaisesRegex(densor.ReplayError, "closed"):
+                step()
+
+    def test_repeated_request_runs_once_and_wrong_step_fails(self) -> None:
+        """A request that is sent again returns the same response and does not run again."""
+        with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+            state = {"x": torch.zeros(1).to("densor:0")}
+
+            def _count() -> torch.Tensor:
+                """Count up."""
+                state["x"] = state["x"] + 1
+                return state["x"].cpu()
+
+            with densor.StepReplay(_count) as step:
+                while not step.replaying:
+                    step()
+                before = float(step())
+                worker = cluster.workers[0]
+                (trace_id,) = worker.replay_traces
+                req = {"cmd": RpcCommand.REPLAY_RUN, "trace_id": trace_id, "segment": 0, "step": 1, "sizes": []}
+                for _ in range(2):
+                    resp, raw = worker.handle(dict(req), b"")
+                    self.assertTrue(resp["ok"])
+                    self.assertEqual(float(torch.frombuffer(bytearray(raw), dtype=torch.float32)), before)
+                self.assertEqual(float(step()), before + 1)
+                with self.assertRaisesRegex(ValueError, "cannot run step"):
+                    worker.handle({**req, "step": 9}, b"")
+
+    def test_worker_failure_raises_and_frees(self) -> None:
+        """An error during replay closes it and reports the reason."""
+        with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+            state = {"x": torch.zeros(1).to("densor:0")}
+
+            def _count() -> torch.Tensor:
+                """Count up."""
+                state["x"] = state["x"] + 1
+                return state["x"].cpu()
+
+            step = densor.StepReplay(_count)
+            while not step.replaying:
+                step()
+            step()
+            worker = cluster.workers[0]
+            for sid in list(worker.shards):
+                worker._remove_shard_locked(sid)
+            with self.assertRaisesRegex(densor.ReplayError, "failed"):
+                step()
+            self.assertFalse(worker.replay_traces)
+
+
+class FoldStepTests(unittest.TestCase):
+    """Unit tests for the shortened command list."""
+
+    def test_fold_keeps_order_rules(self) -> None:
+        """Allocations fold over other commands only when the shard is replaced as a whole."""
+
+        def _cmd(cmd: RpcCommand, **fields: Any) -> RecordedCommand:
+            """Build a command for worker 0."""
+            return RecordedCommand(0, {"cmd": cmd, **fields})
+
+        def _alloc(sid: int) -> RecordedCommand:
+            """Build an allocation."""
+            return _cmd(RpcCommand.ALLOC_EMPTY, shard_id=sid, shape=[2], dtype="float32", storage_id=sid)
+
+        view = {"shape": [1], "stride": [1], "offset": 0}
+        out = fold_step(
+            [
+                _alloc(1),
+                _alloc(2),
+                _alloc(3),
+                _cmd(RpcCommand.UNARY, in_id=9, out_id=1),
+                _cmd(RpcCommand.UNARY, in_id=9, out_id=2, out_view=view),
+                _cmd(RpcCommand.FREE, shard_ids=[3]),
+                _cmd(RpcCommand.FREE, shard_ids=[1]),
+                _cmd(RpcCommand.GET, shard_id=2),
+                _cmd(RpcCommand.FREE, shard_ids=[2]),
+            ]
+        )
+        kinds = [c.req["cmd"] for c in out]
+        self.assertEqual(kinds, [RpcCommand.UNARY, RpcCommand.ALLOC_EMPTY, RpcCommand.UNARY, RpcCommand.GET, RpcCommand.FREE])
+        self.assertEqual(out[0].req["alloc_shape"], [2])
+        self.assertEqual(out[1].req["shard_id"], 2)
+        self.assertEqual(out[-1].req["shard_ids"], [1, 2])
+
+
+if __name__ == "__main__":
+    unittest.main()
