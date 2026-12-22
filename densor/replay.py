@@ -6,6 +6,7 @@ import gc
 import itertools
 import json
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -595,6 +596,7 @@ class StepReplay:
     ``step_fn`` can take CPU tensors, for example the next token. They must keep their shape and type.
 
     ``segment_ms`` holds the worker index and the worker time of each segment of the last replayed step.
+    ``message_ms`` holds the time that the controller waited for each segment in addition to that.
     """
 
     def __init__(self, step_fn: Callable[..., torch.Tensor], *, max_record: int = 12, max_steps: int = 1 << 20) -> None:
@@ -620,6 +622,7 @@ class StepReplay:
         self._shard_range: tuple[int, int] = (0, 0)
         self._closed: bool = False
         self.segment_ms: list[tuple[int, float]] = []
+        self.message_ms: list[tuple[int, float]] = []
 
     @property
     def replaying(self) -> bool:
@@ -765,6 +768,7 @@ class StepReplay:
         self._step += 1
         now: dict[int, bytes] = {}
         segment_ms: list[tuple[int, float]] = []
+        message_ms: list[tuple[int, float]] = []
         try:
             for _level, group in itertools.groupby(enumerate(trace.segments), key=lambda item: item[1].level):
                 plans = list(group)
@@ -784,9 +788,13 @@ class StepReplay:
                         "sizes": [len(d) for d in data],
                     }
                     items.append((plan.worker, req, b"".join(data)))
+                started = time.perf_counter()
                 responses = cluster.call_rpc(items, op_name="densor::replay_step")
+                elapsed_ms = (time.perf_counter() - started) * 1e3
                 for (_number, plan), (resp, raw) in zip(plans, responses, strict=True):
-                    segment_ms.append((plan.worker, float(resp.get("run_ms", 0.0))))
+                    run_ms = float(resp.get("run_ms", 0.0))
+                    segment_ms.append((plan.worker, run_ms))
+                    message_ms.append((plan.worker, max(0.0, elapsed_ms - run_ms)))
                     offset = 0
                     for pos, size in zip(plan.outputs, resp["sizes"], strict=True):
                         now[pos] = bytes(raw[offset : offset + size])
@@ -801,6 +809,7 @@ class StepReplay:
             raise ReplayError(f"Replay step {self._step} failed: {exc}") from exc
         self._responses = now
         self.segment_ms = segment_ms
+        self.message_ms = message_ms
         assert self._result is not None
         return torch.frombuffer(bytearray(now[trace.result]), dtype=self._result.dtype).view(self._result.shape)
 
