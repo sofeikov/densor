@@ -17,7 +17,7 @@ from densor.enums import Backend
 from densor.worker import DensorWorker, _serve_client
 
 
-def _start_cpu_worker(name: str) -> tuple[socket.socket, int]:
+def _start_cpu_worker(name: str) -> tuple[DensorWorker, socket.socket, int]:
     """Start an in-process CPU worker listening on an ephemeral localhost port."""
     worker = DensorWorker(name=name, device=torch.device(Backend.CPU))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -35,20 +35,22 @@ def _start_cpu_worker(name: str) -> tuple[socket.socket, int]:
             threading.Thread(target=_serve_client, args=(conn, worker), daemon=True).start()
 
     threading.Thread(target=_serve, daemon=True).start()
-    return srv, port
+    return worker, srv, port
 
 
 class CpuFallbackWritebackTests(unittest.TestCase):
     """Tests verifying list/tuple in-place writeback and optimizer parity in CPU fallback."""
 
     _servers: list[socket.socket] = []
+    _workers: list[DensorWorker] = []
 
     @classmethod
     def setUpClass(cls) -> None:
         """Start two local CPU workers and connect the Densor cluster."""
-        srv0, p0 = _start_cpu_worker("test-cpu-0")
-        srv1, p1 = _start_cpu_worker("test-cpu-1")
+        w0, srv0, p0 = _start_cpu_worker("test-cpu-0")
+        w1, srv1, p1 = _start_cpu_worker("test-cpu-1")
         cls._servers = [srv0, srv1]
+        cls._workers = [w0, w1]
         densor.connect([
             {"name": "test-cpu-0", "host": "127.0.0.1", "port": p0},
             {"name": "test-cpu-1", "host": "127.0.0.1", "port": p1},
@@ -62,7 +64,10 @@ class CpuFallbackWritebackTests(unittest.TestCase):
             densor.RUNTIME._cluster = None
         for srv in cls._servers:
             srv.close()
+        for worker in cls._workers:
+            worker.close()
         cls._servers.clear()
+        cls._workers.clear()
 
     def test_direct_cpu_fallback_foreach_ops_write_back_lists_and_tuples(self) -> None:
         """Verify direct ``_cpu_fallback`` foreach ops write back modified tensor lists/tuples."""

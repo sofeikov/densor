@@ -23,6 +23,7 @@ from .jobs import (
     abort_session_p2p_jobs,
     job_peer_ids,
     join_p2p_jobs,
+    join_threads,
     launch_p2p_job,
     wait_p2p_jobs,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "execute_p2p_job",
     "job_peer_ids",
     "join_p2p_jobs",
+    "join_threads",
     "launch_p2p_job",
     "num_elements",
     "p2p_disabled",

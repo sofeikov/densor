@@ -7,7 +7,7 @@ import socket
 import threading
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import torch
@@ -15,10 +15,13 @@ import torch
 import densor
 from densor.client import WorkerClient
 from densor.enums import Backend
+from densor.logging_utils import get_logger
 from densor.runtime import discover_endpoints
 from densor.worker import DensorWorker, _select_device, _serve_client
 
-_CONNECTION_JOIN_TIMEOUT_S = 2.0
+logger = get_logger(__name__)
+
+_CLOSE_TIMEOUT_S = 5.0
 
 
 def _pick_worker_devices(num_workers: int, requested: Backend | str) -> list[torch.device]:
@@ -97,7 +100,7 @@ class LocalCluster:
         self.workers: list[DensorWorker] = []
         self.endpoints: list[dict[str, Any]] = []
         self._servers: list[socket.socket] = []
-        self._connections: list[tuple[socket.socket, threading.Thread]] = []
+        self._accept_threads: list[threading.Thread] = []
         self._prev_endpoints: list[dict[str, Any]] | None = None
         self._had_cluster: bool = False
 
@@ -143,11 +146,11 @@ class LocalCluster:
                         conn, _ = s.accept()
                     except OSError:
                         break
-                    thread = threading.Thread(target=_serve_client, args=(conn, w), daemon=True)
-                    self._connections.append((conn, thread))
-                    thread.start()
+                    threading.Thread(target=_serve_client, args=(conn, w), daemon=True).start()
 
-            threading.Thread(target=_accept_loop, name=f"densor-judge-srv-{idx}", daemon=True).start()
+            accept_thread = threading.Thread(target=_accept_loop, name=f"densor-judge-srv-{idx}", daemon=True)
+            accept_thread.start()
+            self._accept_threads.append(accept_thread)
             self.workers.append(worker)
             self._servers.append(srv)
             self.endpoints.append({"name": w_name, "host": "127.0.0.1", "port": port})
@@ -171,27 +174,18 @@ class LocalCluster:
                 densor.RUNTIME._cluster = None
         except Exception:
             pass
+        deadline = time.monotonic() + _CLOSE_TIMEOUT_S
         for srv in self._servers:
-            try:
-                srv.close()
-            except OSError:
-                pass
+            # On Linux, close() alone does not wake a thread that waits in accept().
+            with suppress(OSError):
+                srv.shutdown(socket.SHUT_RDWR)
+            srv.close()
+        for thread in self._accept_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         for w in self.workers:
-            try:
-                w.close()
-            except Exception:
-                pass
-        # A connection thread that still runs native socket code when Python exits aborts the process.
-        for conn, _ in self._connections:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        deadline = time.monotonic() + _CONNECTION_JOIN_TIMEOUT_S
-        for _, thread in self._connections:
-            if thread.ident is not None:
-                thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        self._connections.clear()
+            if not w.close(max(0.0, deadline - time.monotonic())):
+                logger.warning("Worker %s did not stop all threads in time", w.name)
+        self._accept_threads.clear()
         self._servers.clear()
         self.workers.clear()
 
