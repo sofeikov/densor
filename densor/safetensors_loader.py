@@ -33,6 +33,7 @@ from .hf_placement import (
     apply_heterogeneous_dispatch,
     has_heterogeneous_targets,
     infer_heterogeneous_device_map,
+    is_hf_cache_blob,
     is_uniform_densor_map,
     normalize_densor_device_map,
     parse_device_target,
@@ -390,12 +391,7 @@ def _files_from_index(index_path: Path) -> list[Path]:
         if not cand_lexical.is_relative_to(base_lexical):
             raise ValueError(f"Safetensors index shard path escapes index directory: {name!r}")
         cand_resolved = cand.resolve()
-        is_hf_blob_symlink = (
-            cand.is_symlink()
-            and cand_resolved.parent.name == "blobs"
-            and index_path.parent.parent.name == "snapshots"
-        )
-        if not cand_resolved.is_relative_to(base_resolved) and not is_hf_blob_symlink:
+        if not cand_resolved.is_relative_to(base_resolved) and not is_hf_cache_blob(index_path, cand, cand_resolved):
             raise ValueError(f"Safetensors index shard path escapes index directory: {name!r}")
         resolved.append(cand_lexical)
     missing = [str(p) for p in resolved if not p.is_file()]

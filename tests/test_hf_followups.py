@@ -46,7 +46,7 @@ from densor.legacy_loader import (
     inspect_legacy_checkpoint,
     resolve_legacy_checkpoint_paths,
 )
-from densor.safetensors_loader import _from_pretrained_direct
+from densor.safetensors_loader import _files_from_index, _from_pretrained_direct
 
 _ST_DTYPES: dict[torch.dtype, SafetensorsDtype] = {
     torch.float32: SafetensorsDtype.F32,
@@ -1200,6 +1200,35 @@ class LegacyBinLoaderTests(unittest.TestCase):
 
 class PlacementHelpersTests(unittest.TestCase):
     """Unit tests for device target parsing and prefix resolution helpers."""
+
+    def test_sharded_index_accepts_only_blobs_of_its_own_hf_cache(self) -> None:
+        """Verify per-model and shared cache blobs load, and links to other files do not."""
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td).resolve() / "hub"
+            repo = hub / "models--org--m"
+            snapshot = repo / "snapshots" / "rev"
+            targets = {
+                "model": repo / "blobs" / "a1",
+                "shared": hub / "blobs" / "b2" / "b2c3",
+                "other_model": hub / "models--org--n" / "blobs" / "a1",
+                "outside": Path(td).resolve() / "blobs" / "c3" / "c3d4",
+                "too_deep": hub / "blobs" / "d4" / "x" / "d4e5",
+            }
+            snapshot.mkdir(parents=True)
+            for name, target in targets.items():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x")
+                for suffix, resolve in ((".safetensors", _files_from_index), (".bin", resolve_legacy_checkpoint_paths)):
+                    link = snapshot / f"{name}{suffix}"
+                    link.symlink_to(target)
+                    index = snapshot / f"{name}{suffix}.index.json"
+                    index.write_text(json.dumps({"weight_map": {"w": link.name}}), encoding="utf-8")
+                    with self.subTest(target=name, suffix=suffix):
+                        if name in ("model", "shared"):
+                            self.assertEqual([Path(f).name for f in resolve(index)], [link.name])
+                        else:
+                            with self.assertRaises(ValueError):
+                                resolve(index)
 
     def test_parse_and_prefix_matching(self) -> None:
         """Verify worker pinning target parsing and longest-prefix resolution."""
