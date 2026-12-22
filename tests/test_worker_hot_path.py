@@ -290,6 +290,19 @@ def test_output_allocations_are_folded() -> None:
         assert meta["session_id"] == densor.RUNTIME.session_id
 
 
+def test_result_keeps_the_metadata_of_its_allocation() -> None:
+    """Verify a result does not take the storage ID of its input when ``ALLOC_EMPTY`` came first."""
+    worker = DensorWorker(name="meta-w0", device=torch.device("cpu"))
+    try:
+        for sid, storage_id in ((1, 10), (2, 20)):
+            alloc = {"shard_id": sid, "shape": [2, 2], "dtype": "float32", "storage_id": storage_id}
+            worker.handle({"cmd": RpcCommand.ALLOC_EMPTY, **alloc, "start": 0, "end": 2}, b"")
+        worker.handle({"cmd": RpcCommand.UNARY, "op": UnaryOp.NEG, "in_id": 1, "out_id": 2}, b"")
+        assert worker.shard_meta[2]["storage_id"] == 20
+    finally:
+        worker.close()
+
+
 def _chain(x: torch.Tensor) -> torch.Tensor:
     """Compute the CPU reference for the folding test.
 

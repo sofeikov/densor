@@ -882,7 +882,8 @@ class _WorkerCore:
         req = req or {}
         src_meta = self.shard_meta.get(src_sid) if src_sid is not None else None
         prev_meta = self.shard_meta.get(sid)
-        base_meta = src_meta or prev_meta or {}
+        # An allocated output keeps its own identity when a result replaces its data.
+        base_meta = prev_meta or src_meta or {}
         session_id = req.get("session_id", base_meta.get("session_id"))
         owner_pid = req.get("owner_pid", base_meta.get("owner_pid"))
         self.shard_meta[sid] = {
