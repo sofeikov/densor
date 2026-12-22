@@ -424,7 +424,6 @@ class PeerTable:
             RuntimeError: If another controller topology currently has active P2P jobs.
         """
         old_links: list[PeerLink] = []
-        old_inbound: list[socket.socket] = []
         old_jobs: list[P2PJob] = []
         with self.lock:
             epoch = int(req.get("epoch", self.epoch + 1))
@@ -470,7 +469,10 @@ class PeerTable:
             self.links = {}
             for key, socks in list(self._inbound_socks.items()):
                 if key[1] != epoch:
-                    old_inbound.extend(socks)
+                    # The serving thread takes this lock before it closes its socket, so the file
+                    # numbers are still valid here.
+                    for sock in socks:
+                        _shutdown_socket_quietly(sock)
                     self._inbound_socks.pop(key, None)
             old_jobs = list(self.jobs.values())
             self.jobs.clear()
@@ -482,8 +484,6 @@ class PeerTable:
             job.abort(f"topology epoch changed to {epoch}")
         for link in old_links:
             link.close()
-        for sock in old_inbound:
-            _close_socket_quietly(sock, shutdown=True)
         status = self.status()
         if not self.disabled and peers:
             self.start_helper(self._warm_links)
@@ -502,7 +502,9 @@ class PeerTable:
             self._closed = True
             links = list(self.links.values())
             self.links = {}
-            inbound = [sock for socks in self._inbound_socks.values() for sock in socks]
+            for socks in self._inbound_socks.values():
+                for sock in socks:
+                    _shutdown_socket_quietly(sock)
             self._inbound_socks.clear()
             jobs = list(self.jobs.values())
             self.jobs.clear()
@@ -512,8 +514,6 @@ class PeerTable:
             self._abort_notified.clear()
         for job in jobs:
             job.abort("worker closing")
-        for sock in inbound:
-            _shutdown_socket_quietly(sock)
         for link in links:
             link.shutdown()
         for link in links:

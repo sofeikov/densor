@@ -32,7 +32,7 @@ The old code had more faults:
 
 `add_client` returns `False` when the worker is closing. The thread then closes the socket and runs no torch code.
 
-Only the client thread closes its socket, and it does so under the client lock. `close()` only shuts the socket down, under the same lock. The native code uses the raw file number, and the system can give a closed number to another file. For this reason `PeerTable.serve_inbound` leaves the socket open for `_serve_client`.
+Only the client thread closes its socket, and it does so under the client lock. `close()` only shuts the socket down, under the same lock. The native code uses the raw file number, and the system can give a closed number to another file. For this reason `PeerTable.serve_inbound` leaves the socket open for `_serve_client`. `PeerTable` also only shuts down its inbound sockets, when it closes and when it gets a new epoch. It does this under its own lock. The client thread takes that lock before it closes the socket.
 
 ### `DensorWorker.close(timeout_s=5.0) -> bool`
 
@@ -59,7 +59,13 @@ One replay segment is short, and that path is hot, so it has no extra check.
 
 ### The process entry
 
-`run_worker` installs its `SIGTERM` handler just after it creates the worker, inside the `try` block. A signal during the rejoin announcement then also reaches the cleanup. The first statement of the cleanup ignores `SIGTERM` and `SIGINT`. Then the listener closes, the wake watcher stops, and `close()` runs.
+`run_worker` installs one handler for `SIGTERM` and `SIGINT` just after it creates the worker, inside the `try` block. A signal during the rejoin announcement then also reaches the cleanup. If `SIGINT` was already ignored at the start, it stays ignored. A shell does this for a background job.
+
+The handler ignores both signals first, and only then raises `SystemExit(0)`. The cleanup cannot do this safely: `signal.signal()` first runs the handlers of pending signals. If two signals arrive close together, the second one would raise inside the cleanup and skip the rest of it.
+
+An error from `accept()` starts the cleanup without a signal. The cleanup therefore also ignores both signals. If the first signal is pending at that moment, its `SystemExit` is suppressed and the cleanup continues.
+
+Then the listener closes, the wake watcher stops, and `close()` runs.
 
 `python -m densor.worker` calls `run_process()`:
 
@@ -88,6 +94,7 @@ A Metal worker (Apple M1 Pro) got about 6,000 products of two 2048 x 2048 matric
 
 - A long kernel or driver call cannot be interrupted. `hf_hub_download`, a DNS lookup, and an HTTP connection that is not yet open cannot be interrupted either. After 5 s the process then leaves through `os._exit`.
 - `os._exit` loses exit hooks and coverage data.
+- Python drops an exception that a signal handler raises inside a finalizer, for example during garbage collection. The worker then ignores further `SIGTERM` signals and needs `SIGKILL`. The main thread almost always waits in `accept()`, so this is very unlikely.
 - There is no watchdog for a stuck main thread. `stop_cluster.sh`, Docker, and systemd send `SIGKILL` in that case.
 - A request that runs at the time of the signal loses its reply. This was already so.
 
@@ -111,6 +118,8 @@ There are no changes to the wire format and no new options. `close()` had no res
 - `close()` returns `False` in time when the queued GPU work does not end.
 - An HTTP load from a server that never answers stops in less than 1 s.
 - A P2P job with a peer that never answers stops in less than 1 s, and a new job fails.
+- Signals that are pending when the handlers change do not skip the cleanup. An ignored `SIGINT` stays ignored.
+- A new P2P epoch shuts down the old inbound sockets, and the thread that serves a socket closes it.
 - An error from `accept()` closes the worker and gives exit code 1. A live thread selects `os._exit`.
 
 On a CUDA machine: stop the worker 50 times during replay, `BENCH_DMA`, and `LOAD_SHARDS`, before and after this change. Record the exit codes, the core dumps, and the GPU memory after each stop.

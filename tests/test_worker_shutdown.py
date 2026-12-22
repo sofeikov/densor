@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from densor import p2p
-from densor.enums import Backend, RpcCommand
+from densor.enums import Backend, PeerFrameKind, RpcCommand
 from densor.judge.cluster import LocalCluster
 from densor.protocol import recv_frame, send_frame
 from densor.worker import DensorWorker, _serve_client
@@ -246,6 +246,38 @@ def test_close_stops_a_p2p_job() -> None:
             p2p.launch_p2p_job(worker, RpcCommand.ALL_GATHER, req)
 
 
+def test_new_epoch_leaves_the_close_to_the_serving_thread() -> None:
+    """A new epoch only shuts down an old inbound socket; the thread that serves it closes it."""
+    worker = _make_worker()
+    table = worker.peer_table
+    table.configure({"epoch": 1, "token": "secret", "self_id": 0})
+    client, thread = _connect(worker)
+    hello = {"cmd": PeerFrameKind.HELLO, "epoch": 1, "token": "secret", "from_id": 1}
+    assert _call(client, hello)["ok"]
+    (inbound,) = table._inbound_socks[(1, 1)]
+    closed_by: list[threading.Thread] = []
+    remove_client = worker.remove_client
+
+    def _remove_client(conn: socket.socket) -> None:
+        """Record the state of the socket when its thread is about to close it.
+
+        Args:
+            conn: Client socket of the current thread.
+        """
+        if conn.fileno() >= 0:
+            closed_by.append(threading.current_thread())
+        remove_client(conn)
+
+    with mock.patch.object(worker, "remove_client", side_effect=_remove_client):
+        table.configure({"epoch": 2, "token": "secret", "self_id": 0})
+        thread.join(timeout=5.0)
+    assert closed_by == [thread]
+    assert inbound.fileno() == -1
+    assert client.recv(1) == b""
+    client.close()
+    _close_fast(worker)
+
+
 def test_local_cluster_leaves_no_threads() -> None:
     """``LocalCluster`` stops its accept threads, client threads, and worker threads."""
     before = set(threading.enumerate())
@@ -278,6 +310,90 @@ def test_accept_error_closes_the_worker() -> None:
     ):
         worker_cli.run_process()
     exit_process.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("accept_fails", [False, True])
+def test_pending_signals_do_not_skip_the_cleanup(sig: signal.Signals, accept_fails: bool) -> None:
+    """Signals that are pending when the handlers change do not stop the cleanup.
+
+    Args:
+        sig: Signal to send.
+        accept_fails: Whether an ``accept()`` error starts the cleanup, and not a signal.
+    """
+    set_handler = signal.signal
+    handlers = [signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)]
+    pending = 3
+
+    def _set_handler(signum: int, handler: Any) -> Any:
+        """Send ``sig`` just before a handler changes to ``SIG_IGN``.
+
+        Args:
+            signum: Signal number to change.
+            handler: New handler.
+
+        Returns:
+            Previous handler.
+        """
+        nonlocal pending
+        if handler is signal.SIG_IGN and pending:
+            pending -= 1
+            signal.raise_signal(sig)
+        return set_handler(signum, handler)
+
+    def _accept() -> None:
+        """Fail, or receive the first signal.
+
+        Raises:
+            OSError: If ``accept_fails`` is set.
+        """
+        if accept_fails:
+            raise OSError(24, "Too many open files")
+        signal.raise_signal(sig)
+
+    fake_sock = mock.MagicMock()
+    fake_sock.getsockname.return_value = ("127.0.0.1", 7799)
+    fake_sock.accept.side_effect = _accept
+    argv = ["--device", "cpu", "--name", "pending-signal", "--no-wake-detect"]
+    try:
+        with (
+            mock.patch.object(worker_cli.socket, "socket", return_value=fake_sock),
+            mock.patch.object(worker_cli.signal, "signal", side_effect=_set_handler),
+        ):
+            if accept_fails:
+                with pytest.raises(OSError, match="Too many open files"):
+                    worker_cli.main(argv)
+            else:
+                assert worker_cli.main(argv) == 0
+        assert not pending
+        assert [signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)] == handlers
+    finally:
+        for signum, handler in zip((signal.SIGTERM, signal.SIGINT), handlers, strict=True):
+            set_handler(signum, handler)
+    fake_sock.close.assert_called_once_with()
+    assert not [t for t in threading.enumerate() if "pending-signal" in t.name]
+
+
+def test_ignored_sigint_stays_ignored() -> None:
+    """A worker that starts with ``SIGINT`` ignored, as a shell background job does, keeps it ignored."""
+    seen: list[Any] = []
+
+    def _accept() -> None:
+        """Record the ``SIGINT`` handler, and stop the worker."""
+        seen.append(signal.getsignal(signal.SIGINT))
+        signal.raise_signal(signal.SIGTERM)
+
+    fake_sock = mock.MagicMock()
+    fake_sock.getsockname.return_value = ("127.0.0.1", 7799)
+    fake_sock.accept.side_effect = _accept
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        with mock.patch.object(worker_cli.socket, "socket", return_value=fake_sock):
+            assert worker_cli.main(["--device", "cpu", "--no-wake-detect"]) == 0
+        seen.append(signal.getsignal(signal.SIGINT))
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert seen == [signal.SIG_IGN, signal.SIG_IGN]
 
 
 def test_exit_process_skips_the_cleanup_for_live_threads() -> None:

@@ -168,8 +168,17 @@ def _raise_nofile_soft_limit(target_soft: int = _DEFAULT_NOFILE_TARGET) -> tuple
     return new_soft, hard, raised
 
 
+def _ignore_stop_signals() -> None:
+    """Ignore ``SIGTERM`` and ``SIGINT``, so that a further signal cannot stop the cleanup."""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+
+
 def _sigterm_shutdown_handler(signum: int, frame: Any) -> None:
-    """Convert ``SIGTERM`` into ``SystemExit`` so worker ``finally`` blocks close cleanly.
+    """Convert ``SIGTERM`` or ``SIGINT`` into ``SystemExit`` so worker ``finally`` blocks close cleanly.
+
+    The handler ignores both signals before it raises. ``signal.signal`` first runs the handlers of
+    pending signals, so the cleanup itself is too late for this step.
 
     Args:
         signum: Received POSIX signal number.
@@ -179,6 +188,7 @@ def _sigterm_shutdown_handler(signum: int, frame: Any) -> None:
         SystemExit: Always raised to trigger graceful worker cleanup.
     """
     del signum, frame
+    _ignore_stop_signals()
     raise SystemExit(0)
 
 
@@ -536,6 +546,9 @@ def run_worker(
     try:
         if is_main:
             signal.signal(signal.SIGTERM, _sigterm_shutdown_handler)
+            # A shell starts a background job with SIGINT ignored. Keep it so.
+            if previous_handlers[signal.SIGINT] is not signal.SIG_IGN:
+                signal.signal(signal.SIGINT, _sigterm_shutdown_handler)
         parsed_targets, include_tailscale = parse_rejoin_targets(rejoin_targets, default_port=rejoin_port)
         announcer: RejoinAnnouncer | None = None
         if parsed_targets or include_tailscale or rejoin_multicast:
@@ -566,9 +579,11 @@ def run_worker(
     except (KeyboardInterrupt, SystemExit):
         logger.info("Worker %s shutting down", worker.name)
     finally:
-        # A second signal must not stop the cleanup.
-        for sig in previous_handlers:
-            signal.signal(sig, signal.SIG_IGN)
+        if is_main:
+            # After an error from accept(), the first signal can still be pending here. Its handler
+            # ignores the signals and raises, and the cleanup must go on.
+            with contextlib.suppress(SystemExit):
+                _ignore_stop_signals()
         srv.close()
         if wake_watcher is not None:
             wake_watcher.stop()
