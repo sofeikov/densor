@@ -61,7 +61,11 @@ class _WorkerTelemetryMixin(_WorkerCore):
         host = platform.node() if node >> 40 & 1 else f"{platform.node()}-{node:012x}"
         if self.backend != Backend.CUDA:
             return f"{host}/ram"
-        return f"{host}/{getattr(torch.cuda.get_device_properties(self.device), 'uuid', self.device)}"
+        try:
+            gpu = getattr(torch.cuda.get_device_properties(self.device), "uuid", self.device)
+        except (AssertionError, RuntimeError):
+            gpu = self.device
+        return f"{host}/{gpu}"
 
     @contextmanager
     def _release_lock_on_exit(self) -> Generator[None]:

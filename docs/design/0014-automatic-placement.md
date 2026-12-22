@@ -89,7 +89,19 @@ One of the models does not fit on one device. All measurements use replay and ra
 - When a worker goes offline during the measurement, the error of the worker reaches the caller, and the temporary tensors are freed.
 - Existing `device_map` values do not change their meaning.
 
-## 8. Verification
+## 8. Other models
+
+The planner must become generic. It has no rule for one model family: it reads the structure of the model and measures the rest. The measurements in this document use only Qwen2 shapes, and these assumptions remain:
+
+- **One list of layers.** The planner divides one list. *Example:* an encoder-decoder model has two lists, and the smaller one stays in the first stage as one block.
+- **Layers of one kind.** The test model has copies of the most common layer, and other layers get a time in proportion to their bytes. *Example:* a mixture-of-experts layer holds many experts but uses only some of them, so its time does not follow its bytes. A model that mixes such layers with dense layers needs one measurement for each kind of layer.
+- **A step that replay supports.** The measurement uses replay. A model whose commands change from step to step gives an error.
+- **A cache with keys and values.** The size of the cache comes from the keys and the values of the first layer. *Example:* the state of a Mamba layer does not grow with the sequence and is not counted.
+- **No quantized checkpoint by name.** The planner gives an error, because it does not know the size of the weights.
+
+The next step for this is a measurement for each kind of layer, where a kind is a group of layers with the same modules and shapes.
+
+## 9. Verification
 
 1. Unit tests compare the search with a complete enumeration on small random problems with two to four simulated workers.
 2. A test with local workers applies the returned map and compares tokens with the CPU model.
