@@ -6,6 +6,7 @@ import gc
 import importlib
 import inspect
 import json
+import math
 import os
 import struct
 from collections.abc import Collection, Mapping, Sequence
@@ -74,6 +75,8 @@ _SAFETENSORS_HEADER_PREFIX_BYTES = _SAFETENSORS_HEADER_PREFIX.size
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 _DEFAULT_SCATTER_BATCH_BYTES = 64 * 1024 * 1024
 _SCATTER_MAX_JOBS = 32
+# Bytes that a worker reads for one request. The client waits longer for a request that reads more.
+_LOAD_CHUNK_BYTES = 1024 * 1024 * 1024
 
 
 def _compute_nbytes(shape: Sequence[int], dtype: torch.dtype) -> int:
@@ -1571,6 +1574,31 @@ def _scatter_missing_shards_p2p(
         _stream_missing_shards(cluster, single_worker_fallback, tier2_sids)
 
 
+def _split_load_chunks(
+    entries: list[tuple[int, dict[str, Any], Path | None]], max_items: int, max_bytes: int
+) -> list[list[tuple[int, dict[str, Any], Path | None]]]:
+    """Split the shards of one worker into requests of a limited size.
+
+    Args:
+        entries: ``(shard_id, descriptor, controller_local_path)`` of each shard.
+        max_items: Maximum number of shards in a request.
+        max_bytes: Maximum bytes that a request reads or stores. A larger shard gets its own request.
+
+    Returns:
+        Chunks in the order of ``entries``.
+    """
+    chunks: list[list[tuple[int, dict[str, Any], Path | None]]] = []
+    size = 0
+    for entry in entries:
+        nbytes = max(_compute_desc_nbytes(entry[1]), int(entry[1].get("read_bytes", 0)))
+        if not chunks or len(chunks[-1]) >= max_items or size + nbytes > max_bytes:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(entry)
+        size += nbytes
+    return chunks
+
+
 def _dispatch_load_chunks(
     cluster: Any,
     pending: list[tuple[int, int, dict[str, Any], Path | None]],
@@ -1597,22 +1625,30 @@ def _dispatch_load_chunks(
     by_worker: dict[int, list[tuple[int, dict[str, Any], Path | None]]] = {}
     for w_idx, sid, desc, local_path in pending:
         by_worker.setdefault(w_idx, []).append((sid, desc, local_path))
-    step = max(1, int(chunk_size))
-    max_len = max((len(v) for v in by_worker.values()), default=0)
+    chunks_by_worker = {
+        w_idx: _split_load_chunks(entries, max(1, int(chunk_size)), _LOAD_CHUNK_BYTES)
+        for w_idx, entries in by_worker.items()
+    }
+    rounds = max((len(chunks) for chunks in chunks_by_worker.values()), default=0)
     missing_shards: list[tuple[int, dict[str, Any], Path]] = []
     file_donors: dict[Path, tuple[int, str]] = {}
 
-    for offset in range(0, max_len, step):
+    for number in range(rounds):
         items: list[tuple[int, dict[str, Any], bytes]] = []
         chunk_entries: dict[int, list[tuple[int, dict[str, Any], Path | None]]] = {}
-        for w_idx, entries in by_worker.items():
-            sub = entries[offset : offset + step]
-            if not sub:
+        for w_idx, chunks in chunks_by_worker.items():
+            if number >= len(chunks):
                 continue
+            sub = chunks[number]
             chunk_entries[w_idx] = sub
-            items.append((w_idx, {"cmd": RpcCommand.LOAD_SHARDS, "shards": [d for _, d, _ in sub]}, b""))
-        if not items:
-            continue
+            # A worker without the file can download the whole file from the HuggingFace Hub first.
+            downloads = {path for _, d, path in sub if path is not None and d.get("hf_repo_id") and not d.get("http_url") and not d.get("hf_local_files_only")}
+            req = {
+                "cmd": RpcCommand.LOAD_SHARDS,
+                "shards": [d for _, d, _ in sub],
+                "read_bytes": sum(int(d.get("read_bytes", 0)) for _, d, _ in sub) + sum(p.stat().st_size for p in downloads),
+            }
+            items.append((w_idx, req, b""))
         try:
             responses: list[tuple[dict[str, Any], bytes]] = cluster.call_rpc(
                 items, op_name="densor::load_safetensors"
@@ -1865,6 +1901,7 @@ def load_safetensors(
                         "end": int(sh.end),
                         "shape": [int(d) for d in local_shape],
                         "dtype": final_wire,
+                        "read_bytes": math.prod(local_shape) * elem_size,
                         "storage_id": entry.storage_id,
                         "session_id": RUNTIME.session_id,
                         "owner_pid": owner_pid,
