@@ -474,6 +474,15 @@ class ReplayGenerateTests(unittest.TestCase):
                         self.assertEqual(out.tolist(), _reference(model, prompt, new, **options).tolist())
                         self.assertLess(placed.calls, new - 1)
 
+    def test_weights_that_are_split_over_the_workers(self) -> None:
+        """Only one worker looks up a token. A run of tokens on one worker is not a rule for later tokens."""
+        model = _FakeLM()
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed: Any = copy.deepcopy(model).to("densor:0")
+            prompt = torch.tensor([[9, 2, 3]])
+            want = _reference(model, prompt, 24, do_sample=True)
+            self.assertEqual(_run(placed, prompt, 24, do_sample=True).tolist(), want.tolist())
+
     def test_streamer_can_stop_the_loop(self) -> None:
         """A stop that the streamer requests ends the call at the same token."""
         model = _FakeLM()

@@ -29,6 +29,10 @@ _FREE_GROUP: int = 64
 _FREE_DELAY: int = 16
 _FIXED_KEYS: frozenset[str] = frozenset({"storage_id"})
 _NON_SHARD_ID_KEYS: frozenset[str] = frozenset({"storage_id", "session_id", "owner_pid", "job_id", "peer_id"})
+# A command only reads the shards in these fields. It can write to the shard in each other ID field.
+_INPUT_KEYS: frozenset[str] = frozenset(
+    {"a_id", "b_id", "bias_id", "in_id", "in_ids", "index_id", "k_id", "mask_id", "q_id", "src_id", "weight_id"}
+)
 
 
 class ReplayError(RuntimeError):
@@ -184,15 +188,15 @@ def _int64_bytes(values: list[int]) -> bytes:
     return b"".join(v.to_bytes(8, "little", signed=True) for v in values)
 
 
-def _shard_refs(value: Any, key: str = "") -> Iterator[int]:
-    """Yield every shard ID in a request.
+def _shard_refs(value: Any, key: str = "") -> Iterator[tuple[str, int]]:
+    """Yield every shard ID in a request with the name of its field.
 
     Args:
         value: Request or a value in it.
         key: Name of the field that holds ``value``.
 
     Yields:
-        Shard IDs of inputs, outputs, and freed shards.
+        Field names and shard IDs of inputs, outputs, and freed shards.
     """
     if isinstance(value, dict):
         for k, v in value.items():
@@ -201,7 +205,7 @@ def _shard_refs(value: Any, key: str = "") -> Iterator[int]:
         for v in value:
             yield from _shard_refs(v, key)
     elif isinstance(value, int) and key.endswith(("id", "ids")) and key not in _NON_SHARD_ID_KEYS:
-        yield value
+        yield key, value
 
 
 def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
@@ -243,7 +247,7 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
             allocs[(c.worker, int(c.req["shard_id"]))] = c
             continue
         req = c.req
-        for sid in dict.fromkeys(_shard_refs(c.req)):
+        for sid in dict.fromkeys(ref for _, ref in _shard_refs(c.req)):
             alloc = allocs.pop((c.worker, sid), None)
             if alloc is None:
                 continue
@@ -398,6 +402,7 @@ def _find_source(
     limit: int,
     arguments: list[list[StepArgument]],
     echoes: dict[int, tuple[int, int, int]],
+    stateful: set[int],
 ) -> DataSource:
     """Find where the bytes of a payload come from.
 
@@ -407,6 +412,7 @@ def _find_source(
         limit: Position of the command. Only earlier responses of the same step can be a source.
         arguments: Arguments of each recorded step.
         echoes: Commands before ``limit`` that read back an uploaded argument.
+        stateful: Commands before ``limit`` that use an argument or data from the step before.
 
     Returns:
         Source of the payload.
@@ -430,10 +436,10 @@ def _find_source(
         if constant or growing is not None or any(echoes.get(pos) != argument.argument for pos in same):
             raise TraceMismatchError(f"the payload of command {limit} fits an argument and also another source")
         return DataSource(command=same[-1]) if same else argument
-    if constant and same:
+    if constant and same and stateful.isdisjoint(same):
         # The caller must check these responses, because each of them can be the real source.
         return DataSource(constant=values[0], equal=tuple(same))
-    if constant and before:
+    if constant and (same or before):
         raise TraceMismatchError(f"the payload of command {limit} is a constant and also equal to a response")
     if same:
         return DataSource(command=same[-1])
@@ -526,17 +532,32 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     rows = _drop_repeated_reads(rows)
     last = rows[-1]
     changes: list[list[tuple[tuple[Any, ...], int]]] = []
-    sources: dict[int, DataSource] = {}
-    uploaded: dict[tuple[int, Any], tuple[int, int, int]] = {}
-    echoes: dict[int, tuple[int, int, int]] = {}
     for pos in range(len(last)):
         if any(r[pos].worker != last[pos].worker for r in rows):
             raise TraceMismatchError(f"command {pos} changes its worker")
         found: list[tuple[tuple[Any, ...], int]] = []
         _fit_value([r[pos].req for r in rows], (), stride, found)
         changes.append(found)
+    sources: dict[int, DataSource] = {}
+    uploaded: dict[tuple[int, Any], tuple[int, int, int]] = {}
+    echoes: dict[int, tuple[int, int, int]] = {}
+    refs = [list(zip(_shard_refs(a.req), _shard_refs(b.req), strict=True)) for a, b in zip(rows[0], last, strict=True)]
+    # Shards that depend on an argument or on data from the step before. An older shard that each step writes is one of them.
+    state = {
+        (c.worker, new)
+        for c, pairs in zip(last, refs, strict=True)
+        for (key, old), (_, new) in pairs
+        if old == new and key not in _INPUT_KEYS and c.req["cmd"] != RpcCommand.GET
+    }
+    stateful: set[int] = set()
+    for pos in range(len(last)):
         if any(r[pos].payload for r in rows):
-            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes)
+            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes, stateful)
+        src, worker = sources.get(pos), last[pos].worker
+        reads_state = any((worker, new) in state or old != new < steps[-1].first_shard_id for (_, old), (_, new) in refs[pos])
+        if reads_state or (src is not None and (src.argument is not None or src.previous_step or src.command in stateful)):
+            stateful.add(pos)
+            state.update((worker, new) for _, (key, new) in refs[pos] if key not in _INPUT_KEYS)
         shard = (last[pos].worker, last[pos].req.get("shard_id"))
         if last[pos].req["cmd"] == RpcCommand.GET:
             if shard in uploaded:
@@ -544,7 +565,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
             continue
         for key in ("shard_id", "out_id", "dst_id"):
             uploaded.pop((last[pos].worker, last[pos].req.get(key)), None)
-        part = sources[pos].argument if pos in sources else None
+        part = src.argument if src is not None else None
         if last[pos].req["cmd"] == RpcCommand.PUT and part is not None:
             uploaded[shard] = part
     result = _find_result(rows, [s.result_bytes for s in steps])
@@ -558,6 +579,9 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if c.response and pos not in used:
             if any(r[pos].response != c.response for r in rows):
                 raise TraceMismatchError(f"Python reads a changing value of command {pos} ({c.req['cmd']})")
+            if pos in sources and not sources[pos].fixed:
+                # The response is the same only by chance, for example for tokens that another worker looks up.
+                raise TraceMismatchError(f"Python reads a value of command {pos} that depends on a changing payload")
             guards[pos] = c.response
 
     levels: dict[int, int] = {}
