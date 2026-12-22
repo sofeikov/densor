@@ -26,7 +26,9 @@ So a worker with a budget of 23 GB could take more than 30 GB. This happened on 
 - **Tensor:** `torch.frombuffer` makes a tensor on the block. The block returns to the pool when the last view of the tensor is gone.
 - **Idle block:** a returned block that is not yet given back to the system. The pool uses it again for a request with the same size.
 
-Idle blocks are necessary because a new block costs about 0.24 ms per MiB, more than the copy itself. When weights move in and out in each decode step, the sizes repeat, so idle blocks fit. The pool keeps at most 1 GiB of idle blocks, and gives the oldest back first.
+Idle blocks are necessary because a new block costs about 0.24 ms per MiB, more than the copy itself. When weights move in and out in each decode step, the sizes repeat, so idle blocks fit. Idle blocks count against the budget, and the oldest go back first. When the worker has nothing to do for one second, all idle blocks go back.
+
+A separate small limit for idle blocks was tested and is slower. *Example:* the output weight of Qwen2.5-7B has 1.09 GB. With a limit of 1 GiB, each move of this weight pushed out all other idle blocks.
 
 Measured on the RTX 5070 Ti machine with a block of 129 MiB:
 
@@ -74,3 +76,12 @@ A copy to the GPU can still run when the last view of the tensor goes away. The 
 1. Unit tests with replaced CUDA calls: exact sizes, reuse, order of event and unlock, idle limit, both limits, free during a pool call, many threads, spill to Tier-2, and the error text.
 2. RTX 5070 Ti: `MemAvailable` falls by the size of the weights and comes back after the free. A split that is too large stops with the error while the reserve is still free. The test uses a large reserve, so the machine keeps most of its RAM.
 3. Decode speed with weights in Tier-1 is not lower than before. The oversized model keeps its time per token.
+
+Results on the RTX 5070 Ti machine (30 GB RAM):
+
+| Check | Before | After |
+|---|---|---|
+| Free RAM taken for 2,978 MiB of shards | not measured | 3,041 MiB |
+| Free RAM missing after the free | not measured | 36 MiB |
+| Qwen2.5-7B, `--vram-budget 12GiB`, weights move in each step | 1,350 ms per token | 1,351 ms per token |
+| Largest fall of the free RAM in that run, with 2.2 GB in Tier-1 | 10.8 GB | 6.2 GB |

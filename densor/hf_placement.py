@@ -472,6 +472,24 @@ def _collect_placement_blocks(model: torch.nn.Module) -> list[tuple[str, int]]:
     return blocks
 
 
+def _host_capacity_bytes(info: Mapping[str, Any]) -> int:
+    """Return the Tier-1 bytes that a worker can really hold now.
+
+    Args:
+        info: Telemetry of the worker.
+
+    Returns:
+        Tier-1 budget, or less if the host has not enough free RAM next to the reserve.
+    """
+    budget = int(info.get("tier1_total", 0))
+    total = int(info.get("host_ram_total", 0))
+    reserve = int(info.get("ram_reserve", 0))
+    if budget <= 0 or total <= 0 or reserve <= 0:
+        return budget
+    free = total - int(info.get("host_ram_used", 0))
+    return min(budget, max(0, int(info.get("host_pool_bytes", 0)) + free - reserve))
+
+
 def _worker_total_capacity_bytes(worker_spec: int | str | None) -> int:
     """Return Tier-0 + Tier-1 + Tier-2 capacity bytes for all workers or one pinned worker.
 
@@ -497,7 +515,7 @@ def _worker_total_capacity_bytes(worker_spec: int | str | None) -> int:
         info = infos[w_idx]
         total = (
             int(info.get("tier0_total", info.get("total_vram", 0)))
-            + int(info.get("tier1_total", 0))
+            + _host_capacity_bytes(info)
             + int(info.get("tier2_total", 0))
         )
         if total <= 0:
@@ -506,7 +524,7 @@ def _worker_total_capacity_bytes(worker_spec: int | str | None) -> int:
     total = 0
     for info in infos:
         total += int(info.get("tier0_total", info.get("total_vram", 0)))
-        total += int(info.get("tier1_total", 0))
+        total += _host_capacity_bytes(info)
         total += int(info.get("tier2_total", 0))
     if total <= 0:
         raise RuntimeError("densor cluster reported zero unified memory capacity")

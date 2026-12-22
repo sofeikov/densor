@@ -142,9 +142,10 @@ class CornerPrintTests(_ClusterTestBase):
 
         self.assertLess(elapsed_ms, 50.0, f"repr(20 GiB tensor) took {elapsed_ms:.2f} ms")
 
-        w0_cmds = [c for c, _, _ in self._workers[0].recorded_rpcs]
-        w1_cmds = [c for c, _, _ in self._workers[1].recorded_rpcs]
-        w2_cmds = [c for c, _, _ in self._workers[2].recorded_rpcs]
+        # The garbage collector can send a FREE for an older tensor at any time.
+        w0_cmds, w1_cmds, w2_cmds = (
+            [c for c, _, _ in w.recorded_rpcs if c != RpcCommand.FREE] for w in self._workers
+        )
         self.assertEqual(w0_cmds, [RpcCommand.GET_SLICE])
         self.assertEqual(w1_cmds, [])  # middle worker is completely skipped
         self.assertEqual(w2_cmds, [RpcCommand.GET_SLICE])

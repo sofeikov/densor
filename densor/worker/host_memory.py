@@ -22,7 +22,6 @@ from ..logging_utils import get_logger
 
 logger = get_logger(__name__)
 
-DEFAULT_IDLE_BYTES: int = 1024 * 1024 * 1024
 DEFAULT_RAM_RESERVE: int = 2 * 1024 * 1024 * 1024
 _MIB: int = 1024 * 1024
 
@@ -81,9 +80,9 @@ class HostBlock:
 class HostMemoryPool:
     """Give out host tensors on blocks with the exact size, rounded up to full pages.
 
-    A block returns to the pool when the last view of its tensor is gone. The pool keeps a
-    limited number of idle blocks, because locking the pages of a new block takes longer than
-    the copy to the GPU.
+    A block returns to the pool when the last view of its tensor is gone. The pool keeps idle
+    blocks inside the budget, because locking the pages of a new block takes longer than the
+    copy to the GPU. The worker calls :meth:`release_idle` when it has nothing to do.
     """
 
     def __init__(
@@ -92,7 +91,6 @@ class HostMemoryPool:
         *,
         budget: Callable[[], int | None],
         reserve: int = 0,
-        idle_limit: int = DEFAULT_IDLE_BYTES,
     ) -> None:
         """Create an empty pool.
 
@@ -100,11 +98,9 @@ class HostMemoryPool:
             device: CUDA device that copies from and to the blocks.
             budget: Returns the current limit for used and idle blocks in bytes, or ``None``.
             reserve: Host RAM in bytes that must stay free after a new block. ``0`` turns the check off.
-            idle_limit: Largest number of bytes in idle blocks.
         """
         self.device: torch.device = device
         self.reserve: int = max(0, int(reserve))
-        self.idle_limit: int = max(0, int(idle_limit))
         self._budget: Callable[[], int | None] = budget
         self._lock: threading.Lock = threading.Lock()
         self._returned: deque[HostBlock] = deque()
@@ -274,7 +270,7 @@ class HostMemoryPool:
         return block
 
     def _pop_idle_locked(self, size: int) -> HostBlock | None:
-        """Take the newest idle block with a given size.
+        """Take the oldest idle block with a given size, because its last copy is most likely complete.
 
         Args:
             size: Size of the block in bytes.
@@ -282,8 +278,7 @@ class HostMemoryPool:
         Returns:
             Idle block, or ``None``.
         """
-        for index in range(len(self._idle) - 1, -1, -1):
-            block = self._idle[index]
+        for index, block in enumerate(self._idle):
             if block.size == size:
                 del self._idle[index]
                 self._idle_bytes -= size
@@ -338,7 +333,6 @@ class HostMemoryPool:
         while self._returned and self._lock.acquire(blocking=False):
             try:
                 self._take_returned_locked()
-                self._trim_locked(self.idle_limit)
             finally:
                 self._lock.release()
 

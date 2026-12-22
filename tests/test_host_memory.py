@@ -13,6 +13,7 @@ from unittest import mock
 import torch
 
 from densor.enums import Backend, MemoryTier
+from densor.hf_placement import _host_capacity_bytes
 from densor.worker.host_memory import HostBlock, HostMemoryError, HostMemoryPool, default_ram_reserve
 from densor.worker.store import ShardStore
 
@@ -159,15 +160,15 @@ class HostMemoryPoolTests(unittest.TestCase):
         self.assertEqual(pool.log, ["lock", "event", "wait", "unlock"])
         self.assertEqual((pool.total_bytes, pool.free), (0, 10 * _MIB))
 
-    def test_idle_limit_frees_the_oldest(self) -> None:
-        """The pool keeps at most ``idle_limit`` bytes, the newest blocks."""
-        pool = _Pool(idle_limit=2 * _MIB)
+    def test_release_starts_with_the_oldest(self) -> None:
+        """Reuse and release both take the oldest idle block, whose copy is most likely complete."""
+        pool = _Pool()
         tensors = [_tensor(pool, _MIB) for _ in range(4)]
-        last = tensors[-1].data_ptr()
+        addresses = [t.data_ptr() for t in tensors]
         while tensors:
             tensors.pop(0)
-        self.assertEqual(pool.total_bytes, 2 * _MIB)
-        self.assertEqual(_tensor(pool, _MIB).data_ptr(), last)
+        self.assertEqual(pool.release_idle(keep=2 * _MIB), 2 * _MIB)
+        self.assertEqual([_tensor(pool, _MIB).data_ptr() for _ in range(1)], addresses[2:3])
 
     def test_budget_frees_idle_blocks(self) -> None:
         """A new size makes the pool give back idle blocks of other sizes at the budget."""
@@ -236,7 +237,7 @@ class HostMemoryPoolTests(unittest.TestCase):
 
     def test_many_threads(self) -> None:
         """Threads never share a block, and the count is zero at the end."""
-        pool = _Pool(idle_limit=64 * 1024)
+        pool = _Pool()
         errors: list[str] = []
 
         def work(seed: int) -> None:
@@ -258,7 +259,8 @@ class HostMemoryPoolTests(unittest.TestCase):
             thread.join()
         gc.collect()
         self.assertEqual(errors, [])
-        self.assertLessEqual(pool.total_bytes, 64 * 1024)
+        # At most six blocks of each of the three sizes were in use at the same time.
+        self.assertLessEqual(pool.total_bytes, 6 * (1 + 2 + 3) * _PAGE)
         pool.release_idle()
         self.assertEqual(pool.total_bytes, 0)
 
@@ -270,6 +272,24 @@ class HostMemoryPoolTests(unittest.TestCase):
 
 class ShardStoreHostMemoryTests(unittest.TestCase):
     """Tests of the store with a simulated CUDA host."""
+
+    def test_capacity_uses_the_free_ram(self) -> None:
+        """An automatic ``max_memory`` counts only the RAM that the worker can take."""
+        info = {"tier1_total": 23, "host_ram_total": 30, "host_ram_used": 8, "ram_reserve": 2}
+        self.assertEqual(_host_capacity_bytes(info), 20)
+        self.assertEqual(_host_capacity_bytes({**info, "host_pool_bytes": 5}), 23)
+        self.assertEqual(_host_capacity_bytes({**info, "ram_reserve": 0}), 23)
+        self.assertEqual(_host_capacity_bytes({"tier1_total": 0}), 0)
+
+    def test_reserve_option(self) -> None:
+        """The default depends on the RAM. Only CUDA workers have a pool, and negative values fail."""
+        kwargs: dict[str, Any] = {"total_vram": _GIB, "host_ram_total": 64 * _GIB}
+        cuda = torch.device("cuda:0")
+        self.assertEqual(ShardStore(device=cuda, **kwargs).ram_reserve, 2 * _GIB)
+        self.assertEqual(ShardStore(device=cuda, ram_reserve=5, **kwargs).ram_reserve, 5)
+        self.assertIsNone(ShardStore(device=torch.device(Backend.CPU), **kwargs)._host_pool)
+        with self.assertRaises(ValueError):
+            ShardStore(device=cuda, ram_reserve=-1, **kwargs)
 
     def _store(self, pool: _Pool, **kwargs: Any) -> ShardStore:
         """Create a CUDA store whose device tensors are on the CPU.
