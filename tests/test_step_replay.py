@@ -88,6 +88,68 @@ class _Decoder(torch.nn.Module):
         return self.head(x), new
 
 
+class _MoeDecoder(_Decoder):
+    """Small language model with experts, which are chosen for each token."""
+
+    def __init__(self, loop: bool = False) -> None:
+        """Create the model with fixed weights.
+
+        Args:
+            loop: Whether Python reads the chosen experts and runs a loop.
+        """
+        super().__init__()
+        self.loop: bool = loop
+        self.experts: int = 5
+        for layer in self.layers:
+            layer.gate = torch.nn.Linear(16, self.experts, bias=False)
+            layer.expert_up = torch.nn.Parameter(torch.randn(self.experts, 16, 24) * 0.3)
+            layer.expert_down = torch.nn.Parameter(torch.randn(self.experts, 24, 16) * 0.3)
+            layer.register_forward_hook(self._run_experts)
+
+    def _run_experts(self, layer: Any, _args: Any, output: tuple[torch.Tensor, Any]) -> tuple[torch.Tensor, Any]:
+        """Add the results of the two best experts to the hidden state.
+
+        Args:
+            layer: Layer with the weights of its experts.
+            _args: Unused.
+            output: Hidden state and cache.
+
+        Returns:
+            New hidden state and the same cache.
+        """
+        x, cache = output
+        flat = x.reshape(-1, 16)
+        weights, chosen = torch.topk(torch.softmax(layer.gate(flat), dim=-1), 2, dim=-1)
+        if self.loop:
+            hits = torch.nn.functional.one_hot(chosen, self.experts).sum(dim=(0, 1)).nonzero().flatten()
+            return x + layer.expert_up[hits].mean(dim=(0, 2)), cache
+        experts, perm = torch.sort(chosen.reshape(-1))
+        offs = torch.cumsum(torch.histc(experts.float(), bins=self.experts, min=0, max=self.experts - 1), 0, dtype=torch.int32)
+        rows = self._grouped_mm(flat[perm // 2], layer.expert_up, offs)
+        rows = self._grouped_mm(F.silu(rows), layer.expert_down, offs)
+        inverse = torch.empty_like(perm)
+        inverse[perm] = torch.arange(perm.numel(), device=perm.device)
+        return x + (rows[inverse].view(-1, 2, 16) * weights.unsqueeze(-1)).sum(1).view_as(x), cache
+
+    @staticmethod
+    def _grouped_mm(rows: torch.Tensor, weights: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+        """Multiply sorted rows with the weights of their experts.
+
+        Args:
+            rows: Rows in the order of the experts.
+            weights: Weights of all experts.
+            offs: Last row of each expert.
+
+        Returns:
+            Result for each row.
+        """
+        if rows.device.type != "cpu":
+            return torch.ops.aten._grouped_mm.default(rows, weights, offs, None, None)
+        # The CPU kernel does not exist in all versions of PyTorch.
+        ends = offs.tolist()
+        return torch.cat([rows[a:b] @ weights[i] for i, (a, b) in enumerate(zip([0, *ends], ends, strict=False))])
+
+
 class _Greedy:
     """Step function that decodes one token."""
 
@@ -188,6 +250,40 @@ class StepReplayTests(unittest.TestCase):
                 del step_fn, step
                 self.assertEqual(_shard_ids(cluster), before)
                 self.assertFalse(any(w.replay_traces for w in cluster.workers))
+
+    def test_experts_are_chosen_on_the_worker(self) -> None:
+        """A model with experts replays, and the chosen experts change during replay."""
+        model = _MoeDecoder()
+        chosen: list[tuple[int, ...]] = []
+        hook = model.get_submodule("layers.3.gate").register_forward_hook(lambda _m, _a, out: chosen.append(tuple(out[-1].topk(2).indices.tolist())))
+        reference = _Greedy(model, "cpu")
+        expected = [int(reference()) for _ in range(30)]
+        hook.remove()
+        self.assertGreater(len(set(chosen[12:])), 3)
+        for workers in (1, 2):
+            with self.subTest(workers=workers), LocalCluster(num_workers=workers, device=Backend.CPU):
+                step_fn = _Greedy(_placed(model, workers), "densor:0")
+                with densor.RUNTIME.whole_tensors(0), densor.StepReplay(step_fn) as step:
+                    tokens: list[int] = []
+                    while not step.replaying:
+                        self.assertLess(len(tokens), 12, step.reason)
+                        tokens.append(int(step()))
+                    assert step._trace is not None
+                    self.assertLessEqual(len(step._trace.segments), 1 if workers == 1 else 3)
+                    tokens += [int(step()) for _ in range(30 - len(tokens))]
+                self.assertEqual(tokens, expected)
+                del step_fn, step
+
+    def test_reason_names_a_data_dependent_operation(self) -> None:
+        """The reason tells which operation reads the chosen experts, and which options work."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            step_fn = _Greedy(_placed(_MoeDecoder(loop=True), 1), "densor:0")
+            with densor.StepReplay(step_fn, max_record=6) as step:
+                for _ in range(6):
+                    step()
+                self.assertFalse(step.replaying)
+                self.assertRegex(str(step.reason), "aten::nonzero.*experts_implementation='grouped_mm'")
+            del step_fn, step
 
     def test_other_tensors_stay_valid_during_replay(self) -> None:
         """Tensors created while replay is active do not share shard IDs with it."""

@@ -127,9 +127,10 @@ The planner must become generic. It has no rule for one model family: it reads t
 
 | Result | Families |
 |---|---|
-| Same tokens | Llama, Mistral, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba |
+| Same tokens | Llama, Mistral, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba, Mixtral, Qwen3-MoE |
 | Error, replay does not follow the cache of a sliding window | Gemma 2, Gemma 3, Mistral with a window |
-| Error, replay does not follow the choice of experts | Mixtral, Qwen3-MoE |
+
+Mixtral and Qwen3-MoE gave an error before the choice of experts stayed on the worker ([replay for mixture-of-experts models](moe-replay.md)). That document also lists other families with experts. The planner uses the `experts_implementation` of the configuration that it gets.
 
 These assumptions remain:
 

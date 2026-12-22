@@ -108,8 +108,14 @@ class _Qwen4OpsMixin(_ElementwiseOpsMixin):
                 )
             )
             if contiguous_b and b_views is not None:
-                offs_cpu = self._gather_cpu_tensor(offs) if _is_densor(offs) else offs.detach().to(Backend.CPU)
-                offs_list = [int(v) for v in offs_cpu.tolist()]
+                # With all experts on one worker, only that worker needs the offsets.
+                offs_local = (
+                    self._shard_on_worker(offs, int(b_views[0]["shard"].worker_idx)) if len(b_views) == 1 else None
+                )
+                offs_list: list[int] = []
+                if offs_local is None:
+                    offs_cpu = self._gather_cpu_tensor(offs) if _is_densor(offs) else offs.detach().to(Backend.CPU)
+                    offs_list = [int(v) for v in offs_cpu.tolist()]
                 a_views = self._resolve_shard_views(mat_a) if _is_densor(mat_a) else None
                 a_by_worker_range: dict[tuple[int, int, int], dict[str, Any]] = {}
                 if a_views is not None:
@@ -134,9 +140,8 @@ class _Qwen4OpsMixin(_ElementwiseOpsMixin):
                     e_start = int(vb["start"])
                     e_end = int(vb["end"])
                     row_start = 0 if e_start == 0 else offs_list[e_start - 1]
-                    row_end = offs_list[e_end - 1] if e_end > e_start else row_start
-                    out_end = total_rows if w_step == len(b_views) - 1 else row_end
-                    local_offs = [offs_list[e] - row_start for e in range(e_start, e_end)]
+                    last = w_step == len(b_views) - 1
+                    out_end = total_rows if last else offs_list[e_end - 1] if e_end > e_start else row_start
                     out_sh = ShardSpec(
                         worker_idx=w_idx,
                         shard_id=next(self._shard_counter),
@@ -151,12 +156,16 @@ class _Qwen4OpsMixin(_ElementwiseOpsMixin):
                         "b_view": vb["view"],
                         "out_id": out_sh.shard_id,
                         "out_dtype": out_dt_name,
-                        "local_offs": local_offs,
                         "session_id": self.session_id,
                         "owner_pid": owner_pid,
                         "start": out_sh.start,
                         "end": out_sh.end,
                     }
+                    if offs_local is not None:
+                        req["offs_id"] = offs_local["shard"].shard_id
+                        req["offs_view"] = offs_local["view"]
+                    else:
+                        req["local_offs"] = [offs_list[e] - row_start for e in range(e_start, e_end)]
                     payload_parts: list[bytes] = []
 
                     coloc_a = a_by_worker_range.get((w_idx, row_start, out_end))

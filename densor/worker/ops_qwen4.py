@@ -42,7 +42,7 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
             a_cur: Left-hand operand (2-D ``[S, K]`` or 3-D).
             b_cur: Right-hand expert weights (3-D ``[E, K, N]`` or 2-D).
             offs_t: Optional 1-D ``int32`` cumulative expert offsets on ``a_cur.device``.
-            local_offs: Optional host list matching ``offs_t`` for per-expert slicing.
+            local_offs: Optional host list matching ``offs_t``. The per-expert loop reads ``offs_t`` without it.
             bias_cur: Optional bias tensor.
             out_dtype: Requested output dtype.
 
@@ -56,7 +56,9 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
                 return torch._grouped_mm(a_cur, b_cur, offs=offs_t, bias=bias_cur, out_dtype=out_dtype)
             except (RuntimeError, NotImplementedError, TypeError):
                 pass
-        if a_cur.ndim == 2 and b_cur.ndim == 3 and local_offs is not None:
+        if a_cur.ndim == 2 and b_cur.ndim == 3 and offs_t is not None:
+            if local_offs is None:
+                local_offs = offs_t.tolist()
             out = torch.zeros((int(a_cur.shape[0]), int(b_cur.shape[2])), dtype=out_dtype, device=a_cur.device)
             start = 0
             for exp_idx, end in enumerate(local_offs):
@@ -95,7 +97,7 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
             except (NotImplementedError, RuntimeError):
                 if x.is_floating_point():
                     raise
-        x_cpu = x.detach().to(device=Backend.CPU, dtype=torch.float64)
+        x_cpu = x.detach().to(Backend.CPU).to(torch.float64)
         hist_cpu = torch.histc(x_cpu, bins=bins, min=float(min_val), max=float(max_val))
         target_dev = self._target_device(x.dtype)
         return hist_cpu.to(dtype=x.dtype, device=target_dev)
@@ -158,7 +160,9 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
                         target_dev=comp_dev,
                         cpu_only=cpu_only,
                     )
-                    assert a_loaded is not None
+                    if a_loaded is None:
+                        # No token uses an expert of this worker, so the payload is empty.
+                        a_loaded = torch.empty(req["a_shape"], dtype=name_to_dtype(str(req["a_dtype"])), device=comp_dev)
                     a_cur = a_loaded
                 b_cur, off = self._load_tensor_or_payload_locked(
                     int(b_id) if b_id is not None else None,
@@ -198,6 +202,8 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
                         target_dev=comp_dev,
                         cpu_only=cpu_only,
                     )
+                    assert offs_t is not None
+                    offs_t = offs_t.to(torch.int32).contiguous()
                 return self._exec_grouped_mm_kernel(a_cur, b_cur, offs_t, local_offs, bias_cur, out_dtype)
 
             src_sid = int(a_id) if a_id is not None else (int(b_id) if b_id is not None else None)
