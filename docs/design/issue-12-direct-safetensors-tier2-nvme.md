@@ -53,9 +53,10 @@ For 0-d tensors (read via `get_tensor(name)`) and tensors whose dim-0 is smaller
 New `RpcCommand` members:
 
 - `LOAD_SHARDS`: request body `{"cmd": "LOAD_SHARDS", "shards": [ShardLoadSpec, ...]}` where each spec carries `shard_id`, `path`, `name`, `start`, `end`, `shape`, `dtype`, optional `tier`, optional `hf_*` coordinates, plus standard `storage_id` / `session_id` / `owner_pid`. Workers validate regular-file `.safetensors` (or resolved HF blob) paths and optional `--allowed-load-roots` / `DENSOR_ALLOWED_LOAD_ROOTS`, group specs by resolved file path, open each file **once** per chunk with `safe_open`, perform slicing/casting/Tier-2 file writes **outside `DensorWorker.lock`** (never starving `HEARTBEAT`/`INFO`), and acquire `DensorWorker.lock` only for budget checks and `ShardStore` commits. Missing local files return `{"shard_id": sid, "missing_file": True, "path": path}` so the controller streams only those slices.
+- The worker looks up each file once for each request, not once for each tensor. *Example:* macOS asks the automounter about every path below `/home`, which takes about 100 ms. A Mac worker that gets 146 tensors in four files under `/home/user/.cache` does four lookups.
 - `PREFETCH`: request body `{"cmd": "PREFETCH", "shard_ids": [...]}` deduplicates and bounds Tier-2 shard IDs against Tier-1 `ram_budget` in the worker's background prefetch queue and returns immediately.
 
-Loader dispatch groups specs per worker in bounded chunks (`chunk_size=512`) and issues them in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
+Loader dispatch groups specs per worker in bounded chunks (`chunk_size=512` shards and at most 1 GiB, so that a request from a slow disk also finishes within the 60 s RPC timeout) and issues them in parallel through `ClusterClient.call_rpc`, so controller-side memory stays proportional to header metadata only (~a few MiB even for 60k+ tensors).
 
 ---
 
