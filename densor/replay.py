@@ -84,6 +84,7 @@ class RecordedStep:
     result: torch.Tensor | None = None
     result_bytes: bytes = b""
     thread_id: int = field(default_factory=threading.get_ident)
+    data_dependent_ops: list[str] = field(default_factory=list)
 
     def record(
         self,
@@ -776,6 +777,11 @@ class StepReplay:
                 self._start(cluster, build_trace(self._window))
             except (TraceMismatchError, WorkerError) as exc:
                 self.reason = str(exc)
+                if step.data_dependent_ops:
+                    self.reason += (
+                        f". The step uses {step.data_dependent_ops[0]}, so its commands depend on the data. If this chooses"
+                        " experts, load the model with experts_implementation='grouped_mm' or 'batched_mm'"
+                    )
                 logger.debug("Recorded steps do not start a replay: %s", self.reason)
         if self._recorded >= self.max_record and self._trace is None:
             self._window = []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -87,6 +88,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             self.sweep_freed()
             if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
                 self._flush_cluster()
+                self._note_data_dependent_op(op_name)
             handled, res = fn(*self._align_operands(op_name, overload_name, args))
             if handled:
                 out = res
@@ -148,6 +150,17 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             )
 
 
+    def _note_data_dependent_op(self, op_name: str) -> None:
+        """Tell the recorder of this thread that the size of a result depends on the data.
+
+        Args:
+            op_name: Qualified ATen operator name.
+        """
+        recorder = self._cluster.recorder if self._cluster is not None else None
+        if recorder is not None and recorder.thread_id == threading.get_ident():
+            recorder.data_dependent_ops.append(op_name)
+
+
     def on_fallback(self, op_name: str, overload_name: str, args: tuple[Any, ...]) -> Any:
         """Dispatch an ATen PrivateUse1 operation through native shards or CPU fallback.
 
@@ -183,6 +196,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             self.sweep_freed()
             if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
                 self._flush_cluster()
+                self._note_data_dependent_op(op_name)
             aligned = self._align_operands(op_name, overload_name, args)
             handled, res = self._dispatch_native(op_name, overload_name, aligned)
             if handled:

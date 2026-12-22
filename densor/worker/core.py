@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import itertools
+import socket
 import threading
 import time
 import uuid
@@ -39,6 +41,7 @@ from .hardware import (
     _MPS_UNSUPPORTED_DTYPES,
     _is_oom_error,
 )
+from .host_memory import HostMemoryError
 from .replay import ReplayTrace
 from .store import (
     ShardStore,
@@ -53,6 +56,7 @@ logger = get_logger(__name__)
 _T = TypeVar("_T")
 
 IDLE_RELEASE_MIN_BYTES: int = 1024 * 1024
+CLOSE_TIMEOUT_S: float = 5.0
 
 
 _CONN_COUNTER = itertools.count(1)
@@ -85,6 +89,7 @@ class _WorkerCore:
         *,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
+        ram_reserve: int | None = None,
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.5,
         idle_release_s: float = 1.0,
@@ -113,6 +118,8 @@ class _WorkerCore:
                 default; ``0`` disables Tier-1 offloading).
             ram_budget: Optional Tier-1 host RAM cap in bytes (``None`` uses backend
                 default; ``0`` disables Tier-1 offloading).
+            ram_reserve: Host RAM in bytes that a CUDA worker leaves free for other programs
+                (``None`` uses 2 GiB, or 10% of the RAM if that is less; ``0`` turns the check off).
             default_lease_ttl_s: Default controller session lease TTL in seconds.
             reap_interval_s: Background reaper polling interval in seconds.
             idle_release_s: Idle time in seconds before freed memory returns to the driver.
@@ -211,6 +218,7 @@ class _WorkerCore:
             free_vram=int(free_vram),
             vram_budget=vram_budget,
             ram_budget=ram_budget,
+            ram_reserve=ram_reserve,
             sync_fn=self._sync_device,
             empty_cache_fn=self._empty_cache,
             target_device_fn=self._target_device,
@@ -227,6 +235,8 @@ class _WorkerCore:
         self.lock: threading.RLock = threading.RLock()
         self._conn_tls: threading.local = threading.local()
         self._stop_event: threading.Event = threading.Event()
+        self._clients: dict[socket.socket, threading.Thread] = {}
+        self._clients_lock: threading.Lock = threading.Lock()
         self._reaper_wakeup: threading.Event = threading.Event()
         self._prefetch_queue: deque[int] = deque()
         self._prefetch_queued_set: set[int] = set()
@@ -462,26 +472,91 @@ class _WorkerCore:
                 return added
 
 
-    def close(self) -> None:
-        """Stop background reaper/prefetch threads and release Tier-2 mappings."""
-        self._stop_event.set()
+    def add_client(self, conn: socket.socket) -> bool:
+        """Register the current thread as the server of a client socket.
+
+        Args:
+            conn: Accepted client socket.
+
+        Returns:
+            ``False`` when the worker is closing. The caller must then close the socket and stop.
+        """
+        with self._clients_lock:
+            if self._stop_event.is_set():
+                return False
+            self._clients[conn] = threading.current_thread()
+            return True
+
+
+    def remove_client(self, conn: socket.socket) -> None:
+        """Close a client socket and forget it.
+
+        The lock keeps :meth:`close` from a shutdown of a file number that the system already reused.
+
+        Args:
+            conn: Client socket of the current thread.
+        """
+        with self._clients_lock:
+            self._clients.pop(conn, None)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+
+    def _raise_if_closing(self) -> None:
+        """Stop a long request when the worker is closing.
+
+        Raises:
+            RuntimeError: If :meth:`close` was called.
+        """
+        if self._stop_event.is_set():
+            raise RuntimeError(f"Worker {self.name} is closing")
+
+
+    def close(self, timeout_s: float = CLOSE_TIMEOUT_S) -> bool:
+        """Stop all threads of the worker and release its shards.
+
+        Python can abort the process if a thread still runs torch code when the interpreter shuts down.
+        A second call is safe.
+
+        Args:
+            timeout_s: Time limit in seconds for the complete method.
+
+        Returns:
+            ``True`` if all threads stopped and the store closed.
+        """
+        deadline = time.monotonic() + timeout_s
+        with self._clients_lock:
+            self._stop_event.set()
+            client_threads = list(self._clients.values())
+            for conn in self._clients:
+                with contextlib.suppress(OSError):
+                    conn.shutdown(socket.SHUT_RDWR)
         self._reaper_wakeup.set()
         with self._prefetch_cond:
             self._prefetch_cond.notify_all()
-        if self._reaper_thread.is_alive() and threading.current_thread() is not self._reaper_thread:
-            self._reaper_thread.join(timeout=1.0)
-        if (
-            self._prefetch_thread is not None
-            and self._prefetch_thread.is_alive()
-            and threading.current_thread() is not self._prefetch_thread
-        ):
-            self._prefetch_thread.join(timeout=1.0)
+        self.peer_table.close_all(timeout_s)
         p2p.abort_all_p2p_jobs(cast("DensorWorker", self), "worker closing")
-        self.peer_table.close_all()
-        p2p.join_p2p_jobs(cast("DensorWorker", self), timeout_s=2.0)
         self._http_range_client.close()
-        with self.lock:
+
+        # Client threads start P2P jobs, so they stop first.
+        stopped = p2p.join_threads(client_threads, deadline)
+        stopped &= p2p.join_p2p_jobs(cast("DensorWorker", self), deadline)
+        background = [t for t in (self._reaper_thread, self._prefetch_thread) if t is not None]
+        stopped &= p2p.join_threads(background, deadline)
+        if self.backend != Backend.CPU:
+            # A normal process exit waits for all queued GPU work without a limit.
+            sync = threading.Thread(target=self._drain_device, name="densor-final-sync", daemon=True)
+            sync.start()
+            stopped &= p2p.join_threads([sync], deadline)
+        if not self.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self.store.unlink_tier2_files()
+            return False
+        try:
+            self.replay_traces.clear()
             self.store.close()
+        finally:
+            self.lock.release()
+        return stopped
 
 
     def _current_conn_id(self) -> int | None:
@@ -593,9 +668,15 @@ class _WorkerCore:
         """
         t = self.store.tier0[sid]
         nbytes = self._nbytes(t)
+        cpu_t: torch.Tensor | None = None
         if self.store.tier1_enabled and self.store.fits_in_tier1(nbytes):
             self.store._make_ram_room(nbytes, protect={sid})
-            cpu_t, _ = self.store._to_tier1_tensor(t)
+            try:
+                cpu_t, _ = self.store._to_tier1_tensor(t, protect={sid})
+            except HostMemoryError:
+                if not self.store.tier2_enabled:
+                    raise
+        if cpu_t is not None:
             self.store.tier0.pop(sid, None)
             self.store._discard_tier2_entry(sid)
             self.store.tier1[sid] = cpu_t
@@ -791,7 +872,7 @@ class _WorkerCore:
                 self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER2)
             else:
                 self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-                self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+                self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
             return TierMoveStats()
         target = self._choose_target_tier_locked(nbytes, explicit_tier)
         if target == MemoryTier.TIER2:
@@ -800,7 +881,7 @@ class _WorkerCore:
             return TierMoveStats()
         if target == MemoryTier.TIER1:
             self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-            self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+            self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
             return TierMoveStats()
 
         try:
@@ -817,7 +898,7 @@ class _WorkerCore:
             if self.store.host_tier_enabled and _is_oom_error(exc):
                 if self.store.tier1_enabled and self.store.fits_in_tier1(nbytes):
                     self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-                    self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+                    self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
                 elif self.store.tier2_enabled:
                     self.store.put_tier2(sid, tensor)
                     self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER2)
@@ -1279,11 +1360,12 @@ class _WorkerCore:
 
 
     def _release_gpu_memory_locked(self) -> None:
-        """Run Python GC, synchronize, and flush backend driver allocator caches."""
+        """Run Python GC, synchronize, and flush the caches of the backend driver and of the host memory pool."""
         self._unreleased_bytes = 0
         gc.collect()
         self._sync_device()
         self._empty_cache()
+        self.store.release_host_cache()
         self._sync_device()
 
 
@@ -1305,13 +1387,13 @@ class _WorkerCore:
 
 
     def _release_idle_memory(self) -> bool:
-        """Return freed memory to the driver when the worker is idle.
+        """Return freed memory to the driver and the system when the worker is idle.
 
         Returns:
             ``True`` when a release ran.
         """
         with self.lock:
-            if self._unreleased_bytes < IDLE_RELEASE_MIN_BYTES:
+            if self._unreleased_bytes + self.store.host_idle_bytes() < IDLE_RELEASE_MIN_BYTES:
                 return False
             if time.monotonic() - self._last_activity_mono < self.idle_release_s:
                 return False
@@ -1408,6 +1490,8 @@ class _WorkerCore:
             Dictionary containing ``reaped_sessions``, ``freed_shards``,
             ``freed_bytes``, and ``session_ids``.
         """
+        if self._stop_event.is_set():
+            return {"reaped_sessions": 0, "freed_shards": 0, "freed_bytes": 0, "session_ids": []}
         with self.lock:
             to_reap: list[str] = []
             for sess_id, lease in list(self.sessions.items()):
@@ -1476,11 +1560,25 @@ class _WorkerCore:
 
 
     def _sync_device(self) -> None:
-        """Synchronize the worker's execution backend."""
+        """Wait for all queued GPU work, and let other threads run during the wait."""
         if self.backend == Backend.CUDA:
             torch.cuda.synchronize(self.device)
         elif self.backend == Backend.MPS:
-            torch.mps.synchronize()
+            # torch.mps.synchronize() keeps the GIL. The worker could not answer a heartbeat during a
+            # long prompt, and the controller would treat it as unreachable.
+            event = torch.mps.event.Event()
+            event.record()
+            started = time.perf_counter()
+            while not event.query():
+                time.sleep(min(0.002, 0.00005 + (time.perf_counter() - started) / 50))
+
+
+    def _drain_device(self) -> None:
+        """Wait for all queued GPU work before the worker stops. A failure is only logged."""
+        try:
+            self._sync_device()
+        except Exception as exc:
+            logger.warning("Worker %s could not wait for its GPU work: %s", self.name, exc)
 
 
     def _empty_cache(self) -> None:
@@ -1534,7 +1632,7 @@ class _WorkerCore:
         Args:
             payload: Raw binary RPC payload buffer.
             offset: Byte offset at which this slice begins.
-            nbytes: Byte length of this slice (``0`` when absent).
+            nbytes: Byte length of this slice (``0`` when absent, or when the tensor has no elements).
             shape: Target tensor shape dimensions when present.
             dtype_name: Canonical wire dtype name when present.
             device: Target PyTorch device to move the unpacked tensor onto.
@@ -1542,7 +1640,7 @@ class _WorkerCore:
         Returns:
             Tuple of ``(tensor_or_none, next_offset)``.
         """
-        if nbytes <= 0 or shape is None or dtype_name is None:
+        if shape is None or dtype_name is None or (nbytes <= 0 and 0 not in shape):
             return None, offset
         chunk = payload[offset : offset + nbytes]
         tensor = unpack_tensor(chunk, list(shape), dtype_name).to(device=device)

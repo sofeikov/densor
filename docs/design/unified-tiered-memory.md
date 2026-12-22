@@ -15,7 +15,7 @@ On a heterogeneous cluster combining an Ubuntu workstation (**16 GiB NVIDIA RTX 
 
 Hardware CUDA Unified Virtual Memory (UVM / `cudaMallocManaged`) pages at 4 KB granularity over PCIe on demand, causing severe page-fault thrashing during dense linear algebra and elementwise sweeps. Because Densor owns the shard store and executes every op at tensor granularity inside `DensorWorker.handle()`, Densor can instead provide **software Unified Memory with tensor-granular bulk async DMA paging**:
 - **Tier 0 (Hot VRAM):** `OrderedDict[int, torch.Tensor]` in device VRAM, ordered LRU → MRU.
-- **Tier 1 (Warm Pinned Host RAM):** `dict[int, torch.Tensor]` in page-locked (`pin_memory=True`) host DDR5 RAM on CUDA hosts, enabling full-speed PCIe bulk DMA transfers.
+- **Tier 1 (Warm Pinned Host RAM):** `dict[int, torch.Tensor]` in page-locked host DDR5 RAM on CUDA hosts, enabling full-speed PCIe bulk DMA transfers.
 
 ### Bonus: Automatic Zero-Config ZeRO-Offload
 During `AdamW` training, optimizer state tensors (`exp_avg`, `exp_avg_sq`, `step`) are untouched throughout forward and backward passes. Under LRU eviction, optimizer states naturally age out to Tier-1 pinned RAM while activations and active layer weights occupy Tier-0 VRAM, then promote back once per parameter during `optimizer.step()` — giving automatic ZeRO-Offload behavior with zero user configuration.
@@ -75,10 +75,10 @@ Before moving to Tier-1, `_check_ram_budget(victim_bytes)` verifies `tier1_bytes
 
 On CUDA hosts, instead of `t.to("cpu").pin_memory()` (which allocates pageable host memory first and copies twice), `ShardStore` allocates a single page-locked buffer and performs one non-blocking D2H DMA copy:
 ```python
-dst = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
+dst = self._host_pool.allocate(tuple(tensor.shape), tensor.dtype, nbytes)
 dst.copy_(tensor.detach(), non_blocking=True)
 ```
-If `pin_memory=True` fails (e.g., OS `RLIMIT_MEMLOCK` cap), it logs a one-time warning and falls back to pageable `tensor.detach().to("cpu")`. Multiple evictions in `evict_for_budget` batch their D2H transfers and issue a single `_sync_device()` + `_empty_cache()` at the end of the loop.
+The pool gives blocks with the exact size and keeps a RAM reserve free, see [host-memory-limits.md](host-memory-limits.md). If the driver cannot lock the pages, the pool logs a one-time warning and gives normal host memory. Multiple evictions in `evict_for_budget` batch their D2H transfers and issue a single `_sync_device()` + `_empty_cache()` at the end of the loop.
 
 ### 4.2 Bulk Async H2D Promotion (`ensure_in_vram` / `ensure_many_in_vram`)
 Before executing `UNARY`, `BINARY`, `MM`, `REDUCE`, `INPLACE_INIT`, or `COPY_SHARD`:
@@ -99,7 +99,7 @@ Before executing `UNARY`, `BINARY`, `MM`, `REDUCE`, `INPLACE_INIT`, or `COPY_SHA
 
 ## 5. Telemetry, Profiler & NVML Integration
 
-- **`DensorWorker._info()`**: reports `tier0_used`, `tier0_total`, `tier0_shards`, `tier1_used`, `tier1_total`, `tier1_shards`, `tier1_pinned_bytes`, `tier1_enabled`, `vram_budget`, `ram_budget`, `evictions`, `promotions`, `tier0_to_tier1_bytes`, `tier1_to_tier0_bytes`, `tier1_dma_bytes`, `oom_retries`, and `direct_tier1_allocs`.
+- **`DensorWorker._info()`**: reports `tier0_used`, `tier0_total`, `tier0_shards`, `tier1_used`, `tier1_total`, `tier1_shards`, `tier1_pinned_bytes`, `tier1_enabled`, `vram_budget`, `ram_budget`, `ram_reserve`, `host_pool_bytes`, `evictions`, `promotions`, `tier0_to_tier1_bytes`, `tier1_to_tier0_bytes`, `tier1_dma_bytes`, `oom_retries`, and `direct_tier1_allocs`.
   - When `tier1_enabled` is `True` (default CUDA or explicit `vram_budget`), `tier0_used` reports `tier0_shard_bytes` (so idle leak checks see `0` even with CUDA context overhead) and `tier0_total` reports physical VRAM (or the explicit `vram_budget` cap when explicitly specified).
 - **Per-RPC DMA deltas (`TierMoveStats.to_rpc_fields()`)**: RPC responses include `evicted`, `evictions_delta`, `promotions_delta`, `dma_to_tier1_bytes`, and `dma_to_tier0_bytes`, feeding `WorkerClient.evictions_observed` and `densor.profile()` inline telemetry.
 - **`nvml_shim/state_updater.py` & `densor/smi.py`**: aggregate `total_bytes = tier0_total + tier1_total` and `used_bytes = tier0_used + tier1_used` with top-level summary fields placed within the first 512 bytes (for `shim_overrides.c`'s 4 KiB read buffer), so `nvidia-smi` and `densor-smi` display the unified ~90 GiB pool live.
@@ -111,7 +111,7 @@ Before executing `UNARY`, `BINARY`, `MM`, `REDUCE`, `INPLACE_INIT`, or `COPY_SHA
 
 1. **Unit & Integration (`tests/test_tiered_memory.py`):**
    - `ShardStore` LRU ordering, `protect` sets, batch `ensure_many_in_vram`, zero-byte shard retention, `ram_budget` enforcement, and `MutableMapping` parity.
-   - Mocked CUDA backend defaults (free memory minus the reserve, the `0.85 * total_vram` lower limit, `0.75 * host_ram`), `--vram-budget 0` / `--ram-budget 0` opt-outs, single-copy `pin_memory=True` D2H eviction, and `non_blocking=True` H2D promotion; MPS default skip vs. explicit budget override.
+   - Mocked CUDA backend defaults (free memory minus the reserve, the `0.85 * total_vram` lower limit, `0.75 * host_ram`), `--vram-budget 0` / `--ram-budget 0` opt-outs, single-copy pinned D2H eviction, and `non_blocking=True` H2D promotion; MPS default skip vs. explicit budget override.
    - Pre-op output eviction, `torch.OutOfMemoryError` retry recovery, oversized (`> vram_budget`) direct-to-Tier-1 allocation + ops, `GET`/`GET_SLICE` non-promotion, and `AdamW` ZeRO-Offload parity.
    - Telemetry parity across `densor.cluster_info()`, `densor.profile()`, `densor.print_status()`, `nvml_shim/state_updater.py`, and `densor-smi`.
 2. **Existing Suites & Static Checks:**

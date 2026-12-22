@@ -96,6 +96,8 @@ The normal loop of `transformers` runs, with one warning that tells the reason, 
 
 If the model gives steps that do not fit a trace, `StepReplay` calls the model from Python for all steps. The result is the same. *Example:* a model on `densor:0` without a `device_map` is split evenly over two workers. Its token lookup does not fit a trace ([section 4.2 of step trace replay](0009-step-trace-replay.md)). For replay on several workers, put each weight on one worker with a `device_map`.
 
+Another example is a mixture-of-experts model with `experts_implementation="eager"`, which reads the chosen experts in Python. The default of `transformers` replays ([replay for mixture-of-experts models](moe-replay.md)).
+
 ## 6. Limits
 
 - With `return_dict_in_generate=True`, the `cache` of the result is `None`, because the Python cache does not follow the replayed steps.
@@ -131,6 +133,8 @@ The model does not fit on one device: 40 layers in `bfloat16`, 20.8 GB, on a 16 
 ### 8.1 Sliding windows
 
 The table is from `transformers` 5.27.1 on local CPU workers. The models are small, with random weights and a window of 32 tokens. Each case ran twice: greedy with one row, and sampling with two rows. All tokens are equal to the plain CPU model.
+
+I also ran the three models with a full window (prompt of 40 tokens, 30 new tokens, two rows) on an RTX 5070 Ti, on an M1 Pro, and with two layers on each. All nine runs replayed and gave the same tokens as the CPU.
 
 | Case | Prompt + new tokens | Gemma 2 | Gemma 3 | Mistral |
 |---|---|---|---|---|

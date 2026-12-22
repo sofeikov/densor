@@ -534,7 +534,7 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
             self.assertEqual(resp["count"], 3)
             self.assertGreaterEqual(resp.get("evicted", 0), 2)
 
-            # 2. Stop-on-error halts before executing trailing commands
+            # 2. Stop-on-error halts before executing trailing commands, except FREE
             err_resp, _ = w.handle(
                 {
                     "cmd": RpcCommand.BATCH,
@@ -542,6 +542,7 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
                         {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 10, "shape": [4, 4], "dtype": "float32"},
                         {"cmd": RpcCommand.INPLACE_INIT, "shard_id": 99999, "op": InplaceInitOp.ZERO},
                         {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 11, "shape": [4, 4], "dtype": "float32"},
+                        {"cmd": RpcCommand.FREE, "shard_ids": [3]},
                     ],
                 },
                 b"",
@@ -552,6 +553,8 @@ class AsyncDispatchAndBatchingTests(unittest.TestCase):
             self.assertEqual(err_resp["completed"], 1)
             self.assertIn(10, w.shards)
             self.assertNotIn(11, w.shards)
+            # The controller sends a FREE one time, so it also runs behind a failed command.
+            self.assertNotIn(3, w.shards)
         finally:
             w.close()
 

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
+import os
 import re
 import signal
 import socket
+import sys
 import threading
 from collections.abc import Sequence
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 try:
     import resource as _resource
@@ -38,6 +41,10 @@ from .hardware import (
 from .rpc import DensorWorker, _serve_client
 
 logger = get_logger(__name__)
+
+# ``run_process`` sets this, so that SIGTERM and SIGINT stay ignored until the process ends.
+_process_ends_with_worker: bool = False
+
 
 def _is_loopback_host(host: str) -> bool:
     """Return whether ``host`` resolves syntactically to a loopback interface.
@@ -161,8 +168,17 @@ def _raise_nofile_soft_limit(target_soft: int = _DEFAULT_NOFILE_TARGET) -> tuple
     return new_soft, hard, raised
 
 
+def _ignore_stop_signals() -> None:
+    """Ignore ``SIGTERM`` and ``SIGINT``, so that a further signal cannot stop the cleanup."""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+
+
 def _sigterm_shutdown_handler(signum: int, frame: Any) -> None:
-    """Convert ``SIGTERM`` into ``SystemExit`` so worker ``finally`` blocks close cleanly.
+    """Convert ``SIGTERM`` or ``SIGINT`` into ``SystemExit`` so worker ``finally`` blocks close cleanly.
+
+    The handler ignores both signals before it raises. ``signal.signal`` first runs the handlers of
+    pending signals, so the cleanup itself is too late for this step.
 
     Args:
         signum: Received POSIX signal number.
@@ -172,6 +188,7 @@ def _sigterm_shutdown_handler(signum: int, frame: Any) -> None:
         SystemExit: Always raised to trigger graceful worker cleanup.
     """
     del signum, frame
+    _ignore_stop_signals()
     raise SystemExit(0)
 
 
@@ -207,6 +224,14 @@ def run_worker(
             "--ram-budget",
             envvar="DENSOR_RAM_BUDGET",
             help="Tier-1 host RAM capacity budget (default: 75% of host RAM on CUDA, off on MPS; 0 disables).",
+        ),
+    ] = None,
+    ram_reserve: Annotated[
+        str | None,
+        typer.Option(
+            "--ram-reserve",
+            envvar="DENSOR_RAM_RESERVE",
+            help="Host RAM that a CUDA worker leaves free for other programs (default: 2GiB, or 10% of the RAM if that is less; 0 turns the check off).",
         ),
     ] = None,
     nvme_cache_dir: Annotated[
@@ -396,6 +421,7 @@ def run_worker(
         name: Worker display name; defaults to ``socket.gethostname()`` when omitted.
         vram_budget: Optional Tier-0 VRAM cap string (for example ``"128MiB"``).
         ram_budget: Optional Tier-1 RAM cap string (for example ``"48GiB"``).
+        ram_reserve: Optional host RAM that stays free for other programs (for example ``"4GiB"``).
         nvme_cache_dir: Optional directory path enabling Tier-2 NVMe mmap spill.
         nvme_budget: Optional Tier-2 NVMe capacity cap string (for example ``"256GiB"``).
         nvme_arena_bytes: Optional Tier-2 shared arena file size string (for example ``"256MiB"``).
@@ -426,6 +452,7 @@ def run_worker(
     selected_device = _select_device(device)
     parsed_vram_budget = parse_byte_size(vram_budget) if vram_budget is not None else None
     parsed_ram_budget = parse_byte_size(ram_budget) if ram_budget is not None else None
+    parsed_ram_reserve = parse_byte_size(ram_reserve) if ram_reserve is not None else None
     parsed_nvme_budget = parse_byte_size(nvme_budget) if nvme_budget is not None else None
     parsed_nvme_arena = parse_byte_size(nvme_arena_bytes) if nvme_arena_bytes is not None else None
     effective_nvme_dir = (
@@ -478,6 +505,7 @@ def run_worker(
             device=selected_device,
             vram_budget=parsed_vram_budget,
             ram_budget=parsed_ram_budget,
+            ram_reserve=parsed_ram_reserve,
             nvme_cache_dir=effective_nvme_dir,
             nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
             nvme_arena_bytes=parsed_nvme_arena,
@@ -524,34 +552,37 @@ def run_worker(
     )
 
     is_main = threading.current_thread() is threading.main_thread()
-    prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main else None
-    if is_main:
-        signal.signal(signal.SIGTERM, _sigterm_shutdown_handler)
-    parsed_targets, include_tailscale = parse_rejoin_targets(rejoin_targets, default_port=rejoin_port)
-    announcer: RejoinAnnouncer | None = None
-    if parsed_targets or include_tailscale or rejoin_multicast:
-        announcer = RejoinAnnouncer(
-            worker_name=worker.name,
-            worker_port=effective_advertise_port,
-            instance_id=worker.instance_id,
-            worker_host=effective_advertise_host,
-            targets=parsed_targets,
-            multicast=rejoin_multicast,
-            port=rejoin_port,
-            auth_token=normalized_auth_token,
-            include_tailscale_peers=include_tailscale,
-        )
-        announcer.announce(reason="startup", wake_count=worker.wake_count)
+    previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)} if is_main else {}
     wake_watcher: SleepWakeWatcher | None = None
-    if wake_detect:
-        def _on_wake(reason: str) -> None:
-            count = worker.record_wake(reason)
-            if announcer is not None:
-                announcer.announce(reason=reason, wake_count=count)
-
-        wake_watcher = SleepWakeWatcher(on_wake=_on_wake)
-        wake_watcher.start()
     try:
+        if is_main:
+            signal.signal(signal.SIGTERM, _sigterm_shutdown_handler)
+            # A shell starts a background job with SIGINT ignored. Keep it so.
+            if previous_handlers[signal.SIGINT] is not signal.SIG_IGN:
+                signal.signal(signal.SIGINT, _sigterm_shutdown_handler)
+        parsed_targets, include_tailscale = parse_rejoin_targets(rejoin_targets, default_port=rejoin_port)
+        announcer: RejoinAnnouncer | None = None
+        if parsed_targets or include_tailscale or rejoin_multicast:
+            announcer = RejoinAnnouncer(
+                worker_name=worker.name,
+                worker_port=effective_advertise_port,
+                instance_id=worker.instance_id,
+                worker_host=effective_advertise_host,
+                targets=parsed_targets,
+                multicast=rejoin_multicast,
+                port=rejoin_port,
+                auth_token=normalized_auth_token,
+                include_tailscale_peers=include_tailscale,
+            )
+            announcer.announce(reason="startup", wake_count=worker.wake_count)
+        if wake_detect:
+            def _on_wake(reason: str) -> None:
+                count = worker.record_wake(reason)
+                if announcer is not None:
+                    announcer.announce(reason=reason, wake_count=count)
+
+            wake_watcher = SleepWakeWatcher(on_wake=_on_wake)
+            wake_watcher.start()
         while True:
             conn, _ = srv.accept()
             t = threading.Thread(target=_serve_client, args=(conn, worker), daemon=True)
@@ -559,12 +590,19 @@ def run_worker(
     except (KeyboardInterrupt, SystemExit):
         logger.info("Worker %s shutting down", worker.name)
     finally:
+        if is_main:
+            # After an error from accept(), the first signal can still be pending here. Its handler
+            # ignores the signals and raises, and the cleanup must go on.
+            with contextlib.suppress(SystemExit):
+                _ignore_stop_signals()
+        srv.close()
         if wake_watcher is not None:
             wake_watcher.stop()
-        if is_main and prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-        worker.close()
-        srv.close()
+        if not worker.close():
+            logger.warning("Worker %s did not stop all threads in time", worker.name)
+        if not _process_ends_with_worker:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -578,3 +616,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     return run_typer_cli(app, argv=argv, prog_name="densor-worker")
 
+
+def _exit_process(code: int) -> NoReturn:
+    """End the process without a crash when a thread did not stop.
+
+    Python and the C++ libraries clean up in a normal exit. This can abort the process while another
+    thread runs torch code, so the function skips the cleanup in that case.
+
+    Args:
+        code: Process exit code.
+    """
+    names = [t.name for t in threading.enumerate() if t is not threading.main_thread()]
+    if not names:
+        sys.exit(code)
+    logger.warning("Threads that still run at exit: %s", ", ".join(names))
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            stream.flush()
+    os._exit(code)
+
+
+def run_process() -> NoReturn:
+    """Run the worker CLI as the only job of this process, and end the process."""
+    global _process_ends_with_worker
+    _process_ends_with_worker = True
+    try:
+        code = main()
+    except Exception:
+        logger.exception("Worker stopped after an unexpected error")
+        code = 1
+    _exit_process(code)

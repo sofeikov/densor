@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import threading
 from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -58,16 +57,14 @@ def _run_parallel_send_recv(
         recv_fn: Zero-argument callable performing the receive stream.
 
     Raises:
+        RuntimeError: If the peer table is closed.
         TimeoutError: If the send thread does not terminate within timeout.
         BaseException: First send or receive error.
     """
     send_errors: list[BaseException] = []
-    thread = threading.Thread(
-        target=_parallel_send_worker,
-        args=(table, job, send_fn, send_errors),
-        daemon=True,
-    )
-    thread.start()
+    thread = table.start_helper(_parallel_send_worker, table, job, send_fn, send_errors)
+    if thread is None:
+        raise RuntimeError("P2P peer table is closed")
     recv_exc: BaseException | None = None
     try:
         recv_fn()

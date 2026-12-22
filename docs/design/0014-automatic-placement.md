@@ -139,13 +139,14 @@ The planner must become generic. It has no rule for one model family: it reads t
 
 | Result | Families |
 |---|---|
-| Same tokens | Llama, Mistral, Mistral with a window, Gemma 2, Gemma 3, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba |
-| Error in the planner, normal loop in `densor.generate`: replay does not follow the choice of experts | Mixtral, Qwen3-MoE |
+| Same tokens | Llama, Mistral, Mistral with a window, Gemma 2, Gemma 3, Qwen3, Phi-3, OLMo 2, GPT-2, OPT, GPT-NeoX, Falcon, Mamba, Mixtral, Qwen3-MoE |
 
 Before, the planner gave an error for the three models with a window, on two workers. The errors had two causes, and replay reported the same text for both:
 
 - **Mistral:** the mask of a full window is the same in each step, and it moves from the first worker to the second one. Replay did not accept such a payload ([step trace replay](0009-step-trace-replay.md), section 4.2).
 - **Gemma 2 and Gemma 3:** the test model had a zero in the buffer that multiplies the embeddings, so all hidden states were zero. This error did not depend on the size of the window.
+
+Mixtral and Qwen3-MoE gave an error before the choice of experts stayed on the worker ([replay for mixture-of-experts models](moe-replay.md)). That document also lists other families with experts. The planner uses the `experts_implementation` of the configuration that it gets.
 
 These assumptions remain:
 

@@ -452,6 +452,10 @@ class _WorkerCoreOpsMixin(_WorkerCore):
                         padding_idx=padding_idx if padding_idx >= 0 else None,
                         scale_grad_by_freq=bool(req.get("scale_grad_by_freq", False)),
                     )
+                if bool(req.get("wrap_negative", False)):
+                    # torch has no index kernel for FP8 on the CPU, so the bytes are moved.
+                    rows = x.view(torch.uint8) if x.dtype in FP8_DTYPES else x
+                    return torch.ops.aten.index.Tensor(rows, [*([None] * dim), idx]).view(x.dtype)
                 return torch.index_select(x, dim, idx)
 
             if mode == IndexSelectMode.VOCAB_PARTIAL:

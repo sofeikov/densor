@@ -155,6 +155,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 ### DensorWorker
 
 - Answers `HEARTBEAT` and `INFO` while an operation holds the worker lock. `HEARTBEAT` extends the lease without the lock, so the reaper cannot free the tensors of a live controller after a long operation. `INFO` waits 0.1 s for the lock, then reads the counters without it and returns `"busy": true`.
+- Lets other threads run while it waits for the GPU. On Metal, `torch.mps.synchronize()` keeps the GIL, so no thread could answer during a long operation. The worker records an event and asks for its state again and again, with pauses of 0.05 to 2 ms. *Example:* a prompt of 1,000 tokens needs about 3 s on 10 layers of a 7B model on an M1 Pro. Before, the controller got no answer for 2 s, marked the Mac as unreachable, and connected again after almost each prompt. The new connection also cleared the pause for direct transfers, so workers that cannot reach each other lost 2 s more.
 - Adds `instance_id` (12-hex UUID), `wake_count`, `last_wake_at`, and `record_wake(reason)`.
 - Includes `instance_id`, `wake_count`, and `last_wake_at` in `PING`, `INFO`, and `REGISTER_SESSION` responses. `REGISTER_SESSION` also returns `session_existed` and `existing_shards` so controllers can detect worker restarts.
 - Enables `enable_tcp_keepalive(conn)` on every accepted client socket in `_serve_client()`.

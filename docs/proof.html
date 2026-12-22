@@ -217,6 +217,9 @@ Sun Dec 13 19:31:48 2026
           </table>
         </div>
         <p style="font-size:.9rem;color:var(--muted)">
+          Host RAM on the RTX 5070 Ti machine: <code>2,978 MiB</code> of Tier-1 shards lower the free RAM by <code>3,041 MiB</code>, and all but <code>36 MiB</code> comes back after the free. The pinned allocator of PyTorch took <code>1,024 MiB</code> for <code>518 MiB</code>. <code>Qwen2.5-7B</code> on one worker with <code>--vram-budget 12GiB</code>, so that weights move in each step, needs <code>1,351 ms</code> per token (<code>1,350 ms</code> before).
+        </p>
+        <p style="font-size:.9rem;color:var(--muted)">
           Tier-0 &harr; Tier-1 pinned DDR5 DMA on RTX 5070 Ti (256 MiB shard): <code>118.88 ms</code> evict phase, <code>280.71 ms</code> promote + evict (<strong>3.56 GiB/s</strong> combined DMA). Note: in the v0.2 snapshot, native <code>cuda:0</code> / <code>mps:0</code> Transformer baselines ran in isolated subprocesses due to PyTorch's <code>opt_ready_stream &amp;&amp; opt_parent_stream</code> assertion when <code>PrivateUse1</code> was registered; issue <code>#45</code> fixed same-process co-tenancy via <code>cotenant_run_backward</code> so <code>scripts/benchmark_overhead.py</code> now runs native baselines directly in-process.
         </p>
 
@@ -243,6 +246,9 @@ Sun Dec 13 19:31:48 2026
             </tbody>
           </table>
         </div>
+        <p>
+          <strong>With experts (prototype):</strong> small Mixtral and Qwen3-MoE models with random weights and four layers, on CPU workers with <code>transformers</code> 5.27.1. A decode step needed <code>18</code> round trips on one worker and <code>23</code> on two, and did not replay. A replayed step now needs <code>1</code> and <code>2</code>, and all 44 tokens are equal to <code>transformers</code> on the CPU. This counts messages and is not a measurement of speed. <code>tests/test_step_replay.py</code> checks a model whose chosen experts change during replay.
+        </p>
         <p>
           <strong>With automatic placement (prototype):</strong> <code>densor.plan_placement</code> puts 9 layers of the same 20.8 GB model on the Mac and 31 layers and the head on the RTX. With real weights this needs <code>74&ndash;77 ms</code> per token. CPU offload needs <code>488 ms</code> at its best setting (28 layers on the RTX). Predicted and measured times, with random weights unless noted:
         </p>

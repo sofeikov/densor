@@ -242,16 +242,7 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
 
     def test_cuda_single_copy_pinned_dma_and_fallback(self) -> None:
         """Verify CUDA eviction allocates pinned host memory with single non-blocking copy and handles pin failure."""
-        pin_calls: list[tuple[tuple[int, ...], bool]] = []
         sync_calls = 0
-
-        orig_empty = torch.empty
-
-        def _fake_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
-            pin = bool(kwargs.pop("pin_memory", False))
-            shape = args[0] if (args and isinstance(args[0], (tuple, list))) else tuple(args)
-            pin_calls.append((tuple(int(d) for d in shape), pin))
-            return orig_empty(shape, dtype=kwargs.get("dtype", torch.float32), device=Backend.CPU)
 
         def _fake_sync() -> None:
             nonlocal sync_calls
@@ -266,12 +257,20 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
             sync_fn=_fake_sync,
             target_device_fn=lambda _dt: torch.device(Backend.CPU),
         )
+        pool = store._host_pool
+        assert pool is not None
+        self.enterContext(mock.patch.object(pool, "_record_event", return_value=None))
+        # The mock of ``copy_`` below keeps a block until after the test, so this patch never ends.
+        mock.patch.object(pool, "_unlock_pages").start()
+        self.enterContext(mock.patch.object(pool, "_query_free", return_value=None))
+        # The cleanups run in reverse order, so the store closes before the patches end.
+        self.addCleanup(store.close)
         t1 = torch.full((4, 8), 7.0, dtype=torch.float32)
         t2 = torch.full((4, 8), 8.0, dtype=torch.float32)
         t3 = torch.full((4, 8), 9.0, dtype=torch.float32)
 
         with (
-            mock.patch.object(torch, "empty", side_effect=_fake_empty),
+            mock.patch.object(pool, "_lock_pages") as lock_pages,
             mock.patch.object(torch.Tensor, "copy_", autospec=True) as mock_copy,
         ):
             store.put_tier0(1, t1)
@@ -280,20 +279,15 @@ class BackendPolicyAndMockedCudaTests(unittest.TestCase):
 
         self.assertEqual(store.evictions, 1)
         self.assertEqual(sync_calls, 1)
-        self.assertEqual(pin_calls, [((4, 8), True)])
+        self.assertEqual(lock_pages.call_count, 1)
         self.assertEqual(mock_copy.call_count, 1)
         self.assertTrue(mock_copy.call_args.kwargs.get("non_blocking"))
 
-        # Simulate pin_memory failure -> gracefully falls back to pageable CPU copy without crashing
-        def _fail_pin_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
-            if kwargs.get("pin_memory"):
-                raise RuntimeError("cudaHostAlloc failed: out of locked memory")
-            return orig_empty(*args, **kwargs)
-
-        with mock.patch.object(torch, "empty", side_effect=_fail_pin_empty):
+        # The driver refuses to lock the pages -> the shard stays in normal host memory without a crash
+        with mock.patch.object(pool, "_lock_pages", side_effect=RuntimeError("out of locked memory")):
             mv = store.evict_one_lru()
         self.assertEqual(mv.evictions, 1)
-        self.assertTrue(store._warned_pin_failure)
+        self.assertTrue(pool._warned_unlocked)
 
         # Simulate pinned promotion calling to(device=..., non_blocking=True)
         dev_targets: list[tuple[torch.device, bool]] = []

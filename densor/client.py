@@ -2350,6 +2350,7 @@ class RpcRecorder(Protocol):
     """Receiver of the commands that one thread sends with a ``ClusterClient``."""
 
     thread_id: int
+    data_dependent_ops: list[str]
 
     def record(
         self,

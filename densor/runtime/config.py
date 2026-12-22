@@ -302,6 +302,7 @@ class StorageEntry:
     created_at: float = 0.0
     replicas: dict[ReplicaKey, torch.Tensor] = field(default_factory=dict)
     writes: int = 0
+    next_stage: int | None = None
 
     @property
     def pinned(self) -> bool:
@@ -326,6 +327,23 @@ def _num_elements(shape: tuple[int, ...]) -> int:
     for d in shape:
         n *= d
     return n
+
+
+def _check_index_range(index: torch.Tensor, size: int) -> None:
+    """Check an index that the controller sends to the workers.
+
+    A worker that holds a part of the rows cannot see that no worker holds a row. On CUDA, a wrong
+    index also stops all later work of the process.
+
+    Args:
+        index: Integer CPU tensor.
+        size: Number of rows of the whole source.
+
+    Raises:
+        IndexError: If a value is negative or too large.
+    """
+    if index.numel() and (int(index.min()) < 0 or int(index.max()) >= size):
+        raise IndexError(f"index out of range: the indexes are {int(index.min())} to {int(index.max())}, and the size is {size}")
 
 
 def _dtype_nbytes(dtype_name: str) -> int:
