@@ -42,7 +42,7 @@ All steps share one deadline. The default is the constant `CLOSE_TIMEOUT_S`, 5 s
 2. Mark the peer table closed. New P2P jobs then fail. Shut down all peer sockets, and only then take the send locks. Abort the P2P jobs.
 3. Close the HTTP client. This shuts down the connections in use and stops the retries.
 4. Join the client threads. Then join the P2P job threads and their helper threads. Client threads start P2P jobs, so they must stop first. Then join the reaper and the prefetch thread.
-5. Wait for the queued GPU work in a separate thread. A normal process exit waits for this work without a limit. If the work does not end in time, the thread is still alive at the exit, and the process leaves through `os._exit` (see below). On Metal the thread polls an event, because `torch.mps.synchronize()` keeps the GIL.
+5. Wait for the queued GPU work in a separate thread. A normal process exit waits for this work without a limit. If the work does not end in time, the thread is still alive at the exit, and the process leaves through `os._exit` (see below). On Metal a worker always waits by polling an event, because `torch.mps.synchronize()` keeps the GIL.
 6. Take `worker.lock` with the time that remains. Clear the replay traces and close the store. If the lock is not free, delete the Tier-2 files but keep their memory maps, because a thread can still use them.
 
 `close()` returns `True` only if all threads stopped and the store closed. A second call is safe.

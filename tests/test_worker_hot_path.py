@@ -449,3 +449,22 @@ def test_benchmark_decode_helpers() -> None:
     other = bench.summarize_steps(place.EVEN, [9], [1.0, 1.0])
     assert bench.find_token_mismatches([result, result]) == []
     assert bench.find_token_mismatches([result, other]) == [place.EVEN]
+
+
+def test_wait_for_metal_lets_other_threads_run() -> None:
+    """The worker polls an event, because ``torch.mps.synchronize()`` stops all other threads."""
+    worker = DensorWorker("w", torch.device("cpu"))
+    event = mock.Mock()
+    event.query.side_effect = [False, False, True]
+    try:
+        with (
+            mock.patch.object(worker, "backend", Backend.MPS),
+            mock.patch.object(torch.mps.event, "Event", return_value=event),
+            mock.patch.object(torch.mps, "synchronize", side_effect=AssertionError("keeps the GIL")),
+            mock.patch("time.sleep") as sleep,
+        ):
+            worker._sync_device()
+    finally:
+        worker.close()
+    event.record.assert_called_once_with()
+    assert (event.query.call_count, sleep.call_count) == (3, 2)

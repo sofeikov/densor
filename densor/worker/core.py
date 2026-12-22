@@ -1560,24 +1560,23 @@ class _WorkerCore:
 
 
     def _sync_device(self) -> None:
-        """Synchronize the worker's execution backend."""
+        """Wait for all queued GPU work, and let other threads run during the wait."""
         if self.backend == Backend.CUDA:
             torch.cuda.synchronize(self.device)
         elif self.backend == Backend.MPS:
-            torch.mps.synchronize()
+            # torch.mps.synchronize() keeps the GIL. The worker could not answer a heartbeat during a
+            # long prompt, and the controller would treat it as unreachable.
+            event = torch.mps.event.Event()
+            event.record()
+            started = time.perf_counter()
+            while not event.query():
+                time.sleep(min(0.002, 0.00005 + (time.perf_counter() - started) / 50))
 
 
     def _drain_device(self) -> None:
-        """Wait for all queued GPU work, and let other threads run during the wait."""
+        """Wait for all queued GPU work before the worker stops. A failure is only logged."""
         try:
-            if self.backend != Backend.MPS:
-                self._sync_device()
-                return
-            # torch.mps.synchronize() keeps the GIL, so close() could not stop at its deadline.
-            event = torch.mps.event.Event()
-            event.record()
-            while not event.query():
-                time.sleep(0.002)
+            self._sync_device()
         except Exception as exc:
             logger.warning("Worker %s could not wait for its GPU work: %s", self.name, exc)
 
