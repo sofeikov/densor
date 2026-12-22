@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .. import protocol, transport
@@ -28,6 +29,18 @@ _MAX_ABORT_CACHE: int = 2048
 _HANDSHAKE_TIMEOUT_S: float = 5.0
 
 
+def _shutdown_socket_quietly(sock: socket.socket) -> None:
+    """Shut down a socket to wake its threads, and ignore a socket that is already closed.
+
+    Args:
+        sock: Socket handle to shut down.
+    """
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def _close_socket_quietly(sock: socket.socket, *, shutdown: bool = False) -> None:
     """Close a socket while suppressing expected teardown ``OSError`` exceptions.
 
@@ -36,10 +49,7 @@ def _close_socket_quietly(sock: socket.socket, *, shutdown: bool = False) -> Non
         shutdown: Whether to attempt ``SHUT_RDWR`` before closing to unblock readers.
     """
     if shutdown:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        _shutdown_socket_quietly(sock)
     try:
         sock.close()
     except OSError:
@@ -99,24 +109,33 @@ class PeerLink:
         self._reconnect_attempts: int = 0
         self._next_retry_mono: float = 0.0
 
-    def close(self) -> None:
+    def shutdown(self) -> None:
+        """Mark the link closed and wake a thread that waits for the peer."""
+        self._closed = True
+        for active in (self._handshake_sock, self.sock):
+            if active is not None:
+                _shutdown_socket_quietly(active)
+
+    def close(self, timeout_s: float = -1) -> None:
         """Close the underlying socket, if open.
 
         A thread can hold ``send_lock`` while it waits for a peer that does not answer. The shutdown
         wakes that thread, so that this method does not wait for the socket timeout.
+
+        Args:
+            timeout_s: Time limit for ``send_lock``, or ``-1`` for no limit. After the limit, the thread
+                that holds the lock closes the socket.
         """
-        self._closed = True
-        for active in (self._handshake_sock, self.sock):
-            if active is not None:
-                try:
-                    active.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-        with self.send_lock:
+        self.shutdown()
+        if not self.send_lock.acquire(timeout=timeout_s):
+            return
+        try:
             sock = self.sock
             self.sock = None
             if sock is not None:
                 _close_socket_quietly(sock, shutdown=True)
+        finally:
+            self.send_lock.release()
 
     def _connect_locked(self) -> socket.socket:
         """Dial the peer with keepalive and bounded connect timeout, then handshake.
@@ -329,6 +348,7 @@ class PeerTable:
         self.compression: WireCompression = compression
         self.disabled: bool = p2p_disabled()
         self._closed: bool = False
+        self._helpers: list[threading.Thread] = []
         self.stats: dict[str, int] = {
             "bytes_sent": 0,
             "bytes_received": 0,
@@ -338,6 +358,34 @@ class PeerTable:
             "jobs_failed": 0,
             "handshake_failures": 0,
         }
+
+    def start_helper(self, target: Callable[..., None], *args: Any) -> threading.Thread | None:
+        """Start a helper thread that ``join_p2p_jobs`` can join.
+
+        Args:
+            target: Function to run.
+            *args: Arguments of ``target``.
+
+        Returns:
+            Started thread, or ``None`` when the table is closed.
+        """
+        with self.lock:
+            if self._closed:
+                return None
+            thread = threading.Thread(target=target, args=args, daemon=True)
+            self._helpers = [t for t in self._helpers if t.is_alive()]
+            self._helpers.append(thread)
+            thread.start()
+        return thread
+
+    def helper_threads(self) -> list[threading.Thread]:
+        """Return the helper threads that can still run.
+
+        Returns:
+            Copy of the helper thread list.
+        """
+        with self.lock:
+            return list(self._helpers)
 
     def _record_early_abort_locked(self, job_id: str, message: str) -> None:
         """Record an early or overflow abort under ``self.lock``.
@@ -438,11 +486,18 @@ class PeerTable:
             _close_socket_quietly(sock, shutdown=True)
         status = self.status()
         if not self.disabled and peers:
-            threading.Thread(target=self._warm_links, daemon=True).start()
+            self.start_helper(self._warm_links)
         return {"ok": True, **status}
 
-    def close_all(self) -> None:
-        """Abort active jobs and close all outbound and inbound peer sockets."""
+    def close_all(self, timeout_s: float = 5.0) -> None:
+        """Abort active jobs, close the outbound links, and shut down the inbound sockets.
+
+        The thread that serves an inbound socket closes it.
+
+        Args:
+            timeout_s: Total time limit in seconds for the send locks of the links.
+        """
+        deadline = time.monotonic() + timeout_s
         with self.lock:
             self._closed = True
             links = list(self.links.values())
@@ -457,10 +512,12 @@ class PeerTable:
             self._abort_notified.clear()
         for job in jobs:
             job.abort("worker closing")
-        for link in links:
-            link.close()
         for sock in inbound:
-            _close_socket_quietly(sock, shutdown=True)
+            _shutdown_socket_quietly(sock)
+        for link in links:
+            link.shutdown()
+        for link in links:
+            link.close(max(0.0, deadline - time.monotonic()))
 
     def _warm_links(self) -> None:
         """Best-effort background connection establishment for configured peers."""
@@ -586,9 +643,14 @@ class PeerTable:
 
         Returns:
             Registered :class:`P2PJob`.
+
+        Raises:
+            RuntimeError: If the table is closed.
         """
         job = P2PJob(job_id, timeout_s, peer_ids)
         with self.lock:
+            if self._closed:
+                raise RuntimeError("P2P peer table is closed")
             early_abort = self._early_aborts.pop(job_id, None)
             if early_abort is not None:
                 self.pending.pop(job_id, None)
@@ -716,11 +778,7 @@ class PeerTable:
         if job is not None:
             job.abort(error)
         for peer_id in peers_to_notify:
-            threading.Thread(
-                target=self._send_abort,
-                args=(peer_id, job_id, error),
-                daemon=True,
-            ).start()
+            self.start_helper(self._send_abort, peer_id, job_id, error)
 
     def _send_abort(self, peer_id: int, job_id: str, error: str) -> None:
         """Best-effort send of one ABORT frame to a peer.
@@ -775,6 +833,8 @@ class PeerTable:
     def serve_inbound(self, sock: socket.socket, hello: dict[str, Any]) -> None:
         """Validate a peer handshake and consume frames from an inbound peer connection.
 
+        The caller closes ``sock``.
+
         Args:
             sock: Accepted TCP socket.
             hello: First decoded frame containing ``PEER_HELLO`` metadata.
@@ -785,7 +845,6 @@ class PeerTable:
         """
         if str(hello.get("cmd")) != PeerFrameKind.HELLO.value:
             self._send_handshake_rejection(sock, "Expected PEER_HELLO handshake frame")
-            _close_socket_quietly(sock)
             raise ValueError("Expected PEER_HELLO handshake frame")
 
         conn_epoch: int
@@ -830,7 +889,6 @@ class PeerTable:
 
         if err_msg is not None:
             self._send_handshake_rejection(sock, err_msg)
-            _close_socket_quietly(sock)
             raise ValueError(err_msg)
 
         try:
@@ -862,4 +920,3 @@ class PeerTable:
                     socks.discard(sock)
                     if not socks:
                         self._inbound_socks.pop((peer_id, conn_epoch), None)
-            _close_socket_quietly(sock)

@@ -723,7 +723,10 @@ def benchmark_tier_dma(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
             srv.close()
         except OSError:
             pass
-        densor.connect(endpoints)
+        try:
+            densor.connect(endpoints)
+        finally:
+            worker.close()
 
 
 def _log_summary(report: dict[str, Any]) -> None:

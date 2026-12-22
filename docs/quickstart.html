@@ -147,8 +147,11 @@ chmod +x build.sh densor-smi
 # Or run the exact same proof from Ubuntu:
 ssh "$DENSOR_REMOTE" 'cd ~/densor &amp;&amp; .venv/bin/python scripts/prove_allocation.py'
 
-# Stop all workers and the SSH tunnel:
+# Stop all workers and the SSH tunnel (waits until the worker processes are gone):
 ./scripts/stop_cluster.sh</code></pre>
+        <p>
+          On <code>SIGTERM</code> or <code>Ctrl+C</code>, a worker closes its connections, stops its threads, and deletes its Tier-2 files. This takes at most about 5 s. A request that runs at that time loses its reply. The exit code is <code>0</code> for a requested stop, <code>1</code> for an unexpected error, and <code>2</code> for a bad command line. If a GPU operation does not end in time, the worker logs the threads that still run and exits without the normal cleanup of Python. <code>stop_cluster.sh</code> sends <code>SIGKILL</code> to a worker that still runs after 10 s.
+        </p>
 
         <h2 id="discovery">Worker discovery order</h2>
         <ol>

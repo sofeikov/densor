@@ -266,6 +266,7 @@ class Tier2ArenaPool:
         self._lock: threading.Lock = threading.Lock()
         self._next_arena_id: int = 0
         self._arenas: list[Tier2Arena] = []
+        self._closed: bool = False
 
     def allocate_slice(self, nbytes: int, *, fallocate: bool = False) -> tuple[Tier2Arena, int, int]:
         """Reserve an aligned byte slice from an existing or newly created arena.
@@ -279,12 +280,15 @@ class Tier2ArenaPool:
 
         Raises:
             ValueError: If ``nbytes`` is not positive.
+            RuntimeError: If the pool is closed.
             OSError: If backing file creation, mapping, or block reservation fails.
         """
         aligned_size = _align_up(nbytes)
         if aligned_size <= 0:
             raise ValueError(f"nbytes must be > 0, got {nbytes}")
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Tier-2 arena pool is closed")
             if aligned_size <= self.arena_bytes:
                 for arena in reversed(self._arenas):
                     offset = arena.allocate(aligned_size)
@@ -402,10 +406,25 @@ class Tier2ArenaPool:
     def close(self) -> None:
         """Close and unlink every active arena file owned by this pool."""
         with self._lock:
+            self._closed = True
             arenas = self._arenas
             self._arenas = []
             for arena in arenas:
                 arena.close(unlink=True)
+
+    def unlink_files(self) -> None:
+        """Delete all arena files, but keep their memory maps for threads that still use them."""
+        self._closed = True
+        locked = self._lock.acquire(timeout=0.5)
+        try:
+            for arena in list(self._arenas):
+                try:
+                    arena.path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        finally:
+            if locked:
+                self._lock.release()
 
 @dataclass(frozen=True)
 class TierMoveStats:
@@ -1281,6 +1300,11 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             self._discard_tier2_entry(sid, unlink=True)
         if self._tier2_pool is not None:
             self._tier2_pool.close()
+
+    def unlink_tier2_files(self) -> None:
+        """Delete the Tier-2 files without the worker lock, for a close that timed out."""
+        if self._tier2_pool is not None:
+            self._tier2_pool.unlink_files()
 
     def put_tier2(self, sid: int, tensor: torch.Tensor) -> None:
         """Store or replace ``sid`` directly in Tier-2 NVMe mmap storage.

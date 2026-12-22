@@ -449,6 +449,7 @@ class DensorWorker(
                 )
                 agg_stats: dict[str, int] = {}
                 for idx, sub_req in enumerate(commands):
+                    self._raise_if_closing()
                     if not isinstance(sub_req, dict) or "cmd" not in sub_req:
                         raise ValueError(f"BATCH entry {idx} must be a dict with 'cmd'")
                     try:
@@ -1546,6 +1547,9 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
         conn: Accepted client TCP socket.
         worker: Target :class:`DensorWorker` instance handling requests.
     """
+    if not worker.add_client(conn):
+        conn.close()
+        return
     conn_id = next(_CONN_COUNTER)
     worker._conn_tls.conn_id = conn_id
     peer_connection = False
@@ -1564,7 +1568,7 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
         authenticated = worker.auth_token is None
         poll_seconds = _replay_poll_seconds() if hasattr(select, "poll") else 0.0
         poll_next = False
-        while True:
+        while not worker._stop_event.is_set():
             if poll_next:
                 _poll_until_readable(conn, poll_seconds)
             try:
@@ -1678,8 +1682,5 @@ def _serve_client(conn: socket.socket, worker: DensorWorker) -> None:
             except Exception:
                 pass
         worker._conn_tls.conn_id = None
-        try:
-            conn.close()
-        except OSError:
-            pass
+        worker.remove_client(conn)
 

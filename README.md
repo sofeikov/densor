@@ -322,7 +322,8 @@ ssh "$DENSOR_REMOTE" '~/densor/nvml_shim/densor-smi'
 #   env: DENSOR_P2P_CHUNK_BYTES, DENSOR_P2P_TIMEOUT_S, DENSOR_P2P_ALGO=ring|tree
 #   Python controller helpers: densor.collectives.{all_gather,all_reduce,reduce_scatter,send_shard,recv_shard,reshard_shard}
 
-# Stop workers and SSH tunnel when finished
+# Stop workers and SSH tunnel when finished. The script waits until the worker processes are gone.
+# On SIGTERM a worker stops its threads, deletes its Tier-2 files, and exits with code 0 after about 5 s at most.
 ./scripts/stop_cluster.sh
 ```
 

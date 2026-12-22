@@ -179,8 +179,7 @@ class TestLLMOpsAndStrict(unittest.TestCase):
             except OSError:
                 pass
         for w in cls._workers:
-            w._stop_event.set()
-            w._reaper_wakeup.set()
+            w.close()
         cls._servers.clear()
         cls._workers.clear()
 

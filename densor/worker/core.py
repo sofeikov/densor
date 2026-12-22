@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import itertools
+import socket
 import threading
 import time
 import uuid
@@ -53,6 +55,7 @@ logger = get_logger(__name__)
 _T = TypeVar("_T")
 
 IDLE_RELEASE_MIN_BYTES: int = 1024 * 1024
+CLOSE_TIMEOUT_S: float = 5.0
 
 
 _CONN_COUNTER = itertools.count(1)
@@ -227,6 +230,8 @@ class _WorkerCore:
         self.lock: threading.RLock = threading.RLock()
         self._conn_tls: threading.local = threading.local()
         self._stop_event: threading.Event = threading.Event()
+        self._clients: dict[socket.socket, threading.Thread] = {}
+        self._clients_lock: threading.Lock = threading.Lock()
         self._reaper_wakeup: threading.Event = threading.Event()
         self._prefetch_queue: deque[int] = deque()
         self._prefetch_queued_set: set[int] = set()
@@ -462,26 +467,91 @@ class _WorkerCore:
                 return added
 
 
-    def close(self) -> None:
-        """Stop background reaper/prefetch threads and release Tier-2 mappings."""
-        self._stop_event.set()
+    def add_client(self, conn: socket.socket) -> bool:
+        """Register the current thread as the server of a client socket.
+
+        Args:
+            conn: Accepted client socket.
+
+        Returns:
+            ``False`` when the worker is closing. The caller must then close the socket and stop.
+        """
+        with self._clients_lock:
+            if self._stop_event.is_set():
+                return False
+            self._clients[conn] = threading.current_thread()
+            return True
+
+
+    def remove_client(self, conn: socket.socket) -> None:
+        """Close a client socket and forget it.
+
+        The lock keeps :meth:`close` from a shutdown of a file number that the system already reused.
+
+        Args:
+            conn: Client socket of the current thread.
+        """
+        with self._clients_lock:
+            self._clients.pop(conn, None)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+
+    def _raise_if_closing(self) -> None:
+        """Stop a long request when the worker is closing.
+
+        Raises:
+            RuntimeError: If :meth:`close` was called.
+        """
+        if self._stop_event.is_set():
+            raise RuntimeError(f"Worker {self.name} is closing")
+
+
+    def close(self, timeout_s: float = CLOSE_TIMEOUT_S) -> bool:
+        """Stop all threads of the worker and release its shards.
+
+        Python can abort the process if a thread still runs torch code when the interpreter shuts down.
+        A second call is safe.
+
+        Args:
+            timeout_s: Time limit in seconds for the complete method.
+
+        Returns:
+            ``True`` if all threads stopped and the store closed.
+        """
+        deadline = time.monotonic() + timeout_s
+        with self._clients_lock:
+            self._stop_event.set()
+            client_threads = list(self._clients.values())
+            for conn in self._clients:
+                with contextlib.suppress(OSError):
+                    conn.shutdown(socket.SHUT_RDWR)
         self._reaper_wakeup.set()
         with self._prefetch_cond:
             self._prefetch_cond.notify_all()
-        if self._reaper_thread.is_alive() and threading.current_thread() is not self._reaper_thread:
-            self._reaper_thread.join(timeout=1.0)
-        if (
-            self._prefetch_thread is not None
-            and self._prefetch_thread.is_alive()
-            and threading.current_thread() is not self._prefetch_thread
-        ):
-            self._prefetch_thread.join(timeout=1.0)
+        self.peer_table.close_all(timeout_s)
         p2p.abort_all_p2p_jobs(cast("DensorWorker", self), "worker closing")
-        self.peer_table.close_all()
-        p2p.join_p2p_jobs(cast("DensorWorker", self), timeout_s=2.0)
         self._http_range_client.close()
-        with self.lock:
+
+        # Client threads start P2P jobs, so they stop first.
+        stopped = p2p.join_threads(client_threads, deadline)
+        stopped &= p2p.join_p2p_jobs(cast("DensorWorker", self), deadline)
+        background = [t for t in (self._reaper_thread, self._prefetch_thread) if t is not None]
+        stopped &= p2p.join_threads(background, deadline)
+        if self.backend != Backend.CPU:
+            # A normal process exit waits for all queued GPU work without a limit.
+            sync = threading.Thread(target=self._drain_device, name="densor-final-sync", daemon=True)
+            sync.start()
+            stopped &= p2p.join_threads([sync], deadline)
+        if not self.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self.store.unlink_tier2_files()
+            return False
+        try:
+            self.replay_traces.clear()
             self.store.close()
+        finally:
+            self.lock.release()
+        return stopped
 
 
     def _current_conn_id(self) -> int | None:
@@ -1408,6 +1478,8 @@ class _WorkerCore:
             Dictionary containing ``reaped_sessions``, ``freed_shards``,
             ``freed_bytes``, and ``session_ids``.
         """
+        if self._stop_event.is_set():
+            return {"reaped_sessions": 0, "freed_shards": 0, "freed_bytes": 0, "session_ids": []}
         with self.lock:
             to_reap: list[str] = []
             for sess_id, lease in list(self.sessions.items()):
@@ -1481,6 +1553,21 @@ class _WorkerCore:
             torch.cuda.synchronize(self.device)
         elif self.backend == Backend.MPS:
             torch.mps.synchronize()
+
+
+    def _drain_device(self) -> None:
+        """Wait for all queued GPU work, and let other threads run during the wait."""
+        try:
+            if self.backend != Backend.MPS:
+                self._sync_device()
+                return
+            # torch.mps.synchronize() keeps the GIL, so close() could not stop at its deadline.
+            event = torch.mps.event.Event()
+            event.record()
+            while not event.query():
+                time.sleep(0.002)
+        except Exception as exc:
+            logger.warning("Worker %s could not wait for its GPU work: %s", self.name, exc)
 
 
     def _empty_cache(self) -> None:

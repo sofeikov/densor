@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
+import os
 import re
 import signal
 import socket
+import sys
 import threading
 from collections.abc import Sequence
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 try:
     import resource as _resource
@@ -38,6 +41,10 @@ from .hardware import (
 from .rpc import DensorWorker, _serve_client
 
 logger = get_logger(__name__)
+
+# ``run_process`` sets this, so that SIGTERM and SIGINT stay ignored until the process ends.
+_process_ends_with_worker: bool = False
+
 
 def _is_loopback_host(host: str) -> bool:
     """Return whether ``host`` resolves syntactically to a loopback interface.
@@ -524,34 +531,34 @@ def run_worker(
     )
 
     is_main = threading.current_thread() is threading.main_thread()
-    prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main else None
-    if is_main:
-        signal.signal(signal.SIGTERM, _sigterm_shutdown_handler)
-    parsed_targets, include_tailscale = parse_rejoin_targets(rejoin_targets, default_port=rejoin_port)
-    announcer: RejoinAnnouncer | None = None
-    if parsed_targets or include_tailscale or rejoin_multicast:
-        announcer = RejoinAnnouncer(
-            worker_name=worker.name,
-            worker_port=effective_advertise_port,
-            instance_id=worker.instance_id,
-            worker_host=effective_advertise_host,
-            targets=parsed_targets,
-            multicast=rejoin_multicast,
-            port=rejoin_port,
-            auth_token=normalized_auth_token,
-            include_tailscale_peers=include_tailscale,
-        )
-        announcer.announce(reason="startup", wake_count=worker.wake_count)
+    previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)} if is_main else {}
     wake_watcher: SleepWakeWatcher | None = None
-    if wake_detect:
-        def _on_wake(reason: str) -> None:
-            count = worker.record_wake(reason)
-            if announcer is not None:
-                announcer.announce(reason=reason, wake_count=count)
-
-        wake_watcher = SleepWakeWatcher(on_wake=_on_wake)
-        wake_watcher.start()
     try:
+        if is_main:
+            signal.signal(signal.SIGTERM, _sigterm_shutdown_handler)
+        parsed_targets, include_tailscale = parse_rejoin_targets(rejoin_targets, default_port=rejoin_port)
+        announcer: RejoinAnnouncer | None = None
+        if parsed_targets or include_tailscale or rejoin_multicast:
+            announcer = RejoinAnnouncer(
+                worker_name=worker.name,
+                worker_port=effective_advertise_port,
+                instance_id=worker.instance_id,
+                worker_host=effective_advertise_host,
+                targets=parsed_targets,
+                multicast=rejoin_multicast,
+                port=rejoin_port,
+                auth_token=normalized_auth_token,
+                include_tailscale_peers=include_tailscale,
+            )
+            announcer.announce(reason="startup", wake_count=worker.wake_count)
+        if wake_detect:
+            def _on_wake(reason: str) -> None:
+                count = worker.record_wake(reason)
+                if announcer is not None:
+                    announcer.announce(reason=reason, wake_count=count)
+
+            wake_watcher = SleepWakeWatcher(on_wake=_on_wake)
+            wake_watcher.start()
         while True:
             conn, _ = srv.accept()
             t = threading.Thread(target=_serve_client, args=(conn, worker), daemon=True)
@@ -559,12 +566,17 @@ def run_worker(
     except (KeyboardInterrupt, SystemExit):
         logger.info("Worker %s shutting down", worker.name)
     finally:
+        # A second signal must not stop the cleanup.
+        for sig in previous_handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        srv.close()
         if wake_watcher is not None:
             wake_watcher.stop()
-        if is_main and prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-        worker.close()
-        srv.close()
+        if not worker.close():
+            logger.warning("Worker %s did not stop all threads in time", worker.name)
+        if not _process_ends_with_worker:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -578,3 +590,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     return run_typer_cli(app, argv=argv, prog_name="densor-worker")
 
+
+def _exit_process(code: int) -> NoReturn:
+    """End the process without a crash when a thread did not stop.
+
+    Python and the C++ libraries clean up in a normal exit. This can abort the process while another
+    thread runs torch code, so the function skips the cleanup in that case.
+
+    Args:
+        code: Process exit code.
+    """
+    names = [t.name for t in threading.enumerate() if t is not threading.main_thread()]
+    if not names:
+        sys.exit(code)
+    logger.warning("Threads that still run at exit: %s", ", ".join(names))
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            stream.flush()
+    os._exit(code)
+
+
+def run_process() -> NoReturn:
+    """Run the worker CLI as the only job of this process, and end the process."""
+    global _process_ends_with_worker
+    _process_ends_with_worker = True
+    try:
+        code = main()
+    except Exception:
+        logger.exception("Worker stopped after an unexpected error")
+        code = 1
+    _exit_process(code)

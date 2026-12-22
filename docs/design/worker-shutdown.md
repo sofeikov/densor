@@ -42,7 +42,8 @@ All steps share one deadline. The default is the constant `CLOSE_TIMEOUT_S`, 5 s
 2. Mark the peer table closed. New P2P jobs then fail. Shut down all peer sockets, and only then take the send locks. Abort the P2P jobs.
 3. Close the HTTP client. This shuts down the connections in use and stops the retries.
 4. Join the client threads. Then join the P2P job threads and their helper threads. Client threads start P2P jobs, so they must stop first. Then join the reaper and the prefetch thread.
-5. Take `worker.lock` with the time that remains. Clear the replay traces and close the store. If the lock is not free, delete the Tier-2 files but keep their memory maps, because a thread can still use them.
+5. Wait for the queued GPU work in a separate thread. A normal process exit waits for this work without a limit. If the work does not end in time, the thread is still alive at the exit, and the process leaves through `os._exit` (see below). On Metal the thread polls an event, because `torch.mps.synchronize()` keeps the GIL.
+6. Take `worker.lock` with the time that remains. Clear the replay traces and close the store. If the lock is not free, delete the Tier-2 files but keep their memory maps, because a thread can still use them.
 
 `close()` returns `True` only if all threads stopped and the store closed. A second call is safe.
 
@@ -72,12 +73,16 @@ One replay segment is short, and that path is hot, so it has no extra check.
 | `0` | The stop was requested. A warning in the log names the threads that did not stop, if any. |
 | `1` | An unexpected error, for example `accept()` failed. |
 | `2` | Bad command line. |
-| `143` | `SIGTERM` arrived before the worker existed. |
+| `143` | `SIGTERM` arrived before the worker was ready. |
 
 ### Callers
 
 - `LocalCluster` shuts down each listener before it closes it, because `close()` alone does not wake `accept()` on Linux. It joins the accept threads and closes all workers against one shared deadline.
 - `scripts/stop_cluster.sh` waits for the old worker processes, at most 10 s, and only then sends `SIGKILL`. A new CUDA worker reads the free VRAM once at start. If the old process still exists, the new worker gets a budget that is too small.
+
+## Measurement
+
+A Metal worker (Apple M1 Pro) got about 6,000 products of two 2048 x 2048 matrices without a wait, and then `SIGTERM`. The old code needed 26 s to exit, because the exit waits for the queue. The new code needs 5 s.
 
 ## Limits
 
@@ -103,6 +108,7 @@ There are no changes to the wire format and no new options. `close()` had no res
 - A real worker process with busy clients and a Tier-2 file gets `SIGTERM` more than once. It returns 0, prints no abort message, and leaves an empty cache directory.
 - `close()` stops idle clients, a client in the replay poll, and a client that cannot send its reply.
 - `close()` returns `False` in time when another thread holds `worker.lock`, and a second call then succeeds.
+- `close()` returns `False` in time when the queued GPU work does not end.
 - An HTTP load from a server that never answers stops in less than 1 s.
 - A P2P job with a peer that never answers stops in less than 1 s, and a new job fails.
 - An error from `accept()` closes the worker and gives exit code 1. A live thread selects `os._exit`.

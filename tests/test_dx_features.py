@@ -92,6 +92,8 @@ class _ClusterTestBase(unittest.TestCase):
             densor.RUNTIME._cluster = None
         for srv in cls._servers:
             srv.close()
+        for worker in cls._workers:
+            worker.close()
         cls._servers.clear()
         cls._workers.clear()
 
