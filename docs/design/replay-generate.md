@@ -1,0 +1,78 @@
+# Trace Replay for `model.generate()`
+
+- **Related:** [step trace replay](0009-step-trace-replay.md), [#9](https://github.com/sofeikov/densor/issues/9)
+- **Scope:** run the decode steps of a `transformers` generation call with `StepReplay`, with greedy decoding, sampling, logits processors, stopping criteria, and streaming.
+
+## 1. Problem
+
+`StepReplay` needs a decoding loop that the user writes. Most programs call `model.generate()`. `StepReplay` also cannot sample: the controller chooses the token, so no response of a worker contains it, and the steps do not fit a trace.
+
+## 2. API
+
+```python
+inputs = tok("The capital of France is", return_tensors="pt")
+out = densor.generate(model, **inputs, max_new_tokens=128, do_sample=True, streamer=streamer)
+```
+
+`densor.generate(model, ...)` takes the arguments of `model.generate()` and returns the same result on the CPU. It calls `model.generate(custom_generate=densor.replay_generate)`, so `transformers` still prepares the configuration, the processors, and the stopping criteria.
+
+`model.generate(..., custom_generate=densor.replay_generate)` also works directly. In this form `transformers` does not give the `streamer` to the custom function, so streaming needs `densor.generate`.
+
+## 3. Inputs of a step
+
+`StepReplay` now passes tensors to the step function:
+
+```python
+step = densor.StepReplay(forward)      # forward(token) returns logits
+logits = step(token)                   # token is a CPU tensor
+```
+
+A payload that is equal to an argument, or to a part of it at a fixed position, comes from that argument. *Example:* `forward` uploads the token `[[785]]`. In each replayed step, the first segment gets the new token that the caller passed.
+
+The recorder compares bytes, so a rule is needed when more than one source fits:
+
+- An argument that also fits a constant or a linear payload is ambiguous. *Example:* the tokens `17, 18, 19, 20` at the positions `17, 18, 19, 20`. The recorder cannot tell which payload is the token.
+- An argument that fits at two positions is ambiguous. *Example:* a batch with two equal rows on two workers.
+
+An ambiguous step does not start a replay. Recording continues until a window of four steps has one answer.
+
+An argument must keep its shape and type.
+
+## 4. Decoding loop
+
+1. The prompt runs from Python and is not recorded.
+2. The controller chooses the token from the logits, with the processors and the sampling of `transformers`.
+3. `StepReplay` runs the model for this token. The first four steps or more are recorded, and the later steps are replayed.
+4. The stopping criteria run on the controller after each token.
+
+For greedy decoding without processors, the worker computes the `argmax`, and one token ID crosses the network. In all other cases the logits of the last position cross the network. *Example:* Qwen2.5 has 151,936 `bfloat16` logits, which are 304 KB for each token.
+
+Sampling uses the CPU generator of the controller, so the same seed gives the same tokens with and without replay.
+
+## 5. Cases without replay
+
+The normal loop of `transformers` runs, with one warning that tells the reason, in these cases:
+
+- beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
+- a batch with padding, because its attention mask grows in each step;
+- a cache that is not a plain growing cache, such as a sliding-window or static cache, or a cache that the caller passed;
+- `output_attentions` or `output_hidden_states`;
+- `inputs_embeds`;
+- inputs on densor together with logits processors, because these processors keep tensors on the device of the inputs. `densor.generate` moves the inputs to the CPU first.
+
+If the model gives steps that do not fit a trace, `StepReplay` calls the model from Python for all steps. The result is the same.
+
+## 6. Limits
+
+- With `return_dict_in_generate=True`, the `cache` of the result is `None`, because the Python cache does not follow the replayed steps.
+- Each call records again. For a short answer, most steps are recorded, and replay gives little.
+- A worker error during replay raises `ReplayError`. The call does not continue from Python.
+- Two equal best logits can give another token than the CPU `argmax`, because the devices choose differently. This is the same without replay when the inputs are on densor.
+
+## 7. Verification
+
+1. A small model with the generation interface of `transformers` gives the same tokens as its CPU copy on one and two workers: greedy, sampling with a seed, a batch with an early end, a processor, and a streamer.
+2. Each case without replay calls the normal loop.
+3. Ambiguous arguments do not start a replay, and later steps with one answer do.
+4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
+5. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
