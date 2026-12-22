@@ -35,6 +35,18 @@ class LongAttentionTests(unittest.TestCase):
         expected = F.scaled_dot_product_attention(q, k[:, :2].repeat_interleave(3, 1), v[:, :2].repeat_interleave(3, 1))
         torch.testing.assert_close(few, expected)
 
+    def test_scores_have_32_bits(self) -> None:
+        """Large scores are not infinite, and the result is as exact as the type of the values."""
+        q, k = torch.full((1, 1, 1, 64), 100.0).half(), torch.full((1, 1, 30, 64), 100.0).half()
+        found = ops_llm.attention_with_matmul(q, k, torch.ones(1, 1, 30, 64).half())
+        torch.testing.assert_close(found, torch.ones(1, 1, 1, 64).half())
+        torch.manual_seed(0)
+        q, k, v = (torch.randn(1, 8, n, 64, dtype=torch.bfloat16) for n in (1, 2048, 2048))
+        q = q * 4
+        expected = F.scaled_dot_product_attention(q.double(), k.double(), v.double())
+        error = (ops_llm.attention_with_matmul(q, k, v).double() - expected).norm() / expected.norm()
+        self.assertLess(float(error), 0.005)
+
     @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
     def test_mps_worker_does_not_use_the_fused_kernel(self) -> None:
         """One query and many keys give the result of the CPU, and other shapes keep the fused kernel."""

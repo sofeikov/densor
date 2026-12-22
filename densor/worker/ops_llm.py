@@ -45,8 +45,10 @@ def attention_with_matmul(
 ) -> torch.Tensor:
     """Calculate scaled dot-product attention with matrix products.
 
-    PyTorch 2.8 on MPS can return NaN for few queries and 1024 or more keys, in the types with 16
-    bits. This is the decode step of a language model with a long sequence.
+    PyTorch 2.8 on MPS can return NaN or wrong values for few queries and 1024 or more keys, in the
+    types with 16 bits. This is the decode step of a language model with a long sequence.
+
+    The scores have 32 bits, because rounded or too large scores change the result of softmax.
 
     Args:
         q: Query tensor ``[..., H, L, D]``.
@@ -63,7 +65,7 @@ def attention_with_matmul(
         repeats = q.shape[-3] // k.shape[-3]
         k, v = k.repeat_interleave(repeats, dim=-3), v.repeat_interleave(repeats, dim=-3)
     factor = scale if scale is not None else 1.0 / math.sqrt(q.shape[-1])
-    scores = torch.matmul(q * factor, k.transpose(-2, -1)).float()
+    scores = torch.matmul(q.float() * factor, k.float().transpose(-2, -1))
     if is_causal:
         mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
     if mask is not None:
