@@ -150,14 +150,16 @@ Plans with `new_tokens=64`. The time of the prompt is the time to the first toke
 
 | Model | Prompt | Split | Prompt, predicted | Prompt, measured | Step, predicted | Step, measured | Total, predicted | Total, measured |
 |---|---|---|---|---|---|---|---|---|
-| 7B shape, 40 layers, 20.8 GB, does not fit on one device | 1,000 | Mac 10, RTX 30 (chosen) | 2,739 | 3,230-3,291 | 103 | 106 | 9,255 | 11,204 |
-| 7B, 28 layers | 1,980 | RTX 26, Mac 2 | 1,901 | 1,685 | - | - | 6,146 | 8,545 |
-| 7B, 28 layers | 1,980 | RTX 22, Mac 6 | 3,532 | 3,584 | - | - | 9,264 | 11,952 |
+| 7B shape, 40 layers, 20.8 GB, does not fit on one device | 1,000 | Mac 10, RTX 30 (chosen) | 2,684 | 3,228-3,282 | 103 | 105 | 9,150 | 11,409 |
+| 7B, 28 layers | 1,980 | RTX 28 (chosen) | 321 | 343-362 | 21 | 22 | 1,634 | 2,519 |
+| 7B, 28 layers | 1,980 | RTX 22, Mac 6 | 3,555 | 3,514-3,612 | 86 | - | 8,963 | 12,117 |
 
-- **CPU offload** of the 20.8 GB model needs about 800 ms for the prompt and 597 ms per token. The 64 tokens then need about 38 s, and the plan needs 11.2 s. For an answer of fewer than about 9 tokens, CPU offload is faster, because the Mac is slow with a prompt.
-- **Error of the prompt.** The prediction was 1% to 17% away from the measured time in these three runs. This is more than for the steps, and one run is above the goal of 15%.
-- **Error of the total.** The measured total is 1.9 to 2.7 s higher. The first steps of a call run from Python, because replay must record them, and need 0.3 to 0.5 s each. The planner does not count this. It is similar for all splits, so it has little effect on the choice.
-- **Time of the plan.** 17 to 25 s with a prompt of 1,000 to 1,980 tokens, and about 14 s without one.
+No weights moved between VRAM and RAM in the two chosen splits.
+
+- **CPU offload** of the 20.8 GB model needs about 800 ms for the prompt and 597 ms per token. The 64 tokens then need about 38 s, and the plan needs 11.4 s. For an answer of fewer than about 9 tokens, CPU offload is faster, because the Mac is slow with a prompt.
+- **Error of the prompt.** The prediction is within 1% for 6 layers on the Mac, 7% too low on the RTX alone, and 18% too low for 10 layers on the Mac. The last value is above the goal of 15%. The Mac needs more time for each layer when the stage is longer than in the test models, and I do not know the reason.
+- **Error of the total.** The measured total is 0.9 to 3.2 s higher. The first steps of a call run from Python, because replay must record them. They need 0.13 to 0.3 s each on the RTX and 0.3 to 0.5 s on both workers. The planner does not count this. A plan with one worker therefore has a smaller additional time than a plan with two.
+- **Time of the plan.** 20 to 24 s with a prompt of 1,000 to 1,980 tokens, and about 14 s without one.
 - **Memory.** Without `new_tokens` the plan for the 20.8 GB model has 31 layers on the RTX. This is too many for a prompt of 1,000 tokens (see *Memory* in section 4). Use `new_tokens` when the prompt is long.
 
 
