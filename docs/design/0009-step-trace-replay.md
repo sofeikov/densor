@@ -189,3 +189,17 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 - For comparison, `accelerate` with the same 24 layers on the RTX and the rest in CPU memory needs 225 ms.
 - The 7B split ran three times. Other programs were using the Mac, with a load average up to 20. In the longest run (200 tokens), the RTX segment took 28 ms, the Mac segment took 41 ms, and the messages took about 8 ms.
 - In the last row the weights almost fill the card, and the worker moves weights between Tier-0 and Tier-1 in each step. Replay does not change that. Prefetch and a better eviction order ([#9](https://github.com/sofeikov/densor/issues/9)) address it.
+
+### 9.1 Start of a call
+
+The table shows the additional time of a `densor.generate` call: the sum of all steps after the prompt, minus the same number of steps at the median time of the second half. The weights are real, and all tokens are equal with the old and the new code.
+
+| Model and placement | Prompt / new tokens | Before, each call | Now, first call | Now, later calls |
+|---|---|---|---|---|
+| Qwen2.5-7B, all layers on the RTX | 1,000 / 40 | 0.70-0.81 s | 0.60 s | 0.14-0.16 s |
+| Qwen2.5-7B, 24 layers on the RTX, 4 on the Mac | 300 / 40 | 1.02-1.24 s | 0.87 s | 0.22-0.26 s |
+| 20.8 GB, does not fit on one device, 30 layers on the RTX, 10 on the Mac | 1,000 / 64 | 1.48-1.57 s | 0.98 s | 0.23 s |
+
+*Example:* the second call of the 20.8 GB model went from 11.9 s to 10.7 s. The prompt takes 3.7 s of each.
+
+The rest of a later call is one recorded step, about 15-30 ms for the comparison, and 10-45 ms to send the trace to the workers.
