@@ -128,7 +128,7 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 
 ## 9. Results
 
-`bfloat16`, greedy decoding, medians in ms per token. In every row all tokens were equal to native CUDA (48 tokens for 0.5B, 64 for 7B).
+`bfloat16`, greedy decoding, medians in ms per token. In every row the tokens were equal to native CUDA (48 tokens for 0.5B, 64 for 7B).
 
 | Model and placement | Without replay | With replay | Native `cuda:0` |
 |---|---|---|---|
@@ -136,6 +136,8 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 | Qwen2.5-7B, 24 layers on RTX, 4 layers and head on Mac | 258-303 | 67-78 | 20.8 |
 | Qwen2.5-7B, all layers on one RTX worker | 1,379 | 1,339 | 20.8 |
 
+- Replay gives the same tokens as the same placement without replay: 200 tokens for 0.5B on the RTX, and 100 tokens for the 7B split.
+- The 7B split differs from native CUDA at token 81, with and without replay. The two best logits there are 26.875 and 26.75, which is one `bfloat16` step. The Mac rounds differently from CUDA.
 - For comparison, `accelerate` with the same 24 layers on the RTX and the rest in CPU memory needs 225 ms.
 - The 7B split ran three times. Other programs were using the Mac, with a load average up to 20. In the longest run (200 tokens), the RTX segment took 28 ms, the Mac segment took 41 ms, and the messages took about 8 ms.
 - In the last row the weights almost fill the card, and the worker moves weights between Tier-0 and Tier-1 in each step. Replay does not change that. Prefetch and a better eviction order ([#9](https://github.com/sofeikov/densor/issues/9)) address it.
