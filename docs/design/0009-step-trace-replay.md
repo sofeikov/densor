@@ -1,0 +1,112 @@
+# Step Trace Replay
+
+- **Related issues:** [#9](https://github.com/sofeikov/densor/issues/9) (lazy DAG recording, prefetch, fusion), [#13](https://github.com/sofeikov/densor/issues/13) (auto-placement)
+- **Scope:** a prototype that records a repeated step, such as one decode token, and runs later steps from the workers. Prefetch and kernel fusion are not part of it.
+
+## 1. Problem
+
+The controller runs the Python code of the model for every token. `Qwen/Qwen2.5-7B` with 24 layers on an RTX 5070 Ti and 4 layers and the head on a Mac M1 Pro needs about 40 ms of GPU time per token, but one token takes 301 ms.
+
+A trace of one token (232 ms, 2,902 commands) shows where the time goes:
+
+| Part | ms |
+|---|---|
+| Controller issues the commands for the 24 RTX layers | 136 |
+| Controller waits for the Mac queue before each copy between workers (4 waits) | 28 |
+| Controller issues the commands for the 4 Mac layers | 20 |
+| Final read, mostly GPU time on the Mac | 26 |
+| Other | 22 |
+
+The RTX worker is busy for 75 ms of this token. Replay must therefore remove work on the controller and also make the commands cheaper on the worker.
+
+## 2. Observation
+
+The commands of two decode tokens have the same kinds in the same order. Every field that changes is an integer that grows by a constant. Three tokens of the 7B run had no exception in 2,902 commands.
+
+*Example:* `CAT` for a key cache has `in_ids = [5000, 5100]`, `shape = [1, 28, 12, 128]` for one token, and `in_ids = [6149, 6249]`, `shape = [1, 28, 13, 128]` for the next. The step is `+1149` for new shards and `+1` for the sequence length. A weight shard has the step `0`.
+
+A **trace** is the command list of one step plus the step size of each changing integer. It describes every later step.
+
+## 3. API
+
+```python
+step = densor.StepReplay(decode_one)   # decode_one() runs one step and returns a CPU tensor
+with step:
+    tokens = [int(step()) for _ in range(256)]
+```
+
+The first calls run `decode_one` and record its commands. When four steps in a row fit one trace, later calls do not run `decode_one`. They send the trace step to the workers and return the same tensor.
+
+- `step.replaying` tells if the trace is in use.
+- `step.reason` tells why the last recorded steps do not fit a trace.
+- After `max_record` recorded steps without a fit, `StepReplay` calls `decode_one` for all later steps.
+
+After replay starts, the Python objects that `decode_one` holds, such as `past_key_values`, stay at the last recorded step. Do not use them again. `close()` frees the shards that replay created.
+
+## 4. Recording
+
+`ClusterClient.recorder` sees each command in `enqueue_rpc` and `call_rpc`, with the payload and the response. While it is active:
+
+- the background sweeper and the Python garbage collector are off, so `FREE` commands have a fixed position;
+- worker-to-worker transfers are off, so activations pass through the controller. For one token this is 7 KB for each boundary.
+
+### 4.1 Integers
+
+For four steps `s1..s4`, each integer must have the same difference between neighbours. Every other value must be equal. A shard ID must have the step `0` or the number of shard IDs that one step uses. Otherwise the steps do not fit. `storage_id` is telemetry on the worker, so it stays fixed.
+
+### 4.2 Payloads
+
+A command can carry bytes that came from an earlier response, for example a `PUT` of an activation that a `GET` read on another worker. The recorder looks for the source of each payload by comparing bytes in all recorded steps:
+
+1. a response of the same step or the step before with equal bytes in every step;
+2. constant bytes;
+3. `int64` values that grow by a constant.
+
+If no rule fits, the steps do not fit a trace.
+
+*Example:* the token ID that the last `GET` of step `n` returns is the payload of the embedding lookup in step `n+1`.
+
+A response that Python reads but that no command uses can control a branch, for example `if mask.all()`. If it was constant, replay checks it in each step and raises `ReplayError` when it changes. If it was not constant, the steps do not fit.
+
+## 5. Trace on the workers
+
+Three new commands:
+
+| Command | Meaning |
+|---|---|
+| `REPLAY_DEFINE` | Store the segments of a trace. The payload is JSON. |
+| `REPLAY_RUN` | Run one segment for step `n`. The payload has the inputs, and the response has the outputs. |
+| `REPLAY_DROP` | Remove the trace and free the shards in its ID range. |
+
+A **segment** is the longest command list of one worker that needs no new data from another worker. *Example:* the 7B split has two segments: the 24 RTX layers, then the Mac layers with the head. One token needs two messages.
+
+The controller also shortens the command list:
+
+- it folds an `ALLOC_EMPTY` into the later command that replaces the shard, even when other commands are between them;
+- it collects `FREE` commands into groups. A later `FREE` is always correct, because shard IDs are not used twice.
+
+A worker keeps the request dictionaries and adds the step sizes in place, so it parses no JSON during replay.
+
+## 6. Errors and concurrency
+
+- **Retry.** The client sends a request again after a connection error. A worker remembers the last finished step and response of each segment. It returns this response for the same step, and rejects any step that is not the next one.
+- **Failure in a segment.** `StepReplay` drops the trace and raises the error. The cache on the workers is then incomplete, so the caller must start again.
+- **Shard IDs.** Before replay starts, the runtime reserves the ID range for `max_steps` steps. Other tensors get IDs after this range.
+- **Lost controller.** Commands keep the `session_id`, so the lease frees the shards as before.
+- **Threads.** Only one thread may use densor while steps are recorded.
+
+## 7. Limits
+
+- A step must do the same operations each time. A sliding-window cache that becomes full after the recording changes the operations, and replay does not see it.
+- Sampling on the controller does not fit, because no response contains the sampled token. Greedy decoding fits.
+- A payload source is found by equal bytes, not by tracking. Four recorded steps make a false match very unlikely, but not impossible.
+- Workers without the new commands return an error for `REPLAY_DEFINE`. `StepReplay` then stays with `decode_one`.
+
+## 8. Verification
+
+1. A small decoder with a growing cache gives the same tokens with and without replay on one and two CPU workers.
+2. Replay sends one `REPLAY_RUN` for each segment and step, and no other compute command.
+3. Changing operations, controller-side sampling, and a changed guard value are found.
+4. A repeated `REPLAY_RUN` returns the same response and runs once.
+5. `close()` leaves no shard of the trace on a worker.
+6. Qwen2.5-0.5B and Qwen2.5-7B on the RTX alone and on RTX and Mac: tokens equal native CUDA, with ms per token before and after.
