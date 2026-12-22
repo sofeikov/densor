@@ -207,8 +207,10 @@ class HostMemoryPool:
 
         Tensors stay valid. A pool that keeps no idle blocks can end without locked pages.
         """
+        # The garbage collector can call this while the same thread holds the lock, so do not wait.
+        # The holder of the lock sees the flag before it leaves.
         self._closed = True
-        self.release_idle()
+        self._collect()
 
     @staticmethod
     def _block_size(nbytes: int) -> int:
@@ -340,7 +342,7 @@ class HostMemoryPool:
 
     def _collect(self) -> None:
         """Process returned blocks, unless another call holds the lock and will do it."""
-        while self._returned and self._lock.acquire(blocking=False):
+        while (self._returned or (self._closed and self._idle)) and self._lock.acquire(blocking=False):
             try:
                 self._take_returned_locked()
                 if self._closed:

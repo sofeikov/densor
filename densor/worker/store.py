@@ -1523,13 +1523,14 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             return 0
         self._copy_tensor_into(host, src)
         del src
-        # Reclaim sid's Tier-2 nvme_budget before spilling Tier-1 victims to Tier-2.
-        self._discard_tier2_entry(sid, unlink=True)
+        # The victims can use the nvme_budget of sid, but its file stays until they fit.
+        self.tier2.pop(sid)
         try:
             self._make_ram_room(nbytes, protect=prot)
         except Exception:
-            self.put_tier2(sid, host)
+            self.tier2[sid] = entry
             raise
+        entry.close(unlink=True)
         self.tier0.pop(sid, None)
         self.tier1[sid] = host
         self.tier1.move_to_end(sid)
@@ -1620,12 +1621,15 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         need_bytes: int,
         *,
         protect: set[int] | None = None,
+        in_vram: bool = False,
     ) -> TierMoveStats:
         """Evict LRU Tier-0 shards until ``need_bytes`` fits within Tier-0 headroom.
 
         Args:
             need_bytes: Additional Tier-0 bytes required for an incoming shard or op output.
             protect: Optional set of shard IDs pinned against eviction.
+            in_vram: Whether the bytes are already allocated on the device. Then only the budget
+                limits them, because the free VRAM no longer includes them.
 
         Returns:
             Aggregated :class:`TierMoveStats` across all evictions performed.
@@ -1641,6 +1645,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 over_budget = used + need_bytes > self.vram_budget
                 cuda_short = (
                     not over_budget
+                    and not in_vram
                     and not self.explicit_vram_budget
                     and need_bytes > 0
                     and self._cuda_lacks_vram(need_bytes)
@@ -1829,7 +1834,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         old_bytes = self.nbytes(self.tier0[sid]) if sid in self.tier0 else 0
         delta_bytes = max(0, new_bytes - old_bytes)
         prot = (protect or set()) | {sid}
-        stats = self.evict_for_budget(delta_bytes, protect=prot)
+        in_vram = target_dev.type != Backend.CPU and tensor.device == target_dev
+        stats = self.evict_for_budget(delta_bytes, protect=prot, in_vram=in_vram)
         if tensor.device != target_dev:
             while True:
                 try:

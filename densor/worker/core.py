@@ -802,7 +802,7 @@ class _WorkerCore:
                 self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER2)
             else:
                 self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-                self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+                self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
             return TierMoveStats()
         target = self._choose_target_tier_locked(nbytes, explicit_tier)
         if target == MemoryTier.TIER2:
@@ -811,7 +811,7 @@ class _WorkerCore:
             return TierMoveStats()
         if target == MemoryTier.TIER1:
             self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-            self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+            self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
             return TierMoveStats()
 
         try:
@@ -828,7 +828,7 @@ class _WorkerCore:
             if self.store.host_tier_enabled and _is_oom_error(exc):
                 if self.store.tier1_enabled and self.store.fits_in_tier1(nbytes):
                     self.store.put_tier1(sid, tensor, count_direct=count_direct_tier1)
-                    self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER1)
+                    self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=self.store.tier_of(sid))
                 elif self.store.tier2_enabled:
                     self.store.put_tier2(sid, tensor)
                     self._record_shard_meta(sid, self.store[sid], req, src_sid=src_sid, tier=MemoryTier.TIER2)

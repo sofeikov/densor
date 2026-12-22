@@ -52,7 +52,7 @@ A request for a new block must pass two checks. The pool first gives back idle b
 
 The free RAM does not rise by the exact size of a freed block. So the pool frees idle blocks and reads the value again until check 2 passes or no idle block is left.
 
-If check 2 still fails and Tier-2 is on, the store moves the oldest Tier-1 shard to NVMe and tries again. This happens at the allocation itself, so a block that already exists is never counted twice. If all Tier-1 shards are in use by the current operation, the new shard goes to NVMe.
+If check 2 still fails and Tier-2 is on, the store moves the oldest Tier-1 shard to NVMe and tries again. This happens at the allocation itself, so a block that already exists is never counted twice. If all Tier-1 shards are in use by the current operation, the new shard goes to NVMe. The same happens when the RAM is still too low after all spills.
 
 A shard that is loaded into VRAM needs only a staging buffer. If the RAM is too low for it, the loader writes the shard to the GPU in pieces of 64 MiB, without the buffer. *Example:* a machine with 1.9 GiB of free RAM and 16 GB of free VRAM can still load a 2 GB model.
 

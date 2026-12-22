@@ -233,6 +233,15 @@ class HostMemoryPoolTests(unittest.TestCase):
         del t
         self.assertEqual((pool.total_bytes, pool.log), (0, ["lock", "event", "wait", "unlock"]))
 
+    def test_close_inside_a_pool_call_does_not_block(self) -> None:
+        """The garbage collector can close the pool while the same thread holds the lock."""
+        pool = _Pool()
+        t = _tensor(pool, _MIB)
+        del t
+        with pool._lock:
+            pool.close()
+        self.assertEqual(pool.total_bytes, 0)
+
     def test_without_free_ram_value_or_reserve_there_is_no_check(self) -> None:
         """An unknown free size and a reserve of zero turn the check off."""
         self.assertEqual(_tensor(_Pool(free=None, reserve=_GIB), 8).numel(), 8)
@@ -548,6 +557,45 @@ class ShardStoreHostMemoryTests(unittest.TestCase):
         self.assertGreaterEqual(pool.free or 0, 2 * _MIB)
         for sid in range(len(sizes)):
             self.assertTrue(bool((store[sid] == sid).all()), sid)
+
+        # The system gives back less than the store freed, so a Tier-1 shard goes to NVMe.
+        store, pool = self._low_ram_store(6, 1)
+        worker = self._loader(store)
+        for sid, size in ((1, 2), (2, 2), (3, 4)):
+            pool.lost = _PAGE if sid == 3 else 0
+            n = size * _MIB
+            worker._commit_source_tensor(sid, (n,), torch.uint8, n, torch.full((n,), sid, dtype=torch.uint8), {})
+        self.assertEqual((store.tier_of(3), worker.shard_meta[3]["tier"]), (MemoryTier.TIER2, MemoryTier.TIER2))
+        self.assertTrue(all(bool((store[sid] == sid).all()) for sid in (1, 2, 3)))
+
+    def test_shard_record_shows_the_real_tier(self) -> None:
+        """A new value that does not fit next to the old one goes to NVMe, and the record says so."""
+        store, _pool = self._low_ram_store(4, 1)
+        worker = self._loader(store)
+        for value in (1, 2):
+            worker._store_shard_locked(5, torch.full((2 * _MIB,), value, dtype=torch.uint8), force_tier1=True)
+        self.assertEqual((store.tier_of(5), worker.shard_meta[5]["tier"]), (MemoryTier.TIER2, MemoryTier.TIER2))
+        self.assertTrue(bool((store[5] == 2).all()))
+
+    def test_tensor_in_vram_is_counted_once(self) -> None:
+        """A tensor that is already on the device needs no more free VRAM."""
+        store = self._store(_Pool())
+        with mock.patch.object(store, "_cuda_lacks_vram", return_value=True):
+            store.put_tier0(1, torch.zeros(8))
+            store.evict_for_budget(8, in_vram=True)
+            self.assertEqual(store.evictions, 0)
+            store.evict_for_budget(8)
+            self.assertEqual(store.evictions, 1)
+
+    def test_failed_promotion_keeps_the_shard(self) -> None:
+        """If the victims do not fit into the NVMe budget, the shard stays on NVMe."""
+        store, _pool = self._low_ram_store(64, 1, ram_budget=3 * _MIB, nvme_budget=2 * _MIB)
+        store.put_tier2(3, torch.full((2 * _MIB,), 3, dtype=torch.uint8))
+        for sid, size in ((1, 1), (2, 2)):
+            store.put_tier1(sid, torch.full((size * _MIB,), sid, dtype=torch.uint8))
+        with self.assertRaises(MemoryError):
+            store.promote_tier2_to_tier1(3)
+        self.assertTrue(all(bool((store[sid] == sid).all()) for sid in (1, 2, 3)))
 
 
 if __name__ == "__main__":
