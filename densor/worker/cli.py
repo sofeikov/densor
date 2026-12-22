@@ -209,6 +209,14 @@ def run_worker(
             help="Tier-1 host RAM capacity budget (default: 75% of host RAM on CUDA, off on MPS; 0 disables).",
         ),
     ] = None,
+    ram_reserve: Annotated[
+        str | None,
+        typer.Option(
+            "--ram-reserve",
+            envvar="DENSOR_RAM_RESERVE",
+            help="Host RAM that a CUDA worker leaves free for other programs (default: 2GiB, or 10% of the RAM if that is less; 0 turns the check off).",
+        ),
+    ] = None,
     nvme_cache_dir: Annotated[
         str | None,
         typer.Option(
@@ -396,6 +404,7 @@ def run_worker(
         name: Worker display name; defaults to ``socket.gethostname()`` when omitted.
         vram_budget: Optional Tier-0 VRAM cap string (for example ``"128MiB"``).
         ram_budget: Optional Tier-1 RAM cap string (for example ``"48GiB"``).
+        ram_reserve: Optional host RAM that stays free for other programs (for example ``"4GiB"``).
         nvme_cache_dir: Optional directory path enabling Tier-2 NVMe mmap spill.
         nvme_budget: Optional Tier-2 NVMe capacity cap string (for example ``"256GiB"``).
         nvme_arena_bytes: Optional Tier-2 shared arena file size string (for example ``"256MiB"``).
@@ -426,6 +435,7 @@ def run_worker(
     selected_device = _select_device(device)
     parsed_vram_budget = parse_byte_size(vram_budget) if vram_budget is not None else None
     parsed_ram_budget = parse_byte_size(ram_budget) if ram_budget is not None else None
+    parsed_ram_reserve = parse_byte_size(ram_reserve) if ram_reserve is not None else None
     parsed_nvme_budget = parse_byte_size(nvme_budget) if nvme_budget is not None else None
     parsed_nvme_arena = parse_byte_size(nvme_arena_bytes) if nvme_arena_bytes is not None else None
     effective_nvme_dir = (
@@ -478,6 +488,7 @@ def run_worker(
             device=selected_device,
             vram_budget=parsed_vram_budget,
             ram_budget=parsed_ram_budget,
+            ram_reserve=parsed_ram_reserve,
             nvme_cache_dir=effective_nvme_dir,
             nvme_budget=parsed_nvme_budget if parsed_nvme_budget != 0 else None,
             nvme_arena_bytes=parsed_nvme_arena,

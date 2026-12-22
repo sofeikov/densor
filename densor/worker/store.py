@@ -29,6 +29,7 @@ from .hardware import (
     DEFAULT_CUDA_VRAM_RESERVE,
     _is_oom_error,
 )
+from .host_memory import HostMemoryError, HostMemoryPool, default_ram_reserve
 
 logger = get_logger(__name__)
 
@@ -620,6 +621,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         free_vram: int = 0,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
+        ram_reserve: int | None = None,
         vram_high_water: float = DEFAULT_CUDA_VRAM_HIGH_WATER,
         ram_fraction: float = DEFAULT_CUDA_RAM_FRACTION,
         sync_fn: Callable[[], None] | None = None,
@@ -639,6 +641,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             free_vram: Device memory in bytes that is free when the worker starts (``0`` when unknown).
             vram_budget: Optional Tier-0 cap (``None`` uses backend policy, ``0`` disables Tier-1).
             ram_budget: Optional Tier-1 cap (``None`` uses backend policy, ``0`` disables Tier-1).
+            ram_reserve: Host RAM in bytes that a CUDA worker leaves free for other programs (``None``
+                uses 2 GiB, or 10% of the RAM if that is less; ``0`` turns the check off).
             vram_high_water: Smallest default CUDA Tier-0 budget, as a fraction of ``total_vram``. The
                 default is the free memory minus ``DEFAULT_CUDA_VRAM_RESERVE`` when that is larger.
             ram_fraction: Default CUDA Tier-1 host RAM fraction when ``ram_budget`` is ``None``.
@@ -652,13 +656,15 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 capped by ``nvme_budget`` when smaller).
 
         Raises:
-            ValueError: If ``vram_budget``, ``ram_budget``, or ``nvme_budget`` is negative,
+            ValueError: If ``vram_budget``, ``ram_budget``, ``ram_reserve``, or ``nvme_budget`` is negative,
                 or if ``nvme_arena_bytes`` is not positive.
         """
         if vram_budget is not None and int(vram_budget) < 0:
             raise ValueError(f"vram_budget must be >= 0, got {vram_budget}")
         if ram_budget is not None and int(ram_budget) < 0:
             raise ValueError(f"ram_budget must be >= 0, got {ram_budget}")
+        if ram_reserve is not None and int(ram_reserve) < 0:
+            raise ValueError(f"ram_reserve must be >= 0, got {ram_reserve}")
         if nvme_budget is not None and int(nvme_budget) < 0:
             raise ValueError(f"nvme_budget must be >= 0, got {nvme_budget}")
         if nvme_arena_bytes is not None and int(nvme_arena_bytes) <= 0:
@@ -674,7 +680,13 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             target_device_fn if target_device_fn is not None else (lambda _dt: self.device)
         )
         self._on_tier_change: Callable[[int, MemoryTier], None] | None = on_tier_change
-        self._warned_pin_failure: bool = False
+        self.ram_reserve: int = 0
+        self._host_pool: HostMemoryPool | None = None
+        if self.backend == Backend.CUDA:
+            self.ram_reserve = (
+                int(ram_reserve) if ram_reserve is not None else default_ram_reserve(self.host_ram_total)
+            )
+            self._host_pool = HostMemoryPool(device, budget=lambda: self.ram_budget, reserve=self.ram_reserve)
 
         self.nvme_cache_dir: Path | None = Path(nvme_cache_dir) if nvme_cache_dir is not None else None
         self.nvme_budget: int | None = int(nvme_budget) if nvme_budget is not None else None
@@ -999,13 +1011,16 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             nbytes: Shard byte footprint.
 
         Returns:
-            ``True`` when Tier-1 is enabled and ``ram_budget`` is unset or large enough.
+            ``True`` when Tier-1 is enabled and ``ram_budget`` is unset or large enough. With Tier-2,
+            a CUDA host must also have enough free RAM after a spill of all Tier-1 shards.
         """
         if not self.tier1_enabled:
             return False
-        if self.ram_budget is None:
+        if self.ram_budget is not None and int(nbytes) > self.ram_budget:
+            return False
+        if not self.tier2_enabled or self._host_pool is None:
             return True
-        return int(nbytes) <= self.ram_budget
+        return self._host_pool.has_room(nbytes, freeable=self.tier1_bytes())
 
     def fits_in_tier2(self, nbytes: int) -> bool:
         """Return whether a single shard of ``nbytes`` can fit inside Tier-2 alone.
@@ -1042,6 +1057,9 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
     def _make_ram_room(self, add_bytes: int, *, protect: set[int] | None = None) -> None:
         """Free Tier-1 RAM by spilling LRU shards to Tier-2 until ``add_bytes`` fits.
 
+        The new bytes must fit into ``ram_budget``. On CUDA they must also leave ``ram_reserve``
+        free on the host.
+
         Args:
             add_bytes: Incremental Tier-1 bytes that must fit.
             protect: Optional shard IDs pinned against spilling.
@@ -1050,10 +1068,10 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             MemoryError: If Tier-2 is disabled or all Tier-1 shards are protected and the
                 budget still cannot accommodate ``add_bytes``.
         """
-        if add_bytes <= 0 or self.ram_budget is None:
+        if add_bytes <= 0:
             return
         cur = self.tier1_bytes()
-        while cur + add_bytes > self.ram_budget:
+        while self.ram_budget is not None and cur + add_bytes > self.ram_budget:
             if not self.tier2_enabled:
                 raise MemoryError(
                     f"Tier-1 host RAM budget exceeded: tier1_used={cur} + need={add_bytes} > "
@@ -1066,6 +1084,10 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                     f"ram_budget={self.ram_budget}"
                 )
             cur -= freed
+        # Without Tier-2, or without a shard to spill, the pool raises the error at the allocation.
+        while self.tier2_enabled and self._host_pool is not None and not self._host_pool.has_room(add_bytes):
+            if self._spill_lru_tier1_to_tier2(protect or set()) <= 0:
+                break
 
     def _check_tier2_budget(self, add_bytes: int) -> None:
         """Verify adding ``add_bytes`` to Tier-2 will not exceed ``nvme_budget``.
@@ -1119,23 +1141,16 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Returns:
             Tuple of ``(host_tensor, is_pinned)``.
         """
-        nbytes = self.nbytes(tensor)
-        if self.backend == Backend.CUDA and nbytes > 0:
-            try:
-                dst = torch.empty(tensor.shape, dtype=tensor.dtype, device=Backend.CPU, pin_memory=True)
-                dst.copy_(tensor.detach(), non_blocking=True)
-                return dst, True
-            except RuntimeError as exc:
-                if not self._warned_pin_failure:
-                    self._warned_pin_failure = True
-                    logger.warning("Falling back to pageable Tier-1 host memory (pin_memory failed): %s", exc)
-                return tensor.detach().to(Backend.CPU), False
+        if self._host_pool is not None and tensor.numel() > 0:
+            dst = self._alloc_host_tensor(tuple(tensor.shape), tensor.dtype)
+            dst.copy_(tensor.detach(), non_blocking=True)
+            return dst, self._is_tensor_pinned(dst)
         if self.backend == Backend.CPU:
             return tensor.detach().clone(), False
         return tensor.detach().to(Backend.CPU), False
 
     def _alloc_host_tensor(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-        """Allocate an uninitialized host buffer, pinned when running on CUDA.
+        """Allocate an uninitialized host buffer with its exact size, pinned when running on CUDA.
 
         Args:
             shape: Tensor shape dimensions.
@@ -1143,15 +1158,13 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
 
         Returns:
             Host CPU tensor suitable for Tier-1 storage or DMA staging.
+
+        Raises:
+            HostMemoryError: If a CUDA host has not enough free RAM.
         """
         nbytes = self._shape_nbytes(shape, dtype)
-        if self.backend == Backend.CUDA and nbytes > 0:
-            try:
-                return torch.empty(shape, dtype=dtype, device=Backend.CPU, pin_memory=True)
-            except RuntimeError as exc:
-                if not self._warned_pin_failure:
-                    self._warned_pin_failure = True
-                    logger.warning("Falling back to pageable host memory (pin_memory failed): %s", exc)
+        if self._host_pool is not None and nbytes > 0:
+            return self._host_pool.allocate(shape, dtype, nbytes)
         return torch.empty(shape, dtype=dtype, device=Backend.CPU)
 
     @staticmethod
@@ -1273,6 +1286,30 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         if entry is not None:
             entry.close(unlink=unlink)
 
+    def host_pool_bytes(self) -> int:
+        """Return the host RAM that the worker holds for shards, staging, and idle blocks.
+
+        Returns:
+            Size of the host memory pool in bytes, or the Tier-1 bytes without a pool.
+        """
+        return self._host_pool.total_bytes if self._host_pool is not None else self.tier1_bytes()
+
+    def host_idle_bytes(self) -> int:
+        """Return the idle host RAM that :meth:`release_host_cache` can give back.
+
+        Returns:
+            Size of the idle blocks in bytes.
+        """
+        return self._host_pool.idle_bytes if self._host_pool is not None else 0
+
+    def release_host_cache(self) -> int:
+        """Give idle host memory back to the system.
+
+        Returns:
+            Number of bytes given back.
+        """
+        return self._host_pool.release_idle() if self._host_pool is not None else 0
+
     def close(self) -> None:
         """Release all stored shards and close/unlink all Tier-2 arena mappings."""
         self.tier0.clear()
@@ -1281,6 +1318,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             self._discard_tier2_entry(sid, unlink=True)
         if self._tier2_pool is not None:
             self._tier2_pool.close()
+        self.release_host_cache()
 
     def put_tier2(self, sid: int, tensor: torch.Tensor) -> None:
         """Store or replace ``sid`` directly in Tier-2 NVMe mmap storage.
@@ -1610,8 +1648,11 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                             dev_t = self._alloc_host_tensor(entry.shape, entry.dtype)
                             self._copy_tensor_into(dev_t, mapped)
                     else:
-                        stage = self._alloc_host_tensor(entry.shape, entry.dtype)
-                        self._copy_tensor_into(stage, mapped)
+                        try:
+                            stage = self._alloc_host_tensor(entry.shape, entry.dtype)
+                            self._copy_tensor_into(stage, mapped)
+                        except HostMemoryError:
+                            stage = mapped
                         is_pinned = self._is_tensor_pinned(stage)
                         dev_t = stage.to(device=dev, non_blocking=(dev.type == Backend.CUDA and is_pinned))
                         del stage
@@ -1795,15 +1836,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 if not must_clone and self._is_tensor_pinned(tensor):
                     cpu_t = tensor.detach()
                 else:
-                    try:
-                        dst = torch.empty(tensor.shape, dtype=tensor.dtype, device=Backend.CPU, pin_memory=True)
-                        dst.copy_(tensor.detach())
-                        cpu_t = dst
-                    except RuntimeError as exc:
-                        if not self._warned_pin_failure:
-                            self._warned_pin_failure = True
-                            logger.warning("Falling back to pageable Tier-1 host memory (pin_memory failed): %s", exc)
-                        cpu_t = tensor.detach().clone() if must_clone else tensor.detach()
+                    cpu_t = self._alloc_host_tensor(tuple(tensor.shape), tensor.dtype)
+                    cpu_t.copy_(tensor.detach())
             else:
                 cpu_t = tensor.detach().clone() if (must_clone and new_bytes > 0) else tensor.detach()
         else:
@@ -1843,17 +1877,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         old_tier1_bytes = self.nbytes(self.tier1[sid]) if sid in self.tier1 else 0
         self._make_ram_room(max(0, need_bytes - old_tier1_bytes))
 
-        if self.backend == Backend.CUDA and need_bytes > 0:
-            try:
-                t = torch.empty(shape, dtype=dtype, device=Backend.CPU, pin_memory=True)
-            except RuntimeError as exc:
-                if not self._warned_pin_failure:
-                    self._warned_pin_failure = True
-                    logger.warning("Falling back to pageable Tier-1 host memory (pin_memory failed): %s", exc)
-                t = torch.empty(shape, dtype=dtype, device=Backend.CPU)
-        else:
-            t = torch.empty(shape, dtype=dtype, device=Backend.CPU)
-
+        t = self._alloc_host_tensor(tuple(shape), dtype)
         self.tier0.pop(sid, None)
         self._discard_tier2_entry(sid)
         self.tier1[sid] = t

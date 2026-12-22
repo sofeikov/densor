@@ -85,6 +85,7 @@ class _WorkerCore:
         *,
         vram_budget: int | None = None,
         ram_budget: int | None = None,
+        ram_reserve: int | None = None,
         default_lease_ttl_s: float = 15.0,
         reap_interval_s: float = 0.5,
         idle_release_s: float = 1.0,
@@ -113,6 +114,8 @@ class _WorkerCore:
                 default; ``0`` disables Tier-1 offloading).
             ram_budget: Optional Tier-1 host RAM cap in bytes (``None`` uses backend
                 default; ``0`` disables Tier-1 offloading).
+            ram_reserve: Host RAM in bytes that a CUDA worker leaves free for other programs
+                (``None`` uses 2 GiB, or 10% of the RAM if that is less; ``0`` turns the check off).
             default_lease_ttl_s: Default controller session lease TTL in seconds.
             reap_interval_s: Background reaper polling interval in seconds.
             idle_release_s: Idle time in seconds before freed memory returns to the driver.
@@ -211,6 +214,7 @@ class _WorkerCore:
             free_vram=int(free_vram),
             vram_budget=vram_budget,
             ram_budget=ram_budget,
+            ram_reserve=ram_reserve,
             sync_fn=self._sync_device,
             empty_cache_fn=self._empty_cache,
             target_device_fn=self._target_device,
@@ -1279,11 +1283,12 @@ class _WorkerCore:
 
 
     def _release_gpu_memory_locked(self) -> None:
-        """Run Python GC, synchronize, and flush backend driver allocator caches."""
+        """Run Python GC, synchronize, and flush the caches of the backend driver and of the host memory pool."""
         self._unreleased_bytes = 0
         gc.collect()
         self._sync_device()
         self._empty_cache()
+        self.store.release_host_cache()
         self._sync_device()
 
 
@@ -1305,13 +1310,13 @@ class _WorkerCore:
 
 
     def _release_idle_memory(self) -> bool:
-        """Return freed memory to the driver when the worker is idle.
+        """Return freed memory to the driver and the system when the worker is idle.
 
         Returns:
             ``True`` when a release ran.
         """
         with self.lock:
-            if self._unreleased_bytes < IDLE_RELEASE_MIN_BYTES:
+            if self._unreleased_bytes + self.store.host_idle_bytes() < IDLE_RELEASE_MIN_BYTES:
                 return False
             if time.monotonic() - self._last_activity_mono < self.idle_release_s:
                 return False
