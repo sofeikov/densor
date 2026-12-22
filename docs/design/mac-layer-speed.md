@@ -45,7 +45,7 @@ All other cases call `torch.mm` or `torch.addmm` as before.
 | `float32`, one block | 150 ms |
 | `float32`, blocks of 3,584 inputs | 44 ms |
 
-Blocks also limit the memory. One block needs at most 59 MB for its part of the weight.
+Blocks also limit the additional memory. One block has at most 2,048 x 3,584 inputs, 3,584 x 4,096 weights, and two results of 2,048 x 4,096. This is less than 200 MB, and the next block uses the same memory again. *Example:* the largest product of the 7B model has a weight of 68 million values. Its full `float32` copy would need 272 MB.
 
 **When blocks run.** The conversion of the weight takes time, so blocks need enough rows: 512 rows if the numbers of one output are contiguous, as in a `Linear` layer, and 1,024 rows for the other order. A step for one token always uses the `bfloat16` product.
 
@@ -58,14 +58,25 @@ MPS already calculates a `bfloat16` product with `float32` sums. One `float32` b
 - **`float16` weights on the Mac.** A layer would take about 10% less time than with this design. But about 6% of the output values change, and a value above 65,504 overflows.
 - **An own Metal kernel for one token.** It reads the weights with 170 to 185 GB/s, and MPS reads them with 145 to 165 GB/s. The gain is about 0.4 ms per layer.
 
-## 6. Limits
+## 6. Results
+
+An RTX 5070 Ti (16 GB) and a Mac M1 Pro (32 GB), connected with Tailscale. Real weights in `bfloat16`, greedy decoding with replay. Medians or ranges of the second and third call.
+
+| Model | Prompt + new tokens | Prompt, before | Prompt, after | Token, before | Token, after | Call, before | Call, after |
+|---|---|---|---|---|---|---|---|
+| 40 layers, 20.8 GB, does not fit on one device (Mac 10, RTX 30) | 1,000 + 64 | 3.7-3.8 s | 3.1 s | 106-107 ms | 89 ms | 10.6-10.8 s | 9.1 s |
+| 7B (RTX 24, Mac 4 and the head) | 1,000 + 40 | 1.45-1.49 s | 1.2-1.3 s | 91-92 ms | 82-86 ms | 5.2-5.3 s | 4.8-4.9 s |
+
+Five of the six calls gave the same tokens as before. The other call differs from token 5. The worker before this change gave two tokens the same score there (8.9375), and before that token no best score changed by more than one rounding step (0.0625).
+
+## 7. Limits
 
 - The rules come from measurements on an M1 Pro. A newer chip with `bfloat16` arithmetic can have another best form.
 - Prompts of fewer than 512 tokens keep the old products.
 
-## 7. Verification
+## 8. Verification
 
 1. `matrix_product` gives the values of a `float64` product within the rounding of `bfloat16`: several shapes around the block borders, transposed views, views with an offset, a bias, `alpha`, and `beta`.
 2. Attention with shared heads gives the values of attention with copied heads: causal, with a boolean mask, with an additive mask, with one mask per head, and with more than one query.
-3. Real weights give the tokens of the version before this change.
+3. Real weights give the tokens of the version before this change, except where two tokens have almost the same score.
 4. Times for a 7B model and for a model that does not fit on one device.
