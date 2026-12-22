@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import torch
 
@@ -2323,6 +2323,24 @@ class WorkerClient:
             return False
 
 
+class RpcRecorder(Protocol):
+    """Receiver of the commands that one thread sends with a ``ClusterClient``."""
+
+    thread_id: int
+
+    def record(
+        self,
+        items: list[tuple[int, dict[str, Any], bytes]],
+        responses: list[tuple[dict[str, Any], bytes]] | None = None,
+    ) -> None:
+        """Record commands in the order of the calls.
+
+        Args:
+            items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
+            responses: Response of each item, or ``None`` for queued commands.
+        """
+
+
 class ClusterClient:
     """Manages connections to all heterogeneous densor workers."""
 
@@ -2417,6 +2435,7 @@ class ClusterClient:
             )
             for ep in endpoints
         ]
+        self.recorder: RpcRecorder | None = None
         self._pool: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=max(2, len(self.workers) * 2),
             thread_name_prefix="densor-rpc",
@@ -2750,6 +2769,9 @@ class ClusterClient:
             call_site: Optional originating Python call site.
         """
         resolved_site = call_site if call_site is not None else capture_call_site()
+        recorder = self.recorder
+        if recorder is not None and recorder.thread_id == threading.get_ident():
+            recorder.record(items)
         for w_idx, req, payload in items:
             self.workers[w_idx].enqueue(
                 req,
@@ -2778,6 +2800,31 @@ class ClusterClient:
             Ordered list of ``(resp_header, resp_payload)`` tuples.
         """
         resolved_site = call_site if call_site is not None else capture_call_site()
+        recorder = self.recorder
+        responses = self._call_workers(items, op_name=op_name, call_site=resolved_site, flush_first=flush_first)
+        if recorder is not None and recorder.thread_id == threading.get_ident():
+            recorder.record(items, responses)
+        return responses
+
+    def _call_workers(
+        self,
+        items: list[tuple[int, dict[str, Any], bytes]],
+        *,
+        op_name: str | None,
+        call_site: CallSite | None,
+        flush_first: bool,
+    ) -> list[tuple[dict[str, Any], bytes]]:
+        """Run synchronous RPCs in parallel without recording them.
+
+        Args:
+            items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
+            op_name: Optional ATen operation name for error attribution.
+            call_site: Originating Python call site.
+            flush_first: Drain pending async commands first.
+
+        Returns:
+            Ordered list of ``(resp_header, resp_payload)`` tuples.
+        """
         if len(items) == 1:
             w_idx, req, payload = items[0]
             return [
@@ -2785,7 +2832,7 @@ class ClusterClient:
                     req,
                     payload,
                     op_name=op_name,
-                    call_site=resolved_site,
+                    call_site=call_site,
                     flush_first=flush_first,
                 )
             ]
@@ -2795,7 +2842,7 @@ class ClusterClient:
                 req,
                 payload,
                 op_name=op_name,
-                call_site=resolved_site,
+                call_site=call_site,
                 flush_first=flush_first,
             )
             for w_idx, req, payload in items

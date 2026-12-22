@@ -133,6 +133,14 @@
           For example, layer 12 of a pinned pipeline has its weights on worker 1. Its first <code>rms_norm</code> moves the hidden state to worker 1, and the rest of the layer sends no tensor data. Clusters without pinned tensors keep the even dim-0 split and skip this step. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/compute-follows-weights.md"><code>docs/design/compute-follows-weights.md</code></a>.
         </p>
 
+        <h3 id="step-replay">Step trace replay (prototype)</h3>
+        <p>
+          Two decode tokens send the same commands in the same order, and each integer that changes grows by a constant. <code>densor.StepReplay(step_fn)</code> records four steps, checks this rule for every field, and stores the trace on the workers with <code>REPLAY_DEFINE</code>. Later steps send one <code>REPLAY_RUN</code> for each segment. A segment is the longest command list of one worker that needs no new data from another worker.
+        </p>
+        <p>
+          For example, a model with layers 0&ndash;23 on worker 0 and the rest on worker 1 has two segments, so one token needs two messages. Inside a segment, frequent commands call their kernel directly, and results that the segment also frees do not enter the shard store. Steps that do not fit a trace, such as sampling on the controller, still run from Python. <code>REPLAY_DROP</code> frees the shards that replay created.
+        </p>
+
         <h2 id="fallback">4. Native LLM kernels + the 1,900-op cheat code + <code>densor.strict()</code></h2>
         <p>
           PyTorch exposes nearly 2,000 ATen operators. Implementing all of them by hand would take months, so Densor splits dispatch into two paths:
@@ -233,6 +241,7 @@
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/worker-hot-path-and-cached-decode.md"><code>docs/design/worker-hot-path-and-cached-decode.md</code></a> — Idle memory release, running tier byte totals, folded allocations, broadcast operands by shard ID, and the KV-cached decode benchmark.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0003-async-dispatch-and-batching.md"><code>docs/design/0003-async-dispatch-and-batching.md</code></a> — Full-duplex async pipelining, flush-aware TCP <code>BATCH</code> coalescing, <code>shaperules</code> data-dependent sync barriers, and legacy-worker fallback.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/compute-follows-weights.md"><code>docs/design/compute-follows-weights.md</code></a> — Operations run on the worker that holds their pinned weights, with cached direct activation moves.</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0009-step-trace-replay.md"><code>docs/design/0009-step-trace-replay.md</code></a> — Records a repeated step and runs later steps from the workers, with direct kernels and retry-safe segments.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/unified-tiered-memory.md"><code>docs/design/unified-tiered-memory.md</code></a> — Two-tier <code>ShardStore</code> (Tier-0 VRAM &harr; Tier-1 pinned host RAM LRU paging, bulk async DMA, and OOM retry recovery).</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/issue-5-llm-core-ops.md"><code>docs/design/issue-5-llm-core-ops.md</code></a> — Native distributed LLM core ops (<code>bmm</code>, <code>layer_norm</code>, <code>rms_norm</code>, <code>softmax</code>, <code>SDPA</code>, <code>cross_entropy</code>, <code>embedding</code>, <code>_fused_adamw_</code>) and <code>densor.strict()</code>.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/reports/v0.2-validation-report.md"><code>docs/reports/v0.2-validation-report.md</code></a> — Complete Milestone v0.2 hardware validation report: overhead breakdown, 31.02 GiB LoRA Never-OOM proof, and Qwen bring-up blockers feeding v0.3.</li>

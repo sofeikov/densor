@@ -564,7 +564,7 @@ class _RuntimeCore:
         """
         controller = self._p2p_controller
         cluster = self._cluster
-        if controller is None or cluster is None or controller.cluster is not cluster or not controller.ready:
+        if controller is None or cluster is None or controller.cluster is not cluster or not controller.ready or cluster.recorder is not None:
             return None
         if workers is not None and not controller.group_usable(frozenset(workers)):
             return None
@@ -661,6 +661,8 @@ class _RuntimeCore:
             self._sweeper_wakeup.clear()
             if self._closed:
                 break
+            if self._cluster is not None and self._cluster.recorder is not None:
+                continue
             try:
                 self.sweep_freed()
             except Exception:
