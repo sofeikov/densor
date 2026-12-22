@@ -488,6 +488,7 @@ class WorkerClient:
         self._neg_wire_compress: WireCompression = WireCompression.OFF
         self._neg_wire_dtype: WireDtype = WireDtype.OFF
         self._session_supported: bool = True
+        self._sending_sock: socket.socket | None = None
         self._session_registered: bool = False
         self._batch_supported: bool = True
         self._batch_confirmed: bool = False
@@ -746,12 +747,26 @@ class WorkerClient:
             self._sock = None
             self._session_registered = False
         if sock_to_close is not None:
+            self._release_sock(sock_to_close)
+
+    def _release_sock(self, sock: socket.socket) -> None:
+        """Shut down a compute socket, and close it when no pipeline thread uses it.
+
+        A thread that waits on a socket does not always wake when another thread closes it. The
+        shutdown wakes the thread. That thread then calls this method again, which closes the socket.
+
+        Args:
+            sock: Compute socket that is no longer in ``self._sock``.
+        """
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        with self._state_lock:
+            in_use = self._sending_sock is sock or any(f.sock is sock for f in self._inflight)
+        if not in_use:
             try:
-                sock_to_close.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock_to_close.close()
+                sock.close()
             except OSError:
                 pass
 
@@ -853,6 +868,16 @@ class WorkerClient:
         self._close_control_sock()
         self._close_current_sock()
         self._mark_degraded(f"{type(exc).__name__}: {exc}")
+
+    def _keep_async_error(self, exc: Exception) -> None:
+        """Record a deferred error again after a call that reports it in another way.
+
+        Args:
+            exc: Error of a queued RPC that the next ``flush()`` must raise.
+        """
+        with self._state_lock:
+            if self._async_error is None:
+                self._async_error = exc
 
     def flush_while_alive(self, probe_timeout: float) -> None:
         """Drain queued RPCs, and stop waiting only when the worker no longer answers.
@@ -1406,8 +1431,11 @@ class WorkerClient:
                         pass
                     break
                 with self._sock_lock:
-                    self._sock = new_sock
+                    replaced, self._sock = self._sock, new_sock
                     sock = new_sock
+                if replaced is not None:
+                    # A reconnect probe connected at the same time.
+                    replaced.close()
 
             with self._state_lock:
                 self._wire_seq_counter += 1
@@ -1451,17 +1479,18 @@ class WorkerClient:
                 continue
 
             t0 = time.perf_counter()
+            with self._state_lock:
+                self._sending_sock = sock
             try:
                 tx_bytes = send_frame_counted(sock, wire_req, wire_payload)
             except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
                 with self._sock_lock:
                     if self._sock is sock:
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
                         self._sock = None
                         self._session_registered = False
+                with self._state_lock:
+                    self._sending_sock = None
+                self._release_sock(sock)
                 deg_evt_send: NodeTransitionEvent | None = None
                 with self._state_lock:
                     if len(self._inflight) == 0 and len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
@@ -1484,14 +1513,9 @@ class WorkerClient:
                     if self._sock is sock:
                         self._sock = None
                         self._session_registered = False
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
+                with self._state_lock:
+                    self._sending_sock = None
+                self._release_sock(sock)
                 with self._state_lock:
                     self._settle_cmds_error_locked(cmds, exc)
                 continue
@@ -1506,6 +1530,7 @@ class WorkerClient:
                 sent_at=t0,
             )
             with self._state_lock:
+                self._sending_sock = None
                 self._inflight.append(frame)
                 self._reader_cond.notify()
 
@@ -1524,10 +1549,6 @@ class WorkerClient:
             except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
                 with self._sock_lock:
                     if self._sock is frame.sock:
-                        try:
-                            frame.sock.close()
-                        except OSError:
-                            pass
                         self._sock = None
                         self._session_registered = False
                 deg_evt_recv: NodeTransitionEvent | None = None
@@ -1555,6 +1576,7 @@ class WorkerClient:
                         for f in popped:
                             self._settle_cmds_error_locked(f.cmds, conn_err)
                         self._writer_cond.notify_all()
+                self._release_sock(frame.sock)
                 self._emit_status_event(deg_evt_recv)
                 continue
             except Exception as exc:
@@ -1563,14 +1585,6 @@ class WorkerClient:
                     if self._sock is frame.sock:
                         self._sock = None
                         self._session_registered = False
-                    try:
-                        frame.sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    try:
-                        frame.sock.close()
-                    except OSError:
-                        pass
                 with self._state_lock:
                     popped_err: list[_InflightFrame] = []
                     while self._inflight and self._inflight[0].sock is frame.sock:
@@ -1580,6 +1594,7 @@ class WorkerClient:
                     for f in popped_err:
                         self._settle_cmds_error_locked(f.cmds, exc)
                     self._writer_cond.notify_all()
+                self._release_sock(frame.sock)
                 continue
 
             elapsed_s = max(time.perf_counter() - frame.sent_at, 1e-9)
@@ -2034,14 +2049,17 @@ class WorkerClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
+        flush_first: bool = True,
     ) -> tuple[dict[str, Any], bytes]:
-        """Flush queued async RPCs and execute a synchronous RPC.
+        """Execute a synchronous RPC after all queued async RPCs.
 
         Args:
             req: Command header dictionary.
             payload: Optional binary payload bytes.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
+            flush_first: Raise a deferred error of an earlier async RPC first. When ``False``, such
+                an error stays recorded for the next ``flush()``. The command order is the same.
 
         Returns:
             Tuple of ``(response_header_dict, response_payload_bytes)``.
@@ -2052,7 +2070,7 @@ class WorkerClient:
             payload,
             op_name=op_name,
             call_site=resolved_site,
-            flush_first=True,
+            flush_first=flush_first,
         )
 
     def _augment_online_info(self, resp: dict[str, Any]) -> dict[str, Any]:
@@ -2227,77 +2245,44 @@ class WorkerClient:
                 self._mark_unreachable(exc)
                 return self.degraded_info()
 
-        for attempt in range(2):
-            new_sock: socket.socket | None = None
-            reused_existing = False
-            try:
-                with self._lock:
-                    with self._sock_lock:
-                        sock = self._sock
-                    if sock is None:
-                        new_sock = self._connect(timeout_override=eff_timeout)
-                        self._session_registered = False
-                        self._authenticate_on_sock(new_sock)
-                        if self.session_id is not None and self._session_supported:
-                            self._register_session_on_sock(new_sock)
-                        self._probe_wire_on_sock(new_sock)
-                        sock = new_sock
-                    else:
-                        reused_existing = True
-                        sock.settimeout(eff_timeout)
-
-                    t0 = time.perf_counter()
-                    tx_bytes = send_frame_counted(sock, {"cmd": RpcCommand.INFO}, b"")
-                    resp, resp_payload, rx_bytes = recv_frame_counted(sock)
-                    elapsed_s = max(time.perf_counter() - t0, 1e-9)
-                    with self._state_lock:
-                        self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
-                        self.tx_bytes_total += tx_bytes
-                        self.rx_bytes_total += rx_bytes
-                        self.rpc_count += 1
-                        self.commands_sent += 1
-                        _ = len(resp_payload)
-                    if not resp.get("ok", False):
-                        if new_sock is not None:
-                            try:
-                                new_sock.close()
-                            except OSError:
-                                pass
-                            new_sock = None
-                        raise WorkerError(
-                            self.name,
-                            str(resp.get("error", "INFO failed")),
-                            str(resp.get("traceback", "")),
-                            op_name="densor::info",
-                        )
-                    if new_sock is not None:
-                        new_sock.settimeout(max(0.05, self.timeout))
-                        with self._sock_lock:
-                            if self._sock is None:
-                                self._sock = new_sock
-                                new_sock = None
-                        if new_sock is not None:
-                            # The writer thread connected first. Keep its socket.
-                            new_sock.close()
-                            new_sock = None
-                    else:
-                        sock.settimeout(max(0.05, self.timeout))
-                    return self._augment_online_info(resp)
-            except WorkerError:
-                raise
-            except _TRANSPORT_ERRORS as exc:
-                if new_sock is not None:
-                    try:
-                        new_sock.close()
-                    except OSError:
-                        pass
-                else:
-                    self._close_current_sock()
-                if attempt == 0 and reused_existing and isinstance(exc, (EOFError, ConnectionResetError, BrokenPipeError)):
-                    continue
-                self._mark_degraded(f"{type(exc).__name__}: {exc}")
-                return self.degraded_info()
-        return self.degraded_info()
+        new_sock: socket.socket | None = None
+        try:
+            new_sock = self._connect(timeout_override=eff_timeout)
+            self._session_registered = False
+            self._authenticate_on_sock(new_sock)
+            if self.session_id is not None and self._session_supported:
+                self._register_session_on_sock(new_sock)
+            self._probe_wire_on_sock(new_sock)
+            t0 = time.perf_counter()
+            tx_bytes = send_frame_counted(new_sock, {"cmd": RpcCommand.INFO}, b"")
+            resp, _resp_payload, rx_bytes = recv_frame_counted(new_sock)
+            elapsed_s = max(time.perf_counter() - t0, 1e-9)
+            with self._state_lock:
+                self.last_rtt_ms = round(elapsed_s * 1000.0, 3)
+                self.tx_bytes_total += tx_bytes
+                self.rx_bytes_total += rx_bytes
+                self.rpc_count += 1
+                self.commands_sent += 1
+            if not resp.get("ok", False):
+                raise WorkerError(
+                    self.name,
+                    str(resp.get("error", "INFO failed")),
+                    str(resp.get("traceback", "")),
+                    op_name="densor::info",
+                )
+            new_sock.settimeout(max(0.05, self.timeout))
+            with self._sock_lock:
+                # The writer thread can connect first. Its socket stays, and this one is closed.
+                # The probe never reads from it, because the reader thread waits there for replies.
+                if self._sock is None:
+                    self._sock, new_sock = new_sock, None
+            return self._augment_online_info(resp)
+        except _TRANSPORT_ERRORS as exc:
+            self._mark_degraded(f"{type(exc).__name__}: {exc}")
+            return self.degraded_info()
+        finally:
+            if new_sock is not None:
+                new_sock.close()
 
     def try_reconnect(self, *, timeout: float | None = None, force: bool = False) -> bool:
         """Attempt to reconnect and re-register this worker's session if degraded.
@@ -2757,6 +2742,7 @@ class ClusterClient:
         *,
         op_name: str | None = None,
         call_site: CallSite | None = None,
+        flush_first: bool = True,
     ) -> list[tuple[dict[str, Any], bytes]]:
         """Execute synchronous RPCs across targeted workers in parallel.
 
@@ -2764,6 +2750,7 @@ class ClusterClient:
             items: List of ``(worker_idx, req_dict, payload_bytes)`` tuples.
             op_name: Optional ATen operation name for error attribution.
             call_site: Optional originating Python call site.
+            flush_first: Raise deferred errors of earlier async RPCs first.
 
         Returns:
             Ordered list of ``(resp_header, resp_payload)`` tuples.
@@ -2777,6 +2764,7 @@ class ClusterClient:
                     payload,
                     op_name=op_name,
                     call_site=resolved_site,
+                    flush_first=flush_first,
                 )
             ]
         futures = [
@@ -2786,6 +2774,7 @@ class ClusterClient:
                 payload,
                 op_name=op_name,
                 call_site=resolved_site,
+                flush_first=flush_first,
             )
             for w_idx, req, payload in items
         ]
@@ -2847,6 +2836,8 @@ class ClusterClient:
                     first_worker_err = exc
             except _TRANSPORT_ERRORS as exc:
                 w._mark_unreachable(exc)
+                # The row only shows a degraded worker. The next read must still report lost writes.
+                w._keep_async_error(exc)
         if first_worker_err is not None:
             raise first_worker_err
         return self.map_workers(lambda _idx, w: w.probe_info(timeout=eff_timeout, force=force_probe))

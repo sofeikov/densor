@@ -78,6 +78,7 @@ class _RuntimeCore:
         self._heartbeat_wakeup: threading.Event = threading.Event()
         self._rejoin_listener: RejoinListener | None = None
         self._p2p_reconfig_pending: bool = False
+        self._p2p_reconfig_lock: threading.Lock = threading.Lock()
         self._p2p_reconfig_thread: threading.Thread | None = None
         self._c_mod: Any = None
         self.session_id: str = f"ctrl-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -424,8 +425,12 @@ class _RuntimeCore:
             self._schedule_p2p_reconfigure()
 
     def _schedule_p2p_reconfigure(self) -> None:
-        """Reconfigure P2P asynchronously after a worker hot-rejoins."""
-        with self._lock:
+        """Reconfigure P2P asynchronously after a worker hot-rejoins.
+
+        This does not take the runtime lock. ``connect()`` can hold that lock while it waits for the
+        reply that caused this call.
+        """
+        with self._p2p_reconfig_lock:
             if self._closed or self._cluster is None:
                 return
             self._p2p_reconfig_pending = True
@@ -433,8 +438,8 @@ class _RuntimeCore:
                 return
 
             def _run_reconfig() -> None:
-                while not self._closed:
-                    with self._lock:
+                while True:
+                    with self._p2p_reconfig_lock:
                         if not self._p2p_reconfig_pending or self._closed:
                             self._p2p_reconfig_thread = None
                             return
@@ -578,7 +583,10 @@ class _RuntimeCore:
         ]
         if items:
             try:
-                self._dispatch_rpc(items, fire_and_forget=fire_and_forget, op_name="densor::p2p_free")
+                if fire_and_forget:
+                    self._dispatch_rpc(items, fire_and_forget=True, op_name="densor::p2p_free")
+                else:
+                    self._get_cluster().call_rpc(items, op_name="densor::p2p_free", flush_first=False)
             except Exception:
                 pass
 
