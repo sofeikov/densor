@@ -25,6 +25,7 @@ from ..protocol import (
 from .config import (
     ShardSpec,
     StorageEntry,
+    _check_index_range,
     _is_densor,
 )
 from .ops_elementwise import _ElementwiseOpsMixin
@@ -68,6 +69,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         if idx_cpu.dtype not in (torch.int64, torch.int32):
             idx_cpu = idx_cpu.to(torch.int64)
         idx_flat = idx_cpu.reshape(-1)
+        _check_index_range(idx_flat, int(weight.shape[0]))
         idx_raw = pack_tensor(idx_flat)
         n_workers = len(self._get_cluster().workers)
 

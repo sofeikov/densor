@@ -599,7 +599,7 @@ class _Qwen4OpsMixin(_ElementwiseOpsMixin):
         if not _is_densor(self_t):
             return None
         if len(indices) == 1 and indices[0] is not None and indices[0].ndim == 1 and indices[0].dtype in (torch.int64, torch.int32):
-            fast_res = self._handle_index_select(self_t, 0, indices[0], out=out)
+            fast_res = self._handle_index_select(self_t, 0, indices[0], out=out, wrap_negative=True)
             if fast_res is not None:
                 return fast_res
 

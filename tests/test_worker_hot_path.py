@@ -468,3 +468,38 @@ def test_wait_for_metal_lets_other_threads_run() -> None:
         worker.close()
     event.record.assert_called_once_with()
     assert (event.query.call_count, sleep.call_count) == (3, 2)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_index_values_match_the_cpu(workers: int) -> None:
+    """Verify negative, empty, and wrong indexes on a whole and on a split source.
+
+    Args:
+        workers: Number of workers. Two workers split the rows.
+    """
+    source = torch.arange(40.0).reshape(8, 5)
+    negative = torch.tensor([-1, 0, 2, -8])
+    empty = torch.empty(0, dtype=torch.long)
+    with LocalCluster(num_workers=workers, device=Backend.CPU):
+        x = source.to("densor:0")
+        for index in (negative, negative.to("densor:0")):
+            assert torch.equal(x[index].cpu(), source[negative])
+        assert torch.equal(x[2:7][torch.tensor([-1, -5])].cpu(), source[2:7][[-1, -5]])
+        for index in (empty, empty.to("densor:0")):
+            assert x[index].cpu().shape == (0, 5)
+            assert x[:, index].cpu().shape == (8, 0)
+        for wrong in (torch.tensor([8]), torch.tensor([-1])):
+            with pytest.raises(IndexError, match="out of range"):
+                x.index_select(0, wrong)
+            with pytest.raises(IndexError, match="out of range"):
+                torch.nn.functional.embedding(wrong.to("densor:0"), x)
+        with pytest.raises(IndexError, match="out of range"):
+            x[torch.tensor([-9])]
+
+
+def test_negative_index_of_fp8_rows() -> None:
+    """A worker moves the bytes of FP8 rows, because torch has no index kernel for FP8 on the CPU."""
+    source = torch.arange(12.0).reshape(4, 3).to(torch.float8_e4m3fn)
+    with LocalCluster(num_workers=1, device=Backend.CPU):
+        found = source.to("densor:0")[torch.tensor([-1, 0]).to("densor:0")].cpu()
+    assert found.float().tolist() == [[9.0, 10.0, 11.0], [0.0, 1.0, 2.0]]

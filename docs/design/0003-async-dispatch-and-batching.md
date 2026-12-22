@@ -61,7 +61,7 @@ Binary payload for `BATCH` is always empty (`b""`); only zero-payload commands a
 
 **Worker execution (`DensorWorker.handle`):**
 - `DensorWorker.lock` becomes `threading.RLock()` so `"BATCH"` holds `self.lock` across the entire batch while invoking `self.handle(sub_req, b"")` for each sub-command (preserving subclass/spy hooks such as `_SpyWorker.handle` in tests).
-- **Stop-on-error semantics:** Iterate `enumerate(commands)`. If any sub-command raises or returns `ok=False`, halt immediately (do not execute trailing commands) and return:
+- **Stop-on-error semantics:** Iterate `enumerate(commands)`. If any sub-command raises or returns `ok=False`, halt immediately (do not execute trailing commands, except `FREE`) and return the response below. The controller sends the `FREE` of a shard only one time, so a skipped one would keep its memory in use until the end of the session.
   ```json
   {
     "ok": false,

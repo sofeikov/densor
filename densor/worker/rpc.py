@@ -299,6 +299,19 @@ class DensorWorker(
             resp.update(lease_ttl_s=lease.lease_ttl_s, ephemeral=lease.ephemeral, expires_in_s=lease.lease_ttl_s)
         return resp
 
+    def _free_after_failure(self, commands: list[Any]) -> None:
+        """Run only the ``FREE`` commands behind a failed command of a ``BATCH``.
+
+        The controller sends the ``FREE`` of a shard one time, so a lost one keeps its memory in use.
+
+        Args:
+            commands: Commands of the batch that do not run.
+        """
+        for req in commands:
+            if isinstance(req, dict) and req.get("cmd") == RpcCommand.FREE:
+                self.handle(req, b"")
+
+
     def handle(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Execute one RPC request and record worker activity for the idle memory release.
 
@@ -470,6 +483,7 @@ class DensorWorker(
                             "traceback": traceback.format_exc(),
                             **agg_stats,
                         }
+                        self._free_after_failure(commands[idx + 1 :])
                         return err_resp, b""
                     for skey in stat_keys:
                         sval = sub_resp.get(skey, 0)
@@ -485,6 +499,7 @@ class DensorWorker(
                             "traceback": str(sub_resp.get("traceback", "")),
                             **agg_stats,
                         }
+                        self._free_after_failure(commands[idx + 1 :])
                         return err_resp, b""
                     completed += 1
                 batch_resp: dict[str, Any] = {"ok": True, "batch": True, "count": completed, **agg_stats}
