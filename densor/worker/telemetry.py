@@ -122,6 +122,7 @@ class _WorkerTelemetryMixin(_WorkerCore):
             num_shards = tier0_shards + tier1_shards + tier2_shards
             shard_bytes = tier0_shard_bytes + tier1_used + tier2_used
             tier1_pinned_bytes = self.store.tier1_pinned_bytes()
+            host_pool_bytes = self.store.host_pool_bytes()
             sessions = self._sessions_summary_locked()
             session_bytes = {s["session_id"]: int(s["bytes"]) for s in sessions}
             reaped_sessions = int(self.reaped_sessions)
@@ -239,6 +240,7 @@ class _WorkerTelemetryMixin(_WorkerCore):
             "tier1_used": tier1_used,
             "tier1_shards": tier1_shards,
             "tier1_pinned_bytes": tier1_pinned_bytes,
+            "host_pool_bytes": host_pool_bytes,
             "tier1_enabled": tier1_enabled,
             "tier2_total": tier2_total,
             "tier2_used": tier2_used,
@@ -257,6 +259,7 @@ class _WorkerTelemetryMixin(_WorkerCore):
             "explicit_vram_budget": explicit_vram_budget,
             "memory_id": self._memory_id(),
             "ram_budget": ram_budget,
+            "ram_reserve": self.store.ram_reserve,
             "evictions": evictions,
             "promotions": promotions,
             "oom_retries": oom_retries,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import stat
+import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -35,6 +36,7 @@ from .core import _WorkerCore
 from .hardware import (
     _is_oom_error,
 )
+from .host_memory import HostMemoryError
 from .store import (
     ShardStore,
     TierMoveStats,
@@ -246,6 +248,50 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         except OSError:
             return None
 
+    def _alloc_load_buffer(
+        self, sid: int, shape: tuple[int, ...], dtype: torch.dtype, target_tier: MemoryTier
+    ) -> tuple[MemoryTier, torch.Tensor | None]:
+        """Allocate the buffer that receives one loaded shard.
+
+        A shard for Tier-0 passes through a host buffer. When the free RAM is too low for it, the
+        shard goes to the device without one. A shard for Tier-1 then goes to Tier-2, if it is on.
+
+        Args:
+            sid: Destination shard identifier.
+            shape: Final shard shape.
+            dtype: Final shard dtype.
+            target_tier: Target tier.
+
+        Returns:
+            Target tier, and the buffer. The buffer is an uninitialized host or device tensor, or
+            ``None`` for Tier-2.
+
+        Raises:
+            HostMemoryError: If the RAM is too low and Tier-2 is off.
+        """
+        if target_tier == MemoryTier.TIER2:
+            return target_tier, None
+        if target_tier == MemoryTier.TIER1:
+            with self.lock:
+                try:
+                    return target_tier, self.store._alloc_tier1_tensor(shape, dtype, protect={sid})
+                except HostMemoryError:
+                    if not self.store.tier2_enabled:
+                        raise
+                self.store._check_tier2_budget(ShardStore._shape_nbytes(shape, dtype))
+                return MemoryTier.TIER2, None
+        try:
+            return target_tier, self.store._alloc_host_tensor(shape, dtype)
+        except HostMemoryError:
+            pass
+        with self.lock:
+            self.store.evict_for_budget(ShardStore._shape_nbytes(shape, dtype), protect={sid})
+            dev = self._target_device(dtype)
+            buffer, _ = self._run_with_oom_retry_locked(
+                lambda: torch.empty(shape, dtype=dtype, device=dev), protect={sid}
+            )
+            return target_tier, buffer
+
     def _commit_loaded_host_locked(
         self,
         sid: int,
@@ -258,7 +304,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
 
         Args:
             sid: Destination shard identifier.
-            host: Staged CPU tensor with final shape and dtype.
+            host: Staged tensor with final shape and dtype, from :meth:`_alloc_load_buffer`.
             nbytes_out: Output tensor byte footprint.
             target_tier: Target tier (``TIER0`` or ``TIER1``).
             rec_req: Shard metadata dictionary used for OOM fallback placement.
@@ -266,12 +312,14 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         Returns:
             Tuple of ``(actual_tier, movement_stats)``.
         """
+        # A long load is one request, so each shard shows that the worker is not idle.
+        self._last_activity_mono = time.monotonic()
         if target_tier == MemoryTier.TIER1:
-            self.store._make_ram_room(nbytes_out, protect={sid})
             self.store.put_tier1(sid, host, count_direct=True)
             return self.store.tier_of(sid), TierMoveStats()
-        stats = self.store.evict_for_budget(nbytes_out, protect={sid})
         dev = self._target_device(host.dtype)
+        in_vram = host.device.type != Backend.CPU
+        stats = self.store.evict_for_budget(nbytes_out, protect={sid}, in_vram=in_vram)
         if dev.type == Backend.CPU:
             dev_t = host
         else:
@@ -300,40 +348,6 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             stats = stats + self.store.put_tier0(sid, dev_t, protect={sid})
             del host
         return self.store.tier_of(sid), stats
-
-    def _store_loaded_view_locked(
-        self,
-        sid: int,
-        shape: tuple[int, ...],
-        final_dtype: torch.dtype,
-        src_view: torch.Tensor,
-        target_tier: MemoryTier,
-        rec_req: dict[str, Any],
-    ) -> tuple[MemoryTier, TierMoveStats]:
-        """Materialize a safetensors slice view into the selected worker memory tier.
-
-        Args:
-            sid: Destination shard identifier.
-            shape: Final shard shape.
-            final_dtype: Final shard dtype (may differ from the file dtype).
-            src_view: Source tensor slice for this shard (from ``safetensors.safe_open``).
-            target_tier: Desired target memory tier.
-            rec_req: Shard metadata dictionary used for OOM fallback placement.
-
-        Returns:
-            Tuple of ``(actual_tier, movement_stats)``.
-        """
-        nbytes_out = ShardStore._shape_nbytes(shape, final_dtype)
-        stats = TierMoveStats()
-        if target_tier == MemoryTier.TIER2:
-            self.store.put_tier2_from_source(sid, shape, final_dtype, src_view)
-            return self.store.tier_of(sid), stats
-        if target_tier == MemoryTier.TIER1:
-            self.store._make_ram_room(nbytes_out, protect={sid})
-        host = self.store._alloc_host_tensor(shape, final_dtype)
-        self.store._copy_tensor_into(host, src_view)
-        del src_view
-        return self._commit_loaded_host_locked(sid, host, nbytes_out, target_tier, rec_req)
 
     def _commit_source_tensor(
         self,
@@ -364,6 +378,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
                 self.store._check_tier2_budget(nbytes_out)
             elif target_tier == MemoryTier.TIER1:
                 self.store._make_ram_room(nbytes_out, protect={sid})
+        target_tier, host = self._alloc_load_buffer(sid, shape, final_dtype, target_tier)
         rec_req = {
             "storage_id": desc.get("storage_id"),
             "session_id": desc.get("session_id"),
@@ -392,7 +407,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
                 raise
             return MemoryTier.TIER2, TierMoveStats()
 
-        host = self.store._alloc_host_tensor(shape, final_dtype)
+        assert host is not None
         self.store._copy_tensor_into(host, src_view)
         del src_view
         with self.lock:
@@ -441,6 +456,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
                 self.store._check_tier2_budget(nbytes_out)
             elif target_tier == MemoryTier.TIER1:
                 self.store._make_ram_room(nbytes_out, protect={sid})
+        target_tier, host = self._alloc_load_buffer(sid, shape, final_dtype, target_tier)
         rec_req = {
             "storage_id": desc.get("storage_id"),
             "session_id": desc.get("session_id"),
@@ -451,14 +467,13 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         }
 
         tier2_entry = None
-        dst_host: torch.Tensor | None = None
         if target_tier == MemoryTier.TIER2:
             tier2_entry = self.store._create_tier2_entry(sid, shape, final_dtype, fallocate=True)
             assert tier2_entry.tensor is not None
             dst_tensor = tier2_entry.tensor
         else:
-            dst_host = self.store._alloc_host_tensor(shape, final_dtype)
-            dst_tensor = dst_host
+            assert host is not None
+            dst_tensor = host
 
         byte_cursor = 0
         elem_cursor = 0
@@ -527,9 +542,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
                 self._record_shard_meta(sid, tier2_entry.tensor, rec_req, tier=MemoryTier.TIER2)
             return MemoryTier.TIER2, TierMoveStats(), received
 
-        assert dst_host is not None
         with self.lock:
-            actual_tier, stats = self._commit_loaded_host_locked(sid, dst_host, nbytes_out, target_tier, rec_req)
+            actual_tier, stats = self._commit_loaded_host_locked(sid, dst_tensor, nbytes_out, target_tier, rec_req)
             self._record_shard_meta(sid, self.store[sid], rec_req, tier=actual_tier)
         return actual_tier, stats, received
 
