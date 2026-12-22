@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import importlib.util
 import json
+import math
 import mmap
 import os
 import resource
@@ -41,6 +42,7 @@ from densor.judge.cluster import LocalCluster
 from densor.protocol import unpack_tensor
 from densor.safetensors_loader import (
     _MAX_SAFETENSORS_HEADER_BYTES,
+    _split_load_chunks,
     load_safetensors,
     parse_safetensors_header,
 )
@@ -1173,6 +1175,99 @@ class AuditRegressionTests(unittest.TestCase):
                     )
                 self.assertEqual(stream_calls, [])
                 self.assertTrue(torch.equal(mapped_loaded["w"].cpu(), w_tensor))
+
+    def test_worker_looks_up_each_file_once_for_each_request(self) -> None:
+        """A request with many tensors checks each file once, for present and for missing files."""
+        with tempfile.TemporaryDirectory() as td:
+            files = [Path(td) / f"part-{i}.safetensors" for i in range(2)]
+            for number, path in enumerate(files):
+                write_safetensors(path, {f"t{number}.{i}": torch.full((2, 2), float(i)) for i in range(20)})
+            files.append(Path(td) / "missing.safetensors")
+            worker = DensorWorker(name="lookup-worker", device=torch.device(Backend.CPU))
+            shards = [
+                {
+                    "shard_id": 100 * number + i + 1,
+                    "path": str(path),
+                    "name": f"t{number}.{i}",
+                    "start": 0,
+                    "end": 2,
+                    "shape": [2, 2],
+                    "dtype": "float32",
+                }
+                for number, path in enumerate(files)
+                for i in range(20)
+            ]
+            try:
+                with mock.patch.object(Path, "exists", autospec=True, side_effect=Path.exists) as exists:
+                    resp = worker._load_shards({"shards": shards})
+                checked = [str(call.args[0]) for call in exists.call_args_list]
+                self.assertEqual([checked.count(str(path)) for path in files], [1, 1, 1])
+                missing = [r["shard_id"] for r in resp["results"] if r.get("missing_file")]
+                self.assertEqual(missing, [201 + i for i in range(20)])
+                self.assertEqual(float(worker.shards[107][0, 0]), 6.0)
+            finally:
+                worker.close()
+
+    def test_client_waits_longer_for_a_request_that_reads_more(self) -> None:
+        """A load that takes longer than the base timeout succeeds, and other commands keep it."""
+        with tempfile.TemporaryDirectory() as td, LocalCluster(num_workers=1, device=Backend.CPU) as lc:
+            src = Path(td) / "weights.safetensors"
+            tensor = torch.arange(4096, dtype=torch.float32).reshape(64, 64)
+            write_safetensors(src, {"w": tensor})
+            cluster = densor.RUNTIME._cluster
+            assert cluster is not None
+            worker, original = lc.workers[0], lc.workers[0]._load_shards
+
+            def _slow(req: dict[str, Any]) -> dict[str, Any]:
+                """Take longer than the base timeout."""
+                time.sleep(0.6)
+                return original(req)
+
+            with (
+                mock.patch.object(worker, "_load_shards", side_effect=_slow) as load,
+                mock.patch.object(cluster.workers[0], "timeout", 0.3),
+                mock.patch("densor.client._MIN_READ_BYTES_PER_S", 16384 / 2.0),
+            ):
+                loaded = load_safetensors(src)
+                self.assertEqual(load.call_count, 1)
+            self.assertTrue(torch.equal(loaded["w"].cpu(), tensor))
+
+    def test_load_requests_count_source_bytes(self) -> None:
+        """A cast to a smaller type does not make the requests read more than the limit."""
+        entry = {"shape": [8, 4], "dtype": "bfloat16", "read_bytes": 128}
+        chunks = _split_load_chunks([(i, dict(entry), None) for i in range(4)], 512, 256)
+        self.assertEqual([len(c) for c in chunks], [2, 2])
+
+    def test_load_requests_are_split_by_bytes(self) -> None:
+        """A request never carries more than the byte limit, except for one larger shard."""
+        sizes = [(8, 4), (8, 4), (64, 4), (8, 4), (8, 4), (8, 4)]
+        with tempfile.TemporaryDirectory() as td, LocalCluster(num_workers=2, device=Backend.CPU):
+            src = Path(td) / "weights.safetensors"
+            tensors = {f"t{i}": torch.arange(a * b, dtype=torch.float32).reshape(a, b) + i for i, (a, b) in enumerate(sizes)}
+            write_safetensors(src, tensors)
+            cluster = densor.RUNTIME._cluster
+            assert cluster is not None
+            seen: list[tuple[int, int]] = []
+            original = cluster.call_rpc
+
+            def _spy(items: list[tuple[int, dict[str, Any], bytes]], **kwargs: Any) -> list[tuple[dict[str, Any], bytes]]:
+                """Record the bytes and the number of shards of each load request."""
+                for _worker, req, _raw in items:
+                    if req["cmd"] == RpcCommand.LOAD_SHARDS:
+                        seen.append((sum(4 * math.prod(d["shape"]) for d in req["shards"]), len(req["shards"])))
+                return original(items, **kwargs)
+
+            # Each worker holds half of the rows, so a small shard has 64 bytes and the large one 512.
+            with (
+                mock.patch.object(cluster, "call_rpc", side_effect=_spy),
+                mock.patch("densor.safetensors_loader._LOAD_CHUNK_BYTES", 128),
+            ):
+                loaded = load_safetensors(src)
+            self.assertEqual(sum(count for _, count in seen), 2 * len(sizes))
+            self.assertTrue(all(nbytes <= 128 or count == 1 for nbytes, count in seen), seen)
+            self.assertEqual(max(count for _, count in seen), 2)
+            for name, expected in tensors.items():
+                self.assertTrue(torch.equal(loaded[name].cpu(), expected))
 
     def test_security_header_cap_index_traversal_and_negative_dims(self) -> None:
         """Verify header size cap, dim/offset bounds, index path traversal, and worker root allowlist."""

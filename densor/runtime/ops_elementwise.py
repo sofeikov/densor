@@ -155,6 +155,10 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
             )
             for v, ov in zip(views, out_views, strict=True)
         ]
+        if op in (UnaryOp.TRIL, UnaryOp.TRIU) and t.ndim == 2:
+            # Row 0 of a shard is row ``start`` of the matrix, so the diagonal moves by ``start``.
+            for _, req, _ in items:
+                req["diagonal"] = int(req.get("diagonal", 0)) + int(req["start"])
         self._dispatch_rpc(items, fire_and_forget=True)
         if inplace:
             return t
