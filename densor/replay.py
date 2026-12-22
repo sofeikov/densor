@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gc
 import itertools
 import json
@@ -18,7 +19,7 @@ import torch
 from .client import ClusterClient, WorkerError, fold_redundant_alloc
 from .enums import RpcCommand
 from .logging_utils import get_logger
-from .protocol import dtype_to_name
+from .protocol import dtype_to_name, pack_tensor
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
@@ -66,7 +67,7 @@ class StepArgument:
         Returns:
             Values in row order.
         """
-        return cls(dtype_to_name(tensor.dtype), tensor.element_size(), _tensor_bytes(tensor))
+        return cls(dtype_to_name(tensor.dtype), tensor.element_size(), pack_tensor(tensor))
 
 
 @dataclass
@@ -98,16 +99,29 @@ class RecordedStep:
 
 @dataclass(frozen=True)
 class DataSource:
-    """Origin of the bytes of a payload."""
+    """Origin of the bytes of a payload.
+
+    ``equal`` has the responses that have the same bytes as a constant payload.
+    """
 
     command: int | None = None
     previous_step: bool = False
     constant: bytes = b""
     growth: tuple[int, ...] | None = None
     argument: tuple[int, int, int] | None = None
+    equal: tuple[int, ...] = ()
+
+    @property
+    def fixed(self) -> bool:
+        """Return whether the bytes are the same in each step.
+
+        Returns:
+            ``True`` for a constant.
+        """
+        return self.command is None and self.argument is None and self.growth is None
 
     def value(self, step: int, arguments: list[bytes]) -> bytes:
-        """Return the bytes of a source that does not read a response.
+        """Return the bytes of an argument or of values that grow.
 
         Args:
             step: Step number after the last recorded step.
@@ -119,8 +133,7 @@ class DataSource:
         if self.argument is not None:
             number, start, size = self.argument
             return arguments[number][start : start + size]
-        if self.growth is None:
-            return self.constant
+        assert self.growth is not None
         base = _as_int64(self.constant)
         return _int64_bytes([b + step * g for b, g in zip(base, self.growth, strict=True)])
 
@@ -142,22 +155,9 @@ class StepTrace:
 
     segments: list[SegmentPlan]
     result: int
-    guards: dict[int, bytes]
     argument_guards: list[tuple[int, int, bytes]]
     last_responses: dict[int, bytes]
     shards_per_step: int
-
-
-def _tensor_bytes(tensor: torch.Tensor) -> bytes:
-    """Return the raw bytes of a CPU tensor.
-
-    Args:
-        tensor: Tensor of any type.
-
-    Returns:
-        Bytes in row order.
-    """
-    return tensor.contiguous().view(-1).view(torch.uint8).numpy().tobytes()
 
 
 def _as_int64(raw: bytes) -> list[int]:
@@ -430,7 +430,10 @@ def _find_source(
         if constant or growing is not None or any(echoes.get(pos) != argument.argument for pos in same):
             raise TraceMismatchError(f"the payload of command {limit} fits an argument and also another source")
         return DataSource(command=same[-1]) if same else argument
-    if constant and (same or before):
+    if constant and same:
+        # The caller must check these responses, because each of them can be the real source.
+        return DataSource(constant=values[0], equal=tuple(same))
+    if constant and before:
         raise TraceMismatchError(f"the payload of command {limit} is a constant and also equal to a response")
     if same:
         return DataSource(command=same[-1])
@@ -547,6 +550,9 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     result = _find_result(rows, [s.result_bytes for s in steps])
 
     used = {s.command for s in sources.values() if s.command is not None} | {result}
+    for pos, src in sources.items():
+        if used.intersection(src.equal):
+            raise TraceMismatchError(f"the payload of command {pos} is a constant and also equal to a result that can change")
     guards: dict[int, bytes] = {}
     for pos, c in enumerate(last):
         if c.response and pos not in used:
@@ -562,7 +568,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if src is not None and src.command is not None and not src.previous_step:
             level = max(level, levels[src.command] + (last[src.command].worker != c.worker))
         levels[pos] = current[c.worker] = level
-    sent = {result, *guards}
+    sent = {result}
     for pos, src in sources.items():
         if src.command is not None and (src.previous_step or last[src.command].worker != last[pos].worker):
             sent.add(src.command)
@@ -573,13 +579,17 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         record: dict[str, Any] = {"req": c.req, "changes": changes[pos]}
         src = sources.get(pos)
         if src is not None:
-            if src.command is not None and not src.previous_step and last[src.command].worker == c.worker:
+            if src.fixed:
+                record["source"] = ("fixed", base64.b64encode(src.constant).decode())
+            elif src.command is not None and not src.previous_step and last[src.command].worker == c.worker:
                 record["source"] = ("kept", src.command)
             else:
                 record["source"] = ("input", len(plan.inputs))
                 plan.inputs.append(src)
         if c.response:
             record["keep"] = pos
+        if pos in guards:
+            record["guard"] = base64.b64encode(guards[pos]).decode()
         if pos in sent:
             record["send"] = True
             plan.outputs.append(pos)
@@ -587,7 +597,6 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     return StepTrace(
         segments=[plans[key] for key in sorted(plans)],
         result=result,
-        guards=guards,
         argument_guards=_guard_arguments(arguments, sources.values()),
         last_responses={pos: last[pos].response for pos in sent},
         shards_per_step=stride,
@@ -609,17 +618,28 @@ class StepReplay:
     in addition to the memory at its start. This makes the step slower.
     """
 
-    def __init__(self, step_fn: Callable[..., torch.Tensor], *, max_record: int = 12, max_steps: int = 1 << 20) -> None:
+    def __init__(
+        self,
+        step_fn: Callable[..., torch.Tensor],
+        *,
+        max_record: int = 12,
+        max_steps: int = 1 << 20,
+        max_calls: int | None = None,
+    ) -> None:
         """Create the replay without running a step.
 
         Args:
             step_fn: Function that runs one step.
             max_record: Number of recorded steps without a trace after which recording stops.
             max_steps: Number of steps for which shard IDs are reserved.
+            max_calls: Number of calls for which ``step_fn`` does the same operations. It counts recorded
+                and replayed calls together, and the next call is an error. ``None`` is no limit.
         """
         self.step_fn: Callable[..., torch.Tensor] = step_fn
         self.max_record: int = max(WINDOW_STEPS, int(max_record))
         self.max_steps: int = max(1, int(max_steps))
+        self.max_calls: int | None = max_calls
+        self._calls: int = 0
         self.reason: str | None = None
         self._recorded: int = 0
         self._window: list[RecordedStep] = []
@@ -675,17 +695,21 @@ class StepReplay:
             Result of the step as a CPU tensor.
 
         Raises:
-            ReplayError: If the replay is closed, a replayed step failed, or a fixed argument changed.
+            ReplayError: If the replay is closed, a replayed step failed, a fixed argument changed, or
+                ``max_calls`` calls ran.
             ValueError: If an argument is not on the CPU, or changes its shape or type during replay.
         """
         if self._closed:
             raise ReplayError("This StepReplay is closed")
         if any(a.device.type != "cpu" for a in args):
             raise ValueError("The arguments of a StepReplay must be CPU tensors")
+        if self.max_calls is not None and self._calls >= self.max_calls:
+            raise ReplayError(f"StepReplay reached max_calls={self.max_calls}. The operations of a later step can be different")
+        self._calls += 1
         if self._trace is not None:
             if [(a.dtype, a.shape) for a in args] != self._argument_types:
                 raise ValueError(f"The recorded steps have the arguments {self._argument_types}")
-            data = [_tensor_bytes(a) for a in args]
+            data = [pack_tensor(a) for a in args]
             for number, start, expected in self._trace.argument_guards:
                 if data[number][start : start + len(expected)] != expected:
                     raise ReplayError(f"Argument {number} changed, but the recorded steps used it as a fixed value")
@@ -721,7 +745,7 @@ class StepReplay:
                 gc.enable()
         self._recorded += 1
         step.result = result.detach().clone()
-        step.result_bytes = _tensor_bytes(step.result)
+        step.result_bytes = pack_tensor(step.result)
         self._window = [*self._window[-(WINDOW_STEPS - 1) :], step]
         if len(self._window) == WINDOW_STEPS:
             try:
@@ -772,7 +796,7 @@ class StepReplay:
             Result of the step.
 
         Raises:
-            ReplayError: If a worker fails, a guard changes, or the reserved shard IDs are used up.
+            ReplayError: If a worker fails, a fixed response changes, or the reserved shard IDs are used up.
         """
         if self._step >= self.max_steps:
             raise ReplayError(f"StepReplay reached max_steps={self.max_steps}")
@@ -815,13 +839,8 @@ class StepReplay:
                     for pos, size in zip(plan.outputs, resp["sizes"], strict=True):
                         now[pos] = bytes(raw[offset : offset + size])
                         offset += size
-            for pos, expected in trace.guards.items():
-                if now[pos] != expected:
-                    raise ReplayError("A value that the step function reads changed, so the recorded operations may be wrong")
         except Exception as exc:
             self.close()
-            if isinstance(exc, ReplayError):
-                raise
             raise ReplayError(f"Replay step {self._step} failed: {exc}") from exc
         self._responses = now
         self.segment_ms = segment_ms

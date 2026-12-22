@@ -137,8 +137,9 @@ def pack_tensor(tensor: torch.Tensor) -> bytes:
     """
     if tensor.numel() == 0:
         return b""
-    cpu_contig = tensor.detach().to(device=Backend.CPU).contiguous().reshape(-1)
-    return cpu_contig.view(torch.uint8).numpy().tobytes()
+    cpu_contig = tensor.detach().to(device=Backend.CPU).contiguous()
+    # A tensor with one element is contiguous with any stride, but a view of its bytes needs the stride 1.
+    return cpu_contig.as_strided((cpu_contig.numel(),), (1,)).view(torch.uint8).numpy().tobytes()
 
 
 def pack_tensor_payload(tensor: torch.Tensor, *, copy: bool = False) -> transport.PayloadLike:
