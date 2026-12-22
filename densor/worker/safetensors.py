@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -156,7 +156,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             if resolved_hf is not None:
                 return resolved_hf
 
-        self._check_allowed_load_roots(cand.resolve(strict=False))
+        if self.allowed_load_roots is not None:
+            self._check_allowed_load_roots(cand.resolve(strict=False))
         return None
 
     def _resolve_hf_cached_file(self, desc: dict[str, Any]) -> Path | None:
@@ -769,6 +770,17 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             tuple[str, tuple[tuple[str, str], ...]],
             tuple[dict[str, str], list[tuple[int, dict[str, Any], tuple[int, ...], torch.dtype, int]]],
         ] = {}
+        # A checkpoint has many tensors but few files, and a path check can take 100 ms. For example,
+        # macOS asks the automounter about each path below /home.
+        found: dict[tuple[Any, ...], Path | None] = {}
+
+        def _find_once(find: Callable[[dict[str, Any]], Path | None], desc: dict[str, Any]) -> Path | None:
+            """Look up the file of a descriptor once for each request."""
+            fields = ("path", "hf_repo_id", "hf_filename", "hf_revision", "hf_local_files_only")
+            key = (desc.get("http_url") is not None, *(desc.get(name) for name in fields))
+            if key not in found:
+                found[key] = find(desc)
+            return found[key]
 
         for idx, desc in enumerate(specs):
             if not isinstance(desc, dict):
@@ -779,7 +791,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             nbytes_out = ShardStore._shape_nbytes(shape, final_dtype)
             http_url_raw = desc.get("http_url")
             if http_url_raw is not None and str(http_url_raw).strip():
-                local_hit = self._try_local_path_for_http_desc(desc)
+                local_hit = _find_once(self._try_local_path_for_http_desc, desc)
                 if local_hit is not None:
                     local_groups.setdefault(local_hit, []).append((idx, desc, shape, final_dtype, nbytes_out))
                     continue
@@ -794,7 +806,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
                 entry[1].append((idx, desc, shape, final_dtype, nbytes_out))
                 continue
 
-            resolved = self._resolve_worker_shard_path(desc)
+            resolved = _find_once(self._resolve_worker_shard_path, desc)
             if resolved is None:
                 results_by_idx[idx] = {
                     "shard_id": sid,
