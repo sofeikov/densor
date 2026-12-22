@@ -30,6 +30,7 @@ from densor.enums import (
     RpcCommand,
     TelemetrySource,
     TopologyEdgeKind,
+    WireCompression,
     WorkerStatus,
 )
 from densor.p2p.controller import ControllerP2P
@@ -597,16 +598,21 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
             x = torch.zeros(4, device="densor:0")
             densor.synchronize()
             handle = w0.handle
+            setup_commands = {RpcCommand.PING, RpcCommand.INFO, RpcCommand.REGISTER_SESSION, RpcCommand.HEARTBEAT}
 
             def _silent(req: dict[str, Any], payload: bytes = b"") -> tuple[dict[str, Any], bytes]:
-                """Hold every request until the test ends."""
-                release.wait(10.0)
+                """Hold every request that is not part of the connection setup."""
+                if req.get("cmd") not in setup_commands:
+                    release.wait(10.0)
                 return handle(req, payload)
 
             # The wrong close order blocks the reader only in some rounds.
             for _ in range(8):
                 release.clear()
-                with mock.patch.object(w0, "handle", side_effect=_silent):
+                with (
+                    mock.patch.object(w0, "handle", side_effect=_silent),
+                    mock.patch.object(densor.RUNTIME, "_schedule_p2p_reconfigure"),
+                ):
                     x.add_(1.0)
                     deadline = time.monotonic() + 5.0
                     while not client._inflight and time.monotonic() < deadline:
@@ -620,11 +626,37 @@ class ClusterReconnectAndDegradationTests(unittest.TestCase):
                         time.sleep(0.002)
                     self.assertEqual(sock.fileno(), -1)
                     release.set()
-                self.assertTrue(client.try_reconnect(force=True))
+                    self.assertTrue(client.try_reconnect(force=True))
         finally:
             release.set()
             _reset_runtime()
             _stop_worker(w0, s0, t0, stop0)
+
+    def test_closing_a_peer_link_does_not_wait_for_a_silent_peer(self) -> None:
+        """``PeerLink.close`` ends a handshake with a peer that accepts and does not answer."""
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            link = PeerLink(
+                peer_id=1,
+                host="127.0.0.1",
+                port=int(server.getsockname()[1]),
+                epoch=1,
+                token="t",
+                self_id=0,
+                self_name="w0",
+                timeout_s=20.0,
+                compression=WireCompression.OFF,
+            )
+            thread = threading.Thread(target=link.connect_with_backoff, daemon=True)
+            thread.start()
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(5.0)
+                self.assertTrue(conn.recv(1))
+                started = time.monotonic()
+                link.close()
+                thread.join(5.0)
+                self.assertFalse(thread.is_alive())
+                self.assertLess(time.monotonic() - started, 5.0)
 
     def test_heartbeat_replaces_a_dead_idle_compute_socket(self) -> None:
         """After a restart, a heartbeat drops the dead compute socket before the next operation."""
