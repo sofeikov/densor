@@ -2420,6 +2420,11 @@ class ClusterClient:
             max_workers=max(2, len(self.workers) * 2),
             thread_name_prefix="densor-rpc",
         )
+        # Heartbeats and reconnect probes must not wait behind blocked compute RPCs.
+        self._control_pool: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=max(2, len(self.workers) * 2),
+            thread_name_prefix="densor-control",
+        )
         if self.session_id is not None and auto_register:
             self.register_session(best_effort=True)
 
@@ -2566,7 +2571,7 @@ class ClusterClient:
             except (ConnectionError, OSError, TimeoutError, WorkerError):
                 return 0
 
-        return sum(self.map_workers(_hb))
+        return sum(self.map_workers(_hb, pool=self._control_pool))
 
     def probe_degraded(
         self,
@@ -2599,7 +2604,7 @@ class ClusterClient:
             """
             return w.name if w.try_reconnect(timeout=eff_timeout, force=force) else None
 
-        results = self.map_subset([(idx, _probe) for idx in targets])
+        results = self.map_subset([(idx, _probe) for idx in targets], pool=self._control_pool)
         return [name for name in results if name is not None]
 
     def handle_rejoin_beacon(
@@ -2691,25 +2696,33 @@ class ClusterClient:
         """
         return {f"{w.host}:{w.port}": w.wire_stats() for w in self.workers}
 
-    def map_workers(self, fn: Callable[[int, WorkerClient], T]) -> list[T]:
+    def map_workers(self, fn: Callable[[int, WorkerClient], T], *, pool: ThreadPoolExecutor | None = None) -> list[T]:
         """Execute ``fn(idx, client)`` across all workers and gather results.
 
         Args:
             fn: Callable accepting ``(worker_index, worker_client)``.
+            pool: Optional thread pool that replaces the default compute pool.
 
         Returns:
             Ordered list of per-worker return values.
         """
         if len(self.workers) == 1:
             return [fn(0, self.workers[0])]
-        futures = [self._pool.submit(fn, idx, w) for idx, w in enumerate(self.workers)]
+        executor = pool if pool is not None else self._pool
+        futures = [executor.submit(fn, idx, w) for idx, w in enumerate(self.workers)]
         return _await_all_futures(futures)
 
-    def map_subset(self, tasks: Sequence[tuple[int, Callable[[WorkerClient], T]]]) -> list[T]:
+    def map_subset(
+        self,
+        tasks: Sequence[tuple[int, Callable[[WorkerClient], T]]],
+        *,
+        pool: ThreadPoolExecutor | None = None,
+    ) -> list[T]:
         """Execute targeted callables on a subset of worker indices.
 
         Args:
             tasks: List of ``(worker_idx, fn)`` pairs.
+            pool: Optional thread pool that replaces the default compute pool.
 
         Returns:
             Ordered list of task return values.
@@ -2717,7 +2730,8 @@ class ClusterClient:
         if len(tasks) == 1:
             idx, fn = tasks[0]
             return [fn(self.workers[idx])]
-        futures = [self._pool.submit(fn, self.workers[idx]) for idx, fn in tasks]
+        executor = pool if pool is not None else self._pool
+        futures = [executor.submit(fn, self.workers[idx]) for idx, fn in tasks]
         return _await_all_futures(futures)
 
     def enqueue_rpc(
@@ -2867,6 +2881,7 @@ class ClusterClient:
         for w in self.workers:
             w.close()
         self._pool.shutdown(wait=False)
+        self._control_pool.shutdown(wait=False)
 
 
 def _await_all_futures(futures: list[Future[T]]) -> list[T]:

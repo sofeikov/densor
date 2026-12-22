@@ -129,6 +129,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
   1. Flushes all workers so deferred async errors still fire. While a worker still answers `PING`, the flush keeps waiting for its operations, so `cluster_info()` stays a barrier. **Always re-raises `WorkerError`.** When `allow_degraded=True`, transport/timeout errors during flush mark that worker `DEGRADED` and let polling continue.
   2. Queries all workers concurrently via `w.probe_info(timeout=timeout, force=force_probe)` (or `w.info()` when `allow_degraded=False`).
 - `heartbeat()` uses `probe_timeout` on `ONLINE` workers and calls `try_reconnect(timeout=probe_timeout)` on `DEGRADED` workers whose backoff timer has elapsed.
+- Heartbeats and reconnect probes use their own thread pool (`_control_pool`). *Example:* eight user threads wait for slow transfers and fill the compute pool. In a shared pool, no heartbeat goes out, the lease ends after 15 s, and the workers free the data of a live session.
 - `probe_degraded(force=False, timeout=None)` probes only degraded workers and returns the names of workers that hot-rejoined.
 - `handle_rejoin_beacon(beacon, allow_endpoint_update=False)` matches a worker by name or endpoint, resets its backoff timer, optionally updates `(host, port)` only when explicitly allowed and HMAC-verified, and triggers an immediate reconnect attempt.
 - `synchronize()` skips degraded workers that have no pending async operations so it does not stall for 60 s (while still raising pending errors or raising `ConnectionError` when every worker is degraded).
@@ -142,7 +143,7 @@ Each `WorkerClient` tracks a two-state reachability machine: `ONLINE` and `DEGRA
 - `densor.reconnect(force=True, timeout=None) -> list[str]` triggers an immediate probe of degraded workers, reconfigures P2P if any rejoined, and returns the rejoined worker names.
 - `_plan_shards()` partitions new tensor allocations across `cluster.online_worker_indices()` when at least one worker is online. Once a sleeping worker hot-rejoins, new allocations automatically expand back across all online workers.
 - `sweep_freed()` and `empty_cache()` skip degraded workers so garbage collection never stalls or fills dead queues.
-- `_gc_sweeper_loop()` drives `cluster.probe_degraded()` when any worker is degraded.
+- `_heartbeat_loop()` sends the heartbeats and drives `cluster.probe_degraded()` when any worker is degraded. It has its own thread, because the sweeper can wait behind a long operation to send a `FREE`.
 - A node-event callback schedules asynchronous `_configure_p2p()` whenever a worker emits `NodeEventKind.REJOINED`.
 - When `rejoin_listen_port` (or `DENSOR_REJOIN_PORT`) is `> 0`, the runtime starts a background `RejoinListener` wired to `cluster.handle_rejoin_beacon(...)`.
 
@@ -212,6 +213,7 @@ Add `tests/test_reconnect_degradation.py` covering:
    - Restarting the worker triggers automatic reconnect / `densor.reconnect()` / beacon hot-rejoin, re-registers the session, reconfigures P2P, and resumes sharding across both workers.
    - A worker that computes for longer than `probe_timeout` and the lease TTL stays `ONLINE`, keeps its lease, and returns the correct result.
    - A heartbeat after a restart replaces the dead idle compute socket before the next operation.
+   - Heartbeats continue while the compute pool is full and while the sweeper is blocked.
    - `WorkerError` propagates through `densor.cluster_info()` even with `allow_degraded=True`.
 7. P2P `PeerLink` single transparent reconnect on stale socket and `ControllerP2P.configure()` degraded mode + recovery.
 8. `densor-smi` (91-column `DEGRADED` invariants), `device_module.format_status()`, `nvml_shim/state_updater.py` (4 KiB header ordering and degraded counts), and `densor-dashboard` (`/api/cluster`, `/api/events`, topology graph).
