@@ -18,8 +18,10 @@ logger = get_logger(__name__)
 
 _MAX_RECORD: int = 32
 _MAX_STEPS: int = 1 << 20
-# Traces of earlier calls, for each model.
-_TRACES: weakref.WeakKeyDictionary[Any, TraceCache] = weakref.WeakKeyDictionary()
+# Traces of earlier calls for each model, and for each answer to "which windows are full?".
+_TRACES: weakref.WeakKeyDictionary[Any, dict[tuple[bool, ...], TraceCache]] = weakref.WeakKeyDictionary()
+# Hooks from these packages do the same operations for each new token.
+_KNOWN_HOOKS: tuple[str, ...] = ("densor.", "transformers.")
 _KNOWN_LAYERS: frozenset[str] = frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
 
 
@@ -36,9 +38,71 @@ def _calls_before_full(cache: Any, length: int) -> int | None:
     Returns:
         Number of calls, or ``None`` if each window is full after the prompt or if there is none.
     """
+    return min((count - length for count in _kept_tokens(cache) if count is not None and count > length), default=None)
+
+
+def _kept_tokens(cache: Any) -> list[int | None]:
+    """Return the largest number of tokens that each layer of a cache keeps.
+
+    Args:
+        cache: Cache of the call.
+
+    Returns:
+        One number for each layer, or ``None`` for a layer without a window.
+    """
     windows = [getattr(layer, "sliding_window", None) for layer in cache.layers]
-    kept = [int(window) - 1 for window in windows if window is not None]
-    return min((count - length for count in kept if count > length), default=None)
+    return [None if window is None else int(window) - 1 for window in windows]
+
+
+def _rope_border(config: Any, length: int, max_length: int | None) -> int | None:
+    """Find a sequence length at which the rotary embedding changes during the call.
+
+    Args:
+        config: Model configuration.
+        length: Length of the prompt.
+        max_length: Longest result with the prompt, or ``None`` if it is not known.
+
+    Returns:
+        Longest sequence with the first form of the embedding, or ``None`` if the form does not change.
+    """
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    found = getattr(text, "rope_parameters", None) or getattr(text, "rope_scaling", None)
+    if not isinstance(found, dict):
+        return None
+    for rope in (found, *(v for v in found.values() if isinstance(v, dict))):
+        kind = str(rope.get("rope_type", rope.get("type", "")))
+        if "dynamic" not in kind and kind != "longrope":
+            continue
+        limits = (rope.get("original_max_position_embeddings"), getattr(text, "max_position_embeddings", None))
+        for limit in limits:
+            # The model does not get the last token of the result.
+            if limit is not None and length <= limit and (max_length is None or max_length - 1 > limit):
+                return int(limit)
+    return None
+
+
+def _trace_cache(model: Any, cache: Any, length: int) -> TraceCache | None:
+    """Return the traces of earlier calls that can go on in the same way as this call.
+
+    Args:
+        model: Model that generates.
+        cache: Empty cache of the call.
+        length: Length of the prompt.
+
+    Returns:
+        Traces, or ``None`` if the model has a hook of the user. Such a hook can start to change the
+        operations after the first token, and one recorded step does not show this.
+    """
+    hooks = [*torch.nn.modules.module._global_forward_hooks.values(), *torch.nn.modules.module._global_forward_pre_hooks.values()]
+    for module in model.modules():
+        hooks += [*module._forward_hooks.values(), *module._forward_pre_hooks.values()]
+    for hook in hooks:
+        owner = getattr(hook, "__self__", hook)
+        name = getattr(owner, "__module__", None) or type(owner).__module__
+        if not f"{name}.".startswith(_KNOWN_HOOKS):
+            return None
+    full = tuple(count is not None and length >= count for count in _kept_tokens(cache))
+    return _TRACES.setdefault(model, {}).setdefault(full if any(full) else (), TraceCache())
 
 
 def _why_not_replay(
@@ -93,6 +157,9 @@ def _why_not_replay(
             f"a sliding window of the cache becomes full during the call. Replay needs a max_length of {length + calls + 1} "
             "or less, or a prompt that fills the window"
         )
+    border = _rope_border(model.config, length, max_length)
+    if border is not None:
+        return f"the rotary embedding of the model changes when the sequence has more than {border} tokens"
     if input_ids.device.type != "cpu" and len(processors) > 0:
         return "the inputs are not on the CPU and the call uses logits processors"
     return None
@@ -225,10 +292,10 @@ def replay_generate(
     ids = input_ids.cpu()
     unfinished = torch.ones(ids.shape[0], dtype=torch.long)
     calls = _calls_before_full(model_kwargs["cache"], ids.shape[1])
+    traces = _trace_cache(model, model_kwargs["cache"], ids.shape[1])
     model_step = _ModelStep(model, ids, model_kwargs, worker_argmax)
     result = model_step.prefill(config)
     steps = max(1, limit - ids.shape[1]) if limit is not None else _MAX_STEPS
-    traces = _TRACES.setdefault(model, TraceCache())
     with StepReplay(model_step, max_record=_MAX_RECORD, max_steps=steps, max_calls=calls, trace_cache=traces) as step:
         while True:
             if worker_argmax:

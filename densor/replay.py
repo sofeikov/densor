@@ -185,22 +185,16 @@ class StepTrace:
     guards: dict[int, bytes]
     responding: frozenset[int]
     argument_types: list[tuple[str, int]]
-    repeated_reads: bool
-
-    @property
-    def reusable(self) -> bool:
-        """Return whether one step of another call can show that the trace fits.
-
-        Returns:
-            ``False`` if the trace uses data of the step before.
-        """
-        return not self.repeated_reads and not any(s.previous_step for s in self.sources.values())
+    can_move: bool
 
 
 class TraceCache:
-    """Traces of earlier :class:`StepReplay` objects that ran the same kind of step.
+    """Traces of earlier :class:`StepReplay` objects that ran the same step function.
 
-    With a trace that fits, a new :class:`StepReplay` records one step and not four or more.
+    With a trace that fits, a new :class:`StepReplay` records one step and not four or more. One step
+    does not show how the call goes on. So use one cache only for calls in which each number grows by
+    the same amount per step, and in which the same results become the input of the next step.
+    ``densor.generate`` checks this. For another step function, the caller must know it.
     """
 
     def __init__(self) -> None:
@@ -208,7 +202,9 @@ class TraceCache:
         self.traces: tuple[StepTrace, ...] = ()
 
     def add(self, trace: StepTrace) -> StepTrace | None:
-        """Keep a trace without its payloads and responses. The oldest trace leaves a full cache.
+        """Keep a trace without the data that changes. The trace that was not used for the longest time leaves a full cache.
+
+        The constant payloads and the expected responses stay, because the comparison needs them.
 
         Args:
             trace: Trace that started a replay.
@@ -216,7 +212,10 @@ class TraceCache:
         Returns:
             Trace of this cache, or ``None`` if one step of another call cannot show that it fits.
         """
-        if not trace.reusable:
+        # A value that Python reads or gets as an argument can be equal by chance in one step. The
+        # responses that are equal to a constant payload do not depend on the data of the call.
+        checked = {pos for s in trace.sources.values() for pos in s.equal}
+        if not trace.can_move or trace.argument_guards or not trace.guards.keys() <= checked:
             return None
         commands = [RecordedCommand(c.worker, c.req) for c in trace.commands]
         kept = replace(trace, segments=[], last_responses={}, commands=commands)
@@ -242,9 +241,12 @@ class TraceCache:
         """
         for trace in self.traces:
             try:
-                return trace, rebase_trace(trace, step)
+                moved = rebase_trace(trace, step)
             except TraceMismatchError as exc:
                 logger.debug("A trace of an earlier call does not fit: %s", exc)
+                continue
+            self.traces = (trace, *(t for t in self.traces if t is not trace))
+            return trace, moved
         return None
 
 
@@ -669,6 +671,10 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
                 raise TraceMismatchError(f"Python reads a value of command {pos} that depends on a changing payload")
             guards[pos] = c.response
 
+    # A shard that is two steps old or older. One step of another call does not show which shard has this role later.
+    older = any(
+        new != old and new < steps[-1].first_shard_id - stride for pairs in refs for (_, old), (_, new) in pairs
+    )
     return _assemble(
         StepTrace(
             segments=[],
@@ -683,7 +689,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
             guards=guards,
             responding=frozenset(pos for pos, c in enumerate(last) if c.response),
             argument_types=[(a.dtype, len(a.data)) for a in arguments[-1]],
-            repeated_reads=len(last) != recorded,
+            can_move=len(last) == recorded and not older and not any(s.previous_step for s in sources.values()),
         )
     )
 
@@ -943,8 +949,8 @@ def rebase_trace(trace: StepTrace, step: RecordedStep, distance: int | None = No
     Raises:
         TraceMismatchError: If the step does not fit.
     """
-    if not trace.reusable:
-        raise TraceMismatchError("the trace uses data of the step before")
+    if not trace.can_move:
+        raise TraceMismatchError("the trace uses a response of the step before, or a shard that is older than one step")
     if [(a.dtype, len(a.data)) for a in step.arguments] != trace.argument_types:
         raise TraceMismatchError("the arguments of the step function have another size or type")
     if any(step.arguments[n].data[start : start + len(raw)] != raw for n, start, raw in trace.argument_guards):
@@ -1017,8 +1023,9 @@ class StepReplay:
             max_steps: Number of steps for which shard IDs are reserved.
             max_calls: Number of calls for which ``step_fn`` does the same operations. It counts recorded
                 and replayed calls together, and the next call is an error. ``None`` is no limit.
-            trace_cache: Traces of earlier objects with the same kind of step. If one of them fits the
-                first recorded step, replay starts with the second call.
+            trace_cache: Traces of earlier objects with the same step function. If one of them fits the
+                first recorded step, replay starts with the second call. See :class:`TraceCache` for the
+                conditions.
         """
         self.step_fn: Callable[..., torch.Tensor] = step_fn
         self.max_record: int = max(WINDOW_STEPS, int(max_record))
@@ -1160,6 +1167,9 @@ class StepReplay:
                     if cache is not None:
                         self._cached_trace = cache.add(trace)
             except (TraceMismatchError, WorkerError) as exc:
+                if cache is not None and known is not None:
+                    # The same trace would fit again and stop the normal way.
+                    cache.remove(known[0])
                 self.reason = str(exc)
                 if step.data_dependent_ops:
                     self.reason += (
