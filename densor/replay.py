@@ -186,6 +186,7 @@ class StepTrace:
     responding: frozenset[int]
     argument_types: list[tuple[str, int]]
     can_move: bool
+    checks_data: bool
 
 
 class TraceCache:
@@ -212,10 +213,8 @@ class TraceCache:
         Returns:
             Trace of this cache, or ``None`` if one step of another call cannot show that it fits.
         """
-        # A value that Python reads or gets as an argument can be equal by chance in one step. The
-        # responses that are equal to a constant payload do not depend on the data of the call.
-        checked = {pos for s in trace.sources.values() for pos in s.equal}
-        if not trace.can_move or trace.argument_guards or not trace.guards.keys() <= checked:
+        # A value that Python reads or gets as an argument can be equal by chance in one step.
+        if not trace.can_move or trace.argument_guards or trace.checks_data:
             return None
         commands = [RecordedCommand(c.worker, c.req) for c in trace.commands]
         kept = replace(trace, segments=[], last_responses={}, commands=commands)
@@ -637,6 +636,9 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if old == new and key not in _INPUT_KEYS and c.req["cmd"] != RpcCommand.GET
     }
     stateful: set[int] = set()
+    # Commands and shards that depend on state, on a payload that changes, or on a position or a length.
+    varying: set[int] = set()
+    varying_shards = set(state)
     for pos in range(len(last)):
         if any(r[pos].payload for r in rows):
             sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes, stateful)
@@ -645,6 +647,12 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         if reads_state or (src is not None and (src.argument is not None or src.previous_step or src.command in stateful)):
             stateful.add(pos)
             state.update((worker, new) for _, (key, new) in refs[pos] if key not in _INPUT_KEYS)
+        # A shard ID that changes has the step size ``stride`` and the name of an ID field.
+        numbers = sum(1 for (_, old), (_, new) in refs[pos] if old != new) != len(changes[pos])
+        moving = src is not None and not src.fixed and (src.command is None or src.previous_step or src.command in varying)
+        if pos in stateful or numbers or moving or any((worker, new) in varying_shards for _, (_, new) in refs[pos]):
+            varying.add(pos)
+            varying_shards.update((worker, new) for _, (key, new) in refs[pos] if key not in _INPUT_KEYS)
         shard = (last[pos].worker, last[pos].req.get("shard_id"))
         if last[pos].req["cmd"] == RpcCommand.GET:
             if shard in uploaded:
@@ -690,6 +698,8 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
             responding=frozenset(pos for pos, c in enumerate(last) if c.response),
             argument_types=[(a.dtype, len(a.data)) for a in arguments[-1]],
             can_move=len(last) == recorded and not older and not any(s.previous_step for s in sources.values()),
+            # A response that is equal to a constant payload, such as a mask, depends on the position only.
+            checks_data=not (guards.keys() & varying) <= {pos for s in sources.values() for pos in s.equal},
         )
     )
 

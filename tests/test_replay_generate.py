@@ -792,6 +792,29 @@ class StepArgumentTests(unittest.TestCase):
 
             return _step
 
+        def _constants(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Read a weight and a new constant in Python."""
+            weight, old = data.to(device), [data.to(device) * start]
+
+            def _step() -> torch.Tensor:
+                if float(weight[1]) == 1.0 and float(torch.zeros((), device=device)) == 0.0:
+                    old[0] = old[0] + weight
+                return old[0].cpu()
+
+            return _step
+
+        def _position(start: int, device: str) -> Callable[[], torch.Tensor]:
+            """Choose the operation from the position. Only later calls change it, in step 3 or 2."""
+            old, count = [data.to(device)], [{3: -20, 5: 8, 8: 9}[start]]
+
+            def _step() -> torch.Tensor:
+                count[0] += 1
+                small = torch.arange(count[0], count[0] + 1, device=device) < 11
+                old[0] = old[0] + 1 if bool(small[0].item()) else old[0] * 2
+                return old[0].cpu()
+
+            return _step
+
         def _in_place(start: int, device: str) -> Callable[[], torch.Tensor]:
             """Count in place next to a cache that grows."""
             count, rows = torch.zeros(1, 4).to(device), [torch.ones(start, 4).to(device)]
@@ -821,6 +844,8 @@ class StepArgumentTests(unittest.TestCase):
             ("two results", _fibonacci, (6, 6, 6)),
             ("unread results", _unread, (7, 7, 7)),
             ("branch", _branch, (4, None, None)),
+            ("constants", _constants, (4, 1, 1)),
+            ("position", _position, (4, None, None)),
             ("in place", _in_place, (4, 1, 1)),
             ("unused tensor", _tail, (4, 7, 1)),
         ]
