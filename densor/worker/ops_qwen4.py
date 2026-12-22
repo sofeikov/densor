@@ -160,7 +160,9 @@ class _WorkerQwen4OpsMixin(_WorkerCore):
                         target_dev=comp_dev,
                         cpu_only=cpu_only,
                     )
-                    assert a_loaded is not None
+                    if a_loaded is None:
+                        # No token uses an expert of this worker, so the payload is empty.
+                        a_loaded = torch.empty(req["a_shape"], dtype=name_to_dtype(str(req["a_dtype"])), device=comp_dev)
                     a_cur = a_loaded
                 b_cur, off = self._load_tensor_or_payload_locked(
                     int(b_id) if b_id is not None else None,

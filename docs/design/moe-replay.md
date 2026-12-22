@@ -15,12 +15,12 @@ Replay needs steps that send the same commands. The choice of experts is no prob
 
 `transformers` 5.27.1 has one switch for the code of the experts, `experts_implementation`. I ran small Mixtral and Qwen3-MoE models with four layers on CPU workers with `torch` 2.9.1, before this change:
 
-| `experts_implementation` | Code that runs on densor | Replay | Reads by the controller in a step, one worker |
+| `experts_implementation` | Code that runs on densor | Replay | Messages in a step, one worker |
 |---|---|---|---|
-| not set (`auto`) | `grouped_mm` | no: *the payload of command 59 is a constant and also equal to a response* | 18 |
-| `grouped_mm` | `grouped_mm` | no, same reason | 18 |
-| `batched_mm` | `batched_mm` | yes | 1 |
-| `eager` | a Python loop over the chosen experts | no, the call fails (section 6) | — |
+| not set (`auto`) | `grouped_mm` | no: *the payload of command 59 is a constant and also equal to a response* | 18 from Python |
+| `grouped_mm` | `grouped_mm` | no, same reason | 18 from Python |
+| `batched_mm` | `batched_mm` | yes | 10 from Python, 1 in replay |
+| `eager` | a Python loop over the chosen experts | no, the call fails: densor cannot serialize a one-element index with a stride | — |
 
 - `auto` compares the memory speed of known devices. It does not know densor, so it always takes `grouped_mm`. This code calls `torch._grouped_mm`, and not its own fallback loop.
 - `batched_mm` copies the weights of the chosen experts for each token. This is slow for large experts, so `grouped_mm` is the better default.
@@ -45,6 +45,8 @@ Replay needs no rule for experts. The choice of experts is data in a shard on th
 - the source or the expert weights are split over workers, because each worker then needs its own part;
 - the index or the offsets are on another worker, or split.
 
+With split expert weights, all tokens of a step can use the experts of one worker. The other workers then get no rows and return an empty result. Before, this gave an error.
+
 **Reason in the error.** Some operations give a result whose size depends on the data. *Example:* `nonzero` in the Python loop over the experts. densor already knows these operations, because they need a synchronization. The recorder now stores their names. If the steps do not fit a trace, `StepReplay.reason` names the operation and the two options that work. The planner error and the warning of `generate` contain this text. The rule uses only the operation, and not the model.
 
 densor does not change `experts_implementation`. The default works, and another choice of the user stays.
@@ -61,8 +63,9 @@ There is no new command. `offs_id`, `offs_view`, `index_id`, and `index_view` we
 
 ## 6. Limits
 
-- `experts_implementation="eager"` cannot use replay. Python reads which experts are used and sends other commands. It also fails without replay when one token uses an expert, because densor cannot serialize a one-element tensor with a stride.
-- Expert weights that are split over several workers do not use replay. A `device_map` with whole layers on a worker does not split them.
+- `experts_implementation="eager"` cannot use replay. Python reads which experts are used and sends other commands. The model runs from Python, `densor.generate` gives a warning, and the planner gives an error.
+- An index with one element and a stride still gives an error if the controller must read it. *Example:* the index is on another worker than a whole source.
+- Expert weights that are split over several workers do not use replay. The model runs from Python. A `device_map` with whole layers on a worker does not split them.
 - Other parts of a model can still need a read. Section 8 lists the families that were tried.
 - A negative index in `x[index]` does not work, with and without this change. A whole source gives an error, and a source that is split over workers gives rows of zeros.
 - The planner uses random weights. A random router uses all experts about equally, and a trained router may not. The planner also gives a layer without experts a time in proportion to its bytes ([automatic placement](0014-automatic-placement.md), section 8).
@@ -71,7 +74,7 @@ There is no new command. `offs_id`, `offs_view`, `index_id`, and `index_view` we
 ## 7. Verification
 
 1. Indexes on the same worker, on another worker, split, and on the CPU, for whole and split sources: plain, strided, empty, and `int32` indexes give the values of `torch`. An index on the worker of the source is not read by the controller. A negative index and an index that is too large give an error for `index_select` on a whole source.
-2. `_grouped_mm` with the weights and offsets on one worker sends no payload and causes no read. An expert without tokens, rows after the last offset, offsets of type `int64`, strided offsets, and offsets on another worker give the correct rows. Split weights use the old path.
+2. `_grouped_mm` with the weights and offsets on one worker sends no payload and causes no read. An expert without tokens, rows after the last offset, offsets of type `int64`, strided offsets, and offsets on another worker give the correct rows. Split weights use the old path, also when one worker gets no rows.
 3. A small model with experts gives the tokens of its CPU copy on one and two workers. It has at most three segments, and the chosen experts change during replay.
 4. A step that uses `nonzero` does not replay, and the reason names the operation.
 5. Mixtral and Qwen3-MoE from the real library, on one and two workers, with `densor.generate` and the planner.
@@ -89,7 +92,8 @@ The models are small and have random weights: four layers, six experts in each l
 
 - A batch of two, greedy and sampled, also replays on two workers with two messages for each step and equal tokens.
 - `plan_placement` and `measure_placement` gave an error for all four rows before. Now they return a plan. The tokens are equal with the `device_map` that the planner makes for an even split over two workers.
-- With `eager`, the planner error is now: *the payload of command 61 has no known source. The step uses aten::nonzero, so its commands depend on the data. If this chooses experts, load the model with experts_implementation='grouped_mm' or 'batched_mm'*. This needs a densor that can serialize a one-element tensor with a stride, so it was tried with a local fix for that.
+- With `eager`, the planner error is now: *the payload of command 61 has no known source. The step uses aten::nonzero, so its commands depend on the data. If this chooses experts, load the model with experts_implementation='grouped_mm' or 'batched_mm'*. `densor.generate` runs these models from Python with 70 messages for each step on one worker and 89 on two, and the tokens are equal. Before, the call failed.
+- With expert weights that are split over two workers, both models run from Python and the tokens are equal, with each of the three options.
 
 Small versions of eight other families with the same experts code ran in the same way:
 

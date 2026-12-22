@@ -300,6 +300,18 @@ class TestQwen4NativeOps(unittest.TestCase):
                 else:
                     self.assertGreater(reads, 0)
 
+    def test_grouped_mm_with_a_worker_without_rows(self) -> None:
+        """With split expert weights, all tokens can use the experts of one worker."""
+        if not hasattr(torch, "_grouped_mm"):
+            self.skipTest("torch._grouped_mm unavailable in this PyTorch build")
+        a, w = torch.randn(5, 6), torch.randn(4, 6, 5)
+        for used, ends in ((0, [2, 5, 5, 5]), (2, [0, 0, 2, 5])):
+            with self.subTest(used=used):
+                a_d, w_d = self._to_worker(a, 0), self._to_worker(w, None)
+                offs_d = self._to_worker(torch.tensor(ends, dtype=torch.int32), 0)
+                out = torch.ops.aten._grouped_mm.default(a_d, w_d, offs_d, None, None)
+                torch.testing.assert_close(out.cpu(), torch.cat([a[:2] @ w[used], a[2:] @ w[used + 1]]))
+
     def test_topk_sort_histc_and_indexing_strict(self) -> None:
         """Verify ``topk``, ``sort`` (``values_stable``), ``histc``, ``index``, and ``_index_put_impl_``."""
         logits_c = torch.randn(6, 4, dtype=torch.float32)
