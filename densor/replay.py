@@ -716,7 +716,7 @@ class StepReplay:
                 self._start(cluster, build_trace(self._window))
             except (TraceMismatchError, WorkerError) as exc:
                 self.reason = str(exc)
-                logger.debug("Recorded steps do not start a replay: %s", exc)
+                logger.debug("Recorded steps do not start a replay: %s", self.reason)
         if self._recorded >= self.max_record and self._trace is None:
             self._window = []
             logger.warning("StepReplay runs each step from Python: %s", self.reason)

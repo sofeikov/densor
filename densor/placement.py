@@ -406,14 +406,16 @@ def _probe_orders(workers: Sequence[int], short: int, long: int) -> list[list[tu
     count = len(workers)
     if count == 1:
         return [[(workers[0], short)], [(workers[0], long)]]
-    orders: list[list[tuple[int, int]]] = []
-    for turn in range(count + 1):
-        shift, flip = turn % count, turn == count
-        order = [*workers[shift:], *workers[:shift]]
-        stages = [(w, long if (pos == count - 1 or (turn + pos) % 2) != flip else short) for pos, w in enumerate(order)]
-        orders.append(stages)
     if count == 2:
-        orders[2] = [(workers[0], long), (workers[1], short)]
+        one, two = workers
+        return [[(one, short), (two, long)], [(two, short), (one, long)], [(one, long), (two, short)]]
+    # Each worker is last in one turn. In its other turns it needs both lengths, so three workers need one more.
+    turns = count + 1 if count == 3 else count
+    orders: list[list[tuple[int, int]]] = []
+    for turn in range(turns):
+        shift = turn % count
+        layers = long if turn % 2 else short
+        orders.append([(worker, layers) for worker in (*workers[shift:], *workers[:shift])])
     return orders
 
 
