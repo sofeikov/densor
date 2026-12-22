@@ -357,8 +357,8 @@ class PlacementSearchTests(unittest.TestCase):
         # The temporary tensors of the prompt need more memory than a step, and a transfer counts once.
         self.assertEqual(long.stages[0].used_bytes, 500)
         self.assertEqual(costs.predict([(0, 1), (1, 1)], prompt_tokens=50, new_tokens=1).prompt_ms, 10 + 40 + 5 + 100 + 7)
-        # The device needs more memory for the weights than their size.
-        padded = replace(decode, prompt=PromptCosts(5.0, 100.0, 7.0, 40.0, 300, weight_overhead=0.01))
+        # The device holds more memory than the tensors need.
+        padded = replace(decode, prompt=PromptCosts(5.0, 100.0, 7.0, 40.0, 300, extra_bytes=2))
         tight = replace(costs, workers=(prompt, padded))
         self.assertEqual(tight.predict([(1, 2)], prompt_tokens=50, new_tokens=100).stages[0].used_bytes, 502)
         self.assertNotEqual([s.name for s in tight.plan(prompt_tokens=50, new_tokens=100).stages], ["decode"])

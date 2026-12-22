@@ -75,8 +75,8 @@ class PromptCosts:
     """Measured cost of one worker for one prompt, in milliseconds.
 
     ``message_ms`` is the time to move the hidden states of the prompt to the worker. ``step_bytes`` is
-    the memory for the temporary tensors of the prompt. ``weight_overhead`` is the additional memory that
-    the device needs for each byte of the weights, for example 0.01.
+    the memory for the temporary tensors of the prompt. ``extra_bytes`` is the memory that the
+    device holds in addition to the tensors, for example free parts of blocks of the CUDA allocator.
     """
 
     stage_ms: float
@@ -84,7 +84,7 @@ class PromptCosts:
     head_ms: float
     message_ms: float
     step_bytes: int = 0
-    weight_overhead: float = 0.0
+    extra_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -176,7 +176,7 @@ class PromptSample:
     run_ms: float
     message_ms: float | None
     step_bytes: int = 0
-    weight_overhead: float = 0.0
+    extra_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -309,7 +309,7 @@ class PlacementCosts:
         if first and last:
             used -= blocks.shared_bytes
         if tokens.new is not None and costs.prompt is not None:
-            used += math.ceil(costs.prompt.weight_overhead * (used - cache))
+            used += costs.prompt.extra_bytes
         run_ms = costs.stage_ms + costs.layer_ms * size
         # The time grows evenly with the length, so its mean is the time at the mean length.
         mean = self._cached_tokens(start, stop, tokens.mean)
@@ -923,7 +923,7 @@ def solve_prompt_costs(samples: Sequence[PromptSample]) -> PromptCosts:
                 best[column] = max(0.0, value)
     messages = [s.message_ms for s in samples if s.message_ms is not None]
     message_ms = statistics.median(messages) if messages else 0.0
-    return PromptCosts(*best, message_ms, max(s.step_bytes for s in samples), max(s.weight_overhead for s in samples))
+    return PromptCosts(*best, message_ms, max(s.step_bytes for s in samples), max(s.extra_bytes for s in samples))
 
 
 def _copy_without_weights(model: torch.nn.Module) -> torch.nn.Module:
@@ -1338,8 +1338,8 @@ def _time_prompt(
         rows, tokens = input_ids.shape
         kept = rows * (tokens if window is None else min(window, tokens))
         used = after[worker]["peak"] - start_bytes["device"] - count * cache_token_bytes * kept
-        overhead = start_bytes["device"] / max(1, start_bytes["tier0"]) - 1.0
-        samples.append(PromptSample(worker, count, last, run_ms, message_ms, max(0, used), max(0.0, overhead)))
+        extra = max(0, start_bytes["device"] - start_bytes["tier0"])
+        samples.append(PromptSample(worker, count, last, run_ms, message_ms, max(0, used), extra))
     return samples
 
 
@@ -1481,12 +1481,16 @@ def measure_placement(
                         prompt_length = min(prompt_tokens + len(orders) - 1, _MAX_CACHE_TOKENS, limit or _MAX_CACHE_TOKENS)
                         if short:
                             # The memory of the short prompt shows how long a prompt can be.
-                            layers = min(count for _short, count in lengths.values())
-                            token_bytes = 2 * max(s.step_bytes for s in short) // short_length
-                            token_bytes += layers * cache_bytes * batch_size
-                            fits = spare * layers // max(1, token_bytes)
+                            step_bytes = {sample.worker: sample.step_bytes for sample in short}
+                            room: dict[int, int] = {}
+                            for c in candidates:
+                                layers = lengths[c.worker][1]
+                                token_bytes = 2 * step_bytes[c.worker] // short_length + layers * cache_bytes * batch_size
+                                free = c.capacity_bytes - other_bytes - layers * layer_bytes
+                                room[c.worker] = free // max(1, token_bytes)
+                            least = min(candidates, key=lambda c: room[c.worker])
+                            fits = room[least.worker]
                             if fits < min(prompt_length, _SHORT_PROMPT + len(orders)):
-                                least = min(candidates, key=lambda c: (c.capacity_bytes - other_bytes) // lengths[c.worker][1])
                                 raise RuntimeError(
                                     f"Worker {least.name} has too little free fast memory to measure a prompt of "
                                     f"{prompt_tokens} tokens. Leave it out with max_memory, or plan without new_tokens"
