@@ -57,20 +57,47 @@ densor does not change `experts_implementation`. The default works, and another 
 
 ## 5. Compatibility
 
-There is no new command. `offs_id`, `offs_view`, `index_id`, and `index_view` were already part of the worker requests. The change of the worker loop needs a new worker: an old CPU or MPS worker gives an error for `offs_id`, so update the workers and the controller together.
+There is no new command. `offs_id`, `offs_view`, `index_id`, and `index_view` were already part of the worker requests. The loop of an old CPU or MPS worker does not read the offsets, and such a worker can give an error for `offs_id`. Update the workers and the controller together.
 
 ## 6. Limits
 
-- `experts_implementation="eager"` cannot use replay. Python reads which experts are used and sends other commands. It also fails without replay for some tokens, because densor cannot serialize a one-element tensor with a stride.
+- `experts_implementation="eager"` cannot use replay. Python reads which experts are used and sends other commands. It also fails without replay when one token uses an expert, because densor cannot serialize a one-element tensor with a stride.
 - Expert weights that are split over several workers do not use replay. A `device_map` with whole layers on a worker does not split them.
 - Other parts of a model can still need a read. Section 8 lists the families that were tried.
+- A negative index in `x[index]` does not work, with and without this change. A whole source gives an error, and a source that is split over workers gives rows of zeros.
 - The planner uses random weights. A random router uses all experts about equally, and a trained router may not. The planner also gives a layer without experts a time in proportion to its bytes ([automatic placement](0014-automatic-placement.md), section 8).
 - The planner uses the `experts_implementation` of the configuration or the model that it gets. For a checkpoint name, it uses the default. For another choice, pass `AutoConfig.from_pretrained(name, experts_implementation="batched_mm")`.
 
 ## 7. Verification
 
-1. Indexes on the same worker, on another worker, split, and on the CPU, for whole and split sources: plain, strided, empty, and `int32` indexes give the values of `torch`. An index on the worker of the source is not read by the controller. A negative index still gives an error, and not wrong values.
+1. Indexes on the same worker, on another worker, split, and on the CPU, for whole and split sources: plain, strided, empty, and `int32` indexes give the values of `torch`. An index on the worker of the source is not read by the controller. A negative index and an index that is too large give an error for `index_select` on a whole source.
 2. `_grouped_mm` with the weights and offsets on one worker sends no payload and causes no read. An expert without tokens, rows after the last offset, offsets of type `int64`, strided offsets, and offsets on another worker give the correct rows. Split weights use the old path.
-3. A small model with experts gives the tokens of its CPU copy on one and two workers, and sends only one message for each segment during replay. The chosen experts change during replay.
+3. A small model with experts gives the tokens of its CPU copy on one and two workers. It has at most three segments, and the chosen experts change during replay.
 4. A step that uses `nonzero` does not replay, and the reason names the operation.
 5. Mixtral and Qwen3-MoE from the real library, on one and two workers, with `densor.generate` and the planner.
+
+## 8. Results
+
+The models are small and have random weights: four layers, six experts in each layer, two experts for each token. They ran on CPU workers with `transformers` 5.27.1 and `torch` 2.9.1, with the default experts code. With two workers, each worker has two layers. Each call makes 44 tokens. A message is a request that the controller waits for.
+
+| Model | Workers | Loop before | Messages before | Loop now | Messages in a recorded step | Messages in a replayed step | Tokens equal to `transformers` on the CPU |
+|---|---|---|---|---|---|---|---|
+| Mixtral | 1 | normal | 18 | replay | 2 | 1 | yes |
+| Mixtral | 2 | normal | 23 | replay | 7 | 2 | yes |
+| Qwen3-MoE | 1 | normal | 18 | replay | 2 | 1 | yes |
+| Qwen3-MoE | 2 | normal | 23 | replay | 7 | 2 | yes |
+
+- A batch of two, greedy and sampled, also replays on two workers with two messages for each step and equal tokens.
+- `plan_placement` and `measure_placement` gave an error for all four rows before. Now they return a plan. The tokens are equal with the `device_map` that the planner makes for an even split over two workers.
+- With `eager`, the planner error is now: *the payload of command 61 has no known source. The step uses aten::nonzero, so its commands depend on the data. If this chooses experts, load the model with experts_implementation='grouped_mm' or 'batched_mm'*. This needs a densor that can serialize a one-element tensor with a stride, so it was tried with a local fix for that.
+
+Small versions of eight other families with the same experts code ran in the same way:
+
+| Result | Families |
+|---|---|
+| Replay, planner result, and equal tokens on one and two workers | OLMoE, Qwen2-MoE, GLM-4-MoE, ERNIE 4.5 MoE, Granite MoE |
+| Normal loop with equal tokens, and a planner error | DeepSeek-V3, gpt-oss, Phi-MoE |
+
+In the second group, the controller no longer reads indexes or offsets. Other parts of these models cause the reads: `view_as_complex` for the positions in DeepSeek-V3, a scalar in `where` in gpt-oss, and the weights of `layer_norm` in Phi-MoE.
+
+No GPU was used for these runs, so there is no time for a large model, and the native CUDA kernel with `offs_id` was not run.

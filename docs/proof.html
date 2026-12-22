@@ -231,6 +231,9 @@ Sun Dec 13 19:31:48 2026
           <strong>With a model that does not fit on one device:</strong> a 40-layer, <code>20.8 GB</code> model (Qwen2.5-7B with 12 layers repeated) with 26 layers on a 16 GB RTX 5070 Ti and the rest on the Mac M1 Pro. <code>densor.generate</code> needs <code>119 ms</code> per greedy token (<code>394 ms</code> without replay, <code>556 ms</code> with CPU offload), <code>163 ms</code> per sampled token, and <code>180 ms</code> per step for a sampled batch of two. Since workers stay awake between segments, a greedy token needs <code>97 ms</code> (<code>120&ndash;125 ms</code> in the same test without polling). Replay gives bit-equal logits to the same loop and placement without replay.
         </p>
         <p>
+          <strong>With experts (prototype):</strong> small Mixtral and Qwen3-MoE models with random weights and four layers, on CPU workers with <code>transformers</code> 5.27.1. A decode step needed <code>18</code> round trips on one worker and <code>23</code> on two, and did not replay. A replayed step now needs <code>1</code> and <code>2</code>, and all 44 tokens are equal to <code>transformers</code> on the CPU. This counts messages and is not a measurement of speed. <code>tests/test_step_replay.py</code> checks a model whose chosen experts change during replay.
+        </p>
+        <p>
           <strong>With automatic placement (prototype):</strong> <code>densor.plan_placement</code> puts 9 layers of the same 20.8 GB model on the Mac and 31 layers and the head on the RTX. With real weights this needs <code>74&ndash;77 ms</code> per token. CPU offload needs <code>488 ms</code> at its best setting (28 layers on the RTX). Predicted and measured times, with random weights unless noted:
         </p>
         <div class="table-wrap">
