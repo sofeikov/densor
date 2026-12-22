@@ -18,7 +18,7 @@ from typing import Any
 import torch
 
 from .enums import Backend, DeviceTargetKind, MemoryTier, RpcCommand
-from .hf_placement import DensorDiskOffloadStore, ParsedDeviceTarget, resolve_worker_index
+from .hf_placement import DensorDiskOffloadStore, ParsedDeviceTarget, is_hf_cache_blob, resolve_worker_index
 from .logging_utils import get_logger
 from .protocol import FP8_DTYPES, dtype_to_name, normalize_dtype, pack_tensor
 from .runtime import RUNTIME
@@ -296,12 +296,7 @@ def _files_from_legacy_index(index_path: Path) -> list[Path]:
         if not cand_lexical.is_relative_to(base_lexical):
             raise ValueError(f"Legacy checkpoint index shard path escapes index directory: {name!r}")
         cand_resolved = cand.resolve()
-        is_hf_blob_symlink = (
-            cand.is_symlink()
-            and cand_resolved.parent.name == "blobs"
-            and index_path.parent.parent.name == "snapshots"
-        )
-        if not cand_resolved.is_relative_to(base_resolved) and not is_hf_blob_symlink:
+        if not cand_resolved.is_relative_to(base_resolved) and not is_hf_cache_blob(index_path, cand, cand_resolved):
             raise ValueError(f"Legacy checkpoint index shard path escapes index directory: {name!r}")
         resolved.append(cand_lexical)
     missing = [str(p) for p in resolved if not p.is_file()]

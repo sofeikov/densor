@@ -315,6 +315,23 @@ def resolve_max_inflight_bytes(explicit: int | None = None) -> int:
         return _DEFAULT_MAX_INFLIGHT_BYTES
 
 
+# A worker answers a load request after it has read all bytes. This is the slowest expected source.
+_MIN_READ_BYTES_PER_S: float = 4e6
+
+
+def reply_timeout(req: dict[str, Any], base: float) -> float:
+    """Return how long the client waits for the reply to a command.
+
+    Args:
+        req: Command header. ``read_bytes`` is the number of bytes that the worker must read first.
+        base: Timeout of a command without ``read_bytes``.
+
+    Returns:
+        Timeout in seconds.
+    """
+    return base + float(req.get("read_bytes", 0)) / _MIN_READ_BYTES_PER_S
+
+
 @dataclass
 class _QueuedCommand:
     """Internal queued RPC awaiting serialization onto a worker socket."""
@@ -1197,6 +1214,7 @@ class WorkerClient:
                         min_bytes=self.wire_compress_min_bytes,
                     )
                 tx_bytes = send_frame_counted(sock, wire_req, wire_payload)
+                sock.settimeout(reply_timeout(req, self.timeout))
                 resp, resp_payload, rx_bytes = recv_frame_counted(sock)
                 elapsed_s = max(time.perf_counter() - t0, 1e-9)
                 with self._state_lock:
@@ -1545,6 +1563,7 @@ class WorkerClient:
                 frame = self._inflight[0]
 
             try:
+                frame.sock.settimeout(max(reply_timeout(c.req, self.timeout) for c in frame.cmds))
                 resp, resp_payload, rx_bytes = recv_frame_counted(frame.sock)
             except (EOFError, OSError, BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
                 with self._sock_lock:

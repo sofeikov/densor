@@ -39,6 +39,29 @@ class ParsedDeviceTarget:
     worker_spec: int | str | None = None
 
 
+def is_hf_cache_blob(index_path: Path, candidate: Path, resolved: Path) -> bool:
+    """Return whether a shard link points into the HuggingFace cache that holds its index.
+
+    A snapshot file links to ``<hub>/models--<id>/blobs/<hash>``. Newer ``huggingface_hub`` versions
+    keep large files once for all models, in ``<hub>/blobs/<xx>/<hash>``.
+
+    Args:
+        index_path: Index file in ``<hub>/models--<id>/snapshots/<revision>/``.
+        candidate: Shard path next to the index.
+        resolved: Final target of ``candidate``.
+
+    Returns:
+        ``True`` when the target is directly in one of the two blob directories of this cache.
+    """
+    snapshots = index_path.parent.parent
+    if not candidate.is_symlink() or snapshots.name != "snapshots":
+        return False
+    repo = snapshots.parent
+    if resolved.parent == (repo / "blobs").resolve():
+        return True
+    return repo.name.startswith("models--") and resolved.parent.parent == (repo.parent / "blobs").resolve()
+
+
 def is_densor_device_spec(spec: Any) -> bool:
     """Return whether a device or device-map specification targets ``densor``.
 
