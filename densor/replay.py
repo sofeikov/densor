@@ -1159,7 +1159,8 @@ class StepReplay:
 
         Args:
             step_fn: Function that runs one step.
-            max_record: Number of recorded steps without a trace after which recording stops.
+            max_record: Number of recorded steps without a trace after which recording stops. It is at
+                least the number of steps that a trace needs: four, or the number of counters plus two.
             max_steps: Number of steps for which shard IDs are reserved.
             max_calls: Number of calls for which ``step_fn`` does the same operations. It counts recorded
                 and replayed calls together, and the next call is an error. ``None`` is no limit.
@@ -1258,6 +1259,7 @@ class StepReplay:
                     raise ReplayError(f"Argument {number} changed, but the recorded steps used it as a fixed value")
             return self._replay_step(self._trace, data, counters)
         self._counters = counters
+        self.max_record = max(self.max_record, len(counters) + 2)
         if self._recorded >= self.max_record:
             return self.step_fn(*args, *counters)
         return self._record_step(args, counters)
@@ -1309,7 +1311,8 @@ class StepReplay:
         step.result = result.detach().clone()
         step.result_bytes = pack_tensor(step.result)
         # One step more than the equations for the rates need, so that a step checks the rates.
-        size = max(WINDOW_STEPS, len(step.counters) + 2)
+        needed = len(step.counters) + 2
+        size = max(WINDOW_STEPS, needed)
         self._window = [*self._window[1 - size :], step]
         cache = self.trace_cache
         known = cache.find(step) if cache is not None else None
@@ -1319,6 +1322,9 @@ class StepReplay:
                     self._start(cluster, known[1])
                     self._cached_trace = known[0]
                 else:
+                    # A step with the counters of another step checks nothing.
+                    if step.counters and len({s.counters for s in self._window}) < needed:
+                        raise TraceMismatchError(f"the counters of the recorded steps do not vary enough: {needed} different steps are necessary")
                     trace = (_first_trace if self._recorded == size else build_trace)(self._window)
                     self._start(cluster, trace)
                     if cache is not None:

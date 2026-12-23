@@ -330,6 +330,40 @@ class CounterReplayTests(unittest.TestCase):
                         self.assertEqual([step(counters=(n,)).tolist() for n in values], want)
                         self.assertEqual(step.replaying, fn is _linear)
 
+    def test_one_step_checks_the_rates(self) -> None:
+        """A number that fits the equations but not one more different step does not start a replay."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            data = torch.arange(60.0).to("densor:0")
+
+            def _product(a: int, b: int, c: int) -> int:
+                """Return a number that is not linear."""
+                return a * b + c
+
+            def _sum(a: int, b: int, c: int) -> int:
+                """Return a number that is linear."""
+                return a + 2 * b + 3 * c
+
+            def _square(a: int) -> int:
+                """Return a number that is linear for each pair of counters."""
+                return a * a
+
+            three = [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2), (3, 4, 1), (5, 2, 3)]
+            # The row, the counters, the largest number of recorded steps, and the first replayed step.
+            cases: list[tuple[Callable[..., int], list[tuple[int, ...]], int, int | None]] = [
+                (_product, three, 12, None),
+                (_sum, three, 12, 5),
+                (_sum, three, 4, 5),
+                (_square, [(1,), (2,), (1,), (2,), (3,), (4,)], 12, None),
+            ]
+            for number, (row, calls, limit, first) in enumerate(cases):
+                with self.subTest(case=number):
+                    starts = []
+                    with densor.StepReplay(lambda *n, _row=row: (data[_row(*n)] * 1).cpu(), max_record=limit) as step:
+                        for counters in calls:
+                            starts.append(step.replaying)
+                            self.assertEqual(int(step(counters=counters)), row(*counters))
+                    self.assertEqual(starts.index(True) if True in starts else None, first)
+
     def test_default_device_is_densor(self) -> None:
         """The check of the counters sends no commands if new tensors go to densor by default."""
         with LocalCluster(num_workers=1, device=Backend.CPU), densor.default():

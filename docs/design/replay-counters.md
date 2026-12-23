@@ -87,7 +87,9 @@ For counters, the recorder needs `max(4, n + 2)` neighbouring steps, where `n` i
 
 The recorder solves the equations on the CPU, also if the default device of PyTorch is densor. A command to a worker would use shard IDs between two steps, and the steps would not fit.
 
-There is always at least one more step than the equations need, so at least one step checks the rates.
+The window has at least one more step than the equations need. A step with the same counters as another step checks nothing, so `n + 2` steps of the window must have different counters. Then at least one step checks the rates. *Example:* a step reads row `a * a`, and `a` is 1, 2, 1, 2. The rate 3 fits all four steps, but it gives row 7 for `a = 3`. The recorder waits for a third value of `a`.
+
+`max_record` is never smaller than the window. *Example:* with 12 counters, the window has 14 steps, so the default `max_record` of 12 becomes 14.
 
 The same rule applies to `int64` payloads, for example uploaded positions. A constant value has no rates.
 
@@ -134,6 +136,7 @@ A step with one token has no such view, so its commands do not change.
 - Replay trusts the counters. If the caller gives a wrong length in a replayed step, the result is wrong. *Example:* `physical` must be the length that the step before left in the cache.
 - A number that depends on the product, the quotient, or the maximum of counters does not fit. *Example:* a cache that is filled up to a multiple of 64.
 - Only `CAT` sends its views always. If another operation uses the cut cache directly, the commands of a step with a cut and a step without a cut are different. The steps then fit only if all recorded steps are of one kind. A later step of the other kind still gives the right result, because the stored command has the view, and a view of a complete cache is correct too. If all recorded steps have no cut, the counters are not independent, so no trace starts.
+- The recorder checks only the recorded steps. A number that is linear in these steps and not linear later gives a wrong result. *Example:* a maximum that changes to its other side after the recording.
 - The steps must do the same operations for all values of the counters. Replay does not see a branch in Python that a counter controls.
 
 ## 9. Verification
@@ -141,7 +144,7 @@ A step with one token has no such view, so its commands do not change.
 `tests/test_replay_counters.py` and `tests/test_step_replay.py` need only `torch` and CPU workers. They check points 1 to 5.
 
 1. A small decoder with two layers, a rotary embedding, and a cache that grows and is cut runs on two CPU workers. The number of accepted tokens is random, with a batch of 1 and of 2. The logits of each step are equal to plain CPU torch within the rounding of `float32`. Each step after the recording sends one message for each segment.
-2. A number with a wrong rate, counters that do not vary enough, a counter that never changes, and a number that is not linear do not start a replay with wrong values.
+2. A number with a wrong rate, counters that do not vary enough, a counter that never changes, counters that repeat, and a number that is not linear do not start a replay with wrong values.
 3. A second call with a `TraceCache` and another prompt length records one step. A step whose numbers do not fit its counters is rejected.
 4. Replay with counters also starts inside `densor.default()`.
 5. A transposed elementwise result has the same values as before, also if a later operation reads the shard in its base shape, and also through the normal handler.
