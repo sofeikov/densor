@@ -71,13 +71,15 @@ The controller must know the type of the mean and of the inverse deviation, whic
 
 Now the controller chooses the type: `float32` for a 16-bit input, and the type of the input in all other cases. The worker converts the two tensors to this type (`stat_dtype`). In the backward pass, the worker converts them to the type that its device needs. No value is lost, because `float32` contains all values of the 16-bit types.
 
+A gradient that is not split like the input is first copied to the places of the input. *Example:* the input has 16 bits and the weight has 32 bits. The CPU fallback cannot run this backward pass, so the native way must accept it.
+
 ### 3.6 Attention mask
 
 If the mask has as many dimensions as the query and more than one row, each worker gets only the rows of its sequences. In all other cases, each worker gets the full mask. In both cases, the mask is named by ID if the worker has it. A mask that repeats one row, such as `mask.expand(8, 1, 64, 64)`, is sent as one row.
 
 ### 3.7 New destination of a copy
 
-This applies when a tensor is pinned, as in [compute follows the weights](compute-follows-weights.md). PyTorch allocates the result of `x.float()` first and then copies into it. The new tensor was split over the workers, also if `x` was whole on one worker. It is now allocated again on the worker that runs the operation, as for `out=` arguments. This applies only to a tensor that no operation has used. *Example:* the mixture-of-experts code calls `inverse[order] = arange(n)` on a new tensor. All data now stays on one worker, so the next `histc` and `cumsum` do not wait.
+This applies when a tensor is pinned, as in [compute follows the weights](compute-follows-weights.md). PyTorch allocates the result of `x.float()` first and then copies into it. The new tensor was split over the workers, also if `x` was whole on one worker. It is now allocated again on the worker that runs the operation, as for `out=` arguments. This applies only to a tensor that no operation has used. *Example:* the mixture-of-experts code of `transformers` counts the tokens of each expert with `expert_ids.float()`, `histc`, and `cumsum`. The result of `float()` now stays on the worker of `expert_ids`. A `histc` or `cumsum` on one worker does not wait, but on a split tensor it does.
 
 ## 4. Compatibility
 
@@ -91,4 +93,37 @@ The commands have new optional fields: `weight_id`, `weight_view`, `bias_id`, `b
 2. Views of one storage, expanded sources, transposed shards, a source on another worker, and split tensors give the CPU result.
 3. Layer norm, RMS norm, and attention give the CPU results and gradients, for whole and for split tensors.
 4. An index out of range gives an error.
-5. Model families of `transformers` give the same tokens as the CPU, in `float32` and `bfloat16`.
+5. Eight model families of `transformers` give the same tokens as the CPU, in `float32` and `bfloat16`: `gemma3`, `cohere`, `deepseek_v3`, `mamba2`, `nemotron_h`, `gpt2`, `mixtral`, and `gemma4`. One case fails before and after this change: sampling with `gpt2` in `bfloat16` raises a `ReplayError`.
+
+## 6. Results
+
+All numbers are from tiny random models on two CPU workers. "Waits" counts the calls that stop Python until a worker answers.
+
+One operation, tensor bytes up and down:
+
+| Operation | Before | After |
+|---|---|---|
+| `x.transpose(1, 2).float()` | 51,200 / 76,800 | 0 / 0 |
+| `y[..., :8].copy_(z)` | 25,600 / 51,200 | 0 / 0 |
+| `F.pad` | 32,768 / 58,368 | 0 / 0 |
+| `y[:, 0] = 0` | 25,600 / 25,602 | 0 / 0 |
+
+One forward pass of a short prompt, called directly:
+
+| Family | Type | Waits | Bytes up | Bytes down |
+|---|---|---|---|---|
+| `gemma3` | `bfloat16` | 185 to 2 | 21,008 to 176 | 41,664 to 96 |
+| `cohere` | `bfloat16` | 65 to 2 | 20,976 to 144 | 41,664 to 96 |
+| `deepseek_v3` | `float32` | 100 to 35 | 27,492 to 1,584 | 44,136 to 1,824 |
+| `mamba2` | `float32` | 97 to 48 | 1,868,256 to 128 | 2,037,600 to 0 |
+| `nemotron_h` | `float32` | 49 to 24 | 50,464,992 to 128 | 55,523,424 to 0 |
+| `gpt2` | `float32` | 23 to 3 | 3,744 to 96 | 3,648 to 0 |
+| `mixtral` | `float32` | 67 to 26 | 1,888 to 1,680 | 1,952 to 1,632 |
+| `gemma4` | `bfloat16` | 186 to 4 | 496 to 304 | 384 to 192 |
+
+`deepseek_v3` and `gemma4` can now replay their decode steps.
+
+Some waits stay:
+
+- An index that is split over the workers still goes through the controller. *Example:* the experts of `mixtral`, when the model is called without `densor.generate`.
+- A few binary operations of `mamba2` and `nemotron_h` in `bfloat16` read one operand.
