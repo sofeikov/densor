@@ -80,7 +80,7 @@ The result of the step must be equal to one read. If two reads of different shar
 
 A step can also read a shard that the step before already read. The recorder removes this second `GET` when the shard ID and the bytes are equal in every step. *Example:* the step reads the new token to return it, and the next step reads it again for the embedding lookup. Without this rule, each token needs one more round trip.
 
-A response that Python reads but that no command uses can control a branch, for example `if mask.all()`. If it was constant, replay checks it in each step and raises `ReplayError` when it changes. If it was not constant, the steps do not fit.
+A response that Python reads but that no command uses can control a branch, for example `if mask.all()`. If it was constant, replay checks it in each step and raises `ReplayGuardError`, a kind of `ReplayError`, when it changes. The workers have no error then, so `densor.generate` runs its tokens again and goes on ([a value that changes](replay-generate.md#44-a-value-that-changes)). If it was not constant, the steps do not fit.
 
 The steps also do not fit if the command of such a response has a changing payload. *Example:* a model on `densor:0` is split evenly over two workers, and each worker has one half of the embedding table. Both workers get the token, and the worker without its row returns a fixed value. When four tokens in a row are in the same half, this value is constant, but the next token can be in the other half. A model with even splits therefore runs from Python.
 
@@ -169,7 +169,7 @@ A worker keeps the request dictionaries and adds the step sizes in place, so it 
 ## 7. Limits
 
 - A step must do the same operations each time. Replay does not see a change after the recording. In a later call of `densor.generate`, the recording is only one step. So Python code in the model must not count tokens and change the operations, except in a forward hook. *Example:* a sliding-window cache becomes full. The caller knows the window, so it must set `max_calls`, or use replay only when the window is already full.
-- A value that moves between two workers, is equal in all recorded steps, and depends only on the position counts as a constant. If it changes later, the call raises `ReplayError` and does not continue from Python.
+- A value that moves between two workers, is equal in all recorded steps, and depends only on the position counts as a constant. If it changes later, the call raises `ReplayGuardError`. `StepReplay` does not continue from Python, but `densor.generate` does.
 - Python can read bytes and send only a part of them. If this part is equal in all recorded steps and equal to no response, replay uses it as a constant and does not check it.
 - The controller and the workers must have the same densor version. A worker without section 4.3 does not check the expected responses.
 - A value that the controller creates must be an argument of the step function. For example, a sampled token is not in any response. [Trace replay for `model.generate()`](replay-generate.md) passes it as an argument.

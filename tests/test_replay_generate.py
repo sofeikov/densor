@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import functools
 import importlib.util
+import logging
 import unittest
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -14,10 +16,21 @@ import torch
 import torch.nn.functional as F
 
 import densor
+from densor.client import WorkerError
 from densor.enums import Backend
+from densor.hf_generate import _MASK_TYPES
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
-from densor.replay import RecordedStep, StepTrace, TraceCache, TraceMismatchError, build_trace, rebase_trace
+from densor.replay import (
+    RecordedStep,
+    ReplayError,
+    StepTrace,
+    TraceCache,
+    TraceMismatchError,
+    build_trace,
+    rebase_trace,
+)
+from densor.worker.replay import ReplayTrace
 
 _VOCAB = 61
 _HAS_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
@@ -146,6 +159,9 @@ class _Layer(torch.nn.Module):
         q, k, v = (f(x).unsqueeze(1) for f in self.qkv)
         first = cache.keys is None
         k, v = cache.update(k, v)
+        new, seen = q.shape[2], k.shape[2]
+        if mask is None and not first and new > 1:
+            mask = torch.ones(new, seen, dtype=torch.bool).tril(seen - new).to(x.device)
         x = x + F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=first and mask is None).squeeze(1)
         return x + F.silu(self.mlp(x))
 
@@ -162,38 +178,94 @@ class _FakeLM(torch.nn.Module):
         self.layers: torch.nn.ModuleList = torch.nn.ModuleList(_Layer(16) for _ in range(2))
         self.head: torch.nn.Linear = torch.nn.Linear(16, _VOCAB, bias=False)
         self.calls: int = 0
+        # Tokens that the model looks for in Python in each step, as GPT-2 does for its padding token.
+        self.watched: tuple[int, ...] = ()
+        # What the model does with a mask with four dimensions: "use", "add" to the scores also if it is
+        # ``bool``, "ignore", "reject", or "fail" because of a worker.
+        self.wide_mask: str = "use"
+        # Number of positions that the model has.
+        self.positions: int = 1 << 20
 
-    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, cache: Any, **_: Any) -> Any:
+    def _attention_mask(self, mask: torch.Tensor, count: int, device: torch.device) -> torch.Tensor | None:
+        """Create the mask of the layers, with the rules of ``transformers``.
+
+        Args:
+            mask: Mask ``[B, S]`` or ``[B, 1, 1, S]``.
+            count: Number of new tokens.
+            device: Device of the hidden state.
+
+        Returns:
+            Mask with four dimensions, or ``None`` if each token sees all earlier ones.
+
+        Raises:
+            ValueError: If the model does not accept the mask.
+            WorkerError: If the test asks for an error of a worker.
+        """
+        if mask.ndim == 4:
+            if self.wide_mask == "fail":
+                raise WorkerError("worker:0", "OutOfMemoryError: no memory")
+            if self.wide_mask == "add":
+                return mask.to(self.embed.weight.dtype)
+            if self.wide_mask == "reject":
+                raise ValueError("the mask needs two dimensions")
+            return mask if self.wide_mask == "use" else None
+        mask = mask.to(device)
+        if int(mask.sum().item()) == mask.numel():
+            return None
+        length = mask.shape[1]
+        causal = torch.ones(length, length, dtype=torch.bool).tril()[-count:]
+        return causal[None, None].to(device) & mask.bool()[:, None, None, :]
+
+    def forward(
+        self, input_ids: torch.Tensor, position_ids: torch.Tensor, cache: Any, attention_mask: torch.Tensor | None = None, **_: Any
+    ) -> Any:
         """Compute logits.
 
         Args:
             input_ids: Token IDs.
             position_ids: Position of each token.
             cache: Key-value cache.
+            attention_mask: Mask of the padding, or ``None``.
             **_: Unused arguments.
 
         Returns:
             Object with ``logits`` and ``cache``.
+
+        Raises:
+            IndexError: If a position is too large.
         """
         self.calls += 1
+        if cache.get_seq_length() + input_ids.shape[1] > self.positions:
+            raise IndexError("the model has no such position")
         device = self.embed.weight.device
-        x = self.embed(input_ids.to(device))
+        input_ids = input_ids.to(device)
+        for token in self.watched:
+            (input_ids[:, -1:] == token).any().item()
+        x = self.embed(input_ids)
         x = x + torch.sin(position_ids.to(device).to(torch.float32) * 0.7).unsqueeze(-1)
         # One mask on the first worker serves all layers with a window.
         sliding = next((kv for kv in cache.layers if isinstance(kv, DynamicSlidingWindowLayer)), None)
         mask = sliding.mask(input_ids.shape[1], x.device) if sliding is not None else None
+        padding = self._attention_mask(attention_mask, input_ids.shape[1], x.device) if attention_mask is not None else None
         for layer, kv in zip(self.layers, cache.layers, strict=True):
-            x = layer(x, kv, mask if isinstance(kv, DynamicSlidingWindowLayer) else None)
+            x = layer(x, kv, mask if isinstance(kv, DynamicSlidingWindowLayer) else padding)
         return SimpleNamespace(logits=self.head(x), cache=cache)
 
-    def _prefill(self, input_ids: torch.Tensor, _config: Any, kwargs: dict[str, Any], is_first_iteration: bool = True) -> Any:
-        """Run the prompt."""
-        return self(input_ids=input_ids, **kwargs)
+    def _prefill(self, input_ids: torch.Tensor, config: Any, kwargs: dict[str, Any], is_first_iteration: bool = True) -> Any:
+        """Run the prompt. Only the new tokens run if the cache has a part of it."""
+        mask = kwargs.get("attention_mask")
+        length = mask.shape[1] if mask is not None else getattr(config, "_mask_length", -1)
+        if length == input_ids.shape[1]:
+            input_ids = input_ids[:, kwargs["cache"].get_seq_length() :]
+        return self(input_ids=input_ids, **{**kwargs, "position_ids": kwargs["position_ids"][:, -input_ids.shape[1] :]})
 
     def _update_model_kwargs_for_generation(self, _outputs: Any, kwargs: dict[str, Any], **_: Any) -> dict[str, Any]:
         """Add one position."""
         pos = kwargs["position_ids"]
         kwargs["position_ids"] = torch.cat([pos, pos[:, -1:] + 1], dim=1)
+        if kwargs.get("attention_mask") is not None:
+            mask = kwargs["attention_mask"]
+            kwargs["attention_mask"] = torch.cat([mask, mask[:, -1:]], dim=1)
         return kwargs
 
     def prepare_inputs_for_generation(self, input_ids: torch.Tensor, next_sequence_length: int, **kwargs: Any) -> dict[str, Any]:
@@ -207,8 +279,10 @@ class _FakeLM(torch.nn.Module):
         Returns:
             Model arguments.
         """
-        pos = kwargs.pop("position_ids")[:, -next_sequence_length:].clone()
-        return {"input_ids": input_ids[:, -next_sequence_length:].clone(), "position_ids": pos, **kwargs}
+        inputs = {"input_ids": input_ids[:, -next_sequence_length:].clone(), **kwargs}
+        if "position_ids" in kwargs:
+            inputs["position_ids"] = kwargs["position_ids"][:, -next_sequence_length:].clone()
+        return inputs
 
 
 class _Criteria(list[Any]):
@@ -316,7 +390,8 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         new: Maximum number of new tokens.
         eos: Token ID that ends a row.
         processors: Logits processors.
-        **options: ``do_sample``, ``streamer``, and ``windows`` of the cache.
+        **options: ``do_sample``, ``streamer``, ``windows`` of the cache, ``mask`` of the padding, and the
+            ``cache`` of an earlier call.
 
     Returns:
         All token IDs.
@@ -330,8 +405,13 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         output_scores=False,
         output_logits=False,
         _pad_token_tensor=torch.tensor(0),
+        _mask_length=options.get("length", prompt.shape[1]),
     )
     torch.manual_seed(11)
+    mask: torch.Tensor | None = options.get("mask")
+    cache = options.get("cache")
+    if cache is not None:
+        cache._is_user_defined = True
     return densor.replay_generate(
         model,
         prompt,
@@ -340,10 +420,22 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         config,
         streamer=options.get("streamer"),
         use_cache=True,
-        cache=_Cache(2, options.get("windows", ())),
-        position_ids=torch.arange(prompt.shape[1]).expand(prompt.shape[0], -1).clone(),
-        attention_mask=None,
+        cache=_Cache(2, options.get("windows", ())) if cache is None else cache,
+        position_ids=_positions(torch.ones(prompt.shape[0], config._mask_length) if mask is None else mask)[:, -prompt.shape[1] :],
+        attention_mask=mask,
     )
+
+
+def _positions(mask: torch.Tensor) -> torch.Tensor:
+    """Count the tokens of each row without the padding.
+
+    Args:
+        mask: Attention mask ``[B, S]``.
+
+    Returns:
+        Position IDs ``[B, S]``.
+    """
+    return (mask.long().cumsum(-1) - 1).clamp(min=0)
 
 
 def _reference(
@@ -355,6 +447,7 @@ def _reference(
     processors: Any = (),
     do_sample: bool = False,
     windows: tuple[int | None, ...] = (),
+    mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Generate on the CPU without a cache or replay.
 
@@ -366,6 +459,7 @@ def _reference(
         processors: Logits processors.
         do_sample: Whether to sample.
         windows: Sliding window of each layer.
+        mask: Attention mask of the padding.
 
     Returns:
         All token IDs.
@@ -374,8 +468,11 @@ def _reference(
     ids, live = prompt, torch.ones(prompt.shape[0], dtype=torch.long)
     with torch.no_grad():
         for _ in range(new):
-            pos = torch.arange(ids.shape[1]).expand(ids.shape[0], -1)
-            scores = _Processors(processors)(ids, model(ids, pos, _Cache(2, windows)).logits[:, -1])
+            seen = torch.ones(ids.shape, dtype=torch.long)
+            if mask is not None:
+                seen[:, : mask.shape[1]] = mask
+            logits = model(ids, _positions(seen), _Cache(2, windows), attention_mask=None if mask is None else seen).logits
+            scores = _Processors(processors)(ids, logits[:, -1])
             token = torch.multinomial(scores.softmax(-1), 1).squeeze(1) if do_sample else scores.argmax(-1)
             token = token * live if eos is not None else token
             ids = torch.cat([ids, token[:, None]], dim=1)
@@ -586,24 +683,314 @@ class ReplayGenerateTests(unittest.TestCase):
         ids = torch.tensor([[1, 2]])
         static = _Cache(1)
         static.layers = [SimpleNamespace(is_sliding=True, sliding_window=8)]
+        model.config.sliding_window = 8
+        config_length = {"_mask_length": 6}
+        window = _Cache(1, (10,))
+        window.layers[0].update(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4))
+        other: Any = _Cache(1)
+        other._is_user_defined = True
         filled = _Cache(1)
         filled.layers[0].update(torch.zeros(1, 1, 2, 4), torch.zeros(1, 1, 2, 4))
         cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
             ("beam", {"num_beams": 2}, {}),
-            ("padding", {}, {"attention_mask": torch.tensor([[0, 1]])}),
+            ("padding", {}, {"attention_mask": torch.tensor([[0, 1]]), "cache": _Cache(1, (3,))}),
             ("no cache", {}, {"use_cache": False}),
             ("plain growing", {}, {"cache": static}),
             ("sliding window", {}, {"cache": _Cache(1, (8,))}),
-            ("passed a cache", {}, {"cache": filled}),
+            # The cache has 4 tokens, and the call gets 2 tokens and makes 6. The window is full with 9 tokens.
+            ("a max_length of 6 or less", config_length, {"cache": window}),
+            ("passed a cache with other layers", {}, {"cache": other}),
+            ("passed a cache without the sliding window", {}, {"cache": filled}),
             ("hidden states", {"output_hidden_states": True}, {}),
         ]
         for text, options, kwargs in cases:
-            with self.subTest(text), self.assertLogs("densor.hf_generate", "WARNING") as logs:
+            # Another change can add a known kind of layer that holds more than keys and values.
+            plain = frozenset() if "other layers" in text else frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
+            with (
+                self.subTest(text),
+                self.assertLogs("densor.hf_generate", "WARNING") as logs,
+                mock.patch("densor.hf_generate._PLAIN_LAYERS", plain),
+            ):
+                limit = 8 if options is config_length else None
                 config = SimpleNamespace(**{"num_beams": 1, **options})
                 call: dict[str, Any] = {"use_cache": True, "cache": _Cache(1), "attention_mask": None, **kwargs}
-                out = densor.replay_generate(model, ids, _Processors(), SimpleNamespace(), config, **call)
+                out = densor.replay_generate(model, ids, _Processors(), SimpleNamespace(max_length=limit), config, **call)
                 self.assertEqual(out, "beams" if text == "beam" else "sample")
                 self.assertIn(text, logs.output[0])
+
+    def test_left_padding(self) -> None:
+        """A batch with left padding replays, or runs from Python if the model has no use for a 4D mask."""
+        model = _FakeLM()
+        ids = torch.randint(1, _VOCAB, (3, 12), generator=torch.Generator().manual_seed(4))
+        mask = torch.ones_like(ids)
+        mask[1, :3], mask[2, :7] = 0, 0
+        for workers, cases in (
+            (1, (("use", torch.float64),)),
+            (2, (("use", torch.float32), ("ignore", torch.float32), ("reject", torch.float32))),
+        ):
+            with LocalCluster(num_workers=workers, device=Backend.CPU):
+                for kind, dtype in cases:
+                    source = copy.deepcopy(model).to(dtype)
+                    placed = _placed(source, workers)
+                    placed.wide_mask = kind
+                    # The prompt, the comparison of the masks in the first call, and the recorded steps.
+                    for length, options, calls in ((12, {"do_sample": True}, 8), (10, {"processors": [_no_repeat]}, 2)):
+                        with self.subTest(kind=kind, dtype=dtype, workers=workers, length=length):
+                            call: dict[str, Any] = {**options, "mask": mask[:, -length:]}
+                            expected = _reference(source, ids[:, -length:], 11, **call)
+                            placed.calls = 0
+                            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                                logging.getLogger("densor.hf_generate").warning("no other message")
+                                out = _run(placed, ids[:, -length:], 11, **call)
+                            self.assertEqual(out.tolist(), expected.tolist())
+                            if kind == "use":
+                                self.assertEqual((placed.calls, len(logs.output)), (calls, 1))
+                            else:
+                                self.assertGreaterEqual(placed.calls, 11)
+                                self.assertIn("4D attention mask", logs.output[1])
+
+    def test_first_padded_batch_does_not_decide(self) -> None:
+        """One padding token in a long prompt does not change the logits. The mask of later batches is still right."""
+        model = _FakeLM()
+        ids = torch.randint(1, _VOCAB, (2, 3000), generator=torch.Generator().manual_seed(4))
+        mask = torch.ones_like(ids)
+        mask[1, 0] = 0
+        short = torch.ones(2, 12, dtype=torch.long)
+        short[1, :8] = 0
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(model, 2)
+            placed.wide_mask = "add"
+            for first, second, new, sample in ((ids, mask, 2, False), (ids[:, :12], short, 12, True)):
+                expected = _reference(model, first, new, mask=second, do_sample=sample)
+                out = _run(placed, first, new, mask=second, do_sample=sample)
+                self.assertEqual(out.tolist(), expected.tolist())
+                self.assertEqual(list(_MASK_TYPES[placed].values()), [torch.float32])
+            # Without attention, no mask changes the logits. Such a test has no answer.
+            state = model.state_dict()
+            for i in range(2):
+                state[f"layers.{i}.qkv.2.weight"].zero_()
+            placed = _placed(model, 2)
+            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                out = _run(placed, ids[:, :12], 6, mask=short)
+            self.assertEqual(out.tolist(), _reference(model, ids[:, :12], 6, mask=short).tolist())
+            self.assertIn("almost no effect", logs.output[0])
+            self.assertEqual(_MASK_TYPES[placed], {})
+
+    def test_padded_prompt_that_uses_each_position(self) -> None:
+        """The test of the mask does not run a step that the call does not need."""
+        model = _FakeLM()
+        ids = torch.randint(1, _VOCAB, (2, 12), generator=torch.Generator().manual_seed(4))
+        mask = torch.ones_like(ids)
+        mask[1, :5] = 0
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(model, 2)
+            placed.positions = 12
+            self.assertEqual(_run(placed, ids, 1, mask=mask).tolist(), _reference(model, ids, 1, mask=mask).tolist())
+            self.assertEqual(placed.calls, 1)
+
+    def test_worker_errors(self) -> None:
+        """A worker error is no answer of the model about the mask, and it is no changed value."""
+        model = _FakeLM()
+        ids = torch.randint(1, _VOCAB, (2, 12), generator=torch.Generator().manual_seed(4))
+        mask = torch.ones_like(ids)
+        mask[1, :5] = 0
+        options: dict[str, Any] = {"mask": mask, "do_sample": True}
+        expected = _reference(model, ids, 11, **options).tolist()
+        run = ReplayTrace.run
+
+        def _fail(trace: ReplayTrace, *args: Any, **kwargs: Any) -> Any:
+            """Fail in the third replayed step."""
+            if any(segment.step >= 2 for segment in trace.segments.values()):
+                raise RuntimeError("no memory")
+            return run(trace, *args, **kwargs)
+
+        with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
+            placed = _placed(model, 2)
+            placed.wide_mask = "fail"
+            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                self.assertEqual(_run(placed, ids, 11, **options).tolist(), expected)
+            self.assertIn("OutOfMemoryError: no memory", logs.output[0])
+            placed.wide_mask, placed.calls = "use", 0
+            self.assertEqual(_run(placed, ids, 11, **options).tolist(), expected)
+            self.assertLess(placed.calls, 11)
+            placed.calls = 0
+            with mock.patch.object(ReplayTrace, "run", _fail), self.assertRaises(ReplayError) as caught:
+                _run(placed, ids, 11, **options)
+            self.assertIs(type(caught.exception), ReplayError)
+            self.assertLess(placed.calls, 11)
+            self.assertFalse(any(w.replay_traces for w in cluster.workers))
+
+    def test_changed_value_in_python(self) -> None:
+        """A value that the model reads in Python changes. The call goes on with the same tokens and random numbers."""
+        model = _FakeLM()
+        ids = torch.randint(0, _VOCAB, (2, 9), generator=torch.Generator().manual_seed(4))
+        sample: dict[str, Any] = {"do_sample": True}
+        expected = _reference(model, ids, 40, **sample)
+        after = torch.rand(1)
+        steps = expected[:, 9:].T.tolist()
+        # Tokens that no row has before, with enough steps between them to start replay again.
+        late = [(i, row[0]) for i, row in enumerate(steps) if i > 7 and all(row[0] not in old for old in steps[:i])]
+        first, second = late[0][1], next(token for i, token in late if i > late[0][0] + 6)
+        with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
+            for restarts, tokens, limit in ((2, [first, second], 3), (1, [first], 0)):
+                placed = _placed(model, 2)
+                placed.watched = tuple(tokens)
+                streamer = _Streamer()
+                cache = _Cache(2)
+                with (
+                    mock.patch("densor.hf_generate._MAX_RESTARTS", limit),
+                    self.assertLogs("densor.hf_generate", "WARNING") as logs,
+                ):
+                    out = _run(placed, ids, 40, streamer=streamer, cache=cache, **sample)
+                self.assertEqual(out.tolist(), expected.tolist())
+                self.assertEqual(torch.rand(1).tolist(), after.tolist())
+                self.assertEqual(torch.stack(streamer.tokens, dim=1).tolist(), expected[:, 9:].tolist())
+                self.assertGreaterEqual(len(logs.output), restarts)
+                self.assertFalse(any(w.replay_traces for w in cluster.workers))
+                self.assertEqual(cache.get_seq_length(), 48)
+                if limit:
+                    self.assertLess(placed.calls, 36)
+
+    def test_chat_turns_with_one_cache(self) -> None:
+        """Each turn runs only the new tokens, replays, and leaves the cache of the CPU model."""
+        model = _FakeLM()
+        text = torch.randint(1, _VOCAB, (2, 60), generator=torch.Generator().manual_seed(4))
+        padding = torch.ones(2, 9, dtype=torch.long)
+        padding[1, :4] = 0
+        cases: tuple[tuple[str, tuple[int | None, ...], torch.Tensor | None, bool], ...] = (
+            ("whole sequence", (), None, False),
+            ("only new tokens", (), None, True),
+            ("padding", (), padding, False),
+            ("full window", (8, None), None, False),
+        )
+        with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
+            placed = _placed(model, 2)
+            for name, windows, mask, only_new in cases:
+                with self.subTest(case=name):
+                    cache, ids = _Cache(2, windows), text[:, :9]
+                    for turn in range(3):
+                        seen = cache.get_seq_length() if only_new else 0
+                        options: dict[str, Any] = {"do_sample": True, "mask": mask}
+                        expected = _reference(model, ids, 10, windows=windows, **options)
+                        placed.calls = 0
+                        out = _run(placed, ids[:, seen:], 10, cache=cache, length=ids.shape[1], **options)
+                        self.assertEqual(out.tolist(), expected[:, seen:].tolist())
+                        self.assertLess(placed.calls, 9)
+                        # The last token is not in the cache.
+                        wanted = _Cache(2, windows)
+                        full = torch.ones(2, expected.shape[1] - 1, dtype=torch.long)
+                        if mask is not None:
+                            full[:, : mask.shape[1]] = mask
+                        with torch.no_grad():
+                            model(expected[:, :-1], _positions(full), wanted, attention_mask=None if mask is None else full)
+                        self.assertEqual(cache.get_seq_length(), wanted.get_seq_length())
+                        for worker, (a, b) in enumerate(zip(cache.layers, wanted.layers, strict=True)):
+                            torch.testing.assert_close(a.keys.cpu(), b.keys)
+                            torch.testing.assert_close(a.values.cpu(), b.values)
+                            # On another worker, each later step would move data between the workers.
+                            shards = [sh for t in (a.keys, a.values) for sh in densor.RUNTIME._get_entry(t).shards]
+                            self.assertEqual({sh.worker_idx for sh in shards}, {worker})
+                        ids = torch.cat([expected, text[:, 9 + 5 * turn : 14 + 5 * turn]], dim=1)
+                        if mask is not None:
+                            mask = torch.cat([full, torch.ones(2, 6, dtype=torch.long)], dim=1)
+            # An error during a replayed step gives the cache of the last turn back.
+            before, keys = cache.get_seq_length(), cache.layers[1].keys.cpu()
+            streamer = _Streamer()
+            with mock.patch.object(streamer, "put", side_effect=[None] * 7 + [KeyError("stop")]), self.assertRaises(KeyError):
+                _run(placed, ids, 10, cache=cache, streamer=streamer, windows=windows)
+            self.assertEqual(cache.get_seq_length(), before)
+            self.assertEqual(cache.layers[1].keys.cpu().tolist(), keys.tolist())
+            self.assertFalse(any(w.replay_traces for w in cluster.workers))
+
+    def test_changed_value_in_a_chat_turn(self) -> None:
+        """A restart in a later turn keeps the tokens of the earlier turns."""
+        model = _FakeLM()
+        first = torch.randint(0, _VOCAB, (2, 9), generator=torch.Generator().manual_seed(4))
+        ids = torch.cat([_reference(model, first, 10, do_sample=True), first[:, :4]], dim=1)
+        expected = _reference(model, ids, 20, do_sample=True)
+        steps = expected[:, ids.shape[1] :].T.tolist()
+        token = next(row[0] for i, row in enumerate(steps) if i > 7 and all(row[0] not in old for old in steps[:i]))
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            for only_new in (False, True):
+                with self.subTest(only_new=only_new):
+                    placed, cache = _placed(model, 2), _Cache(2)
+                    _run(placed, first, 10, cache=cache, do_sample=True)
+                    placed.watched = (token,)
+                    seen = cache.get_seq_length() if only_new else 0
+                    with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                        out = _run(placed, ids[:, seen:], 20, cache=cache, length=ids.shape[1], do_sample=True)
+                    self.assertEqual(out.tolist(), expected[:, seen:].tolist())
+                    self.assertIn("runs its", logs.output[0])
+                    self.assertEqual(cache.get_seq_length(), expected.shape[1] - 1)
+
+    def test_inputs_of_generate(self) -> None:
+        """Keyword inputs keep their names, floating inputs go to the workers, and ignored options give a warning."""
+
+        class _Vision(torch.nn.Linear):
+            """Model whose first input is an image."""
+
+            def generate(self, pixel_values: torch.Tensor | None = None, streamer: Any = None, **kwargs: Any) -> dict[str, Any]:
+                """Return the inputs."""
+                return {"pixel_values": pixel_values, **kwargs}
+
+        image, ids = torch.rand(3, 4), torch.tensor([[1, 2]])
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            model = apply_heterogeneous_dispatch(_Vision(4, 2), {"": "densor:worker:1"})
+            for args, kwargs in (((), {"pixel_values": image}), ((image,), {})):
+                with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                    got = densor.generate(model, *args, input_ids=ids, attention_mask=ids, assistant_model=model, **kwargs)
+                self.assertIn("assistant_model", logs.output[0])
+                self.assertEqual(got["pixel_values"].device.type, Backend.DENSOR)
+                self.assertEqual(got["pixel_values"].cpu().tolist(), image.tolist())
+                self.assertEqual((got["input_ids"].device.type, got["attention_mask"].device.type), ("cpu", "cpu"))
+                self.assertNotIn("assistant_model", got)
+        lm: Any = _FakeLM()
+        lm._sample = mock.Mock(return_value="sample")
+        with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+            config = SimpleNamespace(num_beams=1, prompt_lookup_num_tokens=3)
+            densor.replay_generate(lm, ids, _Processors(), SimpleNamespace(), config, use_cache=False)
+        self.assertIn("prompt_lookup_num_tokens", logs.output[0])
+
+    def test_whole_batches(self) -> None:
+        """A forward and a backward step give the CPU values, and each hidden state stays on one worker."""
+        model = _FakeLM()
+        ids = torch.randint(0, _VOCAB, (4, 6), generator=torch.Generator().manual_seed(4))
+        pos = torch.arange(6).expand(4, -1)
+        model(ids, pos, _Cache(2)).logits.square().mean().backward()
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(model, 2)
+            placed.zero_grad()
+            shards: list[int] = []
+            for layer in placed.layers:
+                layer.register_forward_hook(lambda _m, _a, out: shards.append(len(densor.RUNTIME._get_entry(out).shards)))
+            planned: list[int] = []
+            plan = densor.RUNTIME._plan_shards
+
+            def _count(*args: Any, **kwargs: Any) -> Any:
+                """Record the number of shards of each new tensor."""
+                found = plan(*args, **kwargs)
+                planned.append(len(found))
+                return found
+
+            with densor.whole_batches(placed):
+                loss = placed(ids, pos, _Cache(2)).logits.square().mean()
+                with mock.patch.object(densor.RUNTIME, "_plan_shards", _count):
+                    loss.backward()
+            self.assertEqual(shards, [1, 1])
+            # Autograd runs the backward pass in another thread.
+            self.assertEqual(set(planned), {1})
+            # The normal loop of ``transformers`` has the same rule. It ends with the context.
+            placed_model: Any = placed
+            placed_model._sample = lambda *_args, **_kwargs: len(plan((4, 2)))
+            config = SimpleNamespace(num_beams=1)
+            self.assertEqual(densor.replay_generate(placed, ids, _Processors(), SimpleNamespace(), config, use_cache=False), 1)
+            self.assertEqual(len(plan((4, 2))), 2)
+            for a, b in zip(placed.parameters(), model.parameters(), strict=True):
+                assert a.grad is not None and b.grad is not None
+                torch.testing.assert_close(a.grad.cpu(), b.grad)
+            split = copy.deepcopy(model).to("densor:0")
+            with densor.whole_batches(split):
+                self.assertEqual(len(densor.RUNTIME._plan_shards((4, 2))), 2)
 
 
 class StepArgumentTests(unittest.TestCase):
@@ -968,7 +1355,7 @@ class TransformersTests(unittest.TestCase):
             "eos": {"input_ids": ids, "eos_token_id": eos, "min_new_tokens": 3},
             "scores": {"input_ids": ids, "do_sample": True, "return_dict_in_generate": True, "output_scores": True, "output_logits": True},
             "sequences": {"input_ids": ids[:1], "do_sample": True, "num_return_sequences": 3},
-            "padding": padded,
+            "padding": {**padded, "do_sample": True},
             "beams": {"input_ids": ids[:1], "num_beams": 2},
         }
         densor.enable_hf()
@@ -994,15 +1381,39 @@ class TransformersTests(unittest.TestCase):
                             for a, b in zip(out.scores, expected.scores, strict=True):
                                 torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
                             self.assertEqual(len(out.logits), len(expected.logits))
-                            self.assertIsNone(out.cache)
+                            for a, b in zip(out.cache.layers, expected.cache.layers, strict=True):
+                                torch.testing.assert_close(a.keys.cpu(), b.keys, atol=1e-5, rtol=1e-4)
                             out, expected = out.sequences, expected.sequences
                         hook.remove()
                         self.assertEqual(out.tolist(), expected.tolist())
-                        if name in ("sample", "scores", "sequences"):
+                        if name in ("sample", "scores", "sequences", "padding"):
                             self.assertLess(len(calls), 16)
                         if streamer is not None:
                             self.assertEqual(len(streamer.tokens), 1 + expected.shape[1] - 5)
                             self.assertTrue(streamer.ended)
+
+    def test_chat_turns(self) -> None:
+        """Turns with one ``DynamicCache`` give the tokens and the length of the CPU model."""
+        transformers: Any = importlib.import_module("transformers")
+        torch.manual_seed(0)
+        config = transformers.Qwen2Config(
+            vocab_size=200, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2
+        )
+        cpu = transformers.Qwen2ForCausalLM(config).eval()
+        densor.enable_hf()
+        self.addCleanup(densor.disable_hf)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            placed: Any = apply_heterogeneous_dispatch(copy.deepcopy(cpu), {"": "densor:worker:0"})
+            ids = torch.tensor([[5, 11, 2, 60, 7], [9, 3, 44, 1, 30]])
+            caches = [transformers.DynamicCache(), transformers.DynamicCache()]
+            for _ in range(3):
+                found = []
+                for run, cache in zip((cpu.generate, functools.partial(densor.generate, placed)), caches, strict=True):
+                    torch.manual_seed(4)
+                    found.append(run(ids, cache=cache, max_new_tokens=8, do_sample=True, pad_token_id=0, eos_token_id=None))
+                self.assertEqual(found[0].tolist(), found[1].tolist())
+                self.assertEqual(caches[0].get_seq_length(), caches[1].get_seq_length())
+                ids = torch.cat([found[0], ids[:, :3]], dim=1)
 
 
 if __name__ == "__main__":
