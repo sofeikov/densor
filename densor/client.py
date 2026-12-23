@@ -2501,6 +2501,7 @@ class RpcRecorder(Protocol):
 
     thread_id: int
     data_dependent_ops: list[str]
+    counters: tuple[int, ...]
 
     def record(
         self,

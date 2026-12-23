@@ -94,7 +94,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
         dims = order
 
         def _permuted(load: Load) -> torch.Tensor:
-            """Reorder the dimensions. A 0-D operand stays 0-D, because this controls the type of the result."""
+            """Reorder the dimensions. A 0-D operand has none, and the kernel for ``BINARY`` treats it specially."""
             x = operand(load)
             return x[(None,) * (len(dims) - x.ndim)].permute(dims) if x.ndim else x
 
@@ -207,6 +207,8 @@ class ReplayCommand:
     """One stored command with its step sizes and data links.
 
     ``fixed`` is a payload that is the same in each step, and ``guard`` is the only allowed response.
+    An integer in ``changes`` grows by a constant, and an integer in ``counted`` by the sum of each
+    rate times the advance of its counter.
     """
 
     req: dict[str, Any]
@@ -218,6 +220,7 @@ class ReplayCommand:
     guard: bytes | None = None
     kernel: Kernel | None = None
     temporary: bool = False
+    counted: list[tuple[Any, Any, tuple[int, ...]]] = field(default_factory=list)
 
 
 @dataclass
@@ -257,14 +260,18 @@ class ReplayTrace:
             for rec in records:
                 req: dict[str, Any] = rec["req"]
                 changes: list[tuple[Any, Any, int]] = []
-                for path, delta in rec["changes"]:
+                counted: list[tuple[Any, Any, tuple[int, ...]]] = []
+                for path, rate in rec["changes"]:
                     owner: Any = req
                     for part in path[:-1]:
                         owner = owner[part]
-                    changes.append((owner, path[-1], int(delta)))
+                    if isinstance(rate, list):
+                        counted.append((owner, path[-1], tuple(int(r) for r in rate)))
+                    else:
+                        changes.append((owner, path[-1], int(rate)))
                 source, guard = rec.get("source"), rec.get("guard")
                 fixed = source is not None and source[0] == "fixed"
-                moving = {str(path[0]) for path, _delta in rec["changes"]}
+                moving = {str(path[0]) for path, _rate in rec["changes"]}
                 plain = source is None and rec.get("keep") is None
                 out_key = _OUTPUT_KEYS.get(req["cmd"])
                 commands.append(
@@ -274,6 +281,7 @@ class ReplayTrace:
                         temporary=out_key in moving and req[out_key] in freed,
                         req=req,
                         changes=changes,
+                        counted=counted,
                         source=(str(source[0]), int(source[1])) if source is not None and not fixed else None,
                         fixed=base64.b64decode(source[1]) if fixed else b"",
                         guard=base64.b64decode(guard) if guard is not None else None,
@@ -285,7 +293,14 @@ class ReplayTrace:
         return cls(worker, segments, session_id)
 
     def run(
-        self, segment_id: int, step: int, sizes: list[int], payload: bytes, *, track_memory: bool = False
+        self,
+        segment_id: int,
+        step: int,
+        sizes: list[int],
+        payload: bytes,
+        *,
+        advance: tuple[int, ...] = (),
+        track_memory: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         """Run one segment for one step.
 
@@ -297,6 +312,7 @@ class ReplayTrace:
             step: Step number. It must be the next step of the segment.
             sizes: Byte size of each input in ``payload``.
             payload: Joined inputs from the controller.
+            advance: Growth of each counter since the last step.
             track_memory: Whether the response has the largest number of bytes that the segment
                 used in addition to the bytes at its start.
 
@@ -324,6 +340,7 @@ class ReplayTrace:
         outputs: list[bytes] = []
         # Results that are freed in this segment stay out of the shard store.
         temporary: dict[int, torch.Tensor] = {}
+        growth: dict[tuple[int, ...], int] = {}
         worker = self.worker
         tier0 = worker.store.tier0
         start_bytes = peak_bytes = tier0.total_bytes
@@ -347,6 +364,10 @@ class ReplayTrace:
         for command in segment.commands:
             for owner, key, delta in command.changes:
                 owner[key] += delta
+            for owner, key, rates in command.counted:
+                if rates not in growth:
+                    growth[rates] = sum(r * a for r, a in zip(rates, advance, strict=True))
+                owner[key] += growth[rates]
             req = command.req
             if command.kernel is not None:
                 try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from typing import Any
 
 import torch
@@ -1441,6 +1442,25 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         return self._wrap_shards(t_shape, out_dtype, [ov["shard"] for ov in out_views])
 
 
+    def _cat_view(self, t: torch.Tensor, spec: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the view of one input of ``CAT``.
+
+        A cache that was cut needs a view, and a complete cache does not. The commands of a recorded step
+        with counters must not depend on this, so each input of such a step gets a view.
+
+        Args:
+            t: Input tensor.
+            spec: Resolved shard view of ``t``.
+
+        Returns:
+            View descriptor, or ``None`` for a complete shard.
+        """
+        recorder = self._cluster.recorder if self._cluster is not None else None
+        if spec["view"] is not None or recorder is None or not recorder.counters or recorder.thread_id != threading.get_ident():
+            return spec["view"]
+        return {"shape": [spec["end"] - spec["start"], *t.shape[1:]], "stride": list(t.stride()), "offset": 0}
+
+
     def _handle_cat(self, tensors: list[torch.Tensor] | tuple[torch.Tensor, ...], dim: int = 0, out: torch.Tensor | None = None) -> torch.Tensor | None:
         """Execute distributed concatenation across workers (zero-comm for ``dim != 0``).
 
@@ -1486,7 +1506,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                         {
                             "cmd": RpcCommand.CAT,
                             "in_ids": [v[w_idx]["shard"].shard_id for v in resolved_list if v is not None],
-                            "in_views": [v[w_idx]["view"] for v in resolved_list if v is not None],
+                            "in_views": [self._cat_view(t, v[w_idx]) for t, v in zip(tensors, resolved_list, strict=True) if v is not None],
                             "out_id": out_sh.shard_id,
                             "dim": norm_dim,
                             "session_id": self.session_id,
@@ -1529,7 +1549,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                             {
                                 "cmd": RpcCommand.CAT,
                                 "in_ids": [v[0]["shard"].shard_id for v in resolved_list if v is not None],
-                                "in_views": [v[0]["view"] for v in resolved_list if v is not None],
+                                "in_views": [self._cat_view(t, v[0]) for t, v in zip(tensors, resolved_list, strict=True) if v is not None],
                                 "out_id": out_shards[0].shard_id,
                                 "dim": norm_dim,
                                 "session_id": self.session_id,

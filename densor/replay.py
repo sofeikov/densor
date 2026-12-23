@@ -6,6 +6,7 @@ import base64
 import gc
 import itertools
 import json
+import operator
 import threading
 import time
 import uuid
@@ -35,6 +36,9 @@ _NON_SHARD_ID_KEYS: frozenset[str] = frozenset({"storage_id", "session_id", "own
 _INPUT_KEYS: frozenset[str] = frozenset(
     {"a_id", "b_id", "bias_id", "in_id", "in_ids", "index_id", "k_id", "mask_id", "q_id", "src_id", "weight_id"}
 )
+
+# Growth of an integer: a constant for each step, or one factor for each counter of the step.
+Rate = int | tuple[int, ...]
 
 
 class ReplayError(RuntimeError):
@@ -78,7 +82,10 @@ class StepArgument:
 
 @dataclass
 class RecordedStep:
-    """Commands and result of one call of the step function."""
+    """Commands and result of one call of the step function.
+
+    ``counters`` has the integers of the caller that explain how the numbers in the commands change.
+    """
 
     first_shard_id: int
     arguments: list[StepArgument] = field(default_factory=list)
@@ -88,6 +95,7 @@ class RecordedStep:
     thread_id: int = field(default_factory=threading.get_ident)
     data_dependent_ops: list[str] = field(default_factory=list)
     pending: list[tuple[RecordedCommand, str, PendingPayload]] = field(default_factory=list)
+    counters: tuple[int, ...] = ()
 
     def record(
         self,
@@ -144,7 +152,7 @@ class DataSource:
     command: int | None = None
     previous_step: bool = False
     constant: bytes = b""
-    growth: tuple[int, ...] | None = None
+    growth: tuple[Rate, ...] | None = None
     argument: tuple[int, int, int] | None = None
     equal: tuple[int, ...] = ()
 
@@ -157,12 +165,13 @@ class DataSource:
         """
         return self.command is None and self.argument is None and self.growth is None
 
-    def value(self, step: int, arguments: list[bytes]) -> bytes:
+    def value(self, step: int, arguments: list[bytes], advance: Sequence[int] = ()) -> bytes:
         """Return the bytes of an argument or of values that grow.
 
         Args:
             step: Step number after the last recorded step.
             arguments: Bytes of each argument of this step.
+            advance: Growth of each counter since the last recorded step.
 
         Returns:
             Payload bytes for ``step``.
@@ -172,7 +181,7 @@ class DataSource:
             return arguments[number][start : start + size]
         assert self.growth is not None
         base = _as_int64(self.constant)
-        return _int64_bytes([b + step * g for b, g in zip(base, self.growth, strict=True)])
+        return _int64_bytes([b + _growth(g, step, advance) for b, g in zip(base, self.growth, strict=True)])
 
 
 @dataclass
@@ -201,13 +210,14 @@ class StepTrace:
     shards_per_step: int
     first_shard_id: int
     commands: list[RecordedCommand]
-    changes: list[list[tuple[tuple[Any, ...], int]]]
+    changes: list[list[tuple[tuple[Any, ...], Rate]]]
     sources: dict[int, DataSource]
     guards: dict[int, bytes]
     responding: frozenset[int]
     argument_types: list[tuple[str, int]]
     can_move: bool
     checks_data: bool
+    counters: tuple[int, ...] = ()
 
 
 class TraceCache:
@@ -215,7 +225,8 @@ class TraceCache:
 
     With a trace that fits, a new :class:`StepReplay` records one step and not four or more. One step
     does not show how the call goes on. So use one cache only for calls in which each number grows by
-    the same amount per step, and in which the same results become the input of the next step.
+    the same amount per step or with the same counters, and in which the same results become the input
+    of the next step.
     ``densor.generate`` checks this. For another step function, the caller must know it.
     """
 
@@ -268,6 +279,61 @@ class TraceCache:
             self.traces = (trace, *(t for t in self.traces if t is not trace))
             return trace, moved
         return None
+
+
+def _growth(rate: Rate, step: int, advance: Sequence[int]) -> int:
+    """Return how much an integer changes.
+
+    Args:
+        rate: Growth for each step, or for each counter.
+        step: Number of steps.
+        advance: Change of each counter.
+
+    Returns:
+        New value minus old value.
+    """
+    return rate * step if isinstance(rate, int) else sum(r * a for r, a in zip(rate, advance, strict=True))
+
+
+class _Counters:
+    """Solution for the rates of integers that depend on the counters of the steps.
+
+    For example, the counters ``(28, 28), (29, 32), (31, 33)`` and the values ``32, 33, 35`` give the
+    rates ``(1, 0)``.
+    """
+
+    def __init__(self, steps: Sequence[tuple[int, ...]]) -> None:
+        """Prepare the equations.
+
+        Args:
+            steps: Counters of each recorded step.
+
+        Raises:
+            TraceMismatchError: If more than one solution is possible.
+        """
+        self._advances: list[tuple[int, ...]] = [tuple(b - a for a, b in zip(steps[0], s, strict=True)) for s in steps[1:]]
+        matrix = torch.tensor(self._advances, dtype=torch.float64)
+        if int(torch.linalg.matrix_rank(matrix)) < len(steps[0]):
+            raise TraceMismatchError(f"the counters of the recorded steps do not vary enough: {steps}")
+        self._inverse: list[list[float]] = torch.linalg.pinv(matrix).tolist()
+        self._known: dict[tuple[int, ...], tuple[int, ...] | None] = {}
+
+    def rates(self, values: Sequence[int]) -> tuple[int, ...] | None:
+        """Find the rates of one integer.
+
+        Args:
+            values: Value in each recorded step.
+
+        Returns:
+            Whole rate of each counter, or ``None`` if the values do not follow the counters.
+        """
+        changes = tuple(v - values[0] for v in values[1:])
+        if changes not in self._known:
+            rates = tuple(round(sum(a * c for a, c in zip(row, changes, strict=True))) for row in self._inverse)
+            # The equations have one solution, so this exact check also finds a rate that is not whole.
+            fits = all(_growth(rates, 0, a) == c for a, c in zip(self._advances, changes, strict=True))
+            self._known[changes] = rates if fits else None
+        return self._known[changes]
 
 
 def _as_int64(raw: bytes) -> list[int]:
@@ -374,14 +440,21 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     return out
 
 
-def _fit_value(values: list[Any], path: tuple[Any, ...], stride: int, changes: list[tuple[tuple[Any, ...], int]]) -> None:
+def _fit_value(
+    values: list[Any],
+    path: tuple[Any, ...],
+    stride: int,
+    changes: list[tuple[tuple[Any, ...], Rate]],
+    counters: _Counters | None,
+) -> None:
     """Find how one request value changes between steps.
 
     Args:
         values: Value in each recorded step.
         path: Position of the value in the request.
         stride: Number of shard IDs that one step uses.
-        changes: List that receives ``(path, step_size)`` for each changing integer.
+        changes: List that receives ``(path, rate)`` for each changing integer.
+        counters: Counters of the steps. Without them, each integer grows by a constant.
 
     Raises:
         TraceMismatchError: If the values do not fit.
@@ -394,18 +467,26 @@ def _fit_value(values: list[Any], path: tuple[Any, ...], stride: int, changes: l
             raise TraceMismatchError(f"field {path} changes its keys")
         for key in first:
             if key not in _FIXED_KEYS:
-                _fit_value([v[key] for v in values], (*path, key), stride, changes)
+                _fit_value([v[key] for v in values], (*path, key), stride, changes, counters)
     elif isinstance(first, (list, tuple)):
         if any(len(v) != len(first) for v in values):
             raise TraceMismatchError(f"field {path} changes its length")
         for pos in range(len(first)):
-            _fit_value([v[pos] for v in values], (*path, pos), stride, changes)
+            _fit_value([v[pos] for v in values], (*path, pos), stride, changes, counters)
     elif isinstance(first, int) and not isinstance(first, bool):
+        name = next((str(p) for p in reversed(path) if isinstance(p, str)), "")
+        is_id = name.endswith(("id", "ids"))
+        if counters is not None and not is_id:
+            rates = counters.rates(values)
+            if rates is None:
+                raise TraceMismatchError(f"field {path} does not follow the counters: {values}")
+            if any(rates):
+                changes.append((path, rates))
+            return
         delta = values[1] - first
         if any(b - a != delta for a, b in itertools.pairwise(values)):
             raise TraceMismatchError(f"field {path} does not grow by a constant")
-        name = next((str(p) for p in reversed(path) if isinstance(p, str)), "")
-        if delta and name.endswith(("id", "ids")) and delta != stride:
+        if delta and is_id and delta != stride:
             raise TraceMismatchError(f"shard ID {path} grows by {delta} and not by {stride}")
         if delta:
             changes.append((path, delta))
@@ -456,11 +537,12 @@ def _payload_dtype(req: dict[str, Any]) -> str | None:
     return str(name) if name is not None else None
 
 
-def _find_growth(values: list[bytes]) -> DataSource | None:
-    """Find a rule for ``int64`` values that grow by a constant.
+def _find_growth(values: list[bytes], counters: _Counters | None) -> DataSource | None:
+    """Find a rule for ``int64`` values that grow by a constant or with the counters.
 
     Args:
         values: Payload in each recorded step.
+        counters: Counters of the steps, if they have any.
 
     Returns:
         Source without a response, or ``None``.
@@ -468,6 +550,10 @@ def _find_growth(values: list[bytes]) -> DataSource | None:
     if any(len(v) != len(values[0]) or len(v) % 8 for v in values):
         return None
     rows = [_as_int64(v) for v in values]
+    if counters is not None:
+        rates = [counters.rates(column) for column in zip(*rows, strict=True)]
+        known = tuple(r for r in rates if r is not None)
+        return DataSource(constant=values[-1], growth=known) if len(known) == len(rates) else None
     growth = tuple(b - a for a, b in zip(rows[0], rows[1], strict=True))
     if any(tuple(y - x for x, y in zip(a, b, strict=True)) != growth for a, b in itertools.pairwise(rows)):
         return None
@@ -510,6 +596,7 @@ def _find_source(
     arguments: list[list[StepArgument]],
     echoes: dict[int, tuple[int, int, int]],
     stateful: set[int],
+    counters: _Counters | None,
 ) -> DataSource:
     """Find where the bytes of a payload come from.
 
@@ -520,6 +607,7 @@ def _find_source(
         arguments: Arguments of each recorded step.
         echoes: Commands before ``limit`` that read back an uploaded argument.
         stateful: Commands before ``limit`` that use an argument or data from the step before.
+        counters: Counters of the steps, if they have any.
 
     Returns:
         Source of the payload.
@@ -530,7 +618,7 @@ def _find_source(
     count = len(steps)
     dtype = _payload_dtype(steps[-1][limit].req)
     constant = all(v == values[0] for v in values)
-    growing = _find_growth(values) if dtype == "int64" else None
+    growing = _find_growth(values, counters) if dtype == "int64" else None
     same = [pos for pos in range(limit) if steps[-1][pos].response and all(steps[s][pos].response == values[s] for s in range(count))]
     before = [
         pos
@@ -629,6 +717,9 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     stride = steps[1].first_shard_id - steps[0].first_shard_id
     if any(b.first_shard_id - a.first_shard_id != stride for a, b in itertools.pairwise(steps)):
         raise TraceMismatchError("the steps use different numbers of shards")
+    if any(len(s.counters) != len(steps[0].counters) for s in steps):
+        raise TraceMismatchError("the steps have different numbers of counters")
+    counters = _Counters([s.counters for s in steps]) if steps[0].counters else None
     arguments = [s.arguments for s in steps]
     if any([(a.dtype, len(a.data)) for a in args] != [(a.dtype, len(a.data)) for a in arguments[0]] for args in arguments):
         raise TraceMismatchError("the arguments of the step function change their size or type")
@@ -639,12 +730,12 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     recorded = len(last)
     rows = _drop_repeated_reads(rows)
     last = rows[-1]
-    changes: list[list[tuple[tuple[Any, ...], int]]] = []
+    changes: list[list[tuple[tuple[Any, ...], Rate]]] = []
     for pos in range(len(last)):
         if any(r[pos].worker != last[pos].worker for r in rows):
             raise TraceMismatchError(f"command {pos} changes its worker")
-        found: list[tuple[tuple[Any, ...], int]] = []
-        _fit_value([r[pos].req for r in rows], (), stride, found)
+        found: list[tuple[tuple[Any, ...], Rate]] = []
+        _fit_value([r[pos].req for r in rows], (), stride, found, counters)
         changes.append(found)
     sources: dict[int, DataSource] = {}
     uploaded: dict[tuple[int, Any], tuple[int, int, int]] = {}
@@ -663,13 +754,13 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     varying_shards = set(state)
     for pos in range(len(last)):
         if any(r[pos].payload for r in rows):
-            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes, stateful)
+            sources[pos] = _find_source(rows, [r[pos].payload for r in rows], pos, arguments, echoes, stateful, counters)
         src, worker = sources.get(pos), last[pos].worker
         reads_state = any((worker, new) in state or old != new < steps[-1].first_shard_id for (_, old), (_, new) in refs[pos])
         if reads_state or (src is not None and (src.argument is not None or src.previous_step or src.command in stateful)):
             stateful.add(pos)
             state.update((worker, new) for _, (key, new) in refs[pos] if key not in _INPUT_KEYS)
-        # A shard ID that changes has the step size ``stride`` and the name of an ID field.
+        # A shard ID that changes has the rate ``stride`` and the name of an ID field.
         numbers = sum(1 for (_, old), (_, new) in refs[pos] if old != new) != len(changes[pos])
         moving = src is not None and not src.fixed and (src.command is None or src.previous_step or src.command in varying)
         if pos in stateful or numbers or moving or any((worker, new) in varying_shards for _, (_, new) in refs[pos]):
@@ -722,6 +813,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
             can_move=len(last) == recorded and not older and not any(s.previous_step for s in sources.values()),
             # A response that is equal to a constant payload, such as a mask, depends on the position only.
             checks_data=not (guards.keys() & varying) <= {pos for s in sources.values() for pos in s.equal},
+            counters=steps[-1].counters,
         )
     )
 
@@ -801,34 +893,40 @@ class _StepMatch:
         self.step: RecordedStep = step
         self.shift: int = step.first_shard_id - trace.first_shard_id
         self.steps: int | None = None
+        self.advance: tuple[int, ...] = tuple(b - a for a, b in zip(trace.counters, step.counters, strict=True))
         # Older shards of the trace and of the step, in both directions.
         self.new_ids: dict[tuple[int, int], int] = {}
         self.old_ids: dict[tuple[int, int], int] = {}
 
-    def _count_steps(self, difference: int, step_size: int, where: str) -> None:
+    def _check_growth(self, difference: int, rate: Rate, where: str) -> None:
         """Check that a changed integer has the same distance to the trace as all others.
 
         Args:
             difference: Recorded value minus the value in the trace.
-            step_size: Growth of the value in one step. It is not zero.
+            rate: Growth of the value in one step, or for each counter. It is not zero.
             where: Text for the error.
 
         Raises:
-            TraceMismatchError: If the distance is not the same whole number of steps.
+            TraceMismatchError: If the value does not follow the counters, or if the distance is not the
+                same whole number of steps.
         """
-        steps, rest = divmod(difference, step_size)
+        if not isinstance(rate, int):
+            if difference != _growth(rate, 0, self.advance):
+                raise TraceMismatchError(f"{where} does not follow the counters")
+            return
+        steps, rest = divmod(difference, rate)
         if rest or (self.steps is not None and steps != self.steps):
             raise TraceMismatchError(f"{where} is not on the line of the trace")
         self.steps = steps
 
-    def _shard_id(self, worker: int, old: int, new: int, step_size: int) -> int:
+    def _shard_id(self, worker: int, old: int, new: int, moves: bool) -> int:
         """Compare one shard ID.
 
         Args:
             worker: Worker of the command.
             old: ID in the trace.
             new: ID in the recorded step.
-            step_size: Growth of the ID in one step.
+            moves: Whether the ID grows in each step.
 
         Returns:
             ID for step ``0`` of the new trace.
@@ -837,7 +935,7 @@ class _StepMatch:
             TraceMismatchError: If the ID has another role.
         """
         moved = old + self.shift
-        if step_size and old >= self.trace.first_shard_id:
+        if moves and old >= self.trace.first_shard_id:
             if new != moved:
                 raise TraceMismatchError(f"shard {new} has another position in the step")
             return new
@@ -846,9 +944,9 @@ class _StepMatch:
         if self.new_ids.setdefault((worker, old), new) != new or self.old_ids.setdefault((worker, new), old) != old:
             raise TraceMismatchError(f"shard {new} has more than one role")
         # The next step reads the shard that this step made, and not the one that this step read.
-        return moved if step_size else new
+        return moved if moves else new
 
-    def _value(self, worker: int, old: Any, new: Any, path: tuple[Any, ...], sizes: dict[tuple[Any, ...], int]) -> Any:
+    def _value(self, worker: int, old: Any, new: Any, path: tuple[Any, ...], rates: dict[tuple[Any, ...], Rate]) -> Any:
         """Compare one value of a request.
 
         Args:
@@ -856,7 +954,7 @@ class _StepMatch:
             old: Value in the trace.
             new: Value in the recorded step.
             path: Position of the value in the request.
-            sizes: Step size of each changing integer of the request.
+            rates: Rate of each changing integer of the request.
 
         Returns:
             Value for step ``0`` of the new trace.
@@ -870,19 +968,19 @@ class _StepMatch:
             if old.keys() != new.keys():
                 raise TraceMismatchError(f"field {path} has other keys")
             return {
-                key: new[key] if key in _FIXED_KEYS else self._value(worker, old[key], new[key], (*path, key), sizes) for key in old
+                key: new[key] if key in _FIXED_KEYS else self._value(worker, old[key], new[key], (*path, key), rates) for key in old
             }
         if isinstance(old, (list, tuple)):
             if len(old) != len(new):
                 raise TraceMismatchError(f"field {path} has another length")
-            return [self._value(worker, a, b, (*path, pos), sizes) for pos, (a, b) in enumerate(zip(old, new, strict=True))]
+            return [self._value(worker, a, b, (*path, pos), rates) for pos, (a, b) in enumerate(zip(old, new, strict=True))]
         if isinstance(old, int) and not isinstance(old, bool):
-            size = sizes.get(path, 0)
+            rate = rates.get(path, 0)
             name = next((str(p) for p in reversed(path) if isinstance(p, str)), "")
             if name.endswith(("id", "ids")) and name not in _NON_SHARD_ID_KEYS:
-                return self._shard_id(worker, old, new, size)
-            if size:
-                self._count_steps(new - old, size, f"field {path}")
+                return self._shard_id(worker, old, new, bool(rate))
+            if rate:
+                self._check_growth(new - old, rate, f"field {path}")
                 return new
         if new != old:
             raise TraceMismatchError(f"field {path} has another value")
@@ -953,10 +1051,10 @@ class _StepMatch:
                 fits = c.payload == commands[src.command].response
             elif src.growth is not None:
                 fits = len(c.payload) == len(src.constant)
-                for old, new, size in zip(_as_int64(src.constant), _as_int64(c.payload), src.growth, strict=False):
-                    if size:
-                        self._count_steps(new - old, size, f"the payload of command {pos}")
-                    fits = fits and (size != 0 or new == old)
+                for old, new, rate in zip(_as_int64(src.constant), _as_int64(c.payload), src.growth, strict=False):
+                    if rate:
+                        self._check_growth(new - old, rate, f"the payload of command {pos}")
+                    fits = fits and (rate != 0 or new == old)
                 found[pos] = replace(src, constant=c.payload)
             else:
                 fits = c.payload == src.constant and all(commands[e].response == src.constant for e in src.equal)
@@ -987,6 +1085,8 @@ def rebase_trace(trace: StepTrace, step: RecordedStep, distance: int | None = No
         raise TraceMismatchError("the arguments of the step function have another size or type")
     if any(step.arguments[n].data[start : start + len(raw)] != raw for n, start, raw in trace.argument_guards):
         raise TraceMismatchError("a fixed argument has another value")
+    if len(step.counters) != len(trace.counters):
+        raise TraceMismatchError("the step has another number of counters")
     match = _StepMatch(trace, step)
     if distance is not None:
         match.steps = distance
@@ -994,7 +1094,9 @@ def rebase_trace(trace: StepTrace, step: RecordedStep, distance: int | None = No
             raise TraceMismatchError("the steps use different numbers of shards")
     commands = match.commands()
     sources = match.sources(commands)
-    return _assemble(replace(trace, first_shard_id=step.first_shard_id, commands=commands, sources=sources))
+    return _assemble(
+        replace(trace, first_shard_id=step.first_shard_id, commands=commands, sources=sources, counters=step.counters)
+    )
 
 
 def _first_trace(steps: list[RecordedStep]) -> StepTrace:
@@ -1031,6 +1133,11 @@ class StepReplay:
     after replay starts.
 
     ``step_fn`` can take CPU tensors, for example the next token. They must keep their shape and type.
+
+    Without counters, each number in the commands must grow by a constant in each step. With counters,
+    it can also grow with integers that the caller gives. For example, speculative decoding cuts wrong
+    guesses from the cache, so the length of the cache grows by another number in each step. The
+    counters are then the valid length and the length before the cut.
 
     ``segment_ms`` holds the worker index and the worker time of each segment of the last replayed step.
     ``message_ms`` holds the time that the controller waited for each segment in addition to that.
@@ -1072,6 +1179,7 @@ class StepReplay:
         self._trace: StepTrace | None = None
         self._trace_id: str = uuid.uuid4().hex
         self._step: int = 0
+        self._counters: tuple[int, ...] = ()
         self._responses: dict[int, bytes] = {}
         self._result: torch.Tensor | None = None
         self._argument_types: list[tuple[torch.dtype, torch.Size]] = []
@@ -1111,11 +1219,15 @@ class StepReplay:
         """
         self.close()
 
-    def __call__(self, *args: torch.Tensor) -> torch.Tensor:
+    def __call__(self, *args: torch.Tensor, counters: Sequence[int] = ()) -> torch.Tensor:
         """Run the next step.
 
         Args:
             *args: CPU tensors for ``step_fn``.
+            counters: Integers that explain how the numbers in the commands change. ``step_fn`` gets them
+                after ``args``. Each number must be a sum of a constant and of whole multiples of the
+                counters. The number of counters is the same in all calls. Replay starts only after the
+                counters varied enough to find the multiples.
 
         Returns:
             Result of the step as a CPU tensor.
@@ -1123,12 +1235,16 @@ class StepReplay:
         Raises:
             ReplayError: If the replay is closed, a replayed step failed, a fixed argument changed, or
                 ``max_calls`` calls ran.
-            ValueError: If an argument is not on the CPU, or changes its shape or type during replay.
+            ValueError: If an argument is not on the CPU, or changes its shape or type during replay, or
+                if the number of counters changes.
         """
         if self._closed:
             raise ReplayError("This StepReplay is closed")
         if any(a.device.type != "cpu" for a in args):
             raise ValueError("The arguments of a StepReplay must be CPU tensors")
+        counters = tuple(operator.index(c) for c in counters)
+        if self._calls and len(counters) != len(self._counters):
+            raise ValueError(f"The earlier steps have {len(self._counters)} counters, and this step has {len(counters)}")
         if self.max_calls is not None and self._calls >= self.max_calls:
             raise ReplayError(f"StepReplay reached max_calls={self.max_calls}. The operations of a later step can be different")
         self._calls += 1
@@ -1139,16 +1255,18 @@ class StepReplay:
             for number, start, expected in self._trace.argument_guards:
                 if data[number][start : start + len(expected)] != expected:
                     raise ReplayError(f"Argument {number} changed, but the recorded steps used it as a fixed value")
-            return self._replay_step(self._trace, data)
+            return self._replay_step(self._trace, data, counters)
+        self._counters = counters
         if self._recorded >= self.max_record:
-            return self.step_fn(*args)
-        return self._record_step(args)
+            return self.step_fn(*args, *counters)
+        return self._record_step(args, counters)
 
-    def _record_step(self, args: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    def _record_step(self, args: tuple[torch.Tensor, ...], counters: tuple[int, ...]) -> torch.Tensor:
         """Run ``step_fn``, record its commands, and start replay when the last steps fit.
 
         Args:
             args: CPU tensors for ``step_fn``.
+            counters: Counters of the step.
 
         Returns:
             Result of ``step_fn``.
@@ -1157,13 +1275,13 @@ class StepReplay:
         RUNTIME.sweep_freed()
         # densor uploads a transposed tensor in storage order, and replay sends arguments in row order.
         args = tuple(a.contiguous() for a in args)
-        step = RecordedStep(next(RUNTIME._shard_counter), [StepArgument.from_tensor(a) for a in args])
+        step = RecordedStep(next(RUNTIME._shard_counter), [StepArgument.from_tensor(a) for a in args], counters=counters)
         self._argument_types = [(a.dtype, a.shape) for a in args]
         collect = gc.isenabled()
         gc.disable()
         cluster.recorder = step
         try:
-            result = self.step_fn(*args)
+            result = self.step_fn(*args, *counters)
             RUNTIME.sweep_freed()
             cluster.recorder = None
             # The check creates many small objects, so the garbage collector stays off.
@@ -1189,16 +1307,18 @@ class StepReplay:
         self._recorded += 1
         step.result = result.detach().clone()
         step.result_bytes = pack_tensor(step.result)
-        self._window = [*self._window[-(WINDOW_STEPS - 1) :], step]
+        # One step more than the equations for the rates need, so that a step checks the rates.
+        size = max(WINDOW_STEPS, len(step.counters) + 2)
+        self._window = [*self._window[1 - size :], step]
         cache = self.trace_cache
         known = cache.find(step) if cache is not None else None
-        if known is not None or len(self._window) == WINDOW_STEPS:
+        if known is not None or len(self._window) == size:
             try:
                 if known is not None:
                     self._start(cluster, known[1])
                     self._cached_trace = known[0]
                 else:
-                    trace = (_first_trace if self._recorded == WINDOW_STEPS else build_trace)(self._window)
+                    trace = (_first_trace if self._recorded == size else build_trace)(self._window)
                     self._start(cluster, trace)
                     if cache is not None:
                         self._cached_trace = cache.add(trace)
@@ -1244,12 +1364,13 @@ class StepReplay:
         self._trace = trace
         self.reason = None
 
-    def _replay_step(self, trace: StepTrace, arguments: list[bytes]) -> torch.Tensor:
+    def _replay_step(self, trace: StepTrace, arguments: list[bytes], counters: tuple[int, ...]) -> torch.Tensor:
         """Run one step from the workers.
 
         Args:
             trace: Active trace.
             arguments: Bytes of each argument of this step.
+            counters: Counters of this step.
 
         Returns:
             Result of the step.
@@ -1261,6 +1382,9 @@ class StepReplay:
             raise ReplayError(f"StepReplay reached max_steps={self.max_steps}")
         cluster = RUNTIME._get_cluster()
         self._step += 1
+        total = [b - a for a, b in zip(trace.counters, counters, strict=True)]
+        advance = [b - a for a, b in zip(self._counters, counters, strict=True)]
+        self._counters = counters
         now: dict[int, bytes] = {}
         segment_ms: list[tuple[int, float]] = []
         message_ms: list[tuple[int, float]] = []
@@ -1271,7 +1395,7 @@ class StepReplay:
                 items: list[tuple[int, dict[str, Any], bytes]] = []
                 for number, plan in plans:
                     data = [
-                        src.value(self._step, arguments)
+                        src.value(self._step, arguments, total)
                         if src.command is None
                         else (self._responses if src.previous_step else now)[src.command]
                         for src in plan.inputs
@@ -1283,6 +1407,8 @@ class StepReplay:
                         "step": self._step,
                         "sizes": [len(d) for d in data],
                     }
+                    if advance:
+                        req["advance"] = advance
                     if self.track_memory:
                         req["track_memory"] = True
                     items.append((plan.worker, req, b"".join(data)))
