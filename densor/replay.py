@@ -893,8 +893,9 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
             if shard in uploaded:
                 echoes[pos] = uploaded[shard]
             continue
-        for key in ("shard_id", "out_id", "dst_id"):
-            uploaded.pop((last[pos].worker, last[pos].req.get(key)), None)
+        for _, (key, new) in refs[pos]:
+            if key not in _INPUT_KEYS:
+                uploaded.pop((worker, new), None)
         part = src.argument if src is not None else None
         if last[pos].req["cmd"] == RpcCommand.PUT and part is not None:
             uploaded[shard] = part

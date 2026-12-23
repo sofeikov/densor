@@ -98,13 +98,17 @@ class _WorkerAtenOpsMixin(_WorkerQwen4OpsMixin):
                 on_host = _is_oom_error(exc)
         if len(results) != len(out_ids):
             raise ValueError(f"The operation {name} gave {len(results)} results instead of {len(out_ids)}")
+        for result, dtype, shape in zip(results, req["out_types"], req["out_shapes"], strict=True):
+            same = len(shape) == result.ndim and all(want in (None, have) for want, have in zip(shape, result.shape, strict=True))
+            if not same or result.dtype != name_to_dtype(dtype):
+                raise ValueError(f"{name} gave {list(result.shape)} of {result.dtype}, but the controller expects {shape} of {dtype}")
         response: tuple[dict[str, Any], bytes] = ({}, b"")
         for at, (sid, view, result) in enumerate(zip(out_ids, out_views, results, strict=True)):
             large = view is None and self.store.host_tier_enabled and not self.store.fits_in_tier0(self._nbytes(result))
             on_tier1 = on_host or large
             response = self._write_result_to_out_locked(
                 sid,
-                result.contiguous() if on_tier1 or result.device == self.device else result.contiguous().to(self.device),
+                result.contiguous() if on_tier1 else result.contiguous().to(self._target_device(result.dtype)),
                 req,
                 out_view=view,
                 src_sid=in_ids[0],

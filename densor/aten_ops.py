@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from .enums import Backend
+
 # Row ``i`` of each result needs only row ``i`` of each input. So each worker can use its own rows.
 ROWWISE_ATEN_OPS: frozenset[str] = frozenset(
     """
@@ -57,6 +59,30 @@ def _inputs(schema: Any) -> list[tuple[str, str]]:
     return [(arg.name, str(arg.type)) for arg in schema.arguments if not arg.is_out]
 
 
+def numbers_to_tensors(schema: Any, args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Replace a Python number by a tensor where the operation needs a tensor.
+
+    PyTorch gives the 2 of ``torch.fmod(x, 2)`` to a backend as a number, although the argument is a tensor.
+    The new tensor has the number type that keeps the type of the result: a number does not change
+    ``float16`` to ``float32``.
+
+    Args:
+        schema: Schema of the overload.
+        args: Arguments in the order of the schema.
+
+    Returns:
+        Arguments with tensors.
+    """
+    if not any(isinstance(v, bool | int | float | complex) and str(s.type) == "Tensor" for s, v in zip(schema.arguments, args, strict=False)):
+        return args
+    peer = next((v for v in args if isinstance(v, torch.Tensor)), torch.empty(0))
+    changed = list(args)
+    for at, (spec, value) in enumerate(zip(schema.arguments, args, strict=False)):
+        if isinstance(value, bool | int | float | complex) and str(spec.type) == "Tensor":
+            changed[at] = torch.tensor(value, dtype=torch.result_type(peer.new_empty(1, device=Backend.META), value))
+    return tuple(changed)
+
+
 @lru_cache(maxsize=1024)
 def pure_overload(op_name: str, overload_name: str, has_complex: bool = False) -> tuple[str, str, Any] | None:
     """Find the variant of an operation that returns new tensors.
@@ -88,4 +114,4 @@ def pure_overload(op_name: str, overload_name: str, has_complex: bool = False) -
     return None
 
 
-__all__ = ["ATEN_OPS", "COMPLEX_ATEN_OPS", "ROWWISE_ATEN_OPS", "pure_overload"]
+__all__ = ["ATEN_OPS", "COMPLEX_ATEN_OPS", "ROWWISE_ATEN_OPS", "numbers_to_tensors", "pure_overload"]

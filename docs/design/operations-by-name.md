@@ -18,8 +18,11 @@ The new command `ATEN` carries the name of a PyTorch operation, its overload, it
 
 - **Fixed list.** `densor/aten_ops.py` has the list of allowed operations. The controller and the worker both check it. All of them only compute new tensors from their input. A request with another name is an error. So the command cannot read a file or start a program.
 - **Order of the steps.** The controller first tries the command for this operation, then `ATEN`, and then the CPU fallback.
-- **Form of the result.** The controller runs the operation on `meta` tensors, which have a shape but no data. So it knows the shape of the result and does not wait for the worker.
-- **Destinations.** `sum(x, out=y)` and `x.mul_(y)` run as the variant that returns a new tensor. The result then goes to the destination.
+- **Form of the result.** The controller runs the operation on `meta` tensors, which have a shape but no data. So it knows the shape of the result and does not wait for the worker. The request has the expected shape and number type of each result, and the worker checks them. PyTorch 2.8 gives a wrong shape for `norm` over a dimension with one element, so the controller corrects it.
+- **Destinations.** `sum(x, out=y)` and `x.mul_(y)` run as the variant that returns a new tensor. The result then goes to the destination. With several destinations, the worker first writes new tensors, and copies follow. So a destination that cannot be used changes nothing.
+- **Python numbers.** PyTorch gives the 2 of `torch.fmod(x, 2)` as a number, although the argument is a tensor. The controller makes a tensor from it, with a number type that does not change the type of the result.
+- **Default number type.** `torch.erf` of integers gives the default number type of the program. A worker does not know a changed default, so the CPU fallback then runs the operation.
+- **Mac.** A Mac GPU has no `float64`. Its worker keeps such a result in host memory.
 
 ### Where the operation runs
 

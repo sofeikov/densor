@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from ..aten_ops import numbers_to_tensors
 from ..client import capture_call_site, is_debug_enabled
 from ..enums import (
     Backend,
@@ -24,6 +25,7 @@ from ..logging_utils import ensure_logging, get_logger
 from ..protocol import (
     cast_storage,
     dtype_to_name,
+    normalize_dtype,
 )
 from ..sync_barriers import is_data_dependent_op
 from .alignment import _AlignmentMixin, _written_args
@@ -358,6 +360,10 @@ class DensorRuntime(_AlignmentMixin, _AtenOpsMixin):
             return True, self._handle_copy_from(args[0], args[1])
         if op_name == "aten::copy_":
             return True, self._handle_copy_from(args[1], args[0])
+
+        if op_name == "aten::_efficientzerotensor":
+            # PyTorch uses this tensor without data in gradients. A copy of it to densor would call this again.
+            return True, torch.zeros(tuple(args[0]), dtype=None if args[1] is None else normalize_dtype(args[1]), device=f"{Backend.DENSOR}:0")
 
         if op_name == "aten::_copy_from_and_resize":
             src, dst = args[0], args[1]
@@ -1182,6 +1188,7 @@ class DensorRuntime(_AlignmentMixin, _AtenOpsMixin):
             tensor_cache[tid] = cpu_t
             return cpu_t
 
+        args = numbers_to_tensors(cpu_fn._schema, args)
         cpu_args = _map_nested(args, lambda t: _to_cpu(t) if _is_densor(t) else t)
 
         schema = cpu_fn._schema
