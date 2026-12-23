@@ -9,8 +9,8 @@ import json
 import math
 import os
 import struct
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,14 @@ from .enums import (
     SafetensorsDtype,
     SafetensorsScatterMode,
     SafetensorsSourceKind,
+)
+from .hf_conversion import (
+    CheckpointNames,
+    ConversionPart,
+    TensorConversion,
+    convert_parts,
+    prefix_variants,
+    resolve_checkpoint_names,
 )
 from .hf_placement import (
     DensorDiskOffloadStore,
@@ -55,7 +63,7 @@ from .legacy_loader import (
     stream_load_legacy_checkpoint,
 )
 from .logging_utils import get_logger
-from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor
+from .protocol import FP8_DTYPES, dtype_to_name, name_to_dtype, normalize_dtype, pack_tensor, unpack_tensor
 from .runtime import RUNTIME
 from .safetensors_http import (
     DEFAULT_HTTP_INITIAL_HEADER_PROBE_BYTES,
@@ -2026,7 +2034,7 @@ def _parse_dtype_arg(value: Any) -> torch.dtype | None:
 
 
 def _validate_model_for_direct_load(model: torch.nn.Module) -> None:
-    """Reject models declaring unsupported HuggingFace weight conversions.
+    """Reject models declaring weight conversions that no mapping table of ``transformers`` explains.
 
     Args:
         model: Target model skeleton.
@@ -2048,37 +2056,87 @@ def _validate_model_for_direct_load(model: torch.nn.Module) -> None:
         )
 
 
+@dataclass
+class _CheckpointPlan:
+    """How the checkpoint tensors fill the model tensors.
+
+    Attributes:
+        direct: ``{checkpoint_key: model_key}`` of tensors that load without a change.
+        conversions: Merges and splits that make model tensors from checkpoint tensors.
+        unexpected: Checkpoint keys that the model does not use.
+    """
+
+    direct: dict[str, str] = field(default_factory=dict)
+    conversions: list[TensorConversion] = field(default_factory=list)
+    unexpected: list[str] = field(default_factory=list)
+
+    def targets_by_ckpt_key(self) -> dict[str, str]:
+        """Return the model key of each used checkpoint key.
+
+        Returns:
+            ``{checkpoint_key: model_key}`` that includes the parts of conversions.
+        """
+        parts = {key: conv.target_key for conv in self.conversions for key in conv.ckpt_keys}
+        return {**self.direct, **parts}
+
+
 def _plan_checkpoint_key_alignment(
     model: torch.nn.Module,
-    ckpt_keys: Collection[str],
+    ckpt_names: CheckpointNames,
     *,
+    skip_keys: Collection[str] = (),
     key_remaps: Mapping[str, str] | None = None,
-) -> tuple[dict[str, str], list[str]]:
+) -> _CheckpointPlan:
     """Align checkpoint tensor names to ``model.state_dict()`` using ``base_model_prefix``.
 
     Args:
         model: Target model whose state dict defines expected parameter/buffer keys.
-        ckpt_keys: Tensor keys found in the checkpoint headers or loaded state dict.
-        key_remaps: Optional raw-to-normalized checkpoint key renaming map (for example
+        ckpt_names: Checkpoint keys with the renames and conversions of ``transformers``.
+        skip_keys: Checkpoint keys that are already loaded.
+        key_remaps: Optional extra renaming map of the new names (for example
             bitsandbytes dotted ``weight.absmax`` keys).
 
     Returns:
-        Tuple of ``(ckpt_to_model_key, unexpected_ckpt_keys)``.
+        Direct tensors, conversions, and unexpected checkpoint keys.
     """
     model_keys = set(model.state_dict().keys())
     raw_prefix = str(getattr(model, "base_model_prefix", "") or "").strip(".")
     dot_prefix = f"{raw_prefix}." if raw_prefix else ""
     remaps = key_remaps or {}
-    mapped_keys = [remaps.get(k, k) for k in ckpt_keys]
+    names = {key: remaps.get(name, name) for key, name in ckpt_names.names.items() if key not in skip_keys}
     model_has_prefix = bool(dot_prefix) and any(k.startswith(dot_prefix) for k in model_keys)
-    ckpt_has_prefix = bool(dot_prefix) and any(k.startswith(dot_prefix) for k in mapped_keys)
+    ckpt_has_prefix = bool(dot_prefix) and any(k.startswith(dot_prefix) for k in names.values())
 
-    ckpt_to_model: dict[str, str] = {}
+    plan = _CheckpointPlan()
+    conversions: dict[str, TensorConversion] = {}
     used_model_keys: set[str] = set()
-    unexpected: list[str] = []
 
-    for raw_key in ckpt_keys:
-        ckpt_key = remaps.get(raw_key, raw_key)
+    def claim(raw_key: str, candidate: str) -> bool:
+        """Use ``raw_key`` for the model tensor ``candidate`` when it is free.
+
+        Args:
+            raw_key: Checkpoint key.
+            candidate: Possible model key.
+
+        Returns:
+            ``True`` when the plan now uses ``raw_key``.
+        """
+        match = ckpt_names.converters.get(raw_key)
+        if candidate not in model_keys:
+            return False
+        if match is not None and candidate in conversions:
+            conversions[candidate].parts.append(ConversionPart(raw_key, match[1]))
+            return True
+        if candidate in used_model_keys:
+            return False
+        used_model_keys.add(candidate)
+        if match is None:
+            plan.direct[raw_key] = candidate
+        else:
+            conversions[candidate] = TensorConversion(candidate, match[0], [ConversionPart(raw_key, match[1])])
+        return True
+
+    for raw_key, ckpt_key in names.items():
         if dot_prefix and ckpt_has_prefix and not model_has_prefix:
             candidate = ckpt_key[len(dot_prefix) :] if ckpt_key.startswith(dot_prefix) else ckpt_key
         elif dot_prefix and model_has_prefix and not ckpt_has_prefix:
@@ -2088,13 +2146,17 @@ def _plan_checkpoint_key_alignment(
                 candidate = f"{dot_prefix}{ckpt_key}"
         else:
             candidate = ckpt_key
-
-        if candidate in model_keys and candidate not in used_model_keys:
-            ckpt_to_model[raw_key] = candidate
-            used_model_keys.add(candidate)
-        else:
-            unexpected.append(raw_key)
-    return ckpt_to_model, unexpected
+        if not claim(raw_key, candidate):
+            plan.unexpected.append(raw_key)
+    if ckpt_names.transforms is not None:
+        # transformers 5 decides about the prefix for each tensor, not for the whole checkpoint.
+        plan.unexpected = [
+            raw_key
+            for raw_key in plan.unexpected
+            if not any(claim(raw_key, variant) for variant in prefix_variants(names[raw_key], dot_prefix))
+        ]
+    plan.conversions = list(conversions.values())
+    return plan
 
 
 def _inspect_checkpoint_tensors(
@@ -2325,6 +2387,7 @@ def _finalize_loaded_model(
     model: torch.nn.Module,
     missing_keys: Collection[str] = (),
     *,
+    unexpected_keys: Sequence[str] = (),
     disk_offload_keys: Collection[str] = (),
     normalized_device_map: Mapping[str, str] | None = None,
     offload_buffers: bool = False,
@@ -2334,6 +2397,7 @@ def _finalize_loaded_model(
     Args:
         model: Model whose checkpoint weights have already been assigned.
         missing_keys: Initial missing state-dict keys reported before tying weights.
+        unexpected_keys: Checkpoint keys that match no model tensor (used in error messages).
         disk_offload_keys: Keys legitimately residing on ``meta`` because they are backed by
             a :class:`DensorDiskOffloadStore`.
         normalized_device_map: Optional heterogeneous device map controlling per-module targets.
@@ -2369,7 +2433,8 @@ def _finalize_loaded_model(
     if remaining_meta_params:
         raise RuntimeError(
             "Missing checkpoint parameter(s) remained on meta device after loading and tie_weights(): "
-            f"{remaining_meta_params[:10]}"
+            f"{remaining_meta_params[:10]}. "
+            f"Checkpoint tensor(s) that match no model tensor: {list(unexpected_keys[:10])}"
         )
 
     def _module_exec_device(mod_name: str) -> torch.device:
@@ -2477,34 +2542,24 @@ def _assign_state_to_model(
     state: dict[str, torch.Tensor],
     *,
     ignore_mismatched_sizes: bool = False,
-    key_remaps: Mapping[str, str] | None = None,
-) -> tuple[list[str], list[str], list[str]]:
-    """Assign directly loaded state dict tensors onto a model skeleton.
+) -> tuple[list[str], list[str]]:
+    """Assign loaded tensors onto a model skeleton.
 
     Args:
         model: Target model (typically meta-initialized).
-        state: Directly loaded tensor mapping.
+        state: Loaded tensors by model key.
         ignore_mismatched_sizes: Skip shape-mismatched keys when ``True``.
-        key_remaps: Optional raw-to-normalized checkpoint key renaming map.
 
     Returns:
-        Tuple of ``(missing_keys, unexpected_keys, mismatched_keys)``.
+        Tuple of ``(missing_keys, mismatched_keys)``.
 
     Raises:
-        ValueError: If a shape mismatches and ``ignore_mismatched_sizes`` is ``False``,
-            or if the model declares unsupported checkpoint conversions.
+        ValueError: If a shape mismatches and ``ignore_mismatched_sizes`` is ``False``.
     """
-    _validate_model_for_direct_load(model)
     model_state = model.state_dict()
-    ckpt_to_model, unexpected = _plan_checkpoint_key_alignment(
-        model,
-        list(state.keys()),
-        key_remaps=key_remaps,
-    )
     filtered: dict[str, torch.Tensor] = {}
     mismatched: list[str] = []
-    for ckpt_key, model_key in ckpt_to_model.items():
-        tensor = state[ckpt_key]
+    for model_key, tensor in state.items():
         expected_shape = tuple(model_state[model_key].shape)
         actual_shape = tuple(tensor.shape)
         if actual_shape != expected_shape:
@@ -2518,9 +2573,8 @@ def _assign_state_to_model(
                 f"model expects {expected_shape}"
             )
         filtered[model_key] = tensor
-    missing, missing_unexpected = model.load_state_dict(filtered, strict=False, assign=True)
-    unexpected.extend(missing_unexpected)
-    return list(missing), unexpected, mismatched
+    missing, _ = model.load_state_dict(filtered, strict=False, assign=True)
+    return list(missing), mismatched
 
 
 def _cleanup_loaded_state(
@@ -2758,12 +2812,57 @@ def _place_cpu_tensor_on_target(
     return tensor_cpu.detach().to(dest) if dest.type != Backend.CPU else tensor_cpu.detach().contiguous()
 
 
+def _read_safetensors_tensors(
+    ckpt_keys: Collection[str],
+    info_map: Mapping[str, SafetensorsTensorInfo],
+    resolved_entries: Sequence[_ResolvedSafetensorsFile],
+) -> dict[str, torch.Tensor]:
+    """Read tensors into controller memory from local files or with HTTP Range requests.
+
+    Args:
+        ckpt_keys: Tensor names to read.
+        info_map: Header metadata of the checkpoint.
+        resolved_entries: Resolved files, which give the HTTP headers of remote tensors.
+
+    Returns:
+        CPU tensors by checkpoint key. Each local file is opened once.
+    """
+    tensors: dict[str, torch.Tensor] = {}
+    by_path: dict[Path, list[str]] = {}
+    remote: list[tuple[str, str]] = []
+    for key in ckpt_keys:
+        info = info_map[key]
+        if info.path is not None:
+            by_path.setdefault(info.path, []).append(key)
+        elif info.url is not None:
+            remote.append((key, info.url))
+        else:
+            raise ValueError(f"Checkpoint tensor {key!r} has no local file and no URL")
+    for path, keys in by_path.items():
+        with safe_open(str(path), framework="pt", device=str(Backend.CPU)) as fh:
+            for key in keys:
+                tensors[key] = fh.get_tensor(key)
+    if remote:
+        headers = {entry.url: entry.http_headers for entry in resolved_entries}
+        client = HttpRangeClient()
+        try:
+            for key, url in remote:
+                info = info_map[key]
+                start = int(info.data_offset)
+                end = start + _compute_nbytes(info.shape, name_to_dtype(info.dtype_name))
+                raw, _ = client.fetch_range(url, start, end, headers=headers.get(url))
+                tensors[key] = unpack_tensor(raw, info.shape, info.dtype_name)
+        finally:
+            client.close()
+    return tensors
+
+
 def _read_single_safetensors_tensor(
     ckpt_key: str,
     info: SafetensorsTensorInfo,
     resolved_entries: Sequence[_ResolvedSafetensorsFile],
 ) -> torch.Tensor:
-    """Read one tensor from a local safetensors file (used for on-the-fly quantization).
+    """Read one tensor into controller memory (used for on-the-fly quantization and CPU targets).
 
     Args:
         ckpt_key: Tensor key name in the checkpoint.
@@ -2773,18 +2872,222 @@ def _read_single_safetensors_tensor(
     Returns:
         CPU tensor holding the raw checkpoint weight.
     """
-    _ = resolved_entries
-    if info.path is None:
-        raise ValueError(
-            f"On-the-fly quantization currently requires a local checkpoint file for {ckpt_key!r}"
+    return _read_safetensors_tensors([ckpt_key], {ckpt_key: info}, resolved_entries)[ckpt_key]
+
+
+def _cast_checkpoint_tensor(
+    ckpt_key: str,
+    tensor: torch.Tensor,
+    dtype: torch.dtype | None,
+    keep_patterns: Collection[str],
+) -> torch.Tensor:
+    """Cast a floating-point checkpoint tensor to the requested dtype.
+
+    Args:
+        ckpt_key: Checkpoint key of ``tensor``.
+        tensor: CPU tensor.
+        dtype: Requested dtype, or ``None``.
+        keep_patterns: Key substrings that keep their checkpoint dtype.
+
+    Returns:
+        ``tensor``, or a converted copy.
+    """
+    if (
+        dtype is None
+        or not tensor.is_floating_point()
+        or (tensor.dtype in FP8_DTYPES and dtype not in FP8_DTYPES)
+        or any(pattern in ckpt_key for pattern in keep_patterns)
+    ):
+        return tensor
+    return tensor.to(dtype=dtype)
+
+
+def _plan_model_checkpoint(model: torch.nn.Module, ckpt_keys: Collection[str]) -> _CheckpointPlan:
+    """Plan a load without quantization.
+
+    Args:
+        model: Target model.
+        ckpt_keys: Tensor names in the checkpoint.
+
+    Returns:
+        Direct tensors, conversions, and unexpected checkpoint keys.
+    """
+    ckpt_names = resolve_checkpoint_names(model, ckpt_keys)
+    if ckpt_names.transforms is None:
+        _validate_model_for_direct_load(model)
+    return _plan_checkpoint_key_alignment(model, ckpt_names)
+
+
+def _legacy_checkpoint_keys(paths: Sequence[Path], metas: Sequence[LegacyTensorMeta]) -> list[str]:
+    """List the tensor names of legacy ``.bin`` files.
+
+    Args:
+        paths: Legacy checkpoint files.
+        metas: Metadata of zip files, or an empty sequence when the files must be read.
+
+    Returns:
+        Tensor names.
+    """
+    if metas:
+        return [meta.name for meta in metas]
+    keys: list[str] = []
+    for path in paths:
+        content = torch.load(str(path), map_location=str(Backend.CPU), weights_only=True)
+        if isinstance(content, Mapping):
+            keys.extend(str(key) for key, value in content.items() if isinstance(value, torch.Tensor))
+        del content
+    return keys
+
+
+def _safetensors_part_reader(
+    info_map: Mapping[str, SafetensorsTensorInfo],
+    resolved_entries: Sequence[_ResolvedSafetensorsFile],
+    dtype: torch.dtype | None,
+    keep_patterns: Collection[str],
+) -> Callable[[list[str]], dict[str, torch.Tensor]]:
+    """Make the function that reads the parts of a conversion from safetensors files.
+
+    Args:
+        info_map: Header metadata of the checkpoint.
+        resolved_entries: Resolved safetensors files.
+        dtype: Requested floating-point dtype, or ``None``.
+        keep_patterns: Key substrings that keep their checkpoint dtype.
+
+    Returns:
+        Function from checkpoint keys to CPU tensors.
+    """
+
+    def read(keys: list[str]) -> dict[str, torch.Tensor]:
+        """Read and cast tensors.
+
+        Args:
+            keys: Checkpoint keys.
+
+        Returns:
+            CPU tensors by checkpoint key.
+        """
+        raw = _read_safetensors_tensors(keys, info_map, resolved_entries)
+        return {key: _cast_checkpoint_tensor(key, raw.pop(key), dtype, keep_patterns) for key in keys}
+
+    return read
+
+
+def _legacy_part_reader(
+    paths: Sequence[Path],
+    metas: Sequence[LegacyTensorMeta] | None,
+    dtype: torch.dtype | None,
+    keep_patterns: Collection[str],
+) -> Callable[[list[str]], dict[str, torch.Tensor]]:
+    """Make the function that reads the parts of a conversion from legacy ``.bin`` files.
+
+    Args:
+        paths: Legacy checkpoint files.
+        metas: Metadata of zip files, or ``None``.
+        dtype: Requested floating-point dtype, or ``None``.
+        keep_patterns: Key substrings that keep their checkpoint dtype.
+
+    Returns:
+        Function from checkpoint keys to CPU tensors.
+    """
+
+    def read(keys: list[str]) -> dict[str, torch.Tensor]:
+        """Read and cast tensors.
+
+        Args:
+            keys: Checkpoint keys.
+
+        Returns:
+            CPU tensors by checkpoint key.
+        """
+        return stream_load_legacy_checkpoint(
+            paths,
+            keys=keys,
+            key_targets={key: parse_device_target(Backend.CPU) for key in keys},
+            dtype=dtype,
+            keep_dtype_patterns=keep_patterns,
+            metas=metas,
         )
-    with safe_open(str(info.path), framework="pt", device=str(Backend.CPU)) as fh:
-        return fh.get_tensor(ckpt_key)
+
+    return read
+
+
+def _load_converted_tensors(
+    model: torch.nn.Module,
+    conversions: Iterable[TensorConversion],
+    read_parts: Callable[[list[str]], dict[str, torch.Tensor]],
+    device_map: Mapping[str, str],
+    *,
+    offload_store: DensorDiskOffloadStore | None,
+    created_densor_tensors: list[torch.Tensor],
+    disk_offload_keys: set[str],
+    on_the_fly_modules: Mapping[str, QuantSpec] | None = None,
+    ignore_mismatched_sizes: bool = False,
+) -> tuple[dict[str, torch.Tensor], list[str]]:
+    """Merge or split checkpoint tensors on the controller, one conversion at a time.
+
+    The controller holds the parts and the results of one conversion only. It waits until the
+    workers have the results before it reads the next parts.
+
+    Args:
+        model: Meta-initialized model.
+        conversions: Conversions of the checkpoint plan.
+        read_parts: Function that reads checkpoint keys into CPU tensors.
+        device_map: Canonical device map.
+        offload_store: Optional disk offload store.
+        created_densor_tensors: Rollback accumulator for created densor tensors.
+        disk_offload_keys: Set accumulating keys offloaded to disk.
+        on_the_fly_modules: Modules whose weight is quantized during the load.
+        ignore_mismatched_sizes: Skip results with a wrong shape when ``True``.
+
+    Returns:
+        Tuple of ``(placed_tensors_by_model_key, mismatched_keys)``.
+
+    Raises:
+        ValueError: If a conversion fails or gives a tensor with a wrong shape.
+    """
+    placed: dict[str, torch.Tensor] = {}
+    mismatched: list[str] = []
+    expected = {key: tuple(value.shape) for key, value in model.state_dict().items()}
+    quantize = on_the_fly_modules or {}
+    for conversion in conversions:
+        results = convert_parts(model, conversion, read_parts(conversion.ckpt_keys))
+        for target_key in list(results):
+            result = results.pop(target_key)
+            if target_key not in expected:
+                continue
+            mod_name, _, leaf = target_key.rpartition(".")
+            quant_spec = quantize.get(mod_name) if leaf == "weight" else None
+            if quant_spec is None and tuple(result.shape) != expected[target_key]:
+                if ignore_mismatched_sizes:
+                    mismatched.append(target_key)
+                    continue
+                raise ValueError(
+                    f"Shape mismatch for {target_key!r}: the conversion gives {tuple(result.shape)}, "
+                    f"model expects {expected[target_key]}. Conversion: {conversion.describe()}"
+                )
+            tensors = {target_key: result}
+            if quant_spec is not None:
+                quantized = quantize_weight_on_the_fly(result, quant_spec)
+                tensors = {f"{mod_name}.{suffix}": value for suffix, value in quantized.items()}
+            target = resolve_key_target(target_key, device_map)
+            for model_key, value in tensors.items():
+                placed[model_key] = _place_cpu_tensor_on_target(
+                    value,
+                    target,
+                    model_key=model_key,
+                    offload_store=offload_store,
+                    created_densor_tensors=created_densor_tensors,
+                )
+                if target.kind == DeviceTargetKind.DISK:
+                    disk_offload_keys.add(model_key)
+        RUNTIME._flush_cluster()
+    return placed, mismatched
 
 
 def _load_on_the_fly_quantized_safetensors(
     model: torch.nn.Module,
     prep: QuantPrepResult,
+    keys_by_name: Mapping[str, str],
     info_map: Mapping[str, SafetensorsTensorInfo],
     resolved_entries: Sequence[_ResolvedSafetensorsFile],
     normalized_dm: Mapping[str, str],
@@ -2799,6 +3102,7 @@ def _load_on_the_fly_quantized_safetensors(
     Args:
         model: Meta-initialized model with quantized module replacements already applied.
         prep: :class:`QuantPrepResult` listing ``on_the_fly_modules``.
+        keys_by_name: Checkpoint key of each renamed tensor.
         info_map: Safetensors header metadata map.
         resolved_entries: Resolved safetensors shard entries.
         normalized_dm: Canonicalized device map.
@@ -2820,7 +3124,7 @@ def _load_on_the_fly_quantized_safetensors(
                 candidates.append(f"{mod_name[len(dot_prefix):]}.weight")
             else:
                 candidates.append(f"{dot_prefix}{mod_name}.weight")
-        raw_w_key = next((c for c in candidates if c in info_map), None)
+        raw_w_key = next((keys_by_name[c] for c in candidates if c in keys_by_name), None)
         if raw_w_key is None:
             continue
         consumed.add(raw_w_key)
@@ -2951,7 +3255,6 @@ def _from_pretrained_direct(
                 model = cls._from_config(config, **init_kwargs)
             except Exception:
                 model = cls(config, *model_args)
-    _validate_model_for_direct_load(model)
 
     auto_modes = {"auto", "balanced", "balanced_low_0", "sequential"}
     if isinstance(raw_dm, str) and raw_dm in auto_modes and isinstance(max_memory, dict) and max_memory:
@@ -3012,6 +3315,13 @@ def _from_pretrained_direct(
 
     base_prefix = str(getattr(model, "base_model_prefix", "") or "")
     prep = QuantPrepResult()
+    if ckpt_format == CheckpointFormat.SAFETENSORS:
+        ckpt_keys = list(info_map)
+    else:
+        ckpt_keys = _legacy_checkpoint_keys(legacy_paths, legacy_metas if legacy_all_zip else [])
+    ckpt_names = resolve_checkpoint_names(model, ckpt_keys, key_mapping=kwargs.get("key_mapping"))
+    if ckpt_names.transforms is None:
+        _validate_model_for_direct_load(model)
     if quant_spec is not None:
         if ckpt_format == CheckpointFormat.SAFETENSORS:
             ckpt_meta = {k: (info.shape, name_to_dtype(info.dtype_name)) for k, info in info_map.items()}
@@ -3026,20 +3336,27 @@ def _from_pretrained_direct(
                         if isinstance(v, torch.Tensor):
                             ckpt_meta[str(k)] = (tuple(int(d) for d in v.shape), v.dtype)
                 del st_tmp
-        prep = prepare_model_for_quantization(model, quant_spec, ckpt_meta, base_prefix=base_prefix)
+        prep = prepare_model_for_quantization(
+            model,
+            quant_spec,
+            ckpt_names.renamed_metadata(model, ckpt_meta),
+            base_prefix=base_prefix,
+        )
+    keys_by_name = ckpt_names.direct_keys_by_name()
+    keep_dtype_keys = ckpt_names.raw_keys(prep.keep_dtype_keys)
 
     state: dict[str, torch.Tensor] = {}
     extra_placed: dict[str, torch.Tensor] = {}
     created_densor_tensors: list[torch.Tensor] = []
     disk_offload_keys: set[str] = set()
-    header_unexpected: list[str] = []
+    unexpected: list[str] = []
 
     try:
         if ckpt_format == CheckpointFormat.SAFETENSORS:
-            ckpt_keys = list(info_map.keys())
             consumed_otf, otf_placed = _load_on_the_fly_quantized_safetensors(
                 model,
                 prep,
+                keys_by_name,
                 info_map,
                 resolved_entries,
                 normalized_dm,
@@ -3049,15 +3366,33 @@ def _from_pretrained_direct(
                 disk_offload_keys=disk_offload_keys,
             )
             extra_placed.update(otf_placed)
-            remaining_ckpt_keys = [k for k in ckpt_keys if k not in consumed_otf]
-            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(
+            plan = _plan_checkpoint_key_alignment(
                 model,
-                remaining_ckpt_keys,
+                ckpt_names,
+                skip_keys=consumed_otf,
                 key_remaps=prep.key_remaps,
             )
-            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, kwargs.get("keep_in_fp32_modules"))
-            if prep.keep_dtype_keys:
-                keep_patterns = list(dict.fromkeys([*keep_patterns, *prep.keep_dtype_keys]))
+            ckpt_to_model, unexpected = plan.direct, plan.unexpected
+            keep_patterns = _collect_keep_fp32_patterns(
+                model,
+                plan.targets_by_ckpt_key(),
+                kwargs.get("keep_in_fp32_modules"),
+            )
+            if keep_dtype_keys:
+                keep_patterns = list(dict.fromkeys([*keep_patterns, *keep_dtype_keys]))
+            # Conversions run first, so that a conversion that cannot work fails early.
+            converted, mismatched = _load_converted_tensors(
+                model,
+                plan.conversions,
+                _safetensors_part_reader(info_map, resolved_entries, dtype_arg, keep_patterns),
+                normalized_dm,
+                offload_store=offload_store,
+                created_densor_tensors=created_densor_tensors,
+                disk_offload_keys=disk_offload_keys,
+                on_the_fly_modules=prep.on_the_fly_modules,
+                ignore_mismatched_sizes=ignore_mismatched_sizes,
+            )
+            extra_placed.update(converted)
 
             if not is_hetero:
                 needed_ckpt_keys = set(ckpt_to_model.keys())
@@ -3151,15 +3486,6 @@ def _from_pretrained_direct(
                     )
         else:
             # Legacy .bin streamed loading path.
-            if legacy_all_zip and legacy_metas:
-                legacy_keys = [m.name for m in legacy_metas]
-            else:
-                legacy_keys = []
-                for lp in legacy_paths:
-                    st_tmp = torch.load(str(lp), map_location=str(Backend.CPU), weights_only=True)
-                    if isinstance(st_tmp, Mapping):
-                        legacy_keys.extend(str(k) for k in st_tmp if isinstance(st_tmp[k], torch.Tensor))
-                    del st_tmp
             # Handle on-the-fly quantized linear modules from legacy .bin files one tensor at a time.
             consumed_otf = set()
             if prep.on_the_fly_modules:
@@ -3171,9 +3497,10 @@ def _from_pretrained_direct(
                         f"{dot_prefix}{mod_name}.weight" if dot_prefix and not mod_name.startswith(dot_prefix) else "",
                         f"{mod_name[len(dot_prefix):]}.weight" if dot_prefix and mod_name.startswith(dot_prefix) else "",
                     ):
-                        if cand and cand in legacy_keys:
-                            otf_by_ckpt_key[cand] = (mod_name, qspec)
-                            consumed_otf.add(cand)
+                        if cand and cand in keys_by_name:
+                            raw_key = keys_by_name[cand]
+                            otf_by_ckpt_key[raw_key] = (mod_name, qspec)
+                            consumed_otf.add(raw_key)
                             break
                 if otf_by_ckpt_key:
                     cpu_otf_map = {k: parse_device_target(Backend.CPU) for k in otf_by_ckpt_key}
@@ -3200,15 +3527,32 @@ def _from_pretrained_direct(
                                 disk_offload_keys.add(m_key)
                     del raw_otf
 
-            remaining_legacy_keys = [k for k in legacy_keys if k not in consumed_otf]
-            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(
+            plan = _plan_checkpoint_key_alignment(
                 model,
-                remaining_legacy_keys,
+                ckpt_names,
+                skip_keys=consumed_otf,
                 key_remaps=prep.key_remaps,
             )
-            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, kwargs.get("keep_in_fp32_modules"))
-            if prep.keep_dtype_keys:
-                keep_patterns = list(dict.fromkeys([*keep_patterns, *prep.keep_dtype_keys]))
+            ckpt_to_model, unexpected = plan.direct, plan.unexpected
+            keep_patterns = _collect_keep_fp32_patterns(
+                model,
+                plan.targets_by_ckpt_key(),
+                kwargs.get("keep_in_fp32_modules"),
+            )
+            if keep_dtype_keys:
+                keep_patterns = list(dict.fromkeys([*keep_patterns, *keep_dtype_keys]))
+            converted, mismatched = _load_converted_tensors(
+                model,
+                plan.conversions,
+                _legacy_part_reader(legacy_paths, legacy_metas if legacy_all_zip else None, dtype_arg, keep_patterns),
+                normalized_dm,
+                offload_store=offload_store,
+                created_densor_tensors=created_densor_tensors,
+                disk_offload_keys=disk_offload_keys,
+                on_the_fly_modules=prep.on_the_fly_modules,
+                ignore_mismatched_sizes=ignore_mismatched_sizes,
+            )
+            extra_placed.update(converted)
             key_targets: dict[str, ParsedDeviceTarget] = {}
             for ckpt_key, model_key in ckpt_to_model.items():
                 tgt = resolve_key_target(model_key, normalized_dm)
@@ -3220,26 +3564,28 @@ def _from_pretrained_direct(
                 keys=list(ckpt_to_model.keys()),
                 key_targets=key_targets,
                 dtype=dtype_arg,
-                keep_dtype_keys=prep.keep_dtype_keys,
+                keep_dtype_keys=keep_dtype_keys,
                 keep_dtype_patterns=keep_patterns,
                 offload_store=offload_store,
                 metas=legacy_metas if legacy_all_zip else None,
             )
 
-        missing, assign_unexpected, mismatched = _assign_state_to_model(
+        state = {ckpt_to_model[ckpt_key]: tensor for ckpt_key, tensor in state.items()}
+        missing, direct_mismatched = _assign_state_to_model(
             model,
             state,
             ignore_mismatched_sizes=ignore_mismatched_sizes,
-            key_remaps=prep.key_remaps,
         )
+        mismatched.extend(direct_mismatched)
         if extra_placed:
             _otf_missing, _otf_unexpected = model.load_state_dict(extra_placed, strict=False, assign=True)
-            # Recompute missing keys excluding tensors loaded via on-the-fly quantization.
+            # Recompute missing keys without the converted and on-the-fly quantized tensors.
             missing = [k for k in missing if k not in extra_placed]
         finalize_quantized_modules(model)
         missing = _finalize_loaded_model(
             model,
             missing,
+            unexpected_keys=unexpected,
             disk_offload_keys=disk_offload_keys,
             normalized_device_map=normalized_dm,
             offload_buffers=offload_buffers,
@@ -3263,7 +3609,9 @@ def _from_pretrained_direct(
         del extra
         raise
 
-    unexpected = list(dict.fromkeys([*header_unexpected, *assign_unexpected]))
+    if ckpt_names.transforms is not None:
+        # save_pretrained of transformers reverts these entries, so that the saved names stay the same.
+        model._weight_conversions = ckpt_names.used_transforms()
     model.eval()
     model.config = config
     model.hf_device_map = dict(normalized_dm)
@@ -3346,7 +3694,6 @@ def load_and_assign_into_model(
     Raises:
         ValueError: If ``strict=True`` and keys are missing/unexpected or shapes mismatch.
     """
-    _validate_model_for_direct_load(model)
     norm_dm = _normalize_hf_device_map_value(device_map) if device_map is not None else None
     is_hetero = norm_dm is not None and has_heterogeneous_targets(norm_dm)
     needs_disk = norm_dm is not None and any(
@@ -3379,21 +3726,26 @@ def load_and_assign_into_model(
 
     state: dict[str, torch.Tensor] = {}
     disk_offload_keys: set[str] = set()
-    header_unexpected: list[str] = []
+    created_densor_tensors: list[torch.Tensor] = []
+    converted: dict[str, torch.Tensor] = {}
+    target_dtype_obj = _parse_dtype_arg(dtype)
+    conversion_dm = norm_dm if norm_dm is not None else {"": f"{Backend.DENSOR}:0"}
     try:
         if is_legacy:
             legacy_metas, legacy_all_zip = inspect_legacy_checkpoint(legacy_paths)
-            if legacy_all_zip and legacy_metas:
-                ckpt_keys = [m.name for m in legacy_metas]
-            else:
-                ckpt_keys = []
-                for lp in legacy_paths:
-                    st_tmp = torch.load(str(lp), map_location=str(Backend.CPU), weights_only=True)
-                    if isinstance(st_tmp, Mapping):
-                        ckpt_keys.extend(str(k) for k in st_tmp if isinstance(st_tmp[k], torch.Tensor))
-                    del st_tmp
-            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(model, ckpt_keys)
-            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, None)
+            zip_metas = legacy_metas if legacy_all_zip else None
+            plan = _plan_model_checkpoint(model, _legacy_checkpoint_keys(legacy_paths, zip_metas or []))
+            ckpt_to_model, unexpected = plan.direct, plan.unexpected
+            keep_patterns = _collect_keep_fp32_patterns(model, plan.targets_by_ckpt_key(), None)
+            converted, _ = _load_converted_tensors(
+                model,
+                plan.conversions,
+                _legacy_part_reader(legacy_paths, zip_metas, target_dtype_obj, keep_patterns),
+                conversion_dm,
+                offload_store=offload_store,
+                created_densor_tensors=created_densor_tensors,
+                disk_offload_keys=disk_offload_keys,
+            )
             key_targets: dict[str, ParsedDeviceTarget] | None = None
             if norm_dm is not None:
                 key_targets = {}
@@ -3409,7 +3761,7 @@ def load_and_assign_into_model(
                 dtype=dtype,
                 keep_dtype_patterns=keep_patterns,
                 offload_store=offload_store,
-                metas=legacy_metas if legacy_all_zip else None,
+                metas=zip_metas,
             )
         else:
             _entries, info_map = _inspect_checkpoint_tensors(
@@ -3423,9 +3775,19 @@ def load_and_assign_into_model(
                 http_range=http_range,
                 http_headers=http_headers,
             )
-            ckpt_to_model, header_unexpected = _plan_checkpoint_key_alignment(model, list(info_map.keys()))
+            plan = _plan_model_checkpoint(model, list(info_map))
+            ckpt_to_model, unexpected = plan.direct, plan.unexpected
             needed_ckpt_keys = set(ckpt_to_model.keys())
-            keep_patterns = _collect_keep_fp32_patterns(model, ckpt_to_model, None)
+            keep_patterns = _collect_keep_fp32_patterns(model, plan.targets_by_ckpt_key(), None)
+            converted, _ = _load_converted_tensors(
+                model,
+                plan.conversions,
+                _safetensors_part_reader(info_map, _entries, target_dtype_obj, keep_patterns),
+                conversion_dm,
+                offload_store=offload_store,
+                created_densor_tensors=created_densor_tensors,
+                disk_offload_keys=disk_offload_keys,
+            )
             if not is_hetero or norm_dm is None:
                 state = load_safetensors(
                     source,
@@ -3447,7 +3809,6 @@ def load_and_assign_into_model(
             else:
                 densor_keys: list[str] = []
                 key_worker_map: dict[str, int | str] = {}
-                target_dtype_obj = _parse_dtype_arg(dtype)
                 other_items: list[tuple[str, ParsedDeviceTarget]] = []
                 disk_items: list[tuple[str, str]] = []
                 for ckpt_k, model_k in ckpt_to_model.items():
@@ -3520,11 +3881,13 @@ def load_and_assign_into_model(
                     disk_offload_keys.add(model_k)
                     state[ckpt_k] = torch.empty(info.shape, dtype=eff_dtype or src_dt, device=Backend.META)
 
-        missing, assign_unexpected, _mismatched = _assign_state_to_model(model, state)
+        state = {**{ckpt_to_model[k]: tensor for k, tensor in state.items()}, **converted}
+        missing, _mismatched = _assign_state_to_model(model, state)
         if finalize:
             missing = _finalize_loaded_model(
                 model,
                 missing,
+                unexpected_keys=unexpected,
                 disk_offload_keys=disk_offload_keys,
                 normalized_device_map=norm_dm,
                 offload_buffers=offload_buffers,
@@ -3537,7 +3900,6 @@ def load_and_assign_into_model(
                     offload_dir=offload_folder,
                     offload_buffers=offload_buffers,
                 )
-        unexpected = list(dict.fromkeys([*header_unexpected, *assign_unexpected]))
         if strict and (missing or unexpected):
             raise ValueError(
                 "Strict checkpoint loading failed for densor:0: "
@@ -3545,6 +3907,8 @@ def load_and_assign_into_model(
             )
     except Exception:
         extra = [p.data for p in model.parameters()] + [b for b in model.buffers() if b is not None]
+        extra.extend(created_densor_tensors)
+        converted.clear()
         for mod, pname, pval in saved_params:
             mod._parameters[pname] = pval
         for mod, bname, bval in saved_buffers:
