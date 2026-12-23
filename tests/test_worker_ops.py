@@ -230,6 +230,17 @@ class WorkerOpTests(_WorkerCase):
         self.check("any dim", lambda t: t.view(4, 1).any(0), x)
         self.check("all", torch.all, x)
 
+    def test_variance(self) -> None:
+        """The variance and the deviation stay on the workers, for each choice of dimensions."""
+        x = _rand(4, 3, 6)
+        for name, op in (("var", torch.var), ("std", torch.std), ("var_mean", torch.var_mean), ("std_mean", torch.std_mean)):
+            self.check(name, lambda t, op=op: op(t), x)
+            self.check(f"{name} dim", lambda t, op=op: op(t, dim=-1, keepdim=True), x)
+            self.check(f"{name} dims", lambda t, op=op: op(t, dim=(0, 2), correction=0), x)
+            self.check(f"{name} half", lambda t, op=op: op(t, dim=1), x.bfloat16())
+        self.check("one element", lambda t: t.var(1), x[:, :1])
+        self.check("out", lambda t: torch.std(t, 1, out=t.new_empty(4, 6)), x)
+
     def test_norms_and_upsampling(self) -> None:
         """Batch norm updates its statistics, and group norm and upsampling stay on the workers."""
         x, mean, var = _rand(4, 6, 8, 8), _rand(6), _rand(6).abs() + 1
@@ -265,6 +276,8 @@ class WorkerOpTests(_WorkerCase):
             "max dim": (lambda t: t.max(1).values, (y,)),
             "clamp": (torch.clamp, (y, x - 1, x)),
             "baddbmm": (torch.baddbmm, (a, b, c)),
+            "var mean": (lambda t: torch.stack(torch.var_mean(t, 1)), (y,)),
+            "std": (lambda t: t.std(0), (y,)),
             "group norm": (lambda t: F.group_norm(t, 2), (_rand(3, 4, 5),)),
         }
         for name, (fn, args) in cases.items():

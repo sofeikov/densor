@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -72,6 +73,9 @@ class _CompositeOpsMixin(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
             grad, x, slope = args[0], args[1], args[2]
             out = args[4] if len(args) > 4 else None
             res = self._handle_ternary(torch.gt(x, 0), grad, grad * slope, TernaryOp.WHERE, out=out)
+        elif base in ("var", "std", "var_mean", "std_mean") and overload_name in ("correction", "correction_out"):
+            pair, root = base.endswith("_mean"), base.startswith("std")
+            res = self._handle_variance(*args[:4], root=root, with_mean=pair, out=args[4] if len(args) == 5 else None)
         elif base == "native_batch_norm" and overload_name in _PLAIN:
             res = self._handle_batch_norm(*args[:6], momentum=float(args[6]), eps=float(args[7]))
         elif base.startswith(("upsample_nearest", "_upsample_nearest_exact")) and not base.endswith("_backward"):
@@ -211,6 +215,48 @@ class _CompositeOpsMixin(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
         dim %= t.ndim
         values = source.reshape(*t.shape[:dim], index.numel(), *t.shape[dim + 1 :])
         return self._handle_index_put_impl_(out, [*[None] * dim, index.reshape(-1)], values)
+
+    def _handle_variance(
+        self,
+        x: torch.Tensor,
+        dims: list[int] | None,
+        correction: float | None,
+        keepdim: bool,
+        *,
+        root: bool,
+        with_mean: bool,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+        """Execute ``var``, ``std``, ``var_mean``, or ``std_mean`` as two reductions.
+
+        New versions of PyTorch also use ``var_mean`` for group norm.
+
+        Args:
+            x: Input tensor.
+            dims: Reduced dimensions. ``None`` or an empty list reduces all of them.
+            correction: Number that is subtracted from the number of elements. ``None`` is 1.
+            keepdim: Whether the result keeps the reduced dimensions with size 1.
+            root: Whether the result is the standard deviation.
+            with_mean: Whether to return the mean too.
+            out: Optional destination. Only the operations without a mean have one.
+
+        Returns:
+            Variance or deviation, with the mean if ``with_mean`` is set. ``None`` when CPU fallback is required.
+        """
+        if not x.is_floating_point() or x.numel() == 0 or x.ndim == 0:
+            return None
+        reduced = sorted({d % x.ndim for d in dims}) if dims else list(range(x.ndim))
+        wide = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+        mean = wide.mean(reduced, keepdim=True)
+        count = math.prod(int(x.shape[d]) for d in reduced) - (1.0 if correction is None else float(correction))
+        total = (wide - mean).square().sum(reduced, keepdim=True)
+        # As in PyTorch, too few elements give NaN or infinity.
+        spread = total / max(count, 0.0)
+        shape = [1 if d in reduced else int(n) for d, n in enumerate(x.shape) if keepdim or d not in reduced]
+        first = (spread.sqrt() if root else spread).reshape(shape).to(x.dtype)
+        if out is not None:
+            return out.copy_(first) if out.shape == first.shape else None
+        return (first, mean.reshape(shape).to(x.dtype)) if with_mean else first
 
     def _handle_batch_norm(
         self,
