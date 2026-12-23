@@ -118,4 +118,35 @@ A call with fewer than `K + 2` tokens in total runs without guesses and without 
 
 ## 11. Verification
 
-The unit tests use small models with random weights on CPU workers. Real models run on the RTX and the Mac.
+### 11.1 Speed of a model that does not fit on one device
+
+The model has 20.8 GB in `bfloat16`: `Qwen2.5-7B` with 12 more layers that do not change the result. So it has the size of a larger model and real text. 12 layers run on a Mac M1 Pro and 28 on an RTX 5070 Ti with 16 GB. The draft model is `Qwen2.5-0.5B` on the RTX. Each number is the time for one token in ms after the first token, for 256 new tokens and the second call.
+
+| Text | Prompt | No guesses | Lookup, `K = 4` | Lookup, `K = 8` | Draft, `K = 4` | Draft, `K = 6` |
+|---|---|---|---|---|---|---|
+| Code edit | 1,298 | 77.0 | 25.1 | 16.9 | 33.6 | 31.8 |
+| Summary of a document | 1,709 | 77.1 | 55.3 | 46.0 | 49.7 | 51.9 |
+| Prose | 13 | 71.9 | 38.3 | 22.4 | 34.2 | 31.6 |
+| New code | 28 | 72.0 | 51.8 | 55.7 | 30.8 | 28.7 |
+| Explanation, then code | 623 | 75.2 | 59.4 | | 43.4 | |
+
+The whole call for the code edit takes 23.4 s without guesses, 10.1 s with lookup and `K = 4`, and 7.9 s with `K = 8`. The first 3.7 s of each are the prompt.
+
+With sampling (temperature 0.7, `top_p` 0.9, 128 new tokens):
+
+| Text | No guesses | Lookup, `K = 4` | Draft, `K = 4` |
+|---|---|---|---|
+| Code edit | 82.1 | 31.9 | 45.3 |
+| Prose | 78.9 | 85.0 | 67.0 |
+
+Lookup finds almost nothing in sampled prose, so this call is 8% slower.
+
+- A draft model in the same step position costs 40 ms for `K = 4` on the RTX. On the Mac it is slower.
+- A call with a draft model records its first steps in about 1.4 s. A call with lookup needs 0.4 s for this.
+- Prose repeats itself in greedy decoding, so lookup looks better there than in normal use.
+
+### 11.2 Same tokens
+
+- The tables have 22 runs with guesses. In 14 of them, all tokens are equal to the run without guesses. In the 8 others, the text goes on in another way after one token: 4 for the document, 1 for prose, 1 for the explanation, and 2 for sampled prose. In the greedy runs, the scores of the two best tokens at this place are equal or differ by one step between `bfloat16` numbers. This is the limit of section 10: one pass over the same text also differs from single tokens by up to 0.56 in some scores.
+- Small models in `float32` on CPU workers have no such ties. A randomized test made about 1,800 calls and compared them, with and without guesses, with plain `transformers`: nine model types, prompt lookup, draft models, a source with wrong guesses, sampling, processors, end tokens, criteria, chat turns, and full sliding windows. Tokens, scores, logits, and caches are equal in all cases.
+- 106 model families with small random weights: 103 run in plain `transformers`, and 101 of them give equal tokens, with and without guesses. The two others use complex numbers, which densor does not have. 74 families replay their steps with guesses. 16 have a state that cannot go back and run without guesses.
