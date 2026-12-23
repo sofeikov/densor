@@ -15,6 +15,7 @@ from ..enums import Backend, BinaryOp, MatmulOp, RpcCommand, UnaryOp
 from ..protocol import name_to_dtype
 from .hardware import _is_oom_error
 from .matmul import matrix_product
+from .metal_ops import join_tensors
 
 if TYPE_CHECKING:
     from .rpc import DensorWorker
@@ -153,9 +154,9 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
         if not req["in_ids"]:
             return None
         dim = int(req["dim"])
-        return lambda load: torch.cat(
-            [worker._materialize_view(load(sid), v) for sid, v in zip(req["in_ids"], views, strict=True)], dim=dim
-        ).contiguous()
+        return lambda load: join_tensors(
+            [worker._materialize_view(load(sid), v) for sid, v in zip(req["in_ids"], views, strict=True)], dim
+        )
     if int(req.get("mask_nbytes", 0) or 0) > 0:
         return None
     q, k, v = _operand("q_id", "q_view"), _operand("k_id", "k_view"), _operand("v_id", "v_view")

@@ -42,6 +42,7 @@ from .hardware import (
     _is_oom_error,
 )
 from .host_memory import HostMemoryError
+from .metal_ops import metal_copy
 from .replay import ReplayTrace
 from .store import (
     ShardStore,
@@ -1838,6 +1839,10 @@ class _WorkerCore:
         Returns:
             Contiguous tensor with its own storage.
         """
+        if device.type == x.device.type == Backend.MPS:
+            copied = metal_copy(x, dtype)
+            if copied is not None:
+                return copied
         if device.type == Backend.CPU and x.device.type != Backend.CPU:
             out = x.to(device=device).to(dtype=dtype).contiguous()
         else:

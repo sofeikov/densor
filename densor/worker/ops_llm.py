@@ -34,6 +34,8 @@ logger = get_logger(__name__)
 # MPS uses another kernel for at most this number of queries and at least this number of keys.
 _MPS_VECTOR_QUERIES: int = 8
 _MPS_VECTOR_KEYS: int = 1024
+# With shared keys, the kernel of densor is faster than a copy of the keys for at most this number of queries.
+_MPS_SHARED_QUERIES: int = 16
 # Random numbers for dropout that are in memory at one time.
 _DROPOUT_PART: int = 1 << 22
 
@@ -376,8 +378,13 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                     return q.new_zeros(*q.shape[:-1], v.shape[-1])
                 if dropout_p == 0.0:
                     many_keys = q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS
-                    if many_keys and mask is None and not is_causal:
-                        found = metal_attention(q, k, v, scale=scale)
+                    share = q.shape[-3] // max(1, k.shape[-3]) if enable_gqa and min(q.ndim, k.ndim) >= 3 else 1
+                    # The kernels of PyTorch need a copy of shared keys for more than eight joined queries.
+                    copies = share > 1 and _MPS_VECTOR_QUERIES < share * q.shape[-2] and q.shape[-2] <= _MPS_SHARED_QUERIES
+                    if (many_keys or copies) and not is_causal:
+                        # A mask in 16 bits can get infinite values, and a query without a finite score gives NaN.
+                        bias = mask if mask is None or mask.dtype in (torch.bool, q.dtype) else mask.float()
+                        found = metal_attention(q, k, v, bias, scale=scale)
                         if found is not None:
                             return found
                     # The kernel of PyTorch gives a result with the width of the queries.
@@ -387,7 +394,11 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                 factor = None
                 if mask is not None and mask.dtype != torch.bool:
                     # The kernel stops the process if the mask has another type than the queries.
-                    additive = mask.to(q.dtype)
+                    additive = mask
+                    if mask.dtype != q.dtype:
+                        # A finite value stays finite, because a query without a finite score gives NaN.
+                        limit = torch.finfo(q.dtype).max
+                        additive = torch.where(mask.isinf(), mask, mask.clamp(-limit, limit)).to(q.dtype)
             shares = enable_gqa and queries.ndim >= 3 and queries.shape[-3] != keys.shape[-3]
             try:
                 # More joined queries would use another kernel, which is less exact in 16 bits.

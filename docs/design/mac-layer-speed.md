@@ -107,8 +107,7 @@ MPS already calculates a `bfloat16` product with `float32` sums. One `float32` b
 ## 5. Options that were not used
 
 - **`float16` weights on the Mac.** A layer would take about 10% less time than with this design. But about 6% of the output values change, and a value above 65,504 overflows.
-- **An own Metal kernel for the products of one token.** It reads the weights with 170 to 185 GB/s, and MPS reads them with 145 to 165 GB/s. The gain is about 0.4 ms per layer, and these products do not compile again, because their shapes stay the same.
-- **A cache update without `torch.cat`.** MPS also compiles `torch.cat` for each new length, which costs about 1.5 ms per token. A copy of the parts does not compile, but it takes more time in each layer for a long cache.
+- **An own Metal kernel for the products of one token, and a cache update without `torch.cat`.** They are now part of [faster tokens on a Mac worker](mac-token-speed.md), because the small operations between the products also use Metal kernels there.
 
 ## 6. Results
 
