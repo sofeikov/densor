@@ -23,6 +23,7 @@ ROWWISE_ATEN_OPS: frozenset[str] = frozenset(
     im2col pixel_shuffle pixel_unshuffle avg_pool2d_backward _adaptive_avg_pool2d_backward max_pool2d_with_indices_backward
     hardswish hardsigmoid hardtanh elu mish hardshrink softshrink hardswish_backward hardsigmoid_backward hardtanh_backward
     elu_backward erf erfc erfinv acos asin atan sinh cosh asinh acosh atanh tan log2 log10 log1p exp2 frac sgn lgamma digamma
+    nan_to_num
     """.split()
 )
 
@@ -34,7 +35,7 @@ ATEN_OPS: frozenset[str] = ROWWISE_ATEN_OPS | frozenset(
     logaddexp2 linalg_cross _cdist_forward linalg_inv_ex linalg_cholesky_ex mse_loss smooth_l1_loss huber_loss
     binary_cross_entropy renorm channel_shuffle upsample_linear1d_backward upsample_bilinear2d_backward
     upsample_bicubic2d_backward grid_sampler_2d_backward reflection_pad2d_backward replication_pad2d_backward
-    complex polar _fft_c2c _fft_c2r _fft_r2c
+    complex polar _fft_c2c _fft_c2r _fft_r2c embedding masked_scatter
     """.split()
 )
 
