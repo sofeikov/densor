@@ -122,7 +122,6 @@ The check has no model names. In the first step after the prompt, `densor.genera
 - A tensor that is split over several workers and transposed still uses the fallback for elementwise operations, because each worker has a part of each row.
 - The gradients of batch norm, group norm, and `upsample_nearest` use the fallback.
 - `index_copy_` accepts a negative index, and PyTorch raises an error.
-- `plan_placement` still gives an error for Nemotron-H, Jamba, LFM2, Qwen3-Next, Zamba2, Granite MoE hybrid, and GPT-Neo. Its test models do not fit these families. `densor.generate` with a `device_map` works.
 - `pickle` of a densor tensor still fails.
 - On a Mac worker, `max(dim)` and `min(dim)` give the right value for a row with a `NaN`, but the index is not the one of the `NaN`. PyTorch does the same on MPS.
 - A Mac worker has no `conv_transpose3d` in 16 bits, because PyTorch does not have it on MPS. `torch.autocast` selects 16 bits for it, so it raises an error there.
