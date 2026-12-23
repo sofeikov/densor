@@ -18,6 +18,10 @@ out = densor.generate(model, **inputs, max_new_tokens=128, do_sample=True, strea
 
 `model.generate(..., custom_generate=densor.replay_generate)` also works directly. In this form `transformers` does not give the `streamer` to the custom function, so streaming needs `densor.generate`.
 
+The inputs keep their names. Many processors of `transformers` return only keyword inputs, and the first parameter of `generate()` is not the token IDs for each model. *Example:* Whisper gets `densor.generate(model, input_features=features)`. `densor.generate` keeps token IDs and masks on the CPU, because the controller chooses the tokens. It moves all other tensors, such as `input_features` or `pixel_values`, to the device of the model.
+
+`prompt_lookup_num_tokens` and `assistant_model` do not change the tokens, but they make generation faster in `transformers`. densor does not use them, and logs a warning.
+
 ## 3. Inputs of a step
 
 `StepReplay` now passes tensors to the step function:
@@ -60,6 +64,17 @@ densor splits a new tensor with several rows over all workers, because it cannot
 
 Inside a generation call, all new tensors are results of the model. If each weight is on one worker, `RUNTIME.whole_tensors(worker)` keeps each new tensor of the thread on the worker of the current layer. *Example:* a batch of three rows with two layers on each of two workers needs two segments for each token, the same as one row. If that worker is offline, the new tensors go to the first worker that is online.
 
+The same rule applies to a generation call that runs without replay, for example with beam search.
+
+A normal forward call does not know if a new tensor is a temporary result, so this rule is not the default there. `densor.whole_batches(model)` turns it on:
+
+```python
+with torch.no_grad(), densor.whole_batches(model):
+    logits = model(input_ids.to("densor:0")).logits     # 8 rows stay together in each layer
+```
+
+The context does nothing if a weight is not on one worker. It also works for a training step. *Limit:* the results of all rows use the memory of one worker.
+
 ### 4.2 Sliding windows
 
 Some models limit the cache of a layer to a window of `W` tokens. *Example:* Mistral with `sliding_window=4096`. The cache layer of `transformers` then keeps the last `W - 1` tokens.
@@ -82,15 +97,73 @@ Each layer is checked alone. *Example:* one layer has a full window of 32 tokens
 
 `StepReplay` also gets the number of calls until a window becomes full as `max_calls`. This is a second check.
 
+### 4.3 Batches with left padding
+
+A batch of prompts with different lengths has padding on the left. *Example:* the attention mask of the prompts `[5, 11, 2]` and `[9]` is `[[1, 1, 1], [0, 0, 1]]`.
+
+`transformers` gives this 2D mask to the model in each step. The model reads its sum in Python, because a mask of ones needs no operation. The sum changes in each step, so the steps do not fit a trace.
+
+A mask with four dimensions, `[B, 1, 1, S]`, is already in the form of the attention scores. `transformers` uses it as it is and reads nothing. So `densor.generate` keeps such a mask on a worker. Each step adds one column to it. The position IDs grow by one in each row, so they come from the controller as before.
+
+Not each model accepts this mask. *Example:* a model with ALiBi positions computes them from the 2D mask. There is no attribute that tells this for all models. So `densor.generate` compares:
+
+1. The prompt runs with the 2D mask, as in `transformers`.
+2. One step runs on a copy of the cache with the 2D mask, and one step with the 4D mask. The copy shares the tensors, because a growing layer makes new tensors in each step.
+3. If the logits are equal, the call uses the 4D mask. If not, or if the model raises an error, each token runs from Python with the 2D mask, and a warning tells the reason.
+
+The 4D mask is first `True` and `False`, the form for `scaled_dot_product_attention`. If this form fails, the mask is `0` and the smallest number, the form for `attn_implementation="eager"`. The result of the comparison stays for the model, so later calls do not repeat it.
+
+A full sliding window needs another mask in each step. A batch with padding and a full window uses the normal loop.
+
+### 4.4 A value that changes
+
+A guard is a value that the model read in Python during the recorded steps. Replay checks that it stays the same. *Example:* GPT-2 asks in each step if the token is the padding token. The answer is `False` in the recorded steps. When one row of a batch ends, its next token is the padding token, and the answer is `True`.
+
+A changed guard does not mean that a worker failed. It means that the recorded commands can be wrong. `StepReplay` raises `ReplayGuardError`, a kind of `ReplayError`. The controller still has all tokens, so `densor.generate` goes on:
+
+1. The cache gets the state from before the call.
+2. The model runs the prompt and all new tokens from Python, as one long prompt. The attention mask, the position IDs, and the other arguments grow with the rules of the model.
+3. A new `StepReplay` records the next steps.
+
+The controller chooses each token only once, after the model gives its logits. So a failed guard uses no random number, and a seed gives the same tokens. *Limit:* one long prompt can round differently from single steps, as in each cache of `transformers`.
+
+After three restarts in one call, the other tokens run from Python. Each restart logs a warning. A worker error still raises `ReplayError`.
+
+### 4.5 The cache of the caller
+
+In a chat, the cache of one turn is the start of the next turn:
+
+```python
+cache = DynamicCache(config=model.config)
+ids = densor.generate(model, ids, cache=cache, max_new_tokens=128)
+ids = torch.cat([ids, next_question], dim=1)
+ids = densor.generate(model, ids, cache=cache, max_new_tokens=128)   # runs only the new tokens
+```
+
+Replay records after a prompt of any length, so a filled cache is no problem. The checks of the sliding window and of the rotary embedding count the cached tokens too. The caller can pass the whole sequence, or only the new tokens with the attention mask of the whole sequence.
+
+After replay, the Python cache does not have the tokens of the replayed steps. The workers have them. Each step makes the keys of a layer under a new shard ID, which grows by a constant (section 4.1 of [step trace replay](0009-step-trace-replay.md)). `StepReplay.latest()` uses this to find the keys of the last step. *Example:* the last recorded step made the keys as shard 1,040 with 12 tokens, and each step uses 50 shard IDs. After 6 replayed steps, the keys are shard 1,340 with 18 tokens. A copy of this shard goes into the Python cache, one tensor at a time.
+
+This happens when the caller passed the cache, or when `return_dict_in_generate=True` returns it. The cache then has all tokens except the last one, as in `transformers`.
+
+The cache of the caller stays valid after an error. It gets the state from before the call, and the error continues.
+
+These caches use the normal loop:
+
+- a cache with other layers than growing and sliding-window layers;
+- a cache without windows for a model with a sliding window, if the sequence becomes longer than the window. *Example:* `DynamicCache()` in place of `DynamicCache(config=model.config)` for Mistral with a window of 4,096 tokens and a chat of 5,000 tokens.
+
+*Limit:* until the call ends, the workers also keep the tensors that a filled cache had before the call. They are needed for a restart.
+
 ## 5. Cases without replay
 
 The normal loop of `transformers` runs, with one warning that tells the reason, in these cases:
 
 - beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
-- a batch with padding, because its attention mask grows in each step;
+- a batch with padding, if the model does not accept a 4D mask, or if a sliding window is full (section 4.3);
 - a sliding window that becomes full during the call (section 4.2);
 - a `longrope` or `dynamic` rotary embedding that changes its form during the call. *Example:* the border is 4,096 tokens, the prompt has 4,000 tokens, and the call can make 200 new tokens;
-- a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache, or a cache that the caller passed;
+- a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache. Section 4.5 has the rules for a cache that the caller passed;
 - `output_attentions` or `output_hidden_states`;
 - `inputs_embeds`;
 - inputs on densor together with logits processors, because these processors keep tensors on the device of the inputs. `densor.generate` moves the inputs to the CPU first.
@@ -101,11 +174,12 @@ Another example is a mixture-of-experts model with `experts_implementation="eage
 
 ## 6. Limits
 
-- With `return_dict_in_generate=True`, the `cache` of the result is `None`, because the Python cache does not follow the replayed steps.
+- With `return_dict_in_generate=True`, the `cache` of the result is `None` if a layer has other tensors than keys and values.
+- The first batch with padding for a model runs two or three more steps from Python, to compare the masks.
 - The first call for a model records four steps or more. For a short answer, most steps are then recorded, and replay gives little. Later calls record one step. A new batch size, another mode such as sampling after greedy decoding, or another kind of cache is a new kind of step. The last four kinds stay.
 - A call for a model with a forward hook of the user always records four steps or more, because the hook can start later.
 - The prompt of a call with a full sliding window leaves another view of the cache than a step does. Such a call records one step more.
-- A worker error during replay raises `ReplayError`. The call does not continue from Python.
+- A worker error during replay raises `ReplayError`. The call does not continue from Python. A changed guard does (section 4.4).
 - Two equal best logits can give another token than the CPU `argmax`, because the devices choose differently. This is the same without replay when the inputs are on densor.
 
 ## 7. Verification
@@ -116,6 +190,11 @@ Another example is a mixture-of-experts model with `experts_implementation="eage
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
 5. A later call with a longer or shorter prompt runs the model from Python for one step only. A new batch size, sampling mode, window, or weight gives the tokens of the CPU model. If one number, text, or payload byte of a recorded step changes, the step does not fit the trace.
 6. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
+
+7. A batch with padding gives the tokens of the CPU model with replay. A model that rejects a 4D mask, and a model that ignores it, give the same tokens without replay.
+8. A model that reads a value in Python gives the same tokens and the same next random number when this value changes one time or many times.
+9. Three chat turns with one cache give the tokens and the cache of the CPU model, with the whole sequence or only the new tokens as input. After a worker error, the cache has the state from before the call.
+10. A forward and a backward step in `whole_batches` give the values of the CPU model.
 
 ## 8. Results
 
@@ -149,3 +228,21 @@ I also ran the three models with a full window (prompt of 40 tokens, 30 new toke
 The limits are exact. A result of 32 tokens replays, and a result of 33 tokens does not. A prompt of 31, 32, or 33 tokens replays, and a prompt of 30 tokens with 24 new tokens does not. When a test skips this check, `max_calls` stops the call before the first step with other operations.
 
 Models that are split evenly over two workers run from Python. Seven small models (Mistral with windows of 200 and 4,096 tokens, Gemma 2, Gemma 3, Llama, Qwen3, and GPT-2) gave the tokens of the CPU model in 8 of 8 calls with 60 new tokens each.
+
+### 8.2 Padding, changed values, and chat turns
+
+The table is from `transformers` 5.27.1 on two local CPU workers. The models have four layers and random weights. Each batch has four rows of 30 tokens with 0, 3, 6, and 9 padding tokens, and 24 new tokens. That is the prompt and 23 steps. All tokens are equal to plain `transformers` on the CPU: greedy, sampling with top-p, and sampling with logits. The returned logits and caches are equal too.
+
+| Model | Replayed steps, first sampled call | Replayed steps, later call |
+|---|---|---|
+| Llama, Qwen2, Mistral, Mixtral | 19 | 22 |
+| Gemma 2, Gemma 3 (window not full) | 19 | 22 |
+| GPT-2, OPT, Falcon, Phi, GPT-NeoX | 19 | 22 |
+| Gemma 2 with a full window | 0, normal loop | 0, normal loop |
+| Falcon with ALiBi, BLOOM | 0, no 4D mask | 0, no 4D mask |
+
+- The numbers are the same without padding. Llama, Gemma 2, GPT-2, OPT, Falcon, and Mixtral were also tested with `attn_implementation="eager"`, and Llama, GPT-2, and Mixtral in `bfloat16`.
+- Greedy decoding of a random model often repeats tokens. Such steps are ambiguous (section 3), so fewer steps replay. *Example:* GPT-2 with padding replays 6 of 23 greedy steps, and Falcon replays none, with or without padding.
+- GPT-2 with a padding token that sampling chooses: the call stopped with `ReplayError` before. Now it restarts one or two times in 60 tokens and replays 47 to 51 of 59 steps. The tokens and the next random number are equal to the CPU.
+- Three chat turns with 8 new tokens each: Llama replays 15 of 21 steps with one cache, and gives the tokens and the cache of the CPU. The same is true for a batch, for padding, and when only the new tokens are the input.
+- Whisper and BLIP-2 with keyword inputs give the right tokens, without replay. LLaVA replays.
