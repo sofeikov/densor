@@ -44,7 +44,9 @@ If the results differ but the reference has a tie at this place, the table says 
 
 - `list` shows the cases.
 - `run CASE MODE` runs one case in one mode and writes the tensors and a JSON line. Each run is one process, so a crash or the memory of one model cannot change the next one.
-- `report` compares the files and writes the table.
+- `report` compares the files and writes the table. A run that fails or stops is in the table too, with its reason. An old result cannot hide it, because each run deletes the result of the earlier one first.
+
+The workers need the names `rtx` and `mac`, for example `DENSOR_WORKERS=rtx=127.0.0.1:7701,mac=127.0.0.1:7702`.
 
 The `split` mode builds its `device_map` from the module tree and has no rule for one model. It takes the blocks of the model in their order and gives the first part of the bytes to the first worker.
 
