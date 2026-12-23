@@ -50,6 +50,11 @@ _CHECKED_STEPS: int = 32
 _MIN_ACCEPTED: tuple[float, float] = (0.1, 0.3)
 # It guesses again if this number of tests in a row would have had at least one right guess for each test.
 _TESTS: int = 8
+# These inputs describe the text. Their length can differ from the length of the token IDs. *Example:* in a chat turn
+# with a filled cache, the IDs are only the new tokens, and the mask covers the whole text.
+_TEXT_INPUTS: frozenset[str] = frozenset(
+    {"input_ids", "attention_mask", "position_ids", "decoder_input_ids", "decoder_attention_mask", "decoder_position_ids"}
+)
 # Hooks from these packages do the same operations for each new token.
 _KNOWN_HOOKS: tuple[str, ...] = ("densor.", "transformers.")
 # Type of the 4D attention mask that a model accepts, or ``None``, for each attention kernel and weight type.
@@ -1090,6 +1095,10 @@ def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = 
         chosen = kwargs.get("num_assistant_tokens") or _first_setting("num_assistant_tokens", given, getattr(small, "generation_config", None))
         guesser = DraftModel(small, int(chosen or DEFAULT_GUESSES))
     device = next(model.parameters()).device
+    # Without token IDs, the model makes them on the device of the sound or the images, and all inputs stay there.
+    ids = kwargs.get("input_ids")
+    if ids is None and inputs is not None and not inputs.is_floating_point():
+        ids = inputs
 
     def _move(name: str, value: Any) -> Any:
         """Put an argument where the call needs it.
@@ -1103,8 +1112,9 @@ def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = 
         """
         if not isinstance(value, torch.Tensor):
             return value
-        # Processors keep tensors on the device of the token IDs, and the controller chooses the tokens.
-        if name.endswith(("_ids", "_mask")):
+        # The controller chooses the tokens, so values for each token are on the CPU. Other values, such as the
+        # positions of the parts of an image, belong to an input on the workers.
+        if ids is not None and (name in _TEXT_INPUTS or (name.endswith(("_ids", "_mask")) and value.shape[:2] == ids.shape[:2])):
             return value.cpu()
         return value.to(device) if device.type == Backend.DENSOR else value
 

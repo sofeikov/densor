@@ -22,6 +22,18 @@ class ConversionPart:
     source_pattern: str
 
 
+def _expands(converter: Any) -> bool:
+    """Return whether an entry of the table makes plain weights from a quantized format.
+
+    Args:
+        converter: Entry of the table of ``transformers``.
+
+    Returns:
+        ``True`` if one of its steps comes from a quantizer.
+    """
+    return any(hasattr(step, "hf_quantizer") for step in getattr(converter, "operations", None) or ())
+
+
 @dataclass
 class TensorConversion:
     """A merge, split, or other operation that makes model tensors from checkpoint tensors.
@@ -104,7 +116,8 @@ class CheckpointNames:
         """Return the entries that ``save_pretrained`` must revert.
 
         An entry with a quantized result is not in the list. Quantized tensors cannot be merged,
-        so they keep their new names in the saved files.
+        so they keep their new names in the saved files. An entry that expands a quantized format is not
+        in the list either, because the model has plain weights now.
 
         Args:
             conversions: Conversions of the load.
@@ -117,7 +130,7 @@ class CheckpointNames:
         return [
             entry
             for entry in self.transforms or []
-            if getattr(entry, "was_used", lambda: True)() and not any(entry is other for other in quantized)
+            if getattr(entry, "was_used", lambda: True)() and not _expands(entry) and not any(entry is other for other in quantized)
         ]
 
     def renamed_metadata(
@@ -206,12 +219,14 @@ def _natural_key(name: str) -> list[tuple[int, int, str, int]]:
 def model_weight_transforms(
     model: torch.nn.Module,
     key_mapping: Mapping[str, str] | None = None,
+    quantizer: Any | None = None,
 ) -> list[Any] | None:
     """Read the renames and conversions of ``transformers`` for ``model``.
 
     Args:
         model: Target model.
         key_mapping: Optional ``key_mapping`` argument of ``from_pretrained``.
+        quantizer: Optional quantizer of ``transformers`` that adds the steps to expand its format.
 
     Returns:
         Ordered entries, or ``None`` when ``model`` is not a ``transformers`` model or the
@@ -228,7 +243,8 @@ def model_weight_transforms(
     get_mapping = getattr(mapping, "get_model_conversion_mapping", None)
     if not callable(get_mapping):
         return None
-    transforms: Any = get_mapping(model, dict(key_mapping) if key_mapping else None)
+    options = {} if quantizer is None else {"hf_quantizer": quantizer}
+    transforms: Any = get_mapping(model, dict(key_mapping) if key_mapping else None, **options)
     return list(transforms)
 
 
@@ -237,6 +253,7 @@ def resolve_checkpoint_names(
     ckpt_keys: Collection[str],
     *,
     key_mapping: Mapping[str, str] | None = None,
+    quantizer: Any | None = None,
 ) -> CheckpointNames:
     """Apply the renames and conversions of ``transformers`` to checkpoint names.
 
@@ -247,11 +264,12 @@ def resolve_checkpoint_names(
         model: Target model skeleton, before quantization replaces modules.
         ckpt_keys: Tensor names in the checkpoint.
         key_mapping: Optional ``key_mapping`` argument of ``from_pretrained``.
+        quantizer: Optional quantizer of ``transformers`` that adds the steps to expand its format.
 
     Returns:
         New names and the conversion of each part.
     """
-    transforms = model_weight_transforms(model, key_mapping)
+    transforms = model_weight_transforms(model, key_mapping, quantizer)
     if transforms is None:
         return CheckpointNames({key: key for key in ckpt_keys})
     renames = [entry for entry in transforms if not hasattr(entry, "operations")]
@@ -312,7 +330,8 @@ def convert_parts(
     quantized = [
         key for key, part in parts.items() if part.dtype in FP8_DTYPES or not part.is_floating_point()
     ]
-    if quantized and expected.is_floating_point and expected not in FP8_DTYPES:
+    expands = _expands(conversion.converter)
+    if quantized and not expands and expected.is_floating_point and expected not in FP8_DTYPES:
         raise ValueError(
             "densor cannot merge or split quantized checkpoint tensors: "
             f"{quantized[:3]}. Conversion: {conversion.describe()}"

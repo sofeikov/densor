@@ -163,7 +163,10 @@ class DensorRuntime(_AlignmentMixin, _AtenOpsMixin):
             if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
                 self._flush_cluster()
                 self._note_data_dependent_op(op_name)
-            handled, res = fn(*self._align_operands(op_name, overload_name, args))
+            aligned = self._align_operands(op_name, overload_name, args)
+            handled, res = fn(*aligned)
+            if not handled:
+                handled, res = self._run_by_name(op_name, overload_name, aligned)
             if handled:
                 out = res
                 if profilers:

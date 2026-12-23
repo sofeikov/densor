@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -22,9 +23,9 @@ from safetensors.torch import load_file, save_file
 
 import densor
 from densor import safetensors_loader
-from densor.enums import Backend
+from densor.enums import Backend, QuantMethod
 from densor.hf_conversion import resolve_checkpoint_names
-from densor.hf_quant import DensorFP8Linear, quantize_linear_to_fp8
+from densor.hf_quant import DensorFP8Linear, quantize_linear_to_fp8, resolve_dequantizer, resolve_quant_spec
 from densor.judge.cluster import LocalCluster
 from densor.safetensors_loader import _from_pretrained_direct, load_and_assign_into_model
 
@@ -404,6 +405,103 @@ class CheckpointConversionTests(unittest.TestCase):
             )
             self._assert_state(model, expected)
             self.assertEqual(len(model._weight_conversions), 5)
+
+    def test_format_that_transformers_expands(self) -> None:
+        """Weights in a format without an own layer in densor become plain weights during the load."""
+
+        class _Expand(_Converter):
+            """Stand-in for the conversion of a quantizer: two parts become one weight."""
+
+            def convert(self, layer_name: str, model: Any = None, config: Any = None) -> dict[str, torch.Tensor]:
+                """Multiply blocks and scales."""
+                _ = model, config
+                blocks, scales = (self.collected[pattern][0] for pattern in self.source_patterns)
+                return {layer_name: blocks.float() * scales.float()[:, None]}
+
+        class _Config(SimpleNamespace):
+            """Stand-in for a quantization config."""
+
+            @classmethod
+            def from_dict(cls, values: dict[str, Any]) -> _Config:
+                """Create the config. Only the format ``tiny`` exists."""
+                if values["quant_method"] != "tiny":
+                    raise ValueError("Unknown quantization type")
+                return cls(**values)
+
+        class _Quantizer:
+            """Stand-in for a quantizer of ``transformers``."""
+
+            def __init__(self, config: _Config) -> None:
+                """Keep the config."""
+                self.quantization_config: _Config = config
+
+            def get_load_operations(self) -> dict[str, Any]:
+                """Name the steps."""
+                return {"dequantize": object}
+
+        def _with_steps(model: Any, key_mapping: Any = None, hf_quantizer: Any = None) -> list[Any]:
+            """Add the step of the quantizer to an empty table."""
+            _ = model, key_mapping
+            if hf_quantizer is None:
+                return []
+            step: Any = _Expand([r"weight_blocks$", r"weight_scales$"], ["weight"], "expand")
+            step.operations = [SimpleNamespace(hf_quantizer=hf_quantizer)]
+            return [step]
+
+        class _Net(_PreTrainedModel):
+            """Model with one layer."""
+
+            def __init__(self, config: Any) -> None:
+                """Create the layer."""
+                super().__init__()
+                self.config: Any = config
+                self.asked: dict[str, Any] = {}
+                self.up: torch.nn.Linear = torch.nn.Linear(4, 4, bias=False)
+
+        auto: Any = ModuleType("transformers.quantizers.auto")
+        auto.AutoQuantizationConfig = _Config
+        auto.AutoHfQuantizer = SimpleNamespace(from_config=lambda config, pre_quantized: _Quantizer(config))
+        blocks, scales = torch.arange(16, dtype=torch.uint8).view(4, 4), torch.tensor([1, 2, 3, 4], dtype=torch.int8)
+        with self._environment() as root, mock.patch.dict(sys.modules, {"transformers.quantizers.auto": auto}):
+            sys.modules["transformers.conversion_mapping"].__dict__["get_model_conversion_mapping"] = _with_steps
+            save_file({"up.weight_blocks": blocks, "up.weight_scales": scales}, root / "model.safetensors")
+            config = SimpleNamespace(quantization_config={"quant_method": "tiny"})
+
+            def _create(config: Any, **asked: Any) -> _Net:
+                """Create the model, and remember the arguments."""
+                net = _Net(config)
+                net.asked = asked
+                return net
+
+            with mock.patch.object(_Net, "_from_config", _create, create=True):
+                model: Any = _from_pretrained_direct(_Net, root, config=config, device_map="densor:0")
+                torch.testing.assert_close(model.up.weight.detach().cpu().float(), blocks.float() * scales[:, None])
+                self.assertFalse(hasattr(model.config, "quantization_config"))
+                self.assertTrue(hasattr(config, "quantization_config"))
+                # save_pretrained must not write the plain weight under the names of the old format.
+                self.assertEqual(model._weight_conversions, [])
+                self.assertEqual(model.asked["dtype"], torch.bfloat16)
+                for options in ({"load_in_4bit": True}, {"quantization_config": {"quant_method": "unknown"}}):
+                    with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Unsupported quant_method"):
+                        _from_pretrained_direct(_Net, root, config=config, device_map="densor:0", **options)
+                other = SimpleNamespace(quantization_config={"quant_method": "unknown"})
+                with self.assertRaisesRegex(ValueError, "Unsupported quant_method"):
+                    _from_pretrained_direct(_Net, root, config=other, device_map="densor:0")
+
+    def test_format_as_a_member_of_an_enum(self) -> None:
+        """The config objects of ``transformers`` name the format with an enum. densor still uses its own layers."""
+
+        class _Method(str, Enum):  # noqa: UP042 - the text of a StrEnum member is its value, which hides the error
+            """Stand-in for ``QuantizationMethod``."""
+
+            FP8 = "fp8"
+
+        given = SimpleNamespace(quant_method=_Method.FP8)
+        for config, options in ((SimpleNamespace(), {"quantization_config": given}), (SimpleNamespace(quantization_config=given), {})):
+            self.assertIsNone(resolve_dequantizer(config, options))
+            spec = resolve_quant_spec(config, options)
+            assert spec is not None
+            self.assertEqual(spec.method, QuantMethod.FP8)
 
     def test_result_of_a_split_is_quantized_on_the_fly(self) -> None:
         """A projection that comes from a split gets the requested quantization.

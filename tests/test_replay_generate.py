@@ -11,7 +11,7 @@ import math
 import unittest
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import torch
@@ -141,6 +141,22 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         return ((old <= new) & (old > new - self.sliding_window))[None, None]
 
 
+class DummyLayer:
+    """Layer without data, as ``transformers`` has for a model layer that needs no cache of its own."""
+
+    def __init__(self) -> None:
+        """Create the layer."""
+        self.keys: torch.Tensor | None = None
+        self.values: torch.Tensor | None = None
+
+    def crop(self, count: int) -> None:
+        """Do nothing.
+
+        Args:
+            count: Number of tokens as a negative number, or 0.
+        """
+
+
 class _Cache:
     """List of growing layers."""
 
@@ -149,10 +165,13 @@ class _Cache:
 
         Args:
             count: Number of layers.
-            windows: Sliding window of each layer, or nothing for layers that keep all tokens.
+            windows: Sliding window of each layer, or nothing for layers that keep all tokens. A window of 0 gives
+                a layer without data.
         """
         found = windows or (None,) * count
-        self.layers: list[Any] = [DynamicLayer() if w is None else DynamicSlidingWindowLayer(w) for w in found]
+        self.layers: list[Any] = [
+            DynamicLayer() if w is None else DynamicSlidingWindowLayer(w) if w else DummyLayer() for w in found
+        ]
 
     def get_seq_length(self) -> int:
         """Return the number of cached positions.
@@ -305,7 +324,10 @@ class _FakeLM(torch.nn.Module):
         mask = sliding.mask(input_ids.shape[1], x.device) if sliding is not None else None
         padding = self._attention_mask(attention_mask, input_ids.shape[1], x.device) if attention_mask is not None else None
         for layer, kv in zip(self.layers, cache.layers, strict=True):
-            x = layer(x, kv, mask if isinstance(kv, DynamicSlidingWindowLayer) else padding)
+            if isinstance(kv, DummyLayer):
+                x = x + F.silu(cast(_Layer, layer).mlp(x))
+            else:
+                x = layer(x, kv, mask if isinstance(kv, DynamicSlidingWindowLayer) else padding)
         return SimpleNamespace(logits=self.head(x), cache=cache)
 
     def _prefill(self, input_ids: torch.Tensor, config: Any, kwargs: dict[str, Any], is_first_iteration: bool = True) -> Any:
@@ -693,6 +715,7 @@ class ReplayGenerateTests(unittest.TestCase):
             ("full after the first token", 14, 20, (16, None), False),
             ("full", 15, 20, (16, 16), True),
             ("full, and a layer without a window", 21, 20, (None, 16), True),
+            ("a layer without data", 5, 20, (None, 0), True),
         )
         for workers in (1, 2):
             with LocalCluster(num_workers=workers, device=Backend.CPU):
@@ -1023,6 +1046,7 @@ class ReplayGenerateTests(unittest.TestCase):
             ("whole sequence", (), None, False),
             ("only new tokens", (), None, True),
             ("padding", (), padding, False),
+            ("layer without data", (None, 0), None, False),
             ("full window", (8, None), None, False),
         )
         with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
@@ -1047,6 +1071,9 @@ class ReplayGenerateTests(unittest.TestCase):
                             model(expected[:, :-1], _positions(full), wanted, attention_mask=None if mask is None else full)
                         self.assertEqual(cache.get_seq_length(), wanted.get_seq_length())
                         for worker, (a, b) in enumerate(zip(cache.layers, wanted.layers, strict=True)):
+                            if b.keys is None:
+                                self.assertIsNone(a.keys)
+                                continue
                             torch.testing.assert_close(a.keys.cpu(), b.keys)
                             torch.testing.assert_close(a.values.cpu(), b.values)
                             # On another worker, each later step would move data between the workers.
@@ -1104,6 +1131,15 @@ class ReplayGenerateTests(unittest.TestCase):
                 self.assertEqual(got["pixel_values"].cpu().tolist(), image.tolist())
                 self.assertEqual((got["input_ids"].device.type, got["attention_mask"].device.type), ("cpu", "cpu"))
                 self.assertNotIn("assistant_model", got)
+            places = torch.zeros(3, 2, 2, dtype=torch.long)
+            got = densor.generate(model, input_ids=ids, pixel_values=image, image_position_ids=places)
+            self.assertEqual((got["input_ids"].device.type, got["image_position_ids"].device.type), ("cpu", Backend.DENSOR))
+            # These describe the text, also when they are longer than the token IDs.
+            longer = {name: torch.ones(1, 5, dtype=torch.long) for name in ("attention_mask", "decoder_input_ids")}
+            got = densor.generate(model, input_ids=ids, **longer)
+            self.assertEqual({got[name].device.type for name in ("input_ids", *longer)}, {"cpu"})
+            got = densor.generate(model, pixel_values=image, attention_mask=ids, decoder_input_ids=ids)
+            self.assertEqual({v.device.type for v in got.values() if isinstance(v, torch.Tensor)}, {Backend.DENSOR})
 
     def test_whole_batches(self) -> None:
         """A forward and a backward step give the CPU values, and each hidden state stays on one worker."""
@@ -1351,7 +1387,7 @@ class SpeculativeTests(unittest.TestCase):
         """The cache has all tokens except the last one, also if the last guesses were wrong."""
         with LocalCluster(num_workers=2, device=Backend.CPU):
             placed = _placed(self.model, 2)
-            for windows in ((), (8, None)):
+            for windows in ((), (8, None), (None, 0)):
                 for new in (3, 17, 18):
                     with self.subTest(windows=windows, new=new):
                         want = _reference(self.model, self.ids, new, windows=windows)
@@ -1362,9 +1398,12 @@ class SpeculativeTests(unittest.TestCase):
                             self.model(want[:, :-1], None, wanted)
                         self.assertEqual(cache.get_seq_length(), wanted.get_seq_length())
                         for a, b in zip(cache.layers, wanted.layers, strict=True):
+                            self.assertFalse(getattr(a, "record_past", False))
+                            if b.keys is None:
+                                self.assertIsNone(a.keys)
+                                continue
                             torch.testing.assert_close(a.keys.cpu(), b.keys)
                             torch.testing.assert_close(a.values.cpu(), b.values)
-                            self.assertFalse(getattr(a, "record_past", False))
 
     def test_rows_that_ended(self) -> None:
         """Rows end at different steps. With an end token they get padding, and else they go on with their own tokens."""

@@ -23,6 +23,7 @@ from safetensors.torch import save_file
 from typer.testing import CliRunner
 
 import densor
+from densor import safetensors_http
 from densor.enums import (
     Backend,
     MemoryTier,
@@ -32,6 +33,7 @@ from densor.enums import (
 from densor.judge.cluster import LocalCluster
 from densor.safetensors_http import (
     HttpRangeClient,
+    HttpRangeError,
     HttpRangeNotSupportedError,
     RangeRequest,
     coalesce_byte_ranges,
@@ -67,6 +69,9 @@ class _RangeServerState:
         self.disable_range: bool = False
         self.redirect_map: dict[str, tuple[int, str]] = {}
         self.return_416_on_clamp: bool = False
+        # For each of the next requests: how many bytes of the body the server sends before it closes the connection.
+        # A negative number is a status without a body, and 0 is no answer at all.
+        self.breaks: list[int] = []
 
     def reset(self) -> None:
         """Clear recorded request telemetry and byte counts."""
@@ -146,6 +151,16 @@ class _RangeRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         size = file_path.stat().st_size
+        with state.lock:
+            broken = state.breaks.pop(0) if state.breaks else None
+        if broken is not None and broken <= 0:
+            state.record(path, range_hdr, -broken, 0, hdrs)
+            self.close_connection = True
+            if broken < 0:
+                self.send_response(-broken)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            return
         if range_hdr and not state.disable_range:
             m = _RANGE_RE.match(range_hdr.strip())
             if not m:
@@ -183,7 +198,8 @@ class _RangeRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(body[:broken])
+            self.close_connection = broken is not None
             return
 
         body = file_path.read_bytes()
@@ -313,6 +329,48 @@ class SafetensorsHttpHelpersTests(unittest.TestCase):
                 client.close()
                 srv.shutdown()
                 srv.server_close()
+
+    def test_stream_continues_after_a_break(self) -> None:
+        """A stream that stops goes on at the same byte, and each byte arrives once."""
+        data = bytes(torch.randint(0, 256, (1 << 20,), dtype=torch.uint8).tolist())
+        chunk = 64 * 1024
+        cases = (
+            ("no answer", [0], [0, 0]),
+            ("server is busy", [-503, -429], [0, 0, 0]),
+            ("in the middle", [3 * chunk + 5, 0, 2 * chunk], [0, 3 * chunk + 5, 3 * chunk + 5, 5 * chunk + 5]),
+            # Each part has new data, so the breaks do not count together.
+            ("many breaks", [chunk] * 8, [chunk * i for i in range(9)]),
+        )
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(safetensors_http, "_STREAM_BACKOFF_S", (0.0, 0.0, 0.0)):
+            (Path(folder) / "x.bin").write_bytes(data)
+            server, state, base = _start_range_server(Path(folder))
+            client = HttpRangeClient(timeout_s=5)
+            try:
+                for name, breaks, starts in cases:
+                    with self.subTest(case=name), self.assertLogs("densor.safetensors_http", "WARNING"):
+                        state.reset()
+                        state.breaks = list(breaks)
+                        got = bytearray()
+                        self.assertEqual(client.fetch_range_into(f"{base}/x.bin", 10, len(data), got.extend, chunk_size=chunk), len(data) - 10)
+                        self.assertEqual(bytes(got), data[10:])
+                        self.assertEqual([r[1] for r in state.requests], [f"bytes={10 + s}-{len(data) - 1}" for s in starts])
+                state.reset()
+                state.breaks = [0] * 9
+                with self.assertRaisesRegex(HttpRangeError, "after 0 of 100 bytes and 4 attempts"):
+                    client.fetch_range_into(f"{base}/x.bin", 0, 100, bytearray().extend)
+                self.assertEqual(len(state.requests), 4)
+                # An error of the receiver is not a break, also if it has the type of one.
+                state.reset()
+                state.breaks = []
+                with self.assertRaisesRegex(OSError, "disk is full"):
+                    client.fetch_range_into(f"{base}/x.bin", 0, 100, mock.Mock(side_effect=OSError("disk is full")))
+                with self.assertRaisesRegex(HttpRangeError, "HTTP 404"):
+                    client.fetch_range_into(f"{base}/missing.bin", 0, 100, bytearray().extend)
+                self.assertEqual(len(state.requests), 2)
+            finally:
+                client.close()
+                server.shutdown()
+                server.server_close()
 
     def test_http_index_resolution_and_security(self) -> None:
         """Index resolution handles valid shards and rejects traversal or cross-origin paths."""
@@ -544,6 +602,29 @@ class SafetensorsHttpRangeClusterTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_cached_repo_without_its_unused_files(self) -> None:
+        """A second copy of the weights that is not in the cache does not stop the load of the model."""
+        weights = torch.arange(8.0).view(2, 4)
+        for sharded in (False, True):
+            with self.subTest(sharded=sharded), tempfile.TemporaryDirectory() as td:
+                name = "model-00001-of-00001.safetensors" if sharded else "model.safetensors"
+                save_file({"w": weights}, f"{td}/{name}")
+                if sharded:
+                    Path(td, "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": name}}))
+                fake_hf: Any = types.ModuleType("huggingface_hub")
+                fake_hf.snapshot_download = mock.Mock(side_effect=FileNotFoundError("consolidated.safetensors is missing"))
+
+                def _find(_repo: str, file: str, _td: str = td, **_: Any) -> str | None:
+                    """Return the path of a cached file."""
+                    return f"{_td}/{file}" if Path(_td, file).exists() else None
+
+                fake_hf.try_to_load_from_cache = _find
+                with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}), LocalCluster(num_workers=1, device=Backend.CPU):
+                    loaded = load_safetensors("org/fake-model", local_files_only=True)
+                    self.assertTrue(torch.equal(loaded["w"].cpu(), weights))
+                    with self.assertRaisesRegex(FileNotFoundError, "consolidated"):
+                        load_safetensors("org/fake-model", local_files_only=True, variant="fp16")
 
     def test_hf_repo_uses_http_range_without_full_download(self) -> None:
         """Un-cached HF repo IDs use HfApi + hf_hub_url + HTTP Range without snapshot_download."""

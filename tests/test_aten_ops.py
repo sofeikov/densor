@@ -36,9 +36,12 @@ _ROWWISE: dict[str, _Op] = {
     "mish": F.mish,
     "elu": F.elu,
     "erf": torch.erf,
+    "nan_to_num": lambda x: torch.nan_to_num(x / (x > 0), nan=2.0),
     "acos": lambda x: torch.acos(x.clamp(-1, 1)),
 }
 _WHOLE: dict[str, _Op] = {
+    "lookup in a part of a table": lambda x: F.embedding(torch.tensor([[1, 3], [0, 2]], device=x.device), x[1, 2]),
+    "masked_scatter": lambda x: x.masked_scatter(x > 0, x.flatten() * 2),
     "sum of two dimensions": lambda x: x.sum((1, 3)),
     "sum of booleans": lambda x: (x > 0).sum(),
     "sum as float64": lambda x: x.sum(-1, dtype=torch.float64),

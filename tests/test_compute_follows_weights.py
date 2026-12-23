@@ -567,6 +567,32 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         self.assertEqual(_worker_of(out), 0)
         torch.testing.assert_close(out.cpu(), F.scaled_dot_product_attention(q @ w, kv, kv))
 
+    def test_small_operands_of_a_large_result_move_to_the_stage(self) -> None:
+        """Check that a broadcast runs on the stage worker, so the large result does not cross the link."""
+        weight, x = torch.randn(256, 256), torch.randn(1, 300, 256)
+        scale, mask, zero = torch.randn(1, 1, 256), torch.rand(1, 300, 1) > 0.5, torch.zeros(1, 1, 256)
+        pinned, scaled, maskd, zerod = _pin(weight, 1), *(t.to("densor:0") for t in (scale, mask, zero))
+        xd = x.to("densor:0")
+        for held in (scaled, maskd, zerod, xd):
+            self.assertEqual(_worker_of(held), 0)
+        hidden = xd @ pinned
+        rows = torch.where(maskd, scaled, zerod)
+        tiled = scaled + maskd
+        small = scaled + zerod
+        wide = torch.where(maskd, scaled.expand(1, 300, 256), zerod.expand(1, 300, 256))
+        self.assertEqual([_worker_of(t) for t in (hidden, rows, tiled, wide, small)], [1, 1, 1, 1, 0])
+        torch.testing.assert_close(wide.cpu(), torch.where(mask, scale, zero))
+        kept = xd + 0
+        self.assertEqual(_worker_of(xd), 0)
+        held = _worker_of(kept)
+        densor.RUNTIME._set_stage(1 - held)
+        torch.add(scaled, maskd, out=kept)
+        self.assertEqual(_worker_of(kept), held)
+        torch.testing.assert_close(kept.cpu(), scale + mask)
+        got = (hidden * (1 + rows)).cpu()
+        torch.testing.assert_close(got, (x @ weight) * (1 + torch.where(mask, scale, zero)), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(tiled.cpu(), scale + mask)
+
     def test_attention_backward_with_split_inputs_before_a_pinned_layer(self) -> None:
         """Check gradients when split queries and longer keys feed a pinned weight."""
         q, k, v = torch.randn(2, 2, 3, 4), torch.randn(2, 2, 9, 4), torch.randn(2, 2, 9, 4)

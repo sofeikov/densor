@@ -16,6 +16,8 @@ _KNOWN_LAYERS: frozenset[str] = frozenset(
 )
 # These layers hold only keys and values, and each update makes new tensors.
 _PLAIN_LAYERS: frozenset[str] = frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
+# This layer holds no data. Its model layer has no attention, or it uses the keys of an earlier layer.
+_EMPTY_LAYER: str = "DummyLayer"
 
 
 def whole_batches(model: torch.nn.Module) -> AbstractContextManager[None]:
@@ -37,15 +39,17 @@ def whole_batches(model: torch.nn.Module) -> AbstractContextManager[None]:
 
 
 def _layer_names(cache: Any) -> set[str]:
-    """Return the class names of the layers of a cache.
+    """Return the class names of the layers of a cache that hold data.
+
+    *Example:* the last layers of Gemma 4 use the keys of earlier layers. The cache has a ``DummyLayer`` for each of them.
 
     Args:
         cache: Cache of the call. ``DynamicCache()`` creates its layers during the first model call.
 
     Returns:
-        Class names, or an empty set for a cache without layers.
+        Class names, or an empty set for a cache without such layers.
     """
-    names = {type(layer).__name__ for layer in getattr(cache, "layers", None) or ()}
+    names = {type(layer).__name__ for layer in getattr(cache, "layers", None) or ()} - {_EMPTY_LAYER}
     later = getattr(cache, "layer_class_to_replicate", None)
     return names if names or later is None else {later.__name__}
 

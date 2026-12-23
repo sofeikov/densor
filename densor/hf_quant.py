@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 from collections.abc import Mapping
@@ -142,6 +143,19 @@ def _quant_config_to_dict(raw: Any) -> dict[str, Any]:
     return {k: v for k, v in vars(raw).items() if not k.startswith("_")}
 
 
+def _quant_method(cfg_dict: Mapping[str, Any]) -> str:
+    """Return the name of a quantized format.
+
+    Args:
+        cfg_dict: Quantization config. ``quant_method`` can be a text or a member of an enum of ``transformers``.
+
+    Returns:
+        Name in lower case, or an empty text if there is none.
+    """
+    raw = cfg_dict.get("quant_method")
+    return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
 def _parse_compute_dtype(raw: Any) -> torch.dtype | None:
     """Parse an optional bitsandbytes compute dtype value.
 
@@ -159,6 +173,41 @@ def _parse_compute_dtype(raw: Any) -> torch.dtype | None:
         name = raw.replace("torch.", "").strip().lower()
         return getattr(torch, name, None)
     return None
+
+
+def resolve_dequantizer(config: Any, kwargs: Mapping[str, Any]) -> Any | None:
+    """Return the quantizer of ``transformers`` for a format that it can expand while it loads.
+
+    Densor has its own layers for some formats. For another format, the steps of ``transformers`` can give
+    plain weights. *Example:* a checkpoint with ``quant_method="mxfp4"`` has a tensor with blocks of 4 bits
+    and a tensor with scales. One step makes the plain weight from both.
+
+    Args:
+        config: Model configuration object (may expose ``quantization_config``).
+        kwargs: ``from_pretrained`` keyword arguments.
+
+    Returns:
+        Quantizer, or ``None`` if densor knows the format, if ``transformers`` cannot expand it, or if the caller
+        asks for another format than the one of the checkpoint.
+    """
+    stored = getattr(config, "quantization_config", None)
+    if stored is None or kwargs.get("load_in_4bit") or kwargs.get("load_in_8bit"):
+        return None
+    cfg_dict = _quant_config_to_dict(stored)
+    method = _quant_method(cfg_dict)
+    asked = kwargs.get("quantization_config")
+    if asked is not None and _quant_method(_quant_config_to_dict(asked)) != method:
+        return None
+    if not method or method in _QUANT_METHOD_ALIASES:
+        return None
+    try:
+        auto: Any = importlib.import_module("transformers.quantizers.auto")
+        found = auto.AutoQuantizationConfig.from_dict({**cfg_dict, "dequantize": True})
+        quantizer = auto.AutoHfQuantizer.from_config(found, pre_quantized=True)
+        steps = getattr(quantizer, "get_load_operations", dict)()
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return None
+    return quantizer if getattr(found, "dequantize", False) and "dequantize" in steps else None
 
 
 def resolve_quant_spec(config: Any, kwargs: Mapping[str, Any]) -> QuantSpec | None:
@@ -200,7 +249,7 @@ def resolve_quant_spec(config: Any, kwargs: Mapping[str, Any]) -> QuantSpec | No
         else:
             raise ValueError(f"quantization_config is missing quant_method: {cfg_dict!r}")
     else:
-        method_key = str(raw_method).strip().lower()
+        method_key = _quant_method(cfg_dict)
         if method_key not in _QUANT_METHOD_ALIASES:
             supported = ", ".join(sorted({m.value for m in QuantMethod}))
             raise ValueError(
@@ -1517,5 +1566,6 @@ __all__ = [
     "quantize_linear_to_bnb8",
     "quantize_linear_to_fp8",
     "quantize_weight_on_the_fly",
+    "resolve_dequantizer",
     "resolve_quant_spec",
 ]
