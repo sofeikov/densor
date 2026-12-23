@@ -545,6 +545,29 @@ class SafetensorsHttpRangeClusterTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_cached_repo_without_its_unused_files(self) -> None:
+        """A second copy of the weights that is not in the cache does not stop the load of the model."""
+        weights = torch.arange(8.0).view(2, 4)
+        for sharded in (False, True):
+            with self.subTest(sharded=sharded), tempfile.TemporaryDirectory() as td:
+                name = "model-00001-of-00001.safetensors" if sharded else "model.safetensors"
+                save_file({"w": weights}, f"{td}/{name}")
+                if sharded:
+                    Path(td, "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": name}}))
+                fake_hf: Any = types.ModuleType("huggingface_hub")
+                fake_hf.snapshot_download = mock.Mock(side_effect=FileNotFoundError("consolidated.safetensors is missing"))
+
+                def _find(_repo: str, file: str, _td: str = td, **_: Any) -> str | None:
+                    """Return the path of a cached file."""
+                    return f"{_td}/{file}" if Path(_td, file).exists() else None
+
+                fake_hf.try_to_load_from_cache = _find
+                with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}), LocalCluster(num_workers=1, device=Backend.CPU):
+                    loaded = load_safetensors("org/fake-model", local_files_only=True)
+                    self.assertTrue(torch.equal(loaded["w"].cpu(), weights))
+                    with self.assertRaisesRegex(FileNotFoundError, "consolidated"):
+                        load_safetensors("org/fake-model", local_files_only=True, variant="fp16")
+
     def test_hf_repo_uses_http_range_without_full_download(self) -> None:
         """Un-cached HF repo IDs use HfApi + hf_hub_url + HTTP Range without snapshot_download."""
         with tempfile.TemporaryDirectory() as td:

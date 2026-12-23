@@ -1104,6 +1104,11 @@ class ReplayGenerateTests(unittest.TestCase):
                 self.assertEqual(got["pixel_values"].cpu().tolist(), image.tolist())
                 self.assertEqual((got["input_ids"].device.type, got["attention_mask"].device.type), ("cpu", "cpu"))
                 self.assertNotIn("assistant_model", got)
+            places = torch.zeros(3, 2, 2, dtype=torch.long)
+            got = densor.generate(model, input_ids=ids, pixel_values=image, image_position_ids=places)
+            self.assertEqual((got["input_ids"].device.type, got["image_position_ids"].device.type), ("cpu", Backend.DENSOR))
+            got = densor.generate(model, pixel_values=image, attention_mask=ids, decoder_input_ids=ids)
+            self.assertEqual({v.device.type for v in got.values() if isinstance(v, torch.Tensor)}, {Backend.DENSOR})
 
     def test_whole_batches(self) -> None:
         """A forward and a backward step give the CPU values, and each hidden state stays on one worker."""

@@ -105,7 +105,7 @@ _16: torch.dtype = torch.bfloat16
 CASES: dict[str, Case] = {
     "qwen3-14b": Case("Qwen/Qwen3-14B", Task.TEXT, "AutoModelForCausalLM", _16, True),
     "hy-mt3-7b": Case("tencent/Hy-MT3-7B", Task.TEXT, "AutoModelForCausalLM", _16, True),
-    "gpt-oss-20b": Case("openai/gpt-oss-20b", Task.TEXT, "AutoModelForCausalLM", _16, True, config={"num_hidden_layers": 8}),
+    "gpt-oss-20b": Case("openai/gpt-oss-20b", Task.TEXT, "AutoModelForCausalLM", _16, True, config={"num_hidden_layers": 4}),
     "qwen3.5-9b": Case("Qwen/Qwen3.5-9B", Task.IMAGE_TEXT, "AutoModelForImageTextToText", _16, True),
     "gemma-4-12b": Case("google/gemma-4-12B-it", Task.IMAGE_TEXT, "AutoModelForImageTextToText", _16, True),
     "gemma-4-e2b": Case("google/gemma-4-E2B-it", Task.IMAGE_TEXT, "AutoModelForImageTextToText", _16, True),
@@ -749,7 +749,7 @@ def report(out: Annotated[Path, typer.Option(help="Directory with the results.")
             continue
         wanted = torch.load(out / f"{name}.{Mode.REFERENCE}.pt")
         errors = {m: error_of(torch.load(out / f"{name}.{m}.pt"), wanted) for m in records if m != Mode.REFERENCE}
-        noise = errors.get(Mode.SECOND, 0.0)
+        noise = errors.get(Mode.SECOND)
         first = records[Mode.REFERENCE]
         cells, notes = [], []
         for mode in (Mode.SECOND, Mode.RTX, Mode.MAC, Mode.SPLIT):
@@ -757,7 +757,7 @@ def report(out: Annotated[Path, typer.Option(help="Directory with the results.")
                 cells += ["-"] if mode != Mode.SECOND else []
                 continue
             if mode != Mode.SECOND:
-                cells.append(f"{errors[mode]:.1e}{'' if errors[mode] <= max(2 * noise, _LIMIT) else ' HIGH'}")
+                cells.append(f"{errors[mode]:.1e}{'' if errors[mode] <= max(2 * (noise or 0.0), _LIMIT) else ' HIGH'}")
             if text := difference(records[mode].get("result"), first.get("result"), case.task):
                 notes.append(f"{mode}: {text}")
             have, want = records[mode].get("tokens", []), first.get("tokens", [])
@@ -768,7 +768,7 @@ def report(out: Annotated[Path, typer.Option(help="Directory with the results.")
         for mode in (Mode.RTX, Mode.MAC, Mode.SPLIT):
             used |= Counter(records.get(mode, {}).get("fallbacks", {})) | Counter(records.get(mode, {}).get("generate_fallbacks", {}))
         shown = ", ".join(f"{op.removeprefix('aten::')} {n}" for op, n in used.most_common(4)) or "none"
-        exact.append(f"| {name} | {case.task} | {noise:.1e} | {' | '.join(cells)} | {'; '.join(notes) or 'equal'} | {shown} |")
+        exact.append(f"| {name} | {case.task} | {'-' if noise is None else f'{noise:.1e}'} | {' | '.join(cells)} | {'; '.join(notes) or 'equal'} | {shown} |")
         shown_times = " | ".join(_seconds(records.get(mode)) for mode in (Mode.REFERENCE, Mode.RTX, Mode.MAC, Mode.SPLIT))
         times.append(f"| {name} | {shown_times} |")
     typer.echo("\n".join([*exact, "", *times]))
