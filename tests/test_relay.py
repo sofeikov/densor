@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 import unittest
@@ -11,8 +12,8 @@ from unittest import mock
 import torch
 
 import densor
-from densor.client import PendingPayload, WorkerError
-from densor.enums import RpcCommand
+from densor.client import PendingPayload, WorkerClient, WorkerError
+from densor.enums import RpcCommand, WorkerStatus
 from densor.judge.cluster import LocalCluster
 from densor.worker import DensorWorker
 
@@ -135,6 +136,109 @@ class RelayTests(unittest.TestCase):
         with self.assertRaises(WorkerError):
             copy.cpu()
         self.assertTrue(torch.equal(densor.RUNTIME._copy_to_worker(placed, 1).cpu(), torch.ones(3, 4)))
+
+    def test_error_is_raised_once(self) -> None:
+        """The caller gets the error of a failed read once, also from an operation on the target worker only."""
+        a, b = _pin(torch.randn(4, 8), 0), _pin(torch.randn(8, 8), 1)
+        densor.synchronize()
+        with mock.patch.object(densor.RUNTIME._get_entry(a).shards[0], "shard_id", 999_999), self.assertRaises(WorkerError):
+            torch.mm(a, b)
+            b.max()
+        for _ in range(2):
+            b.max()
+            b.cpu()
+        densor.synchronize()
+
+    def test_lost_idle_connections(self) -> None:
+        """A relay connects again if the network dropped the connection to the source or to the target."""
+        placed = _pin(torch.ones(3, 4), 0)
+        source, target = densor.RUNTIME._get_cluster().workers
+        densor.synchronize()
+        assert source._sock is not None
+        source._sock.shutdown(socket.SHUT_RDWR)
+        self.assertTrue(torch.equal(densor.RUNTIME._copy_to_worker(placed, 1).cpu(), torch.ones(3, 4)))
+        gate = threading.Event()
+        with self._slow_reads(gate):
+            copy = densor.RUNTIME._copy_to_worker(placed, 1)
+            deadline = time.monotonic() + 5
+            while target._send_queue and time.monotonic() < deadline:
+                time.sleep(0.005)
+            target._close_current_sock()
+            gate.set()
+            self.assertTrue(torch.equal(copy.cpu(), torch.ones(3, 4)))
+        self.assertEqual([w.status for w in (source, target)], [WorkerStatus.ONLINE] * 2)
+
+    def test_lost_source_does_not_degrade_the_target(self) -> None:
+        """Only the worker that is gone is shown as degraded."""
+        placed, other = _pin(torch.ones(3, 4), 0), _pin(torch.ones(2, 2), 1)
+        source, target = densor.RUNTIME._get_cluster().workers
+        densor.synchronize()
+        connect = WorkerClient._connect
+
+        def _refuse(client: WorkerClient, timeout_override: float | None = None) -> socket.socket:
+            """Refuse new connections to the source worker."""
+            if client is source:
+                raise ConnectionRefusedError("gone")
+            return connect(client, timeout_override)
+
+        with mock.patch.object(WorkerClient, "_connect", _refuse):
+            source._close_current_sock()
+            densor.RUNTIME._copy_to_worker(placed, 1)
+            densor.RUNTIME._get_cluster().info(timeout=0.5)
+            self.assertEqual([w.status for w in (source, target)], [WorkerStatus.DEGRADED, WorkerStatus.ONLINE])
+            with self.assertRaisesRegex(ConnectionError, "gone"):
+                other.cpu()
+            self.assertTrue(torch.equal(other.cpu(), torch.ones(2, 2)))
+
+    def test_flush_waits_for_commands_before_a_failed_relay(self) -> None:
+        """An error of a relay does not end a flush while the target still works on earlier commands."""
+        placed, other = _pin(torch.ones(3, 4), 0), _pin(torch.ones(2, 2), 1)
+        target = densor.RUNTIME._get_cluster().workers[1]
+        densor.synchronize()
+        original = DensorWorker._handle_command
+
+        def _slow(worker: DensorWorker, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+            """Make unary operations slow."""
+            if req.get("cmd") == RpcCommand.UNARY:
+                time.sleep(0.4)
+            return original(worker, req, payload)
+
+        with mock.patch.object(DensorWorker, "_handle_command", _slow):
+            result = torch.relu(other)
+            target.request_flush()
+            with mock.patch.object(densor.RUNTIME._get_entry(placed).shards[0], "shard_id", 999_999):
+                densor.RUNTIME._copy_to_worker(placed, 1)
+            with self.assertRaises(WorkerError):
+                densor.synchronize()
+            self.assertEqual(len(target._inflight), 0)
+        self.assertTrue(torch.equal(result.cpu(), torch.ones(2, 2)))
+
+    def test_step_that_handles_its_relay_error(self) -> None:
+        """``StepReplay`` returns the result of a step that handled the error, and does not replay it."""
+        placed = _pin(torch.ones(3, 4), 0)
+        shard = densor.RUNTIME._get_entry(placed).shards[0]
+
+        def _step() -> torch.Tensor:
+            """Handle a failed relay."""
+            with mock.patch.object(shard, "shard_id", 999_999):
+                densor.RUNTIME._copy_to_worker(placed, 1)
+            with self.assertRaises(WorkerError):
+                densor.synchronize()
+            return placed.cpu()
+
+        with densor.StepReplay(_step) as step:
+            for _ in range(5):
+                self.assertTrue(torch.equal(step(), torch.ones(3, 4)))
+            self.assertFalse(step.replaying)
+
+    def test_port_forward_is_not_the_same_machine(self) -> None:
+        """A worker behind a local port is on another machine if its peer address says so."""
+        worker = densor.RUNTIME._get_cluster().workers[0]
+        for host, port, same in ((None, None, True), ("127.0.0.1", worker.port, True), (None, 9, False), ("192.0.2.1", None, False)):
+            with self.subTest(host=host, port=port):
+                client = WorkerClient(worker.host, worker.port, p2p_host=host, p2p_port=port)
+                client._connect().close()
+                self.assertEqual(client.same_machine, same)
 
     def test_relay_or_direct_link(self) -> None:
         """A direct link is used only if the controller is on another machine than both workers."""

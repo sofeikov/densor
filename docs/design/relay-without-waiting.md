@@ -33,7 +33,7 @@ It returns at once. The writer thread of worker B waits when it reaches the `PUT
 `_copy_to_worker` uses the relay for a source tensor with one shard, if asynchronous dispatch is on and one of these conditions is true:
 
 - The two workers have no direct link, or the link is paused after a failure.
-- The controller runs on the same machine as one of the two workers. The relay then crosses the network once, as a direct transfer does, and Python does not wait. *Example:* the controller and the RTX worker are on one machine, and the Mac is the other worker.
+- The controller runs on the same machine as one of the two workers. The relay then crosses the network once, as a direct transfer does, and Python does not wait. *Example:* the controller and the RTX worker are on one machine, and the Mac is the other worker. An SSH port forward also looks like a local worker. If `p2p_host` or `p2p_port` shows that the worker is on another machine, the direct link is used.
 
 In all other cases, the direct link is used as before. A view is packed on its own worker first, as before.
 
@@ -47,7 +47,12 @@ A writer thread can wait only for a `GET` that was queued before its `PUT`. Each
 
 ## 4. Errors
 
-- If worker A cannot answer the `GET`, the pending payload gets the error. The `PUT` then fails with the same error. Both workers report it at the next synchronization point, as for each queued command. The first one is raised.
+- If worker A cannot answer the `GET`, the pending payload gets the error, and the `PUT` fails. Only the client of worker B stores the error, so it is raised once, at the next synchronization point.
+- A connection error of worker A becomes a `RelaySourceError` on worker B. It is still a `ConnectionError` for the caller, but it does not mark worker B as unreachable. *Example:* the Mac goes to sleep during a relay. `cluster_info()` shows only the Mac as degraded.
+- The failed `PUT` ends after all earlier commands of worker B, so `densor.synchronize()` does not return too early.
+- The `GET` only reads. If the connection to worker A was idle and is lost, the client connects again and sends it a second time, as for a synchronous read.
+- The connection to worker B can be renewed during the wait. The writer thread therefore looks up the socket after the wait.
+- If a step function handles the error of its own relay, `StepReplay` returns the result and does not use this step for a trace.
 - Operations behind the failed `PUT` find no shard, so they fail too. No operation uses old data, because the target tensor is new.
 - If the client closes, the writer thread stops waiting.
 - The size of a pending payload counts for the limit of queued bytes on both the read and the upload.
@@ -68,6 +73,6 @@ A writer thread can wait only for a `GET` that was queued before its `PUT`. Each
 
 1. A relay returns before the source worker is ready, and the commands behind it wait. The values are right for whole tensors, views, and several types.
 2. Relays in both directions from two threads end.
-3. An error of the source worker reaches the caller, and the next relay works.
+3. An error of the source worker reaches the caller once, and the next relay works. A lost source does not degrade the target. A lost idle connection of either worker does not stop the relay.
 4. A recorded step with a relay starts a replay with the right values.
 5. Times for the prompt of a model that does not fit on one device.

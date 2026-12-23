@@ -333,6 +333,10 @@ def reply_timeout(req: dict[str, Any], base: float) -> float:
     return base + float(req.get("read_bytes", 0)) / _MIN_READ_BYTES_PER_S
 
 
+class RelaySourceError(ConnectionError):
+    """Connection error of the source worker of a relay, which the target worker reports."""
+
+
 class PendingPayload:
     """Payload with a known size that gets its bytes from the response of another command."""
 
@@ -418,6 +422,15 @@ class _QueuedCommand:
     result: tuple[dict[str, Any], bytes] | None = None
     error: Exception | None = None
     sink: PendingPayload | None = None
+
+    @property
+    def retryable(self) -> bool:
+        """Return whether the command can be sent a second time on a new connection.
+
+        Returns:
+            ``True`` before the second try of a synchronous command or of the read of a relay.
+        """
+        return self.attempt == 0 and (self.sync or self.sink is not None)
 
 
 @dataclass
@@ -1007,7 +1020,14 @@ class WorkerClient:
         io_timeout = float(timeout_override) if timeout_override is not None else self.timeout
         sock.settimeout(max(0.05, io_timeout))
         with contextlib.suppress(OSError, IndexError):
-            self.same_machine = sock.getsockname()[0] == sock.getpeername()[0]
+            self.same_machine = False
+            same = sock.getsockname()[0] == sock.getpeername()[0] and self.p2p_port in (None, self.port)
+            if same and self.p2p_host is not None:
+                # A port forward also has two equal addresses. The connect call of a UDP socket sends nothing.
+                with socket.socket(sock.family, socket.SOCK_DGRAM) as probe:
+                    probe.connect((self.p2p_host, self.port))
+                    same = probe.getsockname()[0] == probe.getpeername()[0]
+            self.same_machine = same
         return sock
 
     def _ensure_pipeline(self) -> None:
@@ -1403,7 +1423,8 @@ class WorkerClient:
             if c.done_event is not None:
                 c.error = exc
                 c.done_event.set()
-            elif record_async and self._async_error is None:
+            elif record_async and c.sink is None and self._async_error is None:
+                # The target worker of a relay reports the error of the source, so that it is raised once.
                 self._async_error = exc
         self._caller_cond.notify_all()
         self._writer_cond.notify_all()
@@ -1467,6 +1488,11 @@ class WorkerClient:
             else:
                 cmds.append(self._send_queue.popleft())
 
+        if pending is not None and not self._receive_pending(cmds[0], pending):
+            return not self._closed
+
+        with self._state_lock:
+            # Another thread can replace the socket while the writer waits for a pending payload.
             with self._sock_lock:
                 sock = self._sock
             if sock is None:
@@ -1479,9 +1505,6 @@ class WorkerClient:
                         record_async=False,
                     )
                     return False
-
-        if pending is not None and not self._receive_pending(cmds[0], pending):
-            return not self._closed
 
         if sock is None:
             first_cmd = cmds[0]
@@ -1505,7 +1528,7 @@ class WorkerClient:
                         pass
                 deg_evt: NodeTransitionEvent | None = None
                 with self._state_lock:
-                    if len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
+                    if len(cmds) == 1 and cmds[0].retryable and not self._closed:
                         cmds[0].attempt = 1
                         self._send_queue.appendleft(cmds[0])
                         self._writer_cond.notify()
@@ -1608,7 +1631,7 @@ class WorkerClient:
             self._release_sock(sock)
             deg_evt_send: NodeTransitionEvent | None = None
             with self._state_lock:
-                if len(self._inflight) == 0 and len(cmds) == 1 and cmds[0].sync and cmds[0].attempt == 0 and not self._closed:
+                if len(self._inflight) == 0 and len(cmds) == 1 and cmds[0].retryable and not self._closed:
                     cmds[0].attempt = 1
                     self._send_queue.appendleft(cmds[0])
                     self._writer_cond.notify()
@@ -1669,8 +1692,12 @@ class WorkerClient:
         try:
             cmd.payload = pending.result()
         except Exception as exc:
+            error = RelaySourceError(str(exc)) if isinstance(exc, _TRANSPORT_ERRORS) else exc
             with self._state_lock:
-                self._settle_cmds_error_locked([cmd], exc)
+                # A flush must not end before the commands that were sent earlier.
+                while self._inflight and not self._closed:
+                    self._writer_cond.wait()
+                self._settle_cmds_error_locked([cmd], error, record_async=not self._closed)
             return False
         return True
 
@@ -1711,8 +1738,7 @@ class WorkerClient:
                 if (
                     len(popped) == 1
                     and len(popped[0].cmds) == 1
-                    and popped[0].cmds[0].sync
-                    and popped[0].cmds[0].attempt == 0
+                    and popped[0].cmds[0].retryable
                     and not self._closed
                 ):
                     retry_cmd = popped[0].cmds[0]
@@ -3066,7 +3092,8 @@ class ClusterClient:
                 if first_worker_err is None:
                     first_worker_err = exc
             except _TRANSPORT_ERRORS as exc:
-                w._mark_unreachable(exc)
+                if not isinstance(exc, RelaySourceError):
+                    w._mark_unreachable(exc)
                 # The row only shows a degraded worker. The next read must still report lost writes.
                 w._keep_async_error(exc)
         if first_worker_err is not None:

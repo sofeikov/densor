@@ -109,11 +109,20 @@ class RecordedStep:
                 else:
                     setattr(command, name, bytes(data))
 
-    def finish(self) -> None:
-        """Wait for the bytes of all relayed tensors. Call this before the commands are compared."""
-        for command, name, data in self.pending:
-            setattr(command, name, bytes(data.result()))
-        self.pending.clear()
+    def finish(self) -> bool:
+        """Wait for the bytes of all relayed tensors. Call this before the commands are compared.
+
+        Returns:
+            Whether all bytes are there. The worker client reports the error of a failed relay.
+        """
+        try:
+            for command, name, data in self.pending:
+                setattr(command, name, bytes(data.result()))
+        except Exception:
+            return False
+        finally:
+            self.pending.clear()
+        return True
 
     @cached_property
     def folded(self) -> list[RecordedCommand]:
@@ -1156,9 +1165,12 @@ class StepReplay:
             result = self.step_fn(*args)
             RUNTIME.sweep_freed()
             cluster.recorder = None
-            step.finish()
             # The check creates many small objects, so the garbage collector stays off.
-            self._find_trace(cluster, step, result)
+            if step.finish():
+                self._find_trace(cluster, step, result)
+            else:
+                self._recorded += 1
+                self._window = []
         finally:
             cluster.recorder = None
             if collect:
