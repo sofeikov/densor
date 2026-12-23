@@ -276,6 +276,9 @@ Sun Dec 13 19:31:48 2026
         <p>
           <strong>With faster Mac layers:</strong> in a step for one token, the Mac worker no longer copies keys that several attention heads share. It has its own Metal kernel for attention with a growing cache, and it multiplies large <code>bfloat16</code> matrices in <code>float32</code> blocks. The same 20.8 GB model and split, real weights, 1,000 + 64 tokens, later calls: the prompt went from <code>3.7&ndash;3.8 s</code> to <code>3.2&ndash;3.3 s</code>, each token from <code>106&ndash;107 ms</code> to <code>79&ndash;80 ms</code>, and the whole call from <code>10.6&ndash;10.8 s</code> to <code>8.6&ndash;8.8 s</code>. The 7B model with 4 layers on the Mac went from <code>91&ndash;101 ms</code> to <code>76&ndash;78 ms</code> per token. Two of seven calls gave other tokens. In both, the old worker had given two tokens the same score at the first difference. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/mac-layer-speed.md">the design</a>.
         </p>
+        <p>
+          <strong>With faster small operations on the Mac:</strong> casts, joins, means, matrix products of few rows, and attention with a mask use Metal kernels. The same 20.8 GB model and split, 1,000 + 64 tokens, old and new worker in turns: each token went from <code>80&ndash;90 ms</code> to <code>68&ndash;75 ms</code>, and the whole call from <code>7.8&ndash;8.4 s</code> to <code>7.1&ndash;7.6 s</code>. Other programs used a part of the Mac CPU during the test. One of four prompts gave other tokens, because two tokens had neighbouring scores. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/mac-token-speed.md">the design</a>.
+        </p>
         <div class="table-wrap">
           <table>
             <thead>
