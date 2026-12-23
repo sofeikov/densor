@@ -15,40 +15,66 @@ _AUTOCAST_LIBS: list[torch.library.Library] = []
 _LOW_PRECISION_OPS: tuple[str, ...] = (
     "_thnn_fused_gru_cell",
     "_thnn_fused_lstm_cell",
+    "addbmm",
     "addmm",
+    "addmv",
     "baddbmm",
     "bmm",
     "conv1d",
+    "conv1d.padding",
     "conv2d",
+    "conv2d.padding",
     "conv3d",
+    "conv3d.padding",
+    "conv_tbc",
     "conv_transpose1d",
     "conv_transpose2d.input",
     "conv_transpose3d.input",
     "linear",
     "matmul",
     "mm",
+    "mv",
+    "prelu",
     "scaled_dot_product_attention",
 )
-"""Matrix products and convolutions. They run in the type of the autocast context."""
+"""Matrix products, convolutions, attention, recurrent cells, and ``prelu``. They run in the type of the autocast context."""
 
 _FULL_PRECISION_OPS: tuple[str, ...] = (
+    "binary_cross_entropy",
+    "binary_cross_entropy_with_logits",
+    "cosine_embedding_loss",
+    "cross_entropy_loss",
+    "ctc_loss.IntList",
+    "ctc_loss.Tensor",
     "exp",
     "expm1",
     "group_norm",
+    "hinge_embedding_loss",
+    "huber_loss",
+    "kl_div",
+    "l1_loss",
     "layer_norm",
     "log",
     "log_softmax.int",
+    "margin_ranking_loss",
     "mse_loss",
+    "multi_margin_loss",
+    "multilabel_margin_loss",
     "nll_loss",
+    "nll_loss2d",
+    "poisson_nll_loss",
     "pow.Scalar",
     "pow.Tensor_Scalar",
     "pow.Tensor_Tensor",
     "reciprocal",
     "rsqrt",
+    "smooth_l1_loss",
+    "soft_margin_loss",
     "softmax.int",
     "softplus",
+    "triplet_margin_loss",
 )
-"""Operations that lose too much precision in a 16-bit type. They run in ``float32``."""
+"""Losses and other operations that lose too much precision in a 16-bit type. They run in ``float32``."""
 
 
 def _with_cast(op: Callable[..., Any], low_precision: bool) -> Callable[..., Any]:

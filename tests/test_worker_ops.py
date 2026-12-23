@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 import densor
+from densor import autocast
 from densor.enums import Backend, StrictMode
 from densor.judge.cluster import LocalCluster
 
@@ -170,6 +171,51 @@ class WorkerOpTests(_WorkerCase):
         # A mask that is the same for each row of a batch, as `transformers` makes it.
         self.check("expanded mask", lambda m, a, b: torch.where(m.expand(2, 1, 6, 6), a, b), mask, torch.tensor(0.0), torch.tensor(-1.0))
 
+    def test_mixed_types_on_other_workers(self) -> None:
+        """``where`` and ``addcmul`` also work when no operand has the shape and the type of the result."""
+        x, wide, last = _rand(1, 2, 4, 1), _rand(1, 1, 4, 4), self.workers - 1
+        self.check("where split", lambda t, n: torch.where(t > 0, t, n), _rand(5), torch.tensor([[7]]))
+        cases: dict[str, tuple[Callable[..., torch.Tensor], tuple[torch.Tensor, ...]]] = {
+            "where": (torch.where, (x > 0, wide.long(), _rand(1))),
+            "addcmul": (torch.addcmul, (wide.bfloat16(), x, _rand(1))),
+            "addcdiv": (torch.addcdiv, (x, wide.bfloat16(), _rand(1).double())),
+        }
+        for name, (fn, args) in cases.items():
+            for places in ((0, last, 0), (last, 0, 0), (0, 0, last)):
+                with self.subTest(case=name, places=places):
+                    remote = []
+                    for arg, worker in zip(args, places, strict=True):
+                        with densor.RUNTIME.whole_tensors(worker):
+                            remote.append(arg.to("densor"))
+                    torch.testing.assert_close(fn(*remote).cpu(), fn(*args), rtol=1e-5, atol=1e-5)
+
+    def test_in_place_with_own_values(self) -> None:
+        """An operand that is a part of the changed tensor keeps its old values during the operation."""
+        x, y = _rand(4, 5), _rand(4, 5, seed=1)
+        got = x.to("densor")
+        got.addcmul_(got[:, :1], y.to("densor"))
+        torch.testing.assert_close(got.cpu(), torch.addcmul(x, x[:, :1], y))
+
+    def test_types_of_out(self) -> None:
+        """The operations calculate in the common type, and write only to a type that PyTorch allows."""
+        x, low, ints = _rand(6, 5), _rand(6, 5, seed=1), _rand(6, 5).long()
+
+        def _clamp_to(dtype: torch.dtype) -> Callable[..., torch.Tensor]:
+            """Build a ``clamp`` that writes to a new tensor of a type."""
+            return lambda t, a, b: torch.clamp(t, a, b, out=torch.zeros(6, 5, dtype=dtype, device=t.device))
+
+        self.check("wider", _clamp_to(torch.float64), x, low, low + 2)
+        self.check("narrower", _clamp_to(torch.int32), ints + 2**33, ints * 0, ints * 0 + 10)
+        self.check("three types", torch.clamp, ints, torch.tensor(-1.5, dtype=torch.float64), low.abs().half())
+        for device in ("cpu", "densor"):
+            args = [t.to(device) for t in (x, low, low + 2)]
+            with self.subTest(device=device):
+                with self.assertRaisesRegex(RuntimeError, "can't be cast"):
+                    _clamp_to(torch.int64)(*args)
+                with self.assertRaisesRegex(RuntimeError, "dtype"):
+                    out = torch.zeros(6, 5, dtype=torch.float64, device=device)
+                    torch.index_copy(args[0], 0, torch.tensor([1], device=device), args[1][:1], out=out)
+
     def test_static_cache(self) -> None:
         """``index_copy_`` writes one position of a cache, and ``index_copy`` keeps its input."""
         cache, new, position = _rand(4, 3, 6, 5), _rand(4, 3, 1, 5), torch.tensor([2])
@@ -281,6 +327,10 @@ class LayerTests(_WorkerCase):
         self.compare(attention, lambda m, t: m(t, t, t), x)
         self.compare(attention, lambda m, t, p: m(t, t, t, key_padding_mask=p, need_weights=False)[0], x, padding)
         self.compare(attention, lambda m, t, p: m(t, t, t, attn_mask=p, average_attn_weights=False), x, causal)
+        # One mask for each head of each batch row. Two workers split the masks and the batch at different rows.
+        masks = (_rand(6, 4, 4) > 0) & ~torch.eye(4, dtype=torch.bool)
+        for weights in (False, True):
+            self.compare(attention, lambda m, t, p, w=weights: m(t, t, t, attn_mask=p, need_weights=w)[0], x, masks)
         # A row without any key is NaN on the CPU.
         self.compare(attention, lambda m, t, p: m(t, t, t, attn_mask=p, need_weights=False)[0], x, causal | (causal.sum(1) == 1)[:, None])
         for norm_first in (False, True):
@@ -308,6 +358,10 @@ class CopyTests(_WorkerCase):
         torch.testing.assert_close(view.cpu(), x[1:4, ::2])
         torch.testing.assert_close(new_weight.grad.cpu(), weight.grad.cpu())
         self.assertTrue(new_weight.requires_grad)
+        note = table.__dict__["note"] = ["text"]
+        new_note = copy.deepcopy(table).__dict__["note"]
+        self.assertEqual(new_note, note)
+        self.assertIsNot(new_note, note)
         new_table.zero_()
         self.assertEqual(float(view.abs().sum()), 0.0)
         torch.testing.assert_close(table.cpu(), x)
@@ -349,6 +403,87 @@ class AutocastTests(_WorkerCase):
                 torch.testing.assert_close(logits.detach().cpu().float(), model(x).detach(), rtol=0.05, atol=0.05)
                 self.assertEqual({p.grad.dtype for p in remote.parameters() if p.grad is not None}, {torch.float32})
         self.assertEqual((x.to("densor") @ x.t().to("densor")).dtype, torch.float32)
+
+    def test_rules(self) -> None:
+        """Each operation with a rule has the type of its list, and the type of ``torch.autocast("cpu")``.
+
+        The operands have two types: ``x`` is ``float32``, and ``h`` has the type of the context.
+        """
+        x, labels, signs = _rand(4, 4) / 4, torch.tensor([0, 1, 2, 3]), torch.tensor([1, -1, 1, -1])
+        batch, image, volume = _rand(1, 4, 4) / 4, _rand(1, 4, 4, 4) / 4, _rand(1, 4, 3, 3, 3) / 4
+        lengths, weights = torch.tensor([4]), _rand(16, 4) / 4
+        calls: dict[str, tuple[Callable[..., Any], tuple[torch.Tensor, ...]]] = {
+            "_thnn_fused_gru_cell": (lambda h, x: torch.gru_cell(h[:2], x[:2], x[:12], x[:12]), (weights,)),
+            "_thnn_fused_lstm_cell": (lambda h, x: torch.lstm_cell(h[:2], [x[:2], x[:2]], x, x)[0], (weights,)),
+            "addbmm": (lambda h, x: torch.addbmm(x[0], h, x), (batch,)),
+            "addmm": (lambda h, x: torch.addmm(x, h, x), (x,)),
+            "addmv": (lambda h, x: torch.addmv(x[0], h, x[0]), (x,)),
+            "baddbmm": (lambda h, x: torch.baddbmm(x, h, x), (batch,)),
+            "bmm": (torch.bmm, (batch,)),
+            "conv1d": (F.conv1d, (batch,)),
+            "conv1d.padding": (lambda h, x: F.conv1d(h, x[..., :3], padding="same"), (batch,)),
+            "conv2d": (F.conv2d, (image,)),
+            "conv2d.padding": (lambda h, x: F.conv2d(h, x[..., :3, :3], padding="same"), (image,)),
+            "conv3d": (F.conv3d, (volume,)),
+            "conv3d.padding": (lambda h, x: F.conv3d(h, x, padding="same"), (volume,)),
+            "conv_tbc": (lambda h, x: torch.conv_tbc(h, x, x[0, 0]), (batch,)),
+            "conv_transpose1d": (lambda h, x: F.conv_transpose1d(h, x.transpose(0, 1)), (batch,)),
+            "conv_transpose2d.input": (lambda h, x: F.conv_transpose2d(h, x.transpose(0, 1)), (image,)),
+            "conv_transpose3d.input": (lambda h, x: F.conv_transpose3d(h, x.transpose(0, 1)), (volume,)),
+            "linear": (F.linear, (x,)),
+            "matmul": (torch.matmul, (x,)),
+            "mm": (lambda h, x: torch.mm(x, h), (x,)),
+            "mv": (lambda h, x: torch.mv(h, x[0]), (x,)),
+            "prelu": (lambda h, x: F.prelu(h, x[0]), (x,)),
+            "scaled_dot_product_attention": (lambda h, x: F.scaled_dot_product_attention(h, x, x), (batch,)),
+            "binary_cross_entropy": (lambda h, x: F.binary_cross_entropy(h.sigmoid(), x.sigmoid()), (x,)),
+            "binary_cross_entropy_with_logits": (lambda h, x: F.binary_cross_entropy_with_logits(h, h.sigmoid()), (x,)),
+            "cosine_embedding_loss": (lambda h, x, s: F.cosine_embedding_loss(h, h, s), (x, signs)),
+            "cross_entropy_loss": (lambda h, x: F.cross_entropy(h, h.softmax(1)), (x,)),
+            "ctc_loss.IntList": (lambda h, x, t: torch.ctc_loss(h, t[1:3], [4], [2]), (x, labels)),
+            "ctc_loss.Tensor": (lambda h, x, t, n: torch.ctc_loss(h, t[1:3], n, n - 2), (x, labels, lengths)),
+            "exp": (lambda h, x: h.exp(), (x,)),
+            "expm1": (lambda h, x: h.expm1(), (x,)),
+            "group_norm": (lambda h, x: F.group_norm(h, 2), (batch,)),
+            "hinge_embedding_loss": (lambda h, x, s: F.hinge_embedding_loss(h, s), (x, signs)),
+            "huber_loss": (lambda h, x: F.huber_loss(h, h * 2), (x,)),
+            "kl_div": (lambda h, x: F.kl_div(h, h.sigmoid(), reduction="sum"), (x,)),
+            "l1_loss": (lambda h, x: F.l1_loss(h, h * 2), (x,)),
+            "layer_norm": (lambda h, x: F.layer_norm(h, (4,)), (x,)),
+            "log": (lambda h, x: h.sigmoid().log(), (x,)),
+            "log_softmax.int": (lambda h, x: h.log_softmax(1), (x,)),
+            "margin_ranking_loss": (lambda h, x, s: F.margin_ranking_loss(h[0], h[1], s), (x, signs)),
+            "mse_loss": (lambda h, x: F.mse_loss(h, h * 2), (x,)),
+            "multi_margin_loss": (lambda h, x, t: F.multi_margin_loss(h, t), (x, labels)),
+            "multilabel_margin_loss": (lambda h, x, t: F.multilabel_margin_loss(h, t.expand(4, 4)), (x, labels)),
+            "nll_loss": (lambda h, x, t: F.nll_loss(h, t), (x, labels)),
+            "nll_loss2d": (lambda h, x, t: F.nll_loss(h, t.expand(1, 4, 4)), (image, labels)),
+            "poisson_nll_loss": (lambda h, x: F.poisson_nll_loss(h, h.abs()), (x,)),
+            "pow.Scalar": (lambda h, x: 2.0**h, (x,)),
+            "pow.Tensor_Scalar": (lambda h, x: h**2, (x,)),
+            "pow.Tensor_Tensor": (lambda h, x: h.abs() ** h, (x,)),
+            "reciprocal": (lambda h, x: h.reciprocal(), (x,)),
+            "rsqrt": (lambda h, x: h.abs().rsqrt(), (x,)),
+            "smooth_l1_loss": (lambda h, x: F.smooth_l1_loss(h, h * 2), (x,)),
+            "soft_margin_loss": (lambda h, x: F.soft_margin_loss(h, h.sign()), (x,)),
+            "softmax.int": (lambda h, x: h.softmax(1), (x,)),
+            "softplus": (lambda h, x: F.softplus(h), (x,)),
+            "triplet_margin_loss": (lambda h, x: F.triplet_margin_loss(h, h * 2, h * 3), (x,)),
+        }
+        low, full = autocast._LOW_PRECISION_OPS, autocast._FULL_PRECISION_OPS
+        self.assertEqual(set(calls), {*low, *full})
+        self.assertEqual(len(calls), len(low) + len(full))
+        for name, (fn, (first, *rest)) in calls.items():
+            with self.subTest(op=name):
+                with torch.autocast("densor", dtype=torch.bfloat16):
+                    got = fn(first.bfloat16().to("densor"), first.to("densor"), *(t.to("densor") for t in rest))
+                self.assertEqual(got.dtype, torch.bfloat16 if name in low else torch.float32)
+                if torch._C._dispatch_has_kernel_for_dispatch_key(f"aten::{name}", "AutocastCPU"):
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        want = fn(first.bfloat16(), first, *rest)
+                    torch.testing.assert_close(got.cpu(), want, rtol=0.05, atol=0.05)
+        with torch.autocast("densor", dtype=torch.bfloat16):
+            self.assertEqual(x.double().to("densor").softmax(1).dtype, torch.float64)
 
 
 if __name__ == "__main__":

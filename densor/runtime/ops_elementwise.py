@@ -752,11 +752,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         per_op_payloads: list[tuple[bool, list[dict[str, Any]] | None, bytes, list[int] | None, str | None]] = []
         for idx_op, (x, vx) in enumerate(zip(ops, resolved, strict=True)):
             x_shape = tuple(int(d) for d in x.shape)
-            if vx is not None and (
-                x_shape == target_shape or self._worker_broadcasts(ref_views, target_shape, x, vx)
-                and not (inplace and self._get_entry(x) is self._get_entry(a))
-                and (x.dtype == res_dtype or (op == TernaryOp.WHERE and idx_op == 0))
-            ):
+            if vx is not None and (x_shape == target_shape or self._worker_broadcasts(ref_views, target_shape, x, vx)):
                 per_op_payloads.append((True, vx, b"", None, None))
             elif self._can_broadcast_small(target_shape, x):
                 x_cpu = self._gather_cpu_tensor(x) if _is_densor(x) else x.detach().to(Backend.CPU)

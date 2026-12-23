@@ -122,13 +122,22 @@ class _CompositeOpsMixin(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
         Returns:
             Limited values, or ``None`` when CPU fallback is required.
         """
-        if out is not None:
-            # All operands have the common type first, as in PyTorch.
-            x = x.to(out.dtype)
-            low, high = (v if v is None else v.to(out.dtype) for v in (low, high))
+        # Tensors without data give the common type of all the operands, as in PyTorch.
+        operands = (x, low, high)
+        without_data: list[Any] = [v if v is None else v.new_empty(v.shape, device="meta") for v in operands]
+        dtype = torch.clamp(*without_data).dtype
+        if dtype == torch.bool or (out is not None and not torch.can_cast(dtype, out.dtype)):
+            return None
+        x = x.to(dtype)
+        low, high = (v if v is None else v.to(dtype) for v in (low, high))
+        target = out if out is not None and out.dtype == dtype else None
         if high is None:
-            return self._handle_binary(x, low, BinaryOp.MAXIMUM, out=out)
-        return self._handle_binary(x if low is None else torch.maximum(x, low), high, BinaryOp.MINIMUM, out=out)
+            res = self._handle_binary(x, low, BinaryOp.MAXIMUM, out=target)
+        else:
+            res = self._handle_binary(x if low is None else torch.maximum(x, low), high, BinaryOp.MINIMUM, out=target)
+        if res is None or out is None or target is not None:
+            return res
+        return out.copy_(res) if out.shape == res.shape else None
 
     def _handle_baddbmm(
         self,
@@ -195,7 +204,7 @@ class _CompositeOpsMixin(_Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
         Returns:
             ``out``, or ``None`` when CPU fallback is required.
         """
-        if t.ndim == 0 or out.shape != t.shape:
+        if t.ndim == 0 or out.shape != t.shape or out.dtype != t.dtype:
             return None
         if out is not t:
             self._handle_copy_from(t, out)
