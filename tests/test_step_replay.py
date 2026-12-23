@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 import densor
 from densor.client import ClusterClient
-from densor.enums import Backend, RpcCommand
+from densor.enums import Backend, BinaryOp, RpcCommand, UnaryOp
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
 from densor.protocol import pack_tensor
@@ -380,6 +380,62 @@ class StepReplayTests(unittest.TestCase):
             self.assertGreater(len(counts), 4)
             self.assertEqual(len(set(counts)), 1)
 
+    def test_transposed_results_use_direct_kernels(self) -> None:
+        """An elementwise result in a transposed memory order has the right values and shape, also in the normal handler."""
+
+        def _make(device: str) -> Any:
+            """Create a step that keeps the memory order of a transposed input.
+
+            Args:
+                device: Device of the tensors.
+
+            Returns:
+                Step function.
+            """
+            state = torch.arange(24.0).view(1, 2, 3, 4).to(device)
+            scale = torch.linspace(0.5, 1.5, 8).view(2, 4).to(device)
+            half = torch.tensor(0.5).to(device)
+
+            def _step() -> torch.Tensor:
+                nonlocal state
+                x = state.transpose(1, 2)
+                y = -(x * scale * half) + x.tril()
+                # The memory order of ``y`` is that of ``state``, but its base shape is ``[1, 3, 2, 4]``.
+                same_shape = y.transpose(1, 2).contiguous().view(1, 3, 2, 4)
+                state = (y + same_shape).transpose(1, 2) * 0.25 + 1
+                return state.cpu()
+
+            return _step
+
+        for in_vram in (True, False):
+            with self.subTest(in_vram=in_vram), LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+                reference = _make("cpu")
+                handled: list[tuple[str, bool]] = []
+                with densor.StepReplay(_make("densor:0")) as step:
+                    while not step.replaying:
+                        torch.testing.assert_close(step(), reference())
+                    worker = cluster.workers[0]
+                    (trace,) = worker.replay_traces.values()
+                    commands = [c for s in trace.segments.values() for c in s.commands]
+                    viewed = [c for c in commands if c.req.get("out_view") is not None]
+                    self.assertGreaterEqual(len(viewed), 4)
+                    self.assertTrue(all(c.kernel is not None for c in viewed))
+                    if not in_vram:
+                        for command in commands:
+                            command.kernel = None
+                    original = worker._handle_command
+
+                    def _spy(req: dict[str, Any], data: bytes, _original: Any = original, _handled: Any = handled) -> Any:
+                        """Record the commands of the normal handler."""
+                        _handled.append((str(req["cmd"]), req.get("out_view") is not None))
+                        return _original(req, data)
+
+                    with mock.patch.object(worker, "_handle_command", _spy):
+                        for _ in range(3):
+                            torch.testing.assert_close(step(), reference())
+                writes = sum(has_view for _cmd, has_view in handled)
+                self.assertEqual(writes, 0 if in_vram else 3 * len(viewed))
+
     def test_steps_without_a_trace_run_from_python(self) -> None:
         """Controller sampling and changing operations never start a replay and stay correct."""
         with LocalCluster(num_workers=1, device=Backend.CPU):
@@ -707,6 +763,26 @@ class FoldStepTests(unittest.TestCase):
         self.assertEqual(out[0].req["alloc_shape"], [2])
         self.assertEqual(out[1].req["shard_id"], 2)
         self.assertEqual(out[-1].req["shard_ids"], [1, 2])
+
+    def test_fold_accepts_only_views_of_the_whole_shard(self) -> None:
+        """An elementwise command that fills the shard in another memory order replaces the allocation."""
+        alloc = RecordedCommand(0, {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 1, "shape": [1, 3, 2, 4], "dtype": "float32"})
+        whole = {"shape": [1, 3, 2, 4], "stride": [24, 4, 12, 1], "offset": 0}
+        add = {"cmd": RpcCommand.BINARY, "op": BinaryOp.ADD, "a_id": 8, "b_id": 9, "out_id": 1, "out_view": whole}
+        (folded,) = fold_step([alloc, RecordedCommand(0, add)])
+        self.assertEqual(folded.req, {**add, "alloc_shape": [1, 3, 2, 4], "alloc_dtype": "float32"})
+        others: list[dict[str, Any]] = [
+            {**add, "out_view": {**whole, "offset": 4}},
+            {**add, "out_view": {**whole, "shape": [1, 2, 2, 4]}},
+            {**add, "out_view": {**whole, "stride": [24, 8, 24, 1]}},
+            {**add, "out_view": {**whole, "stride": [24, 4, 4, 1]}},
+            {**add, "b_id": 1},
+            {**add, "cmd": RpcCommand.UNARY, "op": UnaryOp.TRIU},
+            {**add, "cmd": RpcCommand.CUMSUM},
+        ]
+        for req in others:
+            with self.subTest(req=req):
+                self.assertEqual(len(fold_step([alloc, RecordedCommand(0, req)])), 2)
 
 
 if __name__ == "__main__":
