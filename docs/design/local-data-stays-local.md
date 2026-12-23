@@ -1,0 +1,94 @@
+# Keep Local Data on Its Worker
+
+## 1. Problem
+
+Some operations sent data through the controller although the data was already on the right worker. The controller read the data, waited for it, and sent it back.
+
+| Operation | What moved | Example |
+|---|---|---|
+| Write into a view | The source, and the full storage of the destination twice | `y[..., :8].copy_(z)` on 25,600 bytes sent 25,600 bytes up and 51,200 bytes down |
+| Cast of a transposed tensor | The same, because PyTorch gives the result the transposed layout | `x.transpose(1, 2).float()` |
+| `fill_` and `zero_` on a slice | The full storage twice | `y[:, 0].zero_()` |
+| Embedding | The token indices | `embed(ids)`, with `ids` on the worker of the table |
+| Layer norm, RMS norm | The weight and the bias, for each call | Each layer norm waited two times, and three times for 16-bit types |
+| Attention | The full mask, for each call | A mask with one row for eight sequences |
+
+This cost time on a slow link. It also stopped replay: a payload that comes from a read of the same step must be found again in each step, and some payloads could not be found.
+
+There was also an error. If a batch is split over two workers and the mask has a row for each sequence, each worker got all rows of the mask. The shapes did not match, and the operation failed.
+
+## 2. Rule
+
+**An operand that is whole on the worker that needs it is named by its shard ID. It is not read.** *Example:* the layer norm command has `weight_id: 17`, and the worker reads shard 17 from its own memory.
+
+An operand on another worker moves to the worker that needs it. The other data of that worker does not move. *Example:* `y[0] = z`, with `y` on worker 0 and `z` on worker 1. Only `z` moves.
+
+The conditions use only the place, the layout, and the type of the tensors. There is no rule for one model.
+
+## 3. Design
+
+### 3.1 Write into a view
+
+`_handle_copy_from` handles a copy into a complete tensor as before. A copy into a view now does this:
+
+1. It finds the part of the view on each worker. *Example:* a batch of four rows is split over two workers. `y[:, 3]` has two parts with two rows each.
+2. It finds the values for each part. If they are on the same worker, nothing moves. If they are on another worker, they move as in [compute follows the weights](compute-follows-weights.md), section 4.2. If they are in the memory of the controller, only these values are sent.
+3. It sends one `UNARY` command with the operation `CAST` for each part. `in_view` and `out_view` describe the two layouts.
+
+A source that repeats values moves once, without the repetition. *Example:* `y[:, :4] = 0.5` makes a tensor with one element. This element moves, and the worker expands it.
+
+The CPU fallback uses the same way to write its result into a view.
+
+The old way through the controller stays for these cases:
+
+- The elements of the destination share memory with each other. *Example:* `x.expand(4, 3)` has four rows in the memory of one row.
+- One row of the destination is on two workers.
+- The destination has another type than its storage.
+
+### 3.2 Aliases
+
+The source and the destination can be two views of one storage. *Example:* `x[..., 1:] = x[..., :-1]`. The worker first makes a new tensor from the source, and then writes it. So the result does not depend on the order in which elements are written. The controller did the same before.
+
+A write changes the storage, so its replicas on other workers are dropped before and after the command, as for each other write.
+
+A shard can have a transposed layout in the memory of the worker. A view counts the elements in the normal order. The worker therefore changes the shard to the normal layout before it writes through a view.
+
+### 3.3 `fill_` and `zero_` on a slice
+
+`INPLACE_INIT` has a new field `view`. The worker fills only this part. `normal_` and `uniform_` on a slice still use the CPU, so that a seed on the controller gives the same values as before.
+
+These operations no longer wait for the queue to be empty. Each worker runs its commands in order, so the wait had no function.
+
+### 3.4 Embedding
+
+If the table is on one worker and the index is on the same worker, the command has `index_id` and `index_view`, as for `index_select`. The worker then checks the range of the index. An index that is out of range gives an error at the next synchronization, and not at the call.
+
+### 3.5 Layer norm and RMS norm
+
+The weight and the bias are named by ID when they are on the worker of the input. This applies to the forward and the backward commands.
+
+The controller must know the type of the mean and of the inverse deviation, which layer norm returns for the backward pass. For 16-bit inputs, this type depends on the device and on the type of the weight. *Example:* with `bfloat16`, the CPU returns `bfloat16`, and CUDA returns `float32`. The controller waited for the answer to learn it.
+
+Now the controller chooses the type: `float32` for a 16-bit input, and the type of the input in all other cases. The worker converts the two tensors to this type (`stat_dtype`). In the backward pass, the worker converts them to the type that its device needs. No value is lost, because `float32` contains all values of the 16-bit types.
+
+### 3.6 Attention mask
+
+If the mask has as many dimensions as the query and more than one row, each worker gets only the rows of its sequences. In all other cases, each worker gets the full mask. In both cases, the mask is named by ID if the worker has it. A mask that repeats one row, such as `mask.expand(8, 1, 64, 64)`, is sent as one row.
+
+### 3.7 New destination of a copy
+
+This applies when a tensor is pinned, as in [compute follows the weights](compute-follows-weights.md). PyTorch allocates the result of `x.float()` first and then copies into it. The new tensor was split over the workers, also if `x` was whole on one worker. It is now allocated again on the worker that runs the operation, as for `out=` arguments. This applies only to a tensor that no operation has used. *Example:* the mixture-of-experts code calls `inverse[order] = arange(n)` on a new tensor. All data now stays on one worker, so the next `histc` and `cumsum` do not wait.
+
+## 4. Compatibility
+
+The commands have new optional fields: `weight_id`, `weight_view`, `bias_id`, `bias_view`, `stat_dtype`, and `view`. The controller and the workers must have the same version, as for the earlier changes of the commands.
+
+`torch.native_layer_norm` on a 16-bit input now gives the mean and the inverse deviation in `float32` on all workers.
+
+## 5. Verification
+
+1. For each write in section 1, the result equals the CPU result, and the controller sends and reads no tensor data.
+2. Views of one storage, expanded sources, transposed shards, a source on another worker, and split tensors give the CPU result.
+3. Layer norm, RMS norm, and attention give the CPU results and gradients, for whole and for split tensors.
+4. An index out of range gives an error.
+5. Model families of `transformers` give the same tokens as the CPU, in `float32` and `bfloat16`.
