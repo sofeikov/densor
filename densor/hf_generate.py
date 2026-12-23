@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from .client import WorkerError
 from .enums import Backend
 from .logging_utils import get_logger
 from .replay import ReplayGuardError, StepReplay, TraceCache
@@ -23,6 +24,12 @@ _MAX_RECORD: int = 32
 _MAX_STEPS: int = 1 << 20
 # After this number of failed guards, a call runs from Python to its end.
 _MAX_RESTARTS: int = 3
+# Largest difference between logits that count as equal, relative to the largest logit.
+_SAME_LOGITS: float = 1e-4
+# A mask must change the logits this many times more, or its form cannot be tested.
+_CLEAR_EFFECT: float = 10.0
+# These errors do not show that a model rejects an input. The same step can work later.
+_WORKER_ERRORS: tuple[type[Exception], ...] = (WorkerError, OSError, EOFError, MemoryError, torch.OutOfMemoryError)
 # Traces of earlier calls for each model, and for each answer to "which windows are full?".
 _TRACES: weakref.WeakKeyDictionary[Any, dict[tuple[bool, ...], TraceCache]] = weakref.WeakKeyDictionary()
 # Hooks from these packages do the same operations for each new token.
@@ -39,7 +46,8 @@ def whole_batches(model: torch.nn.Module) -> AbstractContextManager[None]:
 
     densor splits a new tensor with several rows over all workers. If each weight is on one worker, as
     with a ``device_map``, each layer must then collect the rows again. In this context, the rows stay
-    together on the worker of the current layer. It also works for training.
+    together on the worker of the current layer. The rule also applies to a backward pass that starts in
+    this context.
 
     Args:
         model: Model on densor workers.
@@ -301,48 +309,79 @@ class _ModelStep:
         first = not getattr(config, "is_assistant", False)
         return self.read(self.model._prefill(self.input_ids, config, self.kwargs, is_first_iteration=first))
 
-    def keep_mask(self) -> bool:
+    def keep_mask(self) -> str | None:
         """Keep the attention mask of a batch with padding on a worker during the next steps.
 
         ``transformers`` reads a 2D mask in Python in each step, and its size changes. It does not read a
-        4D mask. This method checks that the model gives the same logits with both masks.
+        4D mask. The first call for a model tests that the model gives the same logits with both masks.
 
         Returns:
-            Whether the model accepts a 4D mask. If not, the steps use the 2D mask.
+            Reason why the steps must use the 2D mask, or ``None`` if they use the 4D mask.
         """
         weight = next(p for p in self.model.parameters() if p.is_floating_point())
         key = (str(getattr(self.model.config, "_attn_implementation", "")), weight.dtype)
         known = _MASK_TYPES.setdefault(self.model, {})
         if key not in known:
-            accepted = None
-            wanted = self._try_mask(None, weight.device)
-            limit = 1e-4 * float(wanted.nan_to_num(posinf=0.0, neginf=0.0).abs().max())
-            for dtype in (torch.bool, weight.dtype):
-                try:
-                    found = self._try_mask(dtype, weight.device)
-                except Exception as exc:
-                    logger.debug("The model does not accept a 4D mask of the type %s: %s", dtype, exc)
-                    continue
-                if torch.allclose(found, wanted, rtol=0.0, atol=limit):
-                    accepted = dtype
-                    break
-            known[key] = accepted
+            try:
+                dtype, clear = self._find_mask_type(weight)
+            except _WORKER_ERRORS as exc:
+                return f"the test of a 4D attention mask failed: {str(exc).partition(chr(10))[0]}"
+            if not clear:
+                return "the attention mask has almost no effect on the logits of this prompt, so densor cannot test a 4D attention mask"
+            known[key] = dtype
         dtype = known[key]
-        self.padding = None if dtype is None else self._make_padding(dtype, weight.device)
-        return dtype is not None
+        if dtype is None:
+            return "the model does not accept a 4D attention mask"
+        self.padding = self._make_padding(dtype, weight.device)
+        return None
 
-    def _make_padding(self, dtype: torch.dtype, device: torch.device) -> _Padding:
+    def _find_mask_type(self, weight: torch.Tensor) -> tuple[torch.dtype | None, bool]:
+        """Find the type of the 4D mask that gives the logits of the 2D mask.
+
+        The padding of the batch can be too small to change the logits. So the test also hides the first
+        half of the tokens of each row.
+
+        Args:
+            weight: Weight of the model.
+
+        Returns:
+            Type, or ``None`` if the model accepts no 4D mask, and whether the mask changes the logits
+            enough for a clear answer.
+        """
+        # The model arguments already have the column of the next token, which stays visible.
+        mask = self.kwargs["attention_mask"].cpu()
+        seen = mask[:, :-1].bool()
+        half = seen.cumsum(-1) > seen.sum(-1, keepdim=True) // 2
+        hidden = torch.cat([seen & half, mask[:, -1:].bool()], dim=-1).to(mask.dtype)
+        wanted = self._try_mask(hidden)
+        limit = _SAME_LOGITS * float(wanted.abs().max())
+        for dtype in (torch.bool, weight.dtype):
+            try:
+                found = self._try_mask(hidden, dtype, weight.device)
+            except _WORKER_ERRORS:
+                raise
+            except Exception as exc:
+                logger.debug("The model does not accept a 4D mask of the type %s: %s", dtype, exc)
+                continue
+            if float((found - wanted).abs().max()) <= limit:
+                every = self._try_mask(hidden, dtype, weight.device, hide=False)
+                return dtype, float((every - found).abs().max()) > _CLEAR_EFFECT * limit
+        return None, True
+
+    def _make_padding(self, dtype: torch.dtype, device: torch.device, hide: bool = True) -> _Padding:
         """Create the 4D mask and the positions of the cached tokens.
 
         Args:
             dtype: ``bool`` for ``True`` at each token, or a floating type for a value that is added to the scores.
             device: Device of the model.
+            hide: Whether the 4D mask hides the padding. The positions are the same in both cases.
 
         Returns:
             Tensors on the workers.
         """
         # The model arguments already have the column of the next token.
         seen = self.kwargs["attention_mask"].cpu().bool()[:, None, None, :-1]
+        seen = seen if hide else torch.ones_like(seen)
         column = torch.ones(seen.shape[0], 1, 1, 1, dtype=torch.bool)
         if dtype != torch.bool:
             seen = torch.zeros(seen.shape, dtype=dtype).masked_fill(~seen, torch.finfo(dtype).min)
@@ -353,23 +392,27 @@ class _ModelStep:
         position = None if position is None else position.to(device) - one
         return _Padding(seen.contiguous().to(device), column.to(device), position, one)
 
-    def _try_mask(self, dtype: torch.dtype | None, device: torch.device) -> torch.Tensor:
+    def _try_mask(
+        self, mask: torch.Tensor, dtype: torch.dtype | None = None, device: torch.device | None = None, hide: bool = True
+    ) -> torch.Tensor:
         """Run one step on a copy of the cache.
 
         Args:
-            dtype: Type of the 4D mask, or ``None`` for the 2D mask.
-            device: Device of the model.
+            mask: 2D mask with the column of the next token.
+            dtype: Type of the 4D mask, or ``None`` to use the 2D mask.
+            device: Device of the 4D mask.
+            hide: Whether the 4D mask hides the tokens that ``mask`` hides.
 
         Returns:
-            Logits ``[B, V]`` on the CPU.
+            Logits ``[B, V]`` on the CPU, with zero for values that are not finite.
         """
         step = copy.copy(self)
         cache = copy.copy(self.kwargs["cache"])
         cache.layers = _copy_layers(cache)
-        step.kwargs, step.worker_argmax = {**self.kwargs, "cache": cache}, False
-        if dtype is not None:
-            step.padding = self._make_padding(dtype, device)
-        return step(self.input_ids[:, -1:]).to(torch.float32)
+        step.kwargs, step.worker_argmax = {**self.kwargs, "cache": cache, "attention_mask": mask}, False
+        if dtype is not None and device is not None:
+            step.padding = step._make_padding(dtype, device, hide)
+        return step(self.input_ids[:, -1:]).to(torch.float32).nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
 
     def read(self, outputs: Any) -> torch.Tensor:
         """Update the model arguments and read the result of one model call.
@@ -437,9 +480,10 @@ class _Decoder:
         self.step: _ModelStep | None = None
         self.replay: StepReplay | None = None
         self.full: list[bool] = []
+        self.prepared: bool = False
 
     def start(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Run all tokens from Python, and prepare the replay of the next steps.
+        """Run all tokens from Python.
 
         Args:
             input_ids: Prompt, and the new tokens after a failed guard.
@@ -456,24 +500,37 @@ class _Decoder:
             if hasattr(config, "_mask_length"):
                 config = copy.copy(config)
                 config._mask_length += added
-        length = input_ids.shape[1] + self.earlier
         if kwargs.get("attention_mask") is not None:
             kwargs["attention_mask"] = kwargs["attention_mask"].cpu()
         self.step = step = _ModelStep(self.model, input_ids, kwargs, self.worker_argmax)
-        result = step.prefill(config)
-        self.replay = None
-        if kwargs.get("attention_mask") is not None and not step.keep_mask():
-            logger.warning("Each token runs from Python, because the batch has padding, and the model does not accept a 4D attention mask")
-        elif self.restarts <= _MAX_RESTARTS:
-            self.full = [count is not None and length >= count for count in _kept_tokens(self.cache)]
-            self.replay = StepReplay(
-                step,
-                max_record=_MAX_RECORD,
-                max_steps=max(1, self.max_length - input_ids.shape[1]) if self.max_length is not None else _MAX_STEPS,
-                max_calls=_calls_before_full(self.cache, length),
-                trace_cache=_trace_cache(self.model, self.cache, length),
-            )
-        return result
+        self.replay, self.prepared = None, False
+        return step.prefill(config)
+
+    def _prepare(self, step: _ModelStep) -> None:
+        """Prepare the replay of the next steps, if it is possible.
+
+        This runs before the first step and not after the prompt. The test of the mask runs the model for one
+        more token, and a call that ends after the prompt can have no position for it.
+
+        Args:
+            step: Step after the prompt.
+        """
+        self.prepared = True
+        if self.restarts > _MAX_RESTARTS:
+            return
+        if step.kwargs.get("attention_mask") is not None and (reason := step.keep_mask()) is not None:
+            logger.warning("Each token runs from Python, because the batch has padding, and %s", reason)
+            return
+        tokens = step.input_ids.shape[1]
+        length = tokens + self.earlier
+        self.full = [count is not None and length >= count for count in _kept_tokens(self.cache)]
+        self.replay = StepReplay(
+            step,
+            max_record=_MAX_RECORD,
+            max_steps=max(1, self.max_length - tokens) if self.max_length is not None else _MAX_STEPS,
+            max_calls=_calls_before_full(self.cache, length),
+            trace_cache=_trace_cache(self.model, self.cache, length),
+        )
 
     def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Run the model for the last token.
@@ -489,6 +546,8 @@ class _Decoder:
         """
         assert self.step is not None
         token = input_ids[:, -1:]
+        if not self.prepared:
+            self._prepare(self.step)
         if self.replay is None:
             return self.step(token)
         try:
