@@ -198,8 +198,11 @@ class BackoffPolicy:
         Returns:
             Delay duration in seconds with optional jitter applied.
         """
-        exp = max(0, int(attempt) - 1)
-        base = min(self.max_s, self.initial_s * (self.factor**exp))
+        try:
+            base = min(self.max_s, self.initial_s * float(self.factor) ** max(0, int(attempt) - 1))
+        except OverflowError:
+            # A client that failed very often leaves the range of a float.
+            base = self.max_s
         if self.jitter <= 0.0:
             return base
         generator = rng if rng is not None else random

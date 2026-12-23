@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import copy
+import gc
+import inspect
 import itertools
 import threading
 import time
 import unittest
+import weakref
 from typing import Any
 from unittest import mock
 
@@ -15,7 +18,7 @@ import torch.nn.functional as F
 
 import densor
 from densor.client import WorkerError
-from densor.enums import NodeEventKind, RpcCommand
+from densor.enums import Backend, NodeEventKind, RpcCommand
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
 from densor.p2p import is_link_failure
@@ -726,6 +729,128 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         self.assertEqual(other, [0])
         out.cpu()
         self.assertEqual(_worker_of(torch.empty(1, 4, device="densor:0")), 0)
+
+    def test_new_tensors_of_a_pinned_model_stay_whole(self) -> None:
+        """A model on one worker keeps its own tables there, and the rule ends with the call."""
+
+        class _Positions(torch.nn.Module):
+            """Layer that makes a table in each call."""
+
+            def __init__(self) -> None:
+                """Create the layer."""
+                super().__init__()
+                self.up: torch.nn.Linear = torch.nn.Linear(4, 4)
+                self.down: torch.nn.Linear = torch.nn.Linear(4, 4)
+                self.places: list[list[int]] = []
+
+            def forward(self, x: torch.Tensor, fail: bool = False) -> torch.Tensor:
+                """Add a table to the input, before and after a value is read."""
+                for layer in (self.up, self.down):
+                    table = torch.arange(64, device=x.device, dtype=x.dtype).view(16, 4)
+                    if table.device.type == Backend.DENSOR:
+                        self.places.append([s.worker_idx for s in densor.RUNTIME._get_entry(table).shards])
+                    x = layer(x) + table
+                    if x.sum().item() == 0 or fail:
+                        raise ValueError("stop")
+                return x
+
+        x = torch.randn(16, 4)
+        for device_map, wanted in (
+            ({"": "densor:worker:1"}, [[1], [1]]),
+            ({"up": "densor:worker:1", "down": "densor:worker:0"}, [[1], [1]]),
+        ):
+            model = _Positions()
+            want = model.to("cpu")(x)
+            placed = apply_heterogeneous_dispatch(copy.deepcopy(model), device_map)
+            torch.testing.assert_close(placed(x.to("densor:0")).cpu(), want)
+            self.assertEqual(placed.places, wanted)
+            with self.assertRaisesRegex(ValueError, "stop"):
+                placed(x.to("densor:0"), fail=True)
+            self.assertIsNone(densor.RUNTIME._whole_worker())
+            self.assertEqual(len(densor.RUNTIME._get_entry(torch.zeros(16, 4, device="densor:0")).shards), 2)
+
+    def test_layers_that_write_into_a_list(self) -> None:
+        """A cache and a counter that the layers change in place work with layers on two workers."""
+
+        class _Layer(torch.nn.Module):
+            """Layer that adds its input from the last call."""
+
+            def forward(self, x: torch.Tensor, cache: list[Any], place: list[int]) -> torch.Tensor:
+                """Read and replace one entry of the cache."""
+                before, cache[place[0]] = cache[place[0]], x
+                place[0] += 1
+                return x * 2 if before is None else x * 2 + before.to(x.device)
+
+        class _Net(torch.nn.Module):
+            """Model with a cache."""
+
+            _skip_keys: tuple[str, ...] = ("cache",)
+
+            def __init__(self) -> None:
+                """Create the layers."""
+                super().__init__()
+                self.first: torch.nn.Module = _Layer()
+                self.second: torch.nn.Module = _Layer()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                """Run two steps."""
+                cache: list[Any] = [None, None]
+                for _ in range(2):
+                    place = [0]
+                    x = self.second(self.first(x, cache=cache, place=place), cache=cache, place=place)
+                return x
+
+        x = torch.randn(4, 4)
+        model = apply_heterogeneous_dispatch(_Net(), {"first": "densor:worker:0", "second": "densor:worker:1"})
+        torch.testing.assert_close(model(x.to("densor:0")).cpu(), _Net()(x))
+        mixed = apply_heterogeneous_dispatch(_Net(), {"first": "densor:worker:0", "second": "cpu"})
+        torch.testing.assert_close(mixed(x.to("densor:0")).cpu(), _Net()(x))
+
+    def test_forward_function_of_a_pinned_model(self) -> None:
+        """The rule for new tensors ends after Ctrl-C, starts at the first layers, and keeps no model alive."""
+
+        class _Table(torch.nn.Module):
+            """Model that makes a table before its first layer."""
+
+            def __init__(self) -> None:
+                """Create the model."""
+                super().__init__()
+                self.up: torch.nn.Linear = torch.nn.Linear(4, 4)
+                self.down: torch.nn.Linear = torch.nn.Linear(4, 4)
+                self.places: list[int] = []
+                self.stop: bool = False
+
+            def forward(self, x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+                """Add a table to the input."""
+                if self.stop:
+                    raise KeyboardInterrupt
+                table = torch.zeros(16, 4, device=x.device)
+                self.places.append(_worker_of(table))
+                return self.down(self.up(x + table)) * scale
+
+        model: Any = apply_heterogeneous_dispatch(_Table(), {"up": "densor:worker:0", "down": "densor:worker:1"})
+        self.assertEqual(list(inspect.signature(model.forward).parameters), ["x", "scale"])
+        x = torch.randn(16, 4).to("densor:0")
+        for _ in range(3):
+            model(x)
+        self.assertEqual(model.places, [0, 0, 0])
+        other = copy.deepcopy(model)
+        other(x)
+        self.assertEqual((len(model.places), len(other.places)), (3, 4))
+        model.stop = True
+        with self.assertRaises(KeyboardInterrupt):
+            model(x)
+        self.assertIsNone(densor.RUNTIME._whole_worker())
+        gone = weakref.ref(model)
+        gc.disable()
+        try:
+            del model
+            self.assertIsNone(gone())
+        finally:
+            gc.enable()
+        apply_heterogeneous_dispatch(other, {"": "densor:worker:1"})
+        other(x)
+        self.assertEqual(other.places[-1], 1)
 
     def test_unpinned_tensors_keep_the_even_split(self) -> None:
         """Check that a cluster without pinned tensors does not use the alignment step."""
