@@ -317,7 +317,8 @@ def _shard_refs(value: Any, key: str = "") -> Iterator[tuple[str, int]]:
 def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     """Shorten the commands of a step without changing their results.
 
-    An ``ALLOC_EMPTY`` merges into the later command that replaces the shard. ``FREE`` commands are
+    An ``ALLOC_EMPTY`` merges into the later command that replaces the shard. This includes an
+    elementwise command that fills the shard in a transposed memory order. ``FREE`` commands are
     collected into groups. A group ends after a fixed number of shards or of other commands, so the
     memory that waits does not grow with the length of the step.
 
@@ -357,7 +358,7 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
             alloc = allocs.pop((c.worker, sid), None)
             if alloc is None:
                 continue
-            folded = fold_redundant_alloc(alloc.req, req)
+            folded = fold_redundant_alloc(alloc.req, req, whole_views=True)
             if folded is None:
                 out.append(alloc)
             else:

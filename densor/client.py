@@ -25,12 +25,13 @@ from .enums import (
     ClusterHealth,
     NodeEventKind,
     RpcCommand,
+    UnaryOp,
     WireCompression,
     WireDtype,
     WorkerStatus,
 )
 from .logging_utils import get_logger
-from .protocol import recv_frame_counted, send_frame_counted
+from .protocol import memory_order, recv_frame_counted, send_frame_counted
 from .resilience import (
     BackoffPolicy,
     KeepaliveConfig,
@@ -458,7 +459,9 @@ _SHARD_INPUT_KEYS: tuple[str, ...] = ("in_id", "a_id", "b_id", "bias_id", "src_i
 _ALLOC_META_KEYS: tuple[str, ...] = ("storage_id", "session_id", "owner_pid", "start", "end")
 
 
-def fold_redundant_alloc(alloc_req: dict[str, Any], req: dict[str, Any]) -> dict[str, Any] | None:
+def fold_redundant_alloc(
+    alloc_req: dict[str, Any], req: dict[str, Any], *, whole_views: bool = False
+) -> dict[str, Any] | None:
     """Merge an ``ALLOC_EMPTY`` into the next command when that command replaces the shard.
 
     PyTorch allocates an output tensor before each ``out=`` kernel. The worker stores the
@@ -467,6 +470,9 @@ def fold_redundant_alloc(alloc_req: dict[str, Any], req: dict[str, Any]) -> dict
     Args:
         alloc_req: Queued ``ALLOC_EMPTY`` request that has not been sent.
         req: Request that directly follows ``alloc_req`` in the same worker queue.
+        whole_views: Also merge an elementwise command that writes each element of the shard through a
+            view, for example in a transposed memory order. The result keeps its ``out_view``, and
+            only a replay segment can run it (:func:`densor.worker.replay.compile_kernel`).
 
     Returns:
         Copy of ``req`` that carries the metadata, shape, and dtype of ``alloc_req``, or
@@ -479,7 +485,14 @@ def fold_redundant_alloc(alloc_req: dict[str, Any], req: dict[str, Any]) -> dict
     sid = alloc_req.get("shard_id")
     if target_key is None or sid is None or req.get(target_key) != sid:
         return None
-    if req.get("inplace") or req.get("out_view") is not None:
+    if req.get("inplace"):
+        return None
+    if req.get("out_view") is not None and not (
+        whole_views
+        and req["cmd"] in (RpcCommand.UNARY, RpcCommand.BINARY)
+        and req.get("op") not in (UnaryOp.TRIL, UnaryOp.TRIU)
+        and memory_order(req["out_view"], alloc_req["shape"]) is not None
+    ):
         return None
     if any(req.get(key) == sid for key in _SHARD_INPUT_KEYS) or sid in req.get("in_ids", ()):
         return None

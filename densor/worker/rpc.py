@@ -345,15 +345,23 @@ class DensorWorker(
         Args:
             req: Failed request with ``alloc_shape`` and ``alloc_dtype``.
         """
+        try:
+            self._alloc_folded_output(req)
+        except Exception:
+            logger.exception("Worker %s could not restore the output shard of %s", self.name, req.get("cmd"))
+
+    def _alloc_folded_output(self, req: dict[str, Any]) -> None:
+        """Run the ``ALLOC_EMPTY`` that the controller merged into a command.
+
+        Args:
+            req: Request with ``alloc_shape`` and ``alloc_dtype``.
+        """
         sid = int(req["out_id"] if "out_id" in req else req["dst_id"])
         meta = {key: req[key] for key in ("storage_id", "session_id", "owner_pid", "start", "end") if key in req}
-        try:
-            with self.lock:
-                if sid not in self.store:
-                    alloc = {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": sid, "shape": req["alloc_shape"], "dtype": req["alloc_dtype"]}
-                    self._handle_command({**alloc, **meta}, b"")
-        except Exception:
-            logger.exception("Worker %s could not restore output shard %d", self.name, sid)
+        with self.lock:
+            if sid not in self.store:
+                alloc = {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": sid, "shape": req["alloc_shape"], "dtype": req["alloc_dtype"]}
+                self._handle_command({**alloc, **meta}, b"")
 
     def _handle_command(self, req: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
         """Dispatch a single decoded RPC request and return response header and payload.

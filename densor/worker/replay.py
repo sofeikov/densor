@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from ..enums import Backend, BinaryOp, MatmulOp, RpcCommand, UnaryOp
-from ..protocol import name_to_dtype
+from ..protocol import memory_order, name_to_dtype
 from .hardware import _is_oom_error
 from .matmul import matrix_product
 
@@ -68,10 +68,39 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
         handler must run the command.
     """
     cmd = req.get("cmd")
-    if cmd not in _OUTPUT_KEYS or req.get("inplace") or req.get("out_view") is not None or req.get("tier") is not None:
+    if cmd not in _OUTPUT_KEYS or req.get("inplace") or req.get("tier") is not None:
         return None
+    order: tuple[int, ...] | None = None
+    if req.get("out_view") is not None:
+        # fold_step merges such an allocation only into an elementwise command.
+        if req.get("alloc_shape") is None or not fixed("out_view"):
+            return None
+        order = memory_order(req["out_view"], req["alloc_shape"])
+        if order is None:
+            return None
+
+    def _in_memory_order(kernel: Kernel) -> Kernel:
+        """Give the bytes of the output the shape of the shard, because a later command can read it without a view."""
+        if order is None:
+            return kernel
+        out_shape = tuple(int(d) for d in req["alloc_shape"])
+        return lambda load: kernel(load).contiguous().view(out_shape)
 
     def _operand(id_key: str, view_key: str) -> Kernel:
+        """Build the lookup of one operand with its view, in the memory order of the output."""
+        operand = _viewed(id_key, view_key)
+        if order is None:
+            return operand
+        dims = order
+
+        def _permuted(load: Load) -> torch.Tensor:
+            """Reorder the dimensions. A 0-D operand stays 0-D, because this controls the type of the result."""
+            x = operand(load)
+            return x[(None,) * (len(dims) - x.ndim)].permute(dims) if x.ndim else x
+
+        return _permuted
+
+    def _viewed(id_key: str, view_key: str) -> Kernel:
         """Build the lookup of one operand and its view."""
         view = req.get(view_key)
         if not view or view.get("shape") is None:
@@ -97,7 +126,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
     if cmd == RpcCommand.UNARY:
         x = _operand("in_id", "in_view")
         unary_op = UnaryOp(req["op"])
-        return lambda load: worker._exec_unary_op(unary_op, x(load), req)
+        return _in_memory_order(lambda load: worker._exec_unary_op(unary_op, x(load), req))
     if cmd == RpcCommand.REDUCE_TO_SHARD:
         x = _operand("in_id", "in_view")
         return lambda load: worker._run_reduce_op(x(load), req)
@@ -129,7 +158,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
                 rhs = rhs.clone() if rhs.ndim == 0 else rhs
             return worker._exec_binary_op(binary_op, lhs, rhs, req)
 
-        return _binary
+        return _in_memory_order(_binary)
     if cmd == RpcCommand.MM:
         mm_op = MatmulOp(req.get("op", MatmulOp.MM))
         if req.get("b_id") is None or mm_op not in (MatmulOp.MM, MatmulOp.ADDMM):
@@ -348,6 +377,8 @@ class ReplayTrace:
                     moved = temporary.pop(sid, None)
                     if moved is not None:
                         worker._store_shard_locked(sid, moved, {"session_id": self.session_id}, protect={sid})
+            if req.get("out_view") is not None and "alloc_shape" in req:
+                worker._alloc_folded_output(req)
             data = command.fixed
             if command.source is not None:
                 kind, slot = command.source
