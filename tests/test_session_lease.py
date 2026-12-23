@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import itertools
 import json
 import os
 import signal
@@ -21,6 +22,8 @@ import densor
 from densor.client import ClusterClient, WorkerClient
 from densor.dashboard.state import DashboardState
 from densor.enums import SESSION_COMMANDS, Backend, RpcCommand
+from densor.judge.cluster import LocalCluster
+from densor.runtime.core import _first_shard_id
 from densor.worker import DensorWorker, _serve_client
 
 
@@ -521,6 +524,48 @@ time.sleep(60)
             self.assertLessEqual(elapsed, 5.0)
         finally:
             _cleanup_proc(proc)
+
+
+_OTHER_CONTROLLER: str = """
+import sys, torch, densor
+x = torch.full((1000,), 2.0).to("densor:0")
+x.sum().cpu()
+print("ready", flush=True)
+sys.stdin.readline()
+print(x.cpu().unique().tolist(), flush=True)
+"""
+
+
+class SeveralControllersTests(unittest.TestCase):
+    """Two programs use the same worker at the same time."""
+
+    def test_each_controller_keeps_its_own_data(self) -> None:
+        """A new program does not overwrite the shards of a running one."""
+        with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+            # The other program is new, so this one also starts with new IDs.
+            densor.RUNTIME._shard_counter = itertools.count(_first_shard_id())
+            mine = torch.full((1000,), 1.0).to("densor:0")
+            mine.sum().cpu()
+            end = cluster.endpoints[0]
+            other = subprocess.Popen(
+                [sys.executable, "-c", _OTHER_CONTROLLER],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={**os.environ, "DENSOR_WORKERS": f"{end['name']}={end['host']}:{end['port']}"},
+            )
+            assert other.stdout is not None
+            self.assertEqual(other.stdout.readline().strip(), "ready")
+            self.assertEqual(mine.cpu().unique().tolist(), [1.0])
+            found, errors = other.communicate("\n", timeout=30)
+            self.assertEqual(found.strip(), "[2.0]", errors[-500:])
+
+    def test_ids_are_exact_in_javascript(self) -> None:
+        """The dashboard reads the IDs as numbers of JavaScript, which are exact up to 2**53."""
+        starts = {_first_shard_id() for _ in range(50)}
+        self.assertEqual(len(starts), 50)
+        self.assertTrue(all(1 <= start <= 1 << 52 for start in starts))
 
 
 if __name__ == "__main__":

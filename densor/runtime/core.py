@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import itertools
 import os
+import secrets
 import socket
 import threading
 import time
@@ -63,6 +64,19 @@ logger = get_logger(__name__)
 _WHOLE_KEY: str = "densor.whole_on"
 
 
+def _first_shard_id() -> int:
+    """Return a random start for the shard IDs of this controller.
+
+    A worker stores the shards of all controllers by their ID. If each controller started at 1, two of
+    them would overwrite the data of each other. The start is below 2**52, so JavaScript in the
+    dashboard still reads each ID exactly.
+
+    Returns:
+        First shard ID, at least 1.
+    """
+    return secrets.randbelow(1 << 52) + 1
+
+
 class _RuntimeCore:
     """Core state and lifecycle helpers for ``DensorRuntime``."""
 
@@ -70,7 +84,7 @@ class _RuntimeCore:
         """Initialize the global Densor runtime state, locks, and telemetry buffers."""
         self._lock: threading.RLock = threading.RLock()
         self._storages: dict[int, StorageEntry] = {}
-        self._shard_counter: itertools.count[int] = itertools.count(1)
+        self._shard_counter: itertools.count[int] = itertools.count(_first_shard_id())
         self._cluster: ClusterClient | None = None
         self._p2p_controller: p2p_mod.ControllerP2P | None = None
         self._p2p_fallback_count: int = 0
