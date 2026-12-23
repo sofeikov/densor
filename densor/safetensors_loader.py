@@ -3316,6 +3316,10 @@ def _from_pretrained_direct(
         config = copy.deepcopy(config)
         if hasattr(config, "quantization_config"):
             del config.quantization_config
+        # The steps make weights with the type of the model, and 32 bits would need twice the memory that the planner expects.
+        text = config.get_text_config() if callable(getattr(config, "get_text_config", None)) else config
+        stored = (getattr(part, name, None) for part in (config, text) for name in ("dtype", "torch_dtype"))
+        dtype_arg = dtype_arg or next((found for value in stored if (found := _parse_dtype_arg(value))), torch.bfloat16)
     if raw_dtype == "auto" and dtype_arg is None:
         config_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
         dtype_arg = _parse_dtype_arg(config_dtype)

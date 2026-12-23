@@ -50,6 +50,11 @@ _CHECKED_STEPS: int = 32
 _MIN_ACCEPTED: tuple[float, float] = (0.1, 0.3)
 # It guesses again if this number of tests in a row would have had at least one right guess for each test.
 _TESTS: int = 8
+# These inputs describe the text. Their length can differ from the length of the token IDs. *Example:* in a chat turn
+# with a filled cache, the IDs are only the new tokens, and the mask covers the whole text.
+_TEXT_INPUTS: frozenset[str] = frozenset(
+    {"input_ids", "attention_mask", "position_ids", "decoder_input_ids", "decoder_attention_mask", "decoder_position_ids"}
+)
 # Hooks from these packages do the same operations for each new token.
 _KNOWN_HOOKS: tuple[str, ...] = ("densor.", "transformers.")
 # Type of the 4D attention mask that a model accepts, or ``None``, for each attention kernel and weight type.
@@ -1109,7 +1114,7 @@ def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = 
             return value
         # The controller chooses the tokens, so values for each token are on the CPU. Other values, such as the
         # positions of the parts of an image, belong to an input on the workers.
-        if name.endswith(("_ids", "_mask")) and ids is not None and value.shape[:2] == ids.shape[:2]:
+        if ids is not None and (name in _TEXT_INPUTS or (name.endswith(("_ids", "_mask")) and value.shape[:2] == ids.shape[:2])):
             return value.cpu()
         return value.to(device) if device.type == Backend.DENSOR else value
 

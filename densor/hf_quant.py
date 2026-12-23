@@ -143,6 +143,19 @@ def _quant_config_to_dict(raw: Any) -> dict[str, Any]:
     return {k: v for k, v in vars(raw).items() if not k.startswith("_")}
 
 
+def _quant_method(cfg_dict: Mapping[str, Any]) -> str:
+    """Return the name of a quantized format.
+
+    Args:
+        cfg_dict: Quantization config. ``quant_method`` can be a text or a member of an enum of ``transformers``.
+
+    Returns:
+        Name in lower case, or an empty text if there is none.
+    """
+    raw = cfg_dict.get("quant_method")
+    return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
 def _parse_compute_dtype(raw: Any) -> torch.dtype | None:
     """Parse an optional bitsandbytes compute dtype value.
 
@@ -174,15 +187,17 @@ def resolve_dequantizer(config: Any, kwargs: Mapping[str, Any]) -> Any | None:
         kwargs: ``from_pretrained`` keyword arguments.
 
     Returns:
-        Quantizer, or ``None`` if densor knows the format, or if ``transformers`` cannot expand it.
+        Quantizer, or ``None`` if densor knows the format, if ``transformers`` cannot expand it, or if the caller
+        asks for another format than the one of the checkpoint.
     """
-    raw_cfg = kwargs.get("quantization_config")
-    if raw_cfg is None:
-        raw_cfg = getattr(config, "quantization_config", None)
-    if raw_cfg is None:
+    stored = getattr(config, "quantization_config", None)
+    if stored is None or kwargs.get("load_in_4bit") or kwargs.get("load_in_8bit"):
         return None
-    cfg_dict = _quant_config_to_dict(raw_cfg)
-    method = str(cfg_dict.get("quant_method") or "").strip().lower()
+    cfg_dict = _quant_config_to_dict(stored)
+    method = _quant_method(cfg_dict)
+    asked = kwargs.get("quantization_config")
+    if asked is not None and _quant_method(_quant_config_to_dict(asked)) != method:
+        return None
     if not method or method in _QUANT_METHOD_ALIASES:
         return None
     try:
@@ -234,7 +249,7 @@ def resolve_quant_spec(config: Any, kwargs: Mapping[str, Any]) -> QuantSpec | No
         else:
             raise ValueError(f"quantization_config is missing quant_method: {cfg_dict!r}")
     else:
-        method_key = str(raw_method).strip().lower()
+        method_key = _quant_method(cfg_dict)
         if method_key not in _QUANT_METHOD_ALIASES:
             supported = ", ".join(sorted({m.value for m in QuantMethod}))
             raise ValueError(

@@ -22,6 +22,18 @@ class ConversionPart:
     source_pattern: str
 
 
+def _expands(converter: Any) -> bool:
+    """Return whether an entry of the table makes plain weights from a quantized format.
+
+    Args:
+        converter: Entry of the table of ``transformers``.
+
+    Returns:
+        ``True`` if one of its steps comes from a quantizer.
+    """
+    return any(hasattr(step, "hf_quantizer") for step in getattr(converter, "operations", None) or ())
+
+
 @dataclass
 class TensorConversion:
     """A merge, split, or other operation that makes model tensors from checkpoint tensors.
@@ -104,7 +116,8 @@ class CheckpointNames:
         """Return the entries that ``save_pretrained`` must revert.
 
         An entry with a quantized result is not in the list. Quantized tensors cannot be merged,
-        so they keep their new names in the saved files.
+        so they keep their new names in the saved files. An entry that expands a quantized format is not
+        in the list either, because the model has plain weights now.
 
         Args:
             conversions: Conversions of the load.
@@ -117,7 +130,7 @@ class CheckpointNames:
         return [
             entry
             for entry in self.transforms or []
-            if getattr(entry, "was_used", lambda: True)() and not any(entry is other for other in quantized)
+            if getattr(entry, "was_used", lambda: True)() and not _expands(entry) and not any(entry is other for other in quantized)
         ]
 
     def renamed_metadata(
@@ -317,8 +330,7 @@ def convert_parts(
     quantized = [
         key for key, part in parts.items() if part.dtype in FP8_DTYPES or not part.is_floating_point()
     ]
-    # A step of a quantizer expands the parts itself.
-    expands = any(hasattr(step, "hf_quantizer") for step in getattr(conversion.converter, "operations", ()))
+    expands = _expands(conversion.converter)
     if quantized and not expands and expected.is_floating_point and expected not in FP8_DTYPES:
         raise ValueError(
             "densor cannot merge or split quantized checkpoint tensors: "

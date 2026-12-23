@@ -276,9 +276,9 @@ def prepare(case: Case, audio: Path) -> Prepared:
     size = torch.tensor([photo.size[::-1]])
 
     def _objects(output: Any) -> list[Any]:
-        """Return the labels and the boxes in whole pixels."""
+        """Return the labels as text, because a label must be equal, and the boxes in pixels."""
         found = processor.post_process_object_detection(output, target_sizes=size, threshold=0.4)[0]
-        return sorted([int(label), *box.round().int().tolist()] for label, box in zip(found["labels"], found["boxes"], strict=True))
+        return sorted([str(int(label)), *(round(float(edge), 2) for edge in box)] for label, box in zip(found["labels"], found["boxes"], strict=True))
 
     finish: dict[Task, Callable[[Any], Any]] = {
         Task.CLASSES: lambda o: o.logits[0].topk(5).indices.tolist(),
@@ -510,9 +510,10 @@ def generate_media(case: Case, mode: Mode, part: float, counts: Counter[str]) ->
         raise _PromptReadyError
 
     def _after(_module: torch.nn.Module, _args: Any, output: Any) -> None:
-        """Keep the result of the first step, and note the time."""
+        """Keep the result of the first step, and note the time when the step is ready."""
+        ready = _on_cpu(output)
         if not first:
-            first.update(_tensors(_on_cpu(output), "step 1"))
+            first.update(_tensors(ready, "step 1"))
         times.append(time.perf_counter())
 
     def _call() -> torch.Tensor:
@@ -699,8 +700,8 @@ def _write(out: Path, name: str, mode: Mode, record: dict[str, Any], tensors: di
     sys.stdout.flush()
 
 
-def error_of(found: dict[str, torch.Tensor], wanted: dict[str, torch.Tensor]) -> float:
-    """Return the largest relative error of all tensors.
+def errors_of(found: dict[str, torch.Tensor], wanted: dict[str, torch.Tensor]) -> dict[str, float]:
+    """Return the relative error of each tensor.
 
     The error of a tensor is the length of the difference, divided by the length of the reference. The largest
     single difference is no good measure: in 16 bits, one unusual value can differ by half in two correct programs.
@@ -710,19 +711,35 @@ def error_of(found: dict[str, torch.Tensor], wanted: dict[str, torch.Tensor]) ->
         wanted: Tensors of the reference.
 
     Returns:
-        Error, or infinity if the names, the shapes, or the infinite values differ.
+        Error of each name. It is infinite if a tensor is missing, or if the shapes or the infinite values differ.
     """
-    if found.keys() != wanted.keys():
-        return math.inf
-    largest = 0.0
-    for name, want in wanted.items():
-        have = found[name]
-        if have.shape != want.shape or not torch.equal(have.isfinite(), want.isfinite()):
-            return math.inf
+    errors = dict.fromkeys(found.keys() ^ wanted.keys(), math.inf)
+    for name in found.keys() & wanted.keys():
+        have, want = found[name], wanted[name]
         ok = want.isfinite()
+        same = have.shape == want.shape and torch.equal(have.isfinite(), ok)
+        if not same or not torch.equal(have[~ok].nan_to_num(nan=0.0), want[~ok].nan_to_num(nan=0.0)):
+            errors[name] = math.inf
+            continue
         length = float(want[ok].double().norm())
-        largest = max(largest, float((have[ok].double() - want[ok].double()).norm()) / (length or 1.0))
-    return largest
+        errors[name] = float((have[ok].double() - want[ok].double()).norm()) / (length or 1.0)
+    return errors
+
+
+def too_large(errors: dict[str, float], noise: dict[str, float]) -> list[str]:
+    """Return the tensors with a larger error than two correct programs have.
+
+    Each tensor has its own limit, so that a side output with much noise cannot hide an error of the main output.
+
+    Args:
+        errors: Error of each tensor of a mode.
+        noise: Error of each tensor of the second plain run.
+
+    Returns:
+        Names, the largest error first.
+    """
+    limits = {name: max(2 * noise.get(name, 0.0), _LIMIT) if math.isfinite(noise.get(name, 0.0)) else _LIMIT for name in errors}
+    return sorted((name for name, error in errors.items() if not error <= limits[name]), key=lambda name: -errors[name])
 
 
 def difference(found: Any, wanted: Any, task: Task) -> str:
@@ -740,7 +757,7 @@ def difference(found: Any, wanted: Any, task: Task) -> str:
         return next((text for a, b in zip(found, wanted, strict=True) if (text := difference(a, b, task))), "")
     if task in (Task.DETECTION, Task.SEGMENTATION, Task.DEPTH) and isinstance(found, int | float) and isinstance(wanted, int | float):
         room = {Task.DETECTION: 1.0, Task.SEGMENTATION: 0.002 * max(abs(wanted), 500), Task.DEPTH: 0.11}[task]
-        return "" if abs(found - wanted) <= room else f"{found} in place of {wanted}"
+        return "" if abs(found - wanted) < room else f"{found} in place of {wanted}"
     return "" if found == wanted else f"{found} in place of {wanted}"
 
 
@@ -774,8 +791,9 @@ def report(out: Annotated[Path, typer.Option(help="Directory with the results.")
             exact.append(f"| {label} | {case.task} | - | - | - | - | {failed.get(Mode.REFERENCE, 'no reference')} | - |")
             continue
         wanted = torch.load(out / f"{name}.{Mode.REFERENCE}.pt")
-        errors = {m: error_of(torch.load(out / f"{name}.{m}.pt"), wanted) for m in records if m != Mode.REFERENCE and m not in failed}
-        noise = errors.get(Mode.SECOND)
+        errors = {m: errors_of(torch.load(out / f"{name}.{m}.pt"), wanted) for m in records if m != Mode.REFERENCE and m not in failed}
+        noise = errors.get(Mode.SECOND, {})
+        shown_noise = f"{max(noise.values(), default=0.0):.1e}" if Mode.SECOND in errors else "-"
         first = records[Mode.REFERENCE]
         cells: list[str] = []
         notes = [f"{mode}: {reason}" for mode, reason in failed.items()]
@@ -784,18 +802,22 @@ def report(out: Annotated[Path, typer.Option(help="Directory with the results.")
                 cells += [] if mode == Mode.SECOND else ["FAILED" if mode in failed else "-"]
                 continue
             if mode != Mode.SECOND:
-                cells.append(f"{errors[mode]:.1e}{'' if errors[mode] <= max(2 * (noise or 0.0), _LIMIT) else ' HIGH'}")
+                high = too_large(errors[mode], noise)
+                cells.append(f"{max(errors[mode].values(), default=0.0):.1e}{' HIGH' if high else ''}")
+                notes += [f"{mode}: error of `{high[0]}` is {errors[mode][high[0]]:.1e}"] if high else []
             if text := difference(records[mode].get("result"), first.get("result"), case.task):
                 notes.append(f"{mode}: {text}")
             have, want = records[mode].get("tokens", []), first.get("tokens", [])
             if have != want:
                 same = next((at for at, (a, b) in enumerate(zip(have, want, strict=False)) if a != b), min(len(have), len(want)))
                 notes.append(f"{mode}: another token at {same}")
+        if not errors.keys() & {Mode.RTX, Mode.MAC, Mode.SPLIT} and not notes:
+            notes.append("not run")
         used = Counter[str]()
         for mode in (Mode.RTX, Mode.MAC, Mode.SPLIT):
             used |= Counter(records.get(mode, {}).get("fallbacks", {})) | Counter(records.get(mode, {}).get("generate_fallbacks", {}))
         shown = ", ".join(f"{op.removeprefix('aten::')} {n}" for op, n in used.most_common(4)) or "none"
-        exact.append(f"| {label} | {case.task} | {'-' if noise is None else f'{noise:.1e}'} | {' | '.join(cells)} | {'; '.join(notes) or 'equal'} | {shown} |")
+        exact.append(f"| {label} | {case.task} | {shown_noise} | {' | '.join(cells)} | {'; '.join(notes) or 'equal'} | {shown} |")
         shown_times = " | ".join(_seconds(records.get(mode)) for mode in (Mode.REFERENCE, Mode.RTX, Mode.MAC, Mode.SPLIT))
         times.append(f"| {label} | {shown_times} |")
     typer.echo("\n".join([*exact, "", *times]))

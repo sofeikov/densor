@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -22,9 +23,9 @@ from safetensors.torch import load_file, save_file
 
 import densor
 from densor import safetensors_loader
-from densor.enums import Backend
+from densor.enums import Backend, QuantMethod
 from densor.hf_conversion import resolve_checkpoint_names
-from densor.hf_quant import DensorFP8Linear, quantize_linear_to_fp8
+from densor.hf_quant import DensorFP8Linear, quantize_linear_to_fp8, resolve_dequantizer, resolve_quant_spec
 from densor.judge.cluster import LocalCluster
 from densor.safetensors_loader import _from_pretrained_direct, load_and_assign_into_model
 
@@ -454,6 +455,7 @@ class CheckpointConversionTests(unittest.TestCase):
                 """Create the layer."""
                 super().__init__()
                 self.config: Any = config
+                self.asked: dict[str, Any] = {}
                 self.up: torch.nn.Linear = torch.nn.Linear(4, 4, bias=False)
 
         auto: Any = ModuleType("transformers.quantizers.auto")
@@ -464,14 +466,42 @@ class CheckpointConversionTests(unittest.TestCase):
             sys.modules["transformers.conversion_mapping"].__dict__["get_model_conversion_mapping"] = _with_steps
             save_file({"up.weight_blocks": blocks, "up.weight_scales": scales}, root / "model.safetensors")
             config = SimpleNamespace(quantization_config={"quant_method": "tiny"})
-            with mock.patch.object(_Net, "_from_config", lambda config, **_: _Net(config), create=True):
+
+            def _create(config: Any, **asked: Any) -> _Net:
+                """Create the model, and remember the arguments."""
+                net = _Net(config)
+                net.asked = asked
+                return net
+
+            with mock.patch.object(_Net, "_from_config", _create, create=True):
                 model: Any = _from_pretrained_direct(_Net, root, config=config, device_map="densor:0")
-                torch.testing.assert_close(model.up.weight.detach().cpu(), blocks.float() * scales[:, None])
+                torch.testing.assert_close(model.up.weight.detach().cpu().float(), blocks.float() * scales[:, None])
                 self.assertFalse(hasattr(model.config, "quantization_config"))
                 self.assertTrue(hasattr(config, "quantization_config"))
+                # save_pretrained must not write the plain weight under the names of the old format.
+                self.assertEqual(model._weight_conversions, [])
+                self.assertEqual(model.asked["dtype"], torch.bfloat16)
+                for options in ({"load_in_4bit": True}, {"quantization_config": {"quant_method": "unknown"}}):
+                    with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Unsupported quant_method"):
+                        _from_pretrained_direct(_Net, root, config=config, device_map="densor:0", **options)
                 other = SimpleNamespace(quantization_config={"quant_method": "unknown"})
                 with self.assertRaisesRegex(ValueError, "Unsupported quant_method"):
                     _from_pretrained_direct(_Net, root, config=other, device_map="densor:0")
+
+    def test_format_as_a_member_of_an_enum(self) -> None:
+        """The config objects of ``transformers`` name the format with an enum. densor still uses its own layers."""
+
+        class _Method(str, Enum):  # noqa: UP042 - the text of a StrEnum member is its value, which hides the error
+            """Stand-in for ``QuantizationMethod``."""
+
+            FP8 = "fp8"
+
+        given = SimpleNamespace(quant_method=_Method.FP8)
+        for config, options in ((SimpleNamespace(), {"quantization_config": given}), (SimpleNamespace(quantization_config=given), {})):
+            self.assertIsNone(resolve_dequantizer(config, options))
+            spec = resolve_quant_spec(config, options)
+            assert spec is not None
+            self.assertEqual(spec.method, QuantMethod.FP8)
 
     def test_result_of_a_split_is_quantized_on_the_fly(self) -> None:
         """A projection that comes from a split gets the requested quantization.

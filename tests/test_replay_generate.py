@@ -1134,6 +1134,10 @@ class ReplayGenerateTests(unittest.TestCase):
             places = torch.zeros(3, 2, 2, dtype=torch.long)
             got = densor.generate(model, input_ids=ids, pixel_values=image, image_position_ids=places)
             self.assertEqual((got["input_ids"].device.type, got["image_position_ids"].device.type), ("cpu", Backend.DENSOR))
+            # These describe the text, also when they are longer than the token IDs.
+            longer = {name: torch.ones(1, 5, dtype=torch.long) for name in ("attention_mask", "decoder_input_ids")}
+            got = densor.generate(model, input_ids=ids, **longer)
+            self.assertEqual({got[name].device.type for name in ("input_ids", *longer)}, {"cpu"})
             got = densor.generate(model, pixel_values=image, attention_mask=ids, decoder_input_ids=ids)
             self.assertEqual({v.device.type for v in got.values() if isinstance(v, torch.Tensor)}, {Backend.DENSOR})
 

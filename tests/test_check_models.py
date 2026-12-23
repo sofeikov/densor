@@ -39,18 +39,32 @@ class CheckModelsTests(unittest.TestCase):
 
     def test_error(self) -> None:
         """The error is relative to the length of the reference, and other names, shapes, or infinite values never pass."""
-        want = {"a": torch.tensor([3.0, 4.0]), "b": torch.tensor([1.0, math.inf])}
-        self.assertEqual(check_models.error_of(want, want), 0.0)
-        self.assertAlmostEqual(check_models.error_of({**want, "a": torch.tensor([3.0, 4.5])}, want), 0.1)
-        wrong = (torch.tensor([3.0]), torch.tensor([3.0, math.nan]))
-        for found in ({"a": want["a"]}, *({**want, "a": value} for value in wrong)):
-            self.assertEqual(check_models.error_of(found, want), math.inf)
+        want = {"a": torch.tensor([3.0, 4.0]), "b": torch.tensor([1.0, -math.inf, math.nan])}
+        self.assertEqual(check_models.errors_of(want, want), {"a": 0.0, "b": 0.0})
+        self.assertAlmostEqual(check_models.errors_of({**want, "a": torch.tensor([3.0, 4.5])}, want)["a"], 0.1)
+        wrong = (
+            {"a": want["a"]},
+            {**want, "b": torch.ones(2)},
+            {**want, "b": torch.tensor([1.0, 2.0, math.nan])},
+            {**want, "b": torch.tensor([1.0, math.inf, math.nan])},
+            {**want, "b": torch.tensor([1.0, math.nan, math.nan])},
+        )
+        for found in wrong:
+            self.assertEqual(check_models.errors_of(found, want), {"a": 0.0, "b": math.inf})
+
+    def test_limit(self) -> None:
+        """Each tensor has its own limit, and a second run that is not comparable raises no limit."""
+        self.assertEqual(check_models.too_large({"side": 0.9, "main": 1e-3}, {"side": 0.5, "main": 5e-4}), [])
+        self.assertEqual(check_models.too_large({"side": 0.9, "main": 0.6}, {"side": 0.5, "main": 1e-6}), ["main"])
+        for value in (math.inf, math.nan, 0.5):
+            self.assertEqual(check_models.too_large({"main": value}, {"main": math.inf}), ["main"])
 
     def test_difference(self) -> None:
-        """A box can move by one pixel, but a label or a token must be equal."""
-        self.assertEqual(check_models.difference([["cat", 10.0]], [["cat", 10.9]], check_models.Task.DETECTION), "")
-        self.assertIn("in place of", check_models.difference([["cat", 10.0]], [["cat", 11.1]], check_models.Task.DETECTION))
-        self.assertIn("in place of", check_models.difference([["dog", 10.0]], [["cat", 10.0]], check_models.Task.DETECTION))
+        """A box can move by less than one pixel, but a label or a token must be equal."""
+        task = check_models.Task.DETECTION
+        self.assertEqual(check_models.difference([["17", 10.0]], [["17", 10.9]], task), "")
+        self.assertIn("in place of", check_models.difference([["17", 10.0]], [["17", 11.0]], task))
+        self.assertIn("in place of", check_models.difference([["18", 10.0]], [["17", 10.0]], task))
         self.assertIn("in place of", check_models.difference([5, 6], [5], check_models.Task.TEXT))
 
     def test_failed_run_is_in_the_report(self) -> None:
@@ -58,15 +72,17 @@ class CheckModelsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)
             for mode, value in (("reference", 1.0), ("rtx", 1.0), ("mac", 1.5)):
+                if mode == "rtx":
+                    self.assertIn("| - | - | - | not run |", self._row(out))
                 torch.save({"x": torch.tensor([value])}, out / f"t5-base.{mode}.pt")
                 (out / f"t5-base.{mode}.json").write_text(json.dumps({"case": "t5-base", "forward_s": [0.25], "result": [1]}))
             row = self._row(out)
-            self.assertIn("| 0.0e+00 | 5.0e-01 HIGH | - | equal |", row)
+            self.assertIn("| 0.0e+00 | 5.0e-01 HIGH | - | mac: error of `x` is 5.0e-01 |", row)
             with mock.patch.object(check_models, "prepare", side_effect=ValueError("no input\nmore")):
                 result = CliRunner().invoke(check_models.app, ["run", "t5-base", "rtx", "--out", folder])
             self.assertIsInstance(result.exception, ValueError)
             self.assertFalse((out / "t5-base.rtx.pt").exists())
-            self.assertIn("| FAILED | 5.0e-01 HIGH | - | rtx: ValueError: no input |", self._row(out))
+            self.assertIn("| FAILED | 5.0e-01 HIGH | - | rtx: ValueError: no input; mac:", self._row(out))
 
     def _row(self, out: Path) -> str:
         """Return the first line of the report for the checkpoint of the test.
