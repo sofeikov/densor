@@ -100,7 +100,7 @@ out = base_layer(x) + sum(scaling[a] * lora_B[a](lora_A[a](dropout[a](x))))
 
 For each adapted module, `load_lora_adapter` resolves placement from `device_map`, `model.hf_device_map`, or the base parameter's device and `RUNTIME.get_tensor_worker_idx(base_weight)`. If `model.layers.0.q_proj` is pinned to `densor:worker:0`, its `lora_A` and `lora_B` tensors are pinned to `densor:worker:0` via `load_safetensors(..., key_worker_map=...)`.
 
-Key normalization handles standard PEFT layouts (`base_model.model.<mod>.lora_A.weight`, `base_model.model.<mod>.lora_A.<adapter>.weight`, `<mod>.lora_A.weight`, and `modules_to_save`). `merge()` and `unmerge()` work on standard `nn.Linear` layers and raise `ValueError` on quantized base layers.
+Key normalization handles standard PEFT layouts (`base_model.model.<mod>.lora_A.weight`, `base_model.model.<mod>.lora_A.<adapter>.weight`, `<mod>.lora_A.weight`, and `modules_to_save`). Module names get the renames of transformers 5 ([checkpoint-conversion.md](checkpoint-conversion.md)). Adapter tensors that the model cannot use are in a warning and in `unexpected_keys`; if the model can use none of them, the load raises `ValueError`. `merge()` and `unmerge()` work on standard `nn.Linear` layers and raise `ValueError` on quantized base layers.
 
 The loader attaches helper attributes and methods to the model: `peft_config`, `active_adapters`, `set_adapter(name)`, `enable_adapters()`, `disable_adapters()`, `load_adapter(path, adapter_name=...)`, and `merge_and_unload()`.
 
@@ -155,7 +155,7 @@ Each tensor routes immediately to its target (`DENSOR`, `DENSOR_WORKER`, `CPU`, 
 ## 7. Concurrency, Error Propagation, and Backward Compatibility
 
 - **Zero-leak invariant:** any failure during header inspection, quantization, state assignment, adapter loading, finalization, or legacy streaming frees newly created worker shards, removes orphaned `RUNTIME._storages` entries, and closes any temporary `DensorDiskOffloadStore` directory.
-- **No unexpected CPU materialization:** unsupported options that still fail fast (`state_dict=`, `gguf_file=`, `weight_conversions=`, `_checkpoint_conversion_mapping`) raise `ValueError` before allocating shards.
+- **No unexpected CPU materialization:** unsupported options that still fail fast (`state_dict=`, `gguf_file=`, `weight_conversions=`, and `_checkpoint_conversion_mapping` when transformers has no mapping table) raise `ValueError` before allocating shards.
 - **Backward compatibility:**
   - `import densor` does not import or patch `transformers`, `accelerate`, or `peft`.
   - Uniform `device_map="densor:0"` takes the existing direct safetensors path with no forward hooks attached.
