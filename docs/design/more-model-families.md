@@ -141,6 +141,11 @@ Results of check 5, with 16 or 24 new tokens in each call. In all of these calls
 | Mamba, Mamba-2, Falcon-Mamba, Falcon-H1, Nemotron-H, Jamba, Bamba, LFM2, LFM2-MoE, Qwen3-Next, Zamba2, Granite MoE hybrid, OLMo hybrid | no | yes |
 | GPT-OSS, Ministral 3, MiMo-V2-Flash, PhiMoE, Apertus, XGLM, GPT-Neo, Falcon with ALiBi | no | yes |
 | RecurrentGemma | no | no, because its modules keep the state |
-| BLOOM, DiffLlama, DeepSeek-V3, GLM-4 MoE Lite, Kimi Linear, Qwen3.5, Gemma 3n, Gemma 4, DBRX | no | no, because the steps do not fit a trace |
+| BLOOM, DiffLlama, DeepSeek-V3, GLM-4 MoE Lite, Kimi Linear, Qwen3.5, Gemma 4 | no | yes, together with the rules in `local-data-stays-local.md` and `replay-counters.md` |
+| Gemma 3n, DBRX, JetMoE | no | no, because the steps do not fit a trace |
 
 Both columns come from the same script, with the code before and after this change. 52 families that replayed before still replay.
+
+The final code ran with 106 families. 101 of them give the tokens of the plain CPU model on two CPU workers, and 89 replay. The other 5 do not run: Llama 4 and DeepSeek-V2 need complex numbers, and xLSTM, Zamba, and Mistral 4 already fail in plain `transformers` in this setup.
+
+On two CUDA workers, 99 of the 101 families give the same tokens, and the same 89 replay. The greedy tokens of AFMoE and one sampled call of JetMoE differ from the CPU. For both models, the logits of densor are equal to the logits of plain PyTorch on CUDA in every bit, so the difference is between CUDA and the CPU.
