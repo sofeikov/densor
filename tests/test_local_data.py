@@ -346,6 +346,22 @@ def test_layer_norm_with_mixed_types(cluster: LocalCluster) -> None:
         torch.testing.assert_close(xd.grad.cpu(), x.grad)
 
 
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+def test_layer_norm_with_mixed_types_on_mps() -> None:
+    """The kernel of MPS stops the process for mixed types, so the worker calculates in 32 bits."""
+    weight, bias, x = torch.randn(8), torch.randn(8), torch.randn(2, 8).to(torch.bfloat16)
+    with LocalCluster(num_workers=1, device=Backend.MPS):
+        leaves = [[t.clone().requires_grad_() for t in (x, weight, bias)]]
+        leaves.append([t.to("densor:0").requires_grad_() for t in (x, weight, bias)])
+        for a, w, b in leaves:
+            out = F.layer_norm(a, (8,), w, b)
+            assert out.dtype == torch.bfloat16
+            out.float().pow(2).sum().backward()
+        for expected, found in zip(*leaves, strict=True):
+            assert expected.grad is not None and found.grad is not None and found.grad.dtype == expected.dtype
+            torch.testing.assert_close(found.grad.cpu(), expected.grad, rtol=0.02, atol=0.02)
+
+
 def test_rms_norm_gradient_of_small_16_bit_values(cluster: LocalCluster) -> None:
     """The backward pass uses the default epsilon of the forward pass.
 

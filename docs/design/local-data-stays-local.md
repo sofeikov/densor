@@ -81,6 +81,8 @@ A gradient that is not split like the input is first copied to the places of the
 
 A norm over all dimensions gives a mean and an inverse deviation with one row, although the input can have more rows. If all three are whole on one worker, the backward pass runs there and does not compare the rows. *Example:* `F.layer_norm(x, (4, 8))` with a gradient on another worker. The input with four rows and the mean with one row move to the worker of the gradient. The same is true for RMS norm.
 
+The CPU accepts a 16-bit input with 32-bit weights, but CUDA gives an error and MPS stops the process. For this case, a GPU worker calculates in `float32` and returns the result in the type of the input. *Example:* a `bfloat16` input with a `float32` weight gives a `bfloat16` result on each worker.
+
 ### 3.6 Attention mask
 
 If the mask has as many dimensions as the query and more than one row, each worker gets only the rows of its sequences. In all other cases, each worker gets the full mask. In both cases, the mask is named by ID if the worker has it. A mask that repeats one row, such as `mask.expand(8, 1, 64, 64)`, is sent as one row.

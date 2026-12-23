@@ -48,6 +48,21 @@ def _layer_norm_stat_dtype(device: str, *dtypes: torch.dtype | None) -> torch.dt
     return torch.ops.aten.native_layer_norm.default(x, [1], weight, bias, 1e-5)[1].dtype
 
 
+def _needs_wide_norm(x: torch.Tensor, *weights: torch.Tensor | None) -> bool:
+    """Return whether a layer norm must run in the type of its weights.
+
+    The CPU accepts a 16-bit input with 32-bit weights. CUDA gives an error, and MPS stops the process.
+
+    Args:
+        x: Input tensor.
+        *weights: Weight and bias. ``None`` stands for an absent operand.
+
+    Returns:
+        ``True`` on a GPU if a weight has another type than the input.
+    """
+    return x.device.type != Backend.CPU and any(w is not None and w.dtype != x.dtype for w in weights)
+
+
 class _WorkerCoreOpsMixin(_WorkerCore):
     """Core elementwise, reduction, shape/index, and norm/softmax op executors."""
 
@@ -672,7 +687,11 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             weight, offset = self._load_operand_locked("weight", req, payload, 0, x.device)
             bias, _ = self._load_operand_locked("bias", req, payload, offset, x.device)
             norm_shape = [int(d) for d in req["normalized_shape"]]
-            out, mean, rstd = torch.ops.aten.native_layer_norm.default(x, norm_shape, weight, bias, float(req["eps"]))
+            wide = _needs_wide_norm(x, weight, bias)
+            source, weight, bias = (t.float() if wide and t is not None else t for t in (x, weight, bias))
+            assert source is not None
+            out, mean, rstd = torch.ops.aten.native_layer_norm.default(source, norm_shape, weight, bias, float(req["eps"]))
+            out = out.to(x.dtype)
             stat_dtype = name_to_dtype(req["stat_dtype"]) if req.get("stat_dtype") else mean.dtype
             mean, rstd = mean.to(dtype=stat_dtype), rstd.to(dtype=stat_dtype)
             out_id = int(req["out_id"])
@@ -716,6 +735,13 @@ class _WorkerCoreOpsMixin(_WorkerCore):
                 rstd = self._shard_for_exec(ln_rstd_id, req.get("rstd_view"), target_dev=comp_dev, cpu_only=cpu_only)
                 weight, offset = self._load_operand_locked("weight", req, payload, 0, comp_dev)
                 bias, _ = self._load_operand_locked("bias", req, payload, offset, comp_dev)
+                if _needs_wide_norm(x, weight, bias):
+                    types = (x.dtype, *(t.dtype if t is not None else None for t in (weight, bias)))
+                    wide_weight, wide_bias = (t.float() if t is not None else None for t in (weight, bias))
+                    grads = torch.ops.aten.native_layer_norm_backward.default(
+                        grad_out.float(), x.float(), norm_shape, mean.float(), rstd.float(), wide_weight, wide_bias, mask
+                    )
+                    return tuple(g.to(dt) if g is not None and dt is not None else g for g, dt in zip(grads, types, strict=True))
                 stat_dtype = _layer_norm_stat_dtype(
                     comp_dev.type, x.dtype, *(t.dtype if t is not None else None for t in (weight, bias))
                 )
