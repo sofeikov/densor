@@ -17,7 +17,6 @@ from ..logging_utils import get_logger
 from ..protocol import (
     FP8_DTYPES,
     dtype_to_name,
-    name_to_dtype,
     normalize_dtype,
     pack_tensor,
     unpack_tensor,
@@ -35,6 +34,65 @@ logger = get_logger(__name__)
 
 class _LlmOpsMixin(_ElementwiseOpsMixin):
     """Core Transformer and optimizer op handlers."""
+
+    def _worker_operands(
+        self,
+        name: str,
+        t: torch.Tensor | None,
+        views: list[dict[str, Any]],
+        *,
+        by_row: bool = False,
+    ) -> list[tuple[dict[str, Any], bytes]]:
+        """Describe an operand for each worker, as a shard ID if the worker has it, and else with its values.
+
+        Args:
+            name: Prefix of the request fields, such as ``"weight"`` for ``weight_id``.
+            t: Operand (densor or CPU), or ``None`` if the operation has none.
+            views: Resolved shard views of the main input. One result belongs to each view.
+            by_row: Give each worker only the rows ``start`` to ``end`` of its view.
+
+        Returns:
+            Request fields and payload for each view.
+        """
+        if t is None:
+            return [({}, b"") for _ in views]
+        operands: list[tuple[dict[str, Any], bytes]] = []
+        cpu: torch.Tensor | None = None
+        raw = b""
+        for v in views:
+            rows = slice(int(v["start"]), int(v["end"])) if by_row else slice(None)
+            local = self._shard_on_worker(t[rows] if by_row else t, int(v["shard"].worker_idx))
+            if local is not None:
+                operands.append(({f"{name}_id": local["shard"].shard_id, f"{name}_view": local["view"]}, b""))
+                continue
+            if cpu is None:
+                cpu = self._gather_cpu_tensor(t) if _is_densor(t) else t.detach().to(Backend.CPU)
+            part = cpu[rows] if by_row else cpu
+            if by_row or not raw:
+                raw = pack_tensor(part)
+            fields = {f"{name}_shape": list(part.shape), f"{name}_dtype": dtype_to_name(part.dtype), f"{name}_nbytes": len(raw)}
+            operands.append((fields, raw))
+        return operands
+
+
+    def _mask_operands(
+        self, mask: torch.Tensor | None, q: torch.Tensor, q_views: list[dict[str, Any]]
+    ) -> list[tuple[dict[str, Any], bytes]]:
+        """Describe the attention mask for each worker, with only the rows of its queries.
+
+        Args:
+            mask: Optional attention mask (densor or CPU).
+            q: Query tensor.
+            q_views: Resolved shard views of ``q``.
+
+        Returns:
+            Request fields and payload for each view of ``q``.
+        """
+        by_row = mask is not None and mask.ndim == q.ndim and mask.shape[0] == q.shape[0]
+        if mask is not None and by_row and mask.stride(0) == 0:
+            mask, by_row = mask[:1], False
+        return self._worker_operands("mask", mask, q_views, by_row=by_row)
+
 
     def _handle_embedding(
         self,
@@ -65,12 +123,19 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
 
         idx_shape = tuple(int(d) for d in indices.shape)
         out_shape = (*idx_shape, int(weight.shape[1]))
-        idx_cpu = self._gather_cpu_tensor(indices) if _is_densor(indices) else indices.detach().to(Backend.CPU)
-        if idx_cpu.dtype not in (torch.int64, torch.int32):
-            idx_cpu = idx_cpu.to(torch.int64)
-        idx_flat = idx_cpu.reshape(-1)
-        _check_index_range(idx_flat, int(weight.shape[0]))
-        idx_raw = pack_tensor(idx_flat)
+        # An index on the worker of the table stays there, so the controller does not wait for it.
+        idx_local = self._shard_on_worker(indices, int(w_views[0]["shard"].worker_idx)) if len(w_views) == 1 else None
+        if indices.dtype not in (torch.int64, torch.int32):
+            idx_local = None
+        idx_raw = b""
+        idx_dtype = indices.dtype
+        if idx_local is None:
+            idx_cpu = self._gather_cpu_tensor(indices) if _is_densor(indices) else indices.detach().to(Backend.CPU)
+            if idx_cpu.dtype not in (torch.int64, torch.int32):
+                idx_cpu = idx_cpu.to(torch.int64)
+            _check_index_range(idx_cpu, int(weight.shape[0]))
+            idx_raw = pack_tensor(idx_cpu)
+            idx_dtype = idx_cpu.dtype
 
         # The result stays with the weight, so a table on one worker needs no transfer.
         if len(w_views) == 1:
@@ -83,7 +148,6 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     end=out_shape[0] if len(out_shape) >= 1 else 0,
                 )
             ]
-            idx_orig_raw = pack_tensor(idx_cpu)
             self._dispatch_rpc(
                 [
                     (
@@ -95,15 +159,16 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                             "padding_idx": int(padding_idx),
                             "in_id": sh.shard_id,
                             "out_id": out_shards[0].shard_id,
-                            "index_id": None,
-                            "index_shape": list(idx_cpu.shape),
-                            "index_dtype": dtype_to_name(idx_cpu.dtype),
+                            "index_id": idx_local["shard"].shard_id if idx_local is not None else None,
+                            "index_view": idx_local["view"] if idx_local is not None else None,
+                            "index_shape": list(idx_shape),
+                            "index_dtype": dtype_to_name(idx_dtype),
                             "session_id": self.session_id,
                             "owner_pid": os.getpid(),
                             "start": out_shards[0].start,
                             "end": out_shards[0].end,
                         },
-                        idx_orig_raw,
+                        idx_raw,
                     )
                 ],
                 fire_and_forget=True,
@@ -121,8 +186,8 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "row_end": v["end"],
                     "padding_idx": int(padding_idx),
                     "index_id": None,
-                    "index_shape": list(idx_flat.shape),
-                    "index_dtype": dtype_to_name(idx_flat.dtype),
+                    "index_shape": [indices.numel()],
+                    "index_dtype": dtype_to_name(idx_dtype),
                 },
                 idx_raw,
             )
@@ -337,27 +402,14 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
 
         in_shape = tuple(int(d) for d in input_t.shape)
         stat_shape = (*in_shape[:batch_ndim], *((1,) * len(norm_shape)))
-        w_raw = b""
-        w_shape: list[int] | None = None
-        w_dtype: str | None = None
-        if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
-            w_raw = pack_tensor(w_cpu)
-            w_shape = list(w_cpu.shape)
-            w_dtype = dtype_to_name(w_cpu.dtype)
-        b_raw = b""
-        b_shape: list[int] | None = None
-        b_dtype: str | None = None
-        if bias is not None:
-            b_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
-            b_raw = pack_tensor(b_cpu)
-            b_shape = list(b_cpu.shape)
-            b_dtype = dtype_to_name(b_cpu.dtype)
+        weights = self._worker_operands("weight", weight, views)
+        biases = self._worker_operands("bias", bias, views)
+        # The type that a kernel gives the statistics depends on its device, so the worker converts them.
+        stat_dtype = torch.float32 if input_t.dtype in (torch.float16, torch.bfloat16) else input_t.dtype
 
         out_shards = self._make_shards_from_views(views)
         mean_shards = self._make_shards_from_views(views)
         rstd_shards = self._make_shards_from_views(views)
-        payload = w_raw + b_raw
         owner_pid = os.getpid()
         items = [
             (
@@ -371,32 +423,24 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "rstd_id": rsh.shard_id,
                     "normalized_shape": norm_shape,
                     "eps": float(eps),
-                    "weight_shape": w_shape,
-                    "weight_dtype": w_dtype,
-                    "weight_nbytes": len(w_raw),
-                    "bias_shape": b_shape,
-                    "bias_dtype": b_dtype,
-                    "bias_nbytes": len(b_raw),
+                    **w_fields,
+                    **b_fields,
+                    "stat_dtype": dtype_to_name(stat_dtype),
                     "session_id": self.session_id,
                     "owner_pid": owner_pid,
                     "start": osh.start,
                     "end": osh.end,
                 },
-                payload,
+                w_raw + b_raw,
             )
-            for v, osh, msh, rsh in zip(views, out_shards, mean_shards, rstd_shards, strict=True)
+            for v, osh, msh, rsh, (w_fields, w_raw), (b_fields, b_raw) in zip(
+                views, out_shards, mean_shards, rstd_shards, weights, biases, strict=True
+            )
         ]
-        need_dtype_probe = input_t.dtype in (torch.float16, torch.bfloat16)
-        results = self._dispatch_rpc(items, fire_and_forget=not need_dtype_probe)
-        if need_dtype_probe:
-            mean_dt = name_to_dtype(str(results[0][0]["mean_dtype"]))
-            rstd_dt = name_to_dtype(str(results[0][0]["rstd_dtype"]))
-        else:
-            mean_dt = input_t.dtype
-            rstd_dt = input_t.dtype
+        self._dispatch_rpc(items, fire_and_forget=True)
         out_t = self._wrap_shards(in_shape, input_t.dtype, out_shards)
-        mean_t = self._wrap_shards(stat_shape, mean_dt, mean_shards)
-        rstd_t = self._wrap_shards(stat_shape, rstd_dt, rstd_shards)
+        mean_t = self._wrap_shards(stat_shape, stat_dtype, mean_shards)
+        rstd_t = self._wrap_shards(stat_shape, stat_dtype, rstd_shards)
         return out_t, mean_t, rstd_t
 
 
@@ -432,38 +476,23 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         x_views = self._resolve_shard_views(input_t)
         m_views = self._resolve_shard_views(mean)
         r_views = self._resolve_shard_views(rstd)
-        if g_views is None or x_views is None or m_views is None or r_views is None:
+        if x_views is None or m_views is None or r_views is None:
             return None
-        if not (
-            self._views_match_split(x_views, g_views)
-            and self._views_match_split(x_views, m_views)
-            and self._views_match_split(x_views, r_views)
-        ):
+        if not (self._views_match_split(x_views, m_views) and self._views_match_split(x_views, r_views)):
             return None
+        if g_views is None or not self._views_match_split(x_views, g_views):
+            shards = self._make_shards_from_views(x_views)
+            grad_out = self._handle_copy_from(grad_out, self._wrap_shards(tuple(grad_out.shape), grad_out.dtype, shards))
+            g_views = self._shards_to_views(shards)
 
         norm_shape = [int(d) for d in normalized_shape]
         mask = [bool(m) for m in output_mask]
         need_x, need_w, need_b = mask[0], mask[1] and weight is not None, mask[2] and bias is not None
 
-        w_raw = b""
-        w_shape: list[int] | None = None
-        w_dtype: str | None = None
-        if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
-            w_raw = pack_tensor(w_cpu)
-            w_shape = list(w_cpu.shape)
-            w_dtype = dtype_to_name(w_cpu.dtype)
-        b_raw = b""
-        b_shape: list[int] | None = None
-        b_dtype: str | None = None
-        if bias is not None:
-            b_cpu = self._gather_cpu_tensor(bias) if _is_densor(bias) else bias.detach().to(Backend.CPU)
-            b_raw = pack_tensor(b_cpu)
-            b_shape = list(b_cpu.shape)
-            b_dtype = dtype_to_name(b_cpu.dtype)
+        weights = self._worker_operands("weight", weight, x_views)
+        biases = self._worker_operands("bias", bias, x_views)
 
         gx_shards = self._make_shards_from_views(x_views) if need_x else None
-        payload = w_raw + b_raw
         owner_pid = os.getpid()
         items = [
             (
@@ -481,18 +510,14 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "grad_in_id": gx_shards[idx].shard_id if gx_shards is not None else None,
                     "normalized_shape": norm_shape,
                     "output_mask": [need_x, need_w, need_b],
-                    "weight_shape": w_shape,
-                    "weight_dtype": w_dtype,
-                    "weight_nbytes": len(w_raw),
-                    "bias_shape": b_shape,
-                    "bias_dtype": b_dtype,
-                    "bias_nbytes": len(b_raw),
+                    **weights[idx][0],
+                    **biases[idx][0],
                     "session_id": self.session_id,
                     "owner_pid": owner_pid,
                     "start": gx_shards[idx].start if gx_shards is not None else vx["start"],
                     "end": gx_shards[idx].end if gx_shards is not None else vx["end"],
                 },
-                payload,
+                weights[idx][1] + biases[idx][1],
             )
             for idx, (vg, vx, vm, vr) in enumerate(zip(g_views, x_views, m_views, r_views, strict=True))
         ]
@@ -558,14 +583,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         if batch_ndim < 0 or (len(views) > 1 and batch_ndim == 0):
             return False, None
 
-        w_raw = b""
-        w_shape: list[int] | None = None
-        w_dtype: str | None = None
-        if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
-            w_raw = pack_tensor(w_cpu)
-            w_shape = list(w_cpu.shape)
-            w_dtype = dtype_to_name(w_cpu.dtype)
+        weights = self._worker_operands("weight", weight, views)
 
         in_shape = tuple(int(d) for d in input_t.shape)
         out_shards = self._make_shards_from_views(views)
@@ -582,15 +600,13 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "rstd_id": rstd_shards[idx].shard_id if rstd_shards is not None else None,
                     "normalized_shape": norm_shape,
                     "eps": float(eps) if eps is not None else None,
-                    "weight_shape": w_shape,
-                    "weight_dtype": w_dtype,
-                    "weight_nbytes": len(w_raw),
+                    **weights[idx][0],
                     "session_id": self.session_id,
                     "owner_pid": owner_pid,
                     "start": out_shards[idx].start,
                     "end": out_shards[idx].end,
                 },
-                w_raw,
+                weights[idx][1],
             )
             for idx, v in enumerate(views)
         ]
@@ -636,14 +652,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         if not (self._views_match_split(x_views, g_views) and self._views_match_split(x_views, r_views)):
             return False, (None, None)
 
-        w_raw = b""
-        w_shape: list[int] | None = None
-        w_dtype: str | None = None
-        if weight is not None:
-            w_cpu = self._gather_cpu_tensor(weight) if _is_densor(weight) else weight.detach().to(Backend.CPU)
-            w_raw = pack_tensor(w_cpu)
-            w_shape = list(w_cpu.shape)
-            w_dtype = dtype_to_name(w_cpu.dtype)
+        weights = self._worker_operands("weight", weight, x_views)
 
         gx_shards = self._make_shards_from_views(x_views) if need_x else None
         need_w_eff = need_w and weight is not None
@@ -663,15 +672,13 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "normalized_shape": list(normalized_shape),
                     "need_x": need_x,
                     "need_w": need_w_eff,
-                    "weight_shape": w_shape,
-                    "weight_dtype": w_dtype,
-                    "weight_nbytes": len(w_raw),
+                    **weights[idx][0],
                     "session_id": self.session_id,
                     "owner_pid": owner_pid,
                     "start": gx_shards[idx].start if gx_shards is not None else vx["start"],
                     "end": gx_shards[idx].end if gx_shards is not None else vx["end"],
                 },
-                w_raw,
+                weights[idx][1],
             )
             for idx, (vg, vx, vr) in enumerate(zip(g_views, x_views, r_views, strict=True))
         ]
@@ -929,26 +936,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
             return False, None
         q_use, k_use, v_use, qv, kv, vv = aligned
 
-        mask_views: list[dict[str, Any]] | None = None
-        mask_raw = b""
-        mask_shape: list[int] | None = None
-        mask_dtype: str | None = None
-        if attn_mask is not None:
-            if _is_densor(attn_mask):
-                mv = self._resolve_shard_views(attn_mask)
-                if mv is not None and self._views_match_split(qv, mv):
-                    mask_views = mv
-                else:
-                    m_cpu = self._gather_cpu_tensor(attn_mask)
-                    mask_raw = pack_tensor(m_cpu)
-                    mask_shape = list(m_cpu.shape)
-                    mask_dtype = dtype_to_name(m_cpu.dtype)
-            else:
-                m_cpu = attn_mask.detach().to(Backend.CPU)
-                mask_raw = pack_tensor(m_cpu)
-                mask_shape = list(m_cpu.shape)
-                mask_dtype = dtype_to_name(m_cpu.dtype)
-
+        masks = self._mask_operands(attn_mask, q_use, qv)
         out_shape = (*tuple(int(d) for d in q_use.shape[:-1]), int(v_use.shape[-1]))
         out_shards = self._make_shards_from_views(qv)
         owner_pid = os.getpid()
@@ -963,11 +951,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "q_view": vq["view"],
                     "k_view": vk["view"],
                     "v_view": v_sh["view"],
-                    "mask_id": mask_views[idx]["shard"].shard_id if mask_views is not None else None,
-                    "mask_view": mask_views[idx]["view"] if mask_views is not None else None,
-                    "mask_shape": mask_shape,
-                    "mask_dtype": mask_dtype,
-                    "mask_nbytes": len(mask_raw),
+                    **masks[idx][0],
                     "out_id": out_shards[idx].shard_id,
                     "dropout_p": float(dropout_p),
                     "is_causal": bool(is_causal),
@@ -979,7 +963,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "start": out_shards[idx].start,
                     "end": out_shards[idx].end,
                 },
-                mask_raw,
+                masks[idx][1],
             )
             for idx, (vq, vk, v_sh) in enumerate(zip(qv, kv, vv, strict=True))
         ]
@@ -1035,26 +1019,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
             if gv is None or not self._views_match_split(qv, gv):
                 return False, (None, None, None)
 
-        mask_views: list[dict[str, Any]] | None = None
-        mask_raw = b""
-        mask_shape: list[int] | None = None
-        mask_dtype: str | None = None
-        if attn_mask is not None:
-            if _is_densor(attn_mask):
-                mv = self._resolve_shard_views(attn_mask)
-                if mv is not None and self._views_match_split(qv, mv):
-                    mask_views = mv
-                else:
-                    m_cpu = self._gather_cpu_tensor(attn_mask)
-                    mask_raw = pack_tensor(m_cpu)
-                    mask_shape = list(m_cpu.shape)
-                    mask_dtype = dtype_to_name(m_cpu.dtype)
-            else:
-                m_cpu = attn_mask.detach().to(Backend.CPU)
-                mask_raw = pack_tensor(m_cpu)
-                mask_shape = list(m_cpu.shape)
-                mask_dtype = dtype_to_name(m_cpu.dtype)
-
+        masks = self._mask_operands(attn_mask, q_use, qv)
         dq_shards = self._make_shards_from_views(qv) if need_q else None
         dk_shards = self._make_shards_from_views(kv) if need_k else None
         dv_shards = self._make_shards_from_views(vv) if need_v else None
@@ -1072,11 +1037,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "q_view": vq["view"],
                     "k_view": vk["view"],
                     "v_view": v_sh["view"],
-                    "mask_id": mask_views[idx]["shard"].shard_id if mask_views is not None else None,
-                    "mask_view": mask_views[idx]["view"] if mask_views is not None else None,
-                    "mask_shape": mask_shape,
-                    "mask_dtype": mask_dtype,
-                    "mask_nbytes": len(mask_raw),
+                    **masks[idx][0],
                     "dropout_p": float(dropout_p),
                     "is_causal": bool(is_causal),
                     "scale": float(scale) if scale is not None else None,
@@ -1093,7 +1054,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
                     "start": vq["start"],
                     "end": vq["end"],
                 },
-                mask_raw,
+                masks[idx][1],
             )
             for idx, (vg, vq, vk, v_sh) in enumerate(zip(gv, qv, kv, vv, strict=True))
         ]

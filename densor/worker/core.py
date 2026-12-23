@@ -1923,6 +1923,34 @@ class _WorkerCore:
         return self._unpack_payload_part(payload, offset, nbytes, shape, dtype_name, dest_dev)
 
 
+    def _load_operand_locked(
+        self, name: str, req: dict[str, Any], payload: bytes, offset: int, device: torch.device
+    ) -> tuple[torch.Tensor | None, int]:
+        """Load an optional operand that a request gives as a shard ID or as payload bytes.
+
+        Args:
+            name: Prefix of the request fields, such as ``"weight"`` for ``weight_id``.
+            req: Request dictionary.
+            payload: Binary RPC payload buffer.
+            offset: Current byte cursor within ``payload``.
+            device: Device that needs the operand.
+
+        Returns:
+            Tuple of ``(tensor_or_none, next_payload_offset)``.
+        """
+        return self._load_tensor_or_payload_locked(
+            req.get(f"{name}_id"),
+            req.get(f"{name}_view"),
+            payload,
+            offset,
+            int(req.get(f"{name}_nbytes", 0)),
+            req.get(f"{name}_shape"),
+            req.get(f"{name}_dtype"),
+            target_dev=device,
+            cpu_only=False,
+        )
+
+
     def _load_indices_locked(
         self,
         indices_spec: Sequence[dict[str, Any] | None],
