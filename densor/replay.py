@@ -1337,7 +1337,8 @@ class StepReplay:
                 its whole storage.
 
         Returns:
-            Tensor that stays valid after :meth:`close`. If the steps do not make this tensor, it is the same object.
+            Tensor on the same worker that stays valid after :meth:`close`. If the steps do not make this
+            tensor, it is the same object.
 
         Raises:
             ReplayError: If the replay is closed, or if a growing tensor is a part of a larger one.
@@ -1352,11 +1353,11 @@ class StepReplay:
         shards = [replace(shard, shard_id=shard.shard_id + moved) for shard in entry.shards]
         if growth == 0:
             whole = RUNTIME._wrap_shards(tuple(base), tensor.dtype, shards)
-            return whole.as_strided(size, tensor.stride(), tensor.storage_offset()).clone()
+            return RUNTIME.clone_in_place(whole.as_strided(size, tensor.stride(), tensor.storage_offset()))
         if size != base:
             raise ReplayError("A growing tensor must use its whole storage")
         base[dim] += growth * self._step
-        return RUNTIME._wrap_shards(tuple(base), tensor.dtype, shards).clone()
+        return RUNTIME.clone_in_place(RUNTIME._wrap_shards(tuple(base), tensor.dtype, shards))
 
     def close(self) -> None:
         """Remove the trace and free the shards that replay created. This can run more than once."""

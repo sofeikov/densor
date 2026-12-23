@@ -157,7 +157,7 @@ ids = densor.generate(model, ids, cache=cache, max_new_tokens=128)   # runs only
 
 Replay records after a prompt of any length, so a filled cache is no problem. The checks of the sliding window and of the rotary embedding count the cached tokens too. The caller can pass the whole sequence, or only the new tokens with the attention mask of the whole sequence.
 
-After replay, the Python cache does not have the tokens of the replayed steps. The workers have them. Each step makes the keys of a layer under a new shard ID, which grows by a constant (section 4.1 of [step trace replay](0009-step-trace-replay.md)). `StepReplay.latest()` uses this to find the keys of the last step. *Example:* the last recorded step made the keys as shard 1,040 with 12 tokens, and each step uses 50 shard IDs. After 6 replayed steps, the keys are shard 1,340 with 18 tokens. A copy of this shard goes into the Python cache, one tensor at a time.
+After replay, the Python cache does not have the tokens of the replayed steps. The workers have them. Each step makes the keys of a layer under a new shard ID, which grows by a constant (section 4.1 of [step trace replay](0009-step-trace-replay.md)). `StepReplay.latest()` uses this to find the keys of the last step. *Example:* the last recorded step made the keys as shard 1,040 with 12 tokens, and each step uses 50 shard IDs. After 6 replayed steps, the keys are shard 1,340 with 18 tokens. A copy of this shard goes into the Python cache, one tensor at a time. The copy stays on the worker of the layer. On another worker, each step of the next turn would move data between the workers for each layer.
 
 This happens when the caller passed the cache, or when `return_dict_in_generate=True` returns it. The cache then has all tokens except the last one, as in `transformers`.
 
@@ -244,6 +244,16 @@ The limits are exact. A result of 32 tokens replays, and a result of 33 tokens d
 Models that are split evenly over two workers run from Python. Seven small models (Mistral with windows of 200 and 4,096 tokens, Gemma 2, Gemma 3, Llama, Qwen3, and GPT-2) gave the tokens of the CPU model in 8 of 8 calls with 60 new tokens each.
 
 ### 8.2 Padding, changed values, and chat turns
+
+A model of 20.8 GB that does not fit on one device, with 10 layers on a Mac M1 Pro and 30 on an RTX 5070 Ti. Each call gives 32 new tokens. The batch has prompts of 400 and 280 tokens. The first call of a run is not in the ranges for the batch.
+
+| | Before | After |
+|---|---|---|
+| Batch of two prompts with padding | 17.7-22.6 s | 4.8-5.0 s |
+| First chat turn, 400 tokens | 7.5-8.0 s | 3.7-4.3 s |
+| Second chat turn, 30 new tokens | 6.5-6.6 s | 2.6-2.7 s |
+
+All tokens are equal before and after. The other results of this section are from small models on CPU workers.
 
 The table is from `transformers` 5.27.1 on two local CPU workers. The models have four layers and random weights. Each batch has four rows of 30 tokens with 0, 3, 6, and 9 padding tokens, and 24 new tokens. That is the prompt and 23 steps. All tokens are equal to plain `transformers` on the CPU: greedy, sampling with top-p, and sampling with logits. The returned logits and caches are equal too.
 

@@ -279,6 +279,9 @@ Sun Dec 13 19:31:48 2026
         <p>
           <strong>With faster small operations on the Mac:</strong> casts, joins, means, matrix products of few rows, and attention with a mask use Metal kernels. The same 20.8 GB model and split, 1,000 + 64 tokens, old and new worker in turns: each token went from <code>80&ndash;90 ms</code> to <code>68&ndash;75 ms</code>, and the whole call from <code>7.8&ndash;8.4 s</code> to <code>7.1&ndash;7.6 s</code>. Other programs used a part of the Mac CPU during the test. One of four prompts gave other tokens, because two tokens had neighbouring scores. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/mac-token-speed.md">the design</a>.
         </p>
+        <p>
+          <strong>With replay for padded batches and chat turns:</strong> the same 20.8 GB model and split, 32 new tokens for each call, equal tokens. A batch of two prompts with padding went from <code>17.7&ndash;22.6 s</code> to <code>4.8&ndash;5.0 s</code> in later calls. A first chat turn went from <code>7.5&ndash;8.0 s</code> to <code>3.7&ndash;4.3 s</code>, and a second turn from <code>6.5&ndash;6.6 s</code> to <code>2.6&ndash;2.7 s</code>. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-generate.md">the design</a>.
+        </p>
         <div class="table-wrap">
           <table>
             <thead>

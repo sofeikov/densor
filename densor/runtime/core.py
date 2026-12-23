@@ -874,6 +874,33 @@ class _RuntimeCore:
             torch._C._stash_obj_in_tls(_WHOLE_KEY, before)
 
 
+    def clone_in_place(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Copy a tensor on the worker that has it.
+
+        A new tensor usually goes to the worker of the last pinned operation. That is the wrong worker for
+        the cache of an earlier layer.
+
+        Args:
+            tensor: Densor tensor to copy.
+
+        Returns:
+            Copy on the same worker, or a normal copy if several workers have the tensor.
+        """
+        shards = self._get_entry(tensor).shards
+        if len(shards) != 1:
+            return tensor.clone()
+        worker = int(shards[0].worker_idx)
+        before = getattr(self._tls, "stage", None)
+        self._set_stage(worker)
+        try:
+            with self.whole_tensors(worker):
+                return tensor.clone()
+        finally:
+            if before is None:
+                del self._tls.stage
+            else:
+                self._tls.stage = before
+
     def _whole_worker(self) -> int | None:
         """Return the worker that :meth:`whole_tensors` set for this thread.
 

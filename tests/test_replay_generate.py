@@ -884,9 +884,12 @@ class ReplayGenerateTests(unittest.TestCase):
                         with torch.no_grad():
                             model(expected[:, :-1], _positions(full), wanted, attention_mask=None if mask is None else full)
                         self.assertEqual(cache.get_seq_length(), wanted.get_seq_length())
-                        for a, b in zip(cache.layers, wanted.layers, strict=True):
+                        for worker, (a, b) in enumerate(zip(cache.layers, wanted.layers, strict=True)):
                             torch.testing.assert_close(a.keys.cpu(), b.keys)
                             torch.testing.assert_close(a.values.cpu(), b.values)
+                            # On another worker, each later step would move data between the workers.
+                            shards = [sh for t in (a.keys, a.values) for sh in densor.RUNTIME._get_entry(t).shards]
+                            self.assertEqual({sh.worker_idx for sh in shards}, {worker})
                         ids = torch.cat([expected, text[:, 9 + 5 * turn : 14 + 5 * turn]], dim=1)
                         if mask is not None:
                             mask = torch.cat([full, torch.ones(2, 6, dtype=torch.long)], dim=1)
