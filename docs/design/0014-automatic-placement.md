@@ -243,16 +243,26 @@ Mixtral and Qwen3-MoE gave an error before the choice of experts stayed on the w
 
 These families have layers of different kinds. Small versions of them get a plan, with a configuration and with a model: Jamba, Bamba, Zamba2, Nemotron-H, Granite hybrid, LFM2, LFM2-MoE, Qwen3-Next, and OLMo-hybrid.
 
-For some models the planner runs the layers, but replay stops because an operation reads data on the controller. This is a gap of the runtime, and not of the planner:
+In a larger test, small versions of 106 families ran with two CPU workers and again with two CUDA workers. 92 of them get a plan. The others give one error with the reason:
 
-| Family | Operation that stops replay |
+| Families | Reason |
 |---|---|
-| DeepSeek-V3 | copy into a slice of a tensor |
-| Qwen3.5 | copy into a slice of a tensor, and a value of the position that Python reads |
-| Gemma 3n | copy into a slice, `repeat`, and `stack` |
-| Gemma 4 | the embedding reads its token numbers on the controller |
-| GPT-Neo | `where` with a mask that needs broadcasting |
-| RecurrentGemma | `baddbmm` |
+| DBRX, JetMoE, Gemma 3n, DeepSeek-V3.2, DeepSeek-V4, GLM MoE DSA, Qwen4, Qwen4-MoE | the steps do not fit one trace, so replay does not support them |
+| Llama 4, DeepSeek-V2 | densor has no complex numbers |
+| RWKV | the model changes the weights of layers that do not run in the test |
+| xLSTM, Zamba, Mistral 4 | the model already fails in plain `transformers` in this setup |
+
+Models with layers of different kinds also ran on real GPUs, an RTX 5070 Ti and a Mac M1 Pro. The models have 16 layers with a hidden size of 2,048, random weights, and 16-bit numbers. The prompt has 512 tokens. Each cell has the predicted and the measured time of one step in ms, for a number of layers on the Mac and on the RTX:
+
+| Model | 3 + 13 layers | 8 + 8 layers | 13 + 3 layers |
+|---|---|---|---|
+| Llama (one kind) | 17.1 / 15.6 | 20.4 / 21.0 | 23.7 / 25.2 |
+| LFM2 | 16.0 / 16.6 | 18.4 / 20.1 | 20.6 / 23.8 |
+| Falcon-H1 (one kind) | 30.3 / 33.1 | 37.5 / 38.6 | 44.6 / 44.8 |
+| Jamba | 37.1 / 41.4 | 46.6 / 51.9 | 54.4 / 60.5 |
+| Qwen3-Next | 54.0 / 61.3 | 77.2 / 83.5 | 98.5 / 96.4 |
+
+The largest difference is 13%, and the order of the splits is right for each model. The predicted prompt is longer than the fastest of three measured prompts: by about 150 ms for Llama (301 to 558 ms measured), and by 320 to 730 ms for Qwen3-Next (701 to 1,636 ms measured). The order of the splits is right here too.
 
 These assumptions remain:
 
