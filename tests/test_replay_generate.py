@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import importlib.util
@@ -285,6 +286,86 @@ class _FakeLM(torch.nn.Module):
         return inputs
 
 
+class LinearAttentionLayer:
+    """Cache of one layer with a state of fixed size, with the class name that ``transformers`` uses."""
+
+    def __init__(self) -> None:
+        """Create an empty layer."""
+        self.state: torch.Tensor | None = None
+
+
+class _StateLayer(torch.nn.Module):
+    """Recurrent layer that keeps its state in the cache, or in an attribute of the module."""
+
+    def __init__(self, dim: int, in_module: bool) -> None:
+        """Create the layer.
+
+        Args:
+            dim: Hidden size.
+            in_module: Whether the module keeps the state. Each step then replaces it.
+        """
+        super().__init__()
+        self.mix: torch.nn.Linear = torch.nn.Linear(dim, dim)
+        self.in_module: bool = in_module
+        self.state: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor, cache: Any, _mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Run the layer token by token.
+
+        Args:
+            x: Hidden state ``[B, S, D]``.
+            cache: Cache of this layer.
+            _mask: Not used.
+
+        Returns:
+            New hidden state.
+        """
+        old = cache.state
+        if old is not None and self.in_module:
+            old = self.state
+        state, rows = old, []
+        for row in x.unbind(1):
+            state = torch.tanh(self.mix(row if state is None else row + state))
+            rows.append(state)
+        assert state is not None
+        if self.in_module:
+            self.state = state
+        if cache.state is None:
+            cache.state = state.clone()
+        elif not self.in_module:
+            cache.state.copy_(state)
+        return x + torch.stack(rows, 1)
+
+
+class _StateLM(_FakeLM):
+    """Language model with recurrent layers."""
+
+    def __init__(self, in_module: bool) -> None:
+        """Create the model with fixed weights.
+
+        Args:
+            in_module: Whether the modules keep the state.
+        """
+        super().__init__()
+        self.layers = torch.nn.ModuleList(_StateLayer(16, in_module) for _ in range(2))
+
+
+class _StateCache:
+    """Cache with recurrent layers."""
+
+    def __init__(self) -> None:
+        """Create the cache for two layers."""
+        self.layers: list[Any] = [LinearAttentionLayer() for _ in range(2)]
+
+    def get_seq_length(self) -> int:
+        """Return the number of cached positions. The layers do not count them.
+
+        Returns:
+            Zero.
+        """
+        return 0
+
+
 class _Criteria(list[Any]):
     """Stopping criteria list."""
 
@@ -420,7 +501,7 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         config,
         streamer=options.get("streamer"),
         use_cache=True,
-        cache=_Cache(2, options.get("windows", ())) if cache is None else cache,
+        cache=cache if cache is not None else _StateCache() if isinstance(model, _StateLM) else _Cache(2, options.get("windows", ())),
         position_ids=_positions(torch.ones(prompt.shape[0], config._mask_length) if mask is None else mask)[:, -prompt.shape[1] :],
         attention_mask=mask,
     )
@@ -471,7 +552,8 @@ def _reference(
             seen = torch.ones(ids.shape, dtype=torch.long)
             if mask is not None:
                 seen[:, : mask.shape[1]] = mask
-            logits = model(ids, _positions(seen), _Cache(2, windows), attention_mask=None if mask is None else seen).logits
+            cache = _StateCache() if isinstance(model, _StateLM) else _Cache(2, windows)
+            logits = model(ids, _positions(seen), cache, attention_mask=None if mask is None else seen).logits
             scores = _Processors(processors)(ids, logits[:, -1])
             token = torch.multinomial(scores.softmax(-1), 1).squeeze(1) if do_sample else scores.argmax(-1)
             token = token * live if eos is not None else token
@@ -571,6 +653,28 @@ class ReplayGenerateTests(unittest.TestCase):
                         out = _run(placed, prompt, new, **options)
                         self.assertEqual(out.tolist(), _reference(model, prompt, new, **options).tolist())
                         self.assertLess(placed.calls, new - 1)
+
+    def test_recurrent_state(self) -> None:
+        """A state in the cache replays. A state that the modules replace runs each token from Python."""
+        prompt = torch.tensor([[5, 11, 2, 60, 7], [9, 3, 44, 1, 30]])
+        for workers in (1, 2):
+            with LocalCluster(num_workers=workers, device=Backend.CPU):
+                for in_module in (False, True):
+                    model = _StateLM(in_module)
+                    placed = _placed(model, workers)
+                    # The second call starts after the state of the first call.
+                    for ids in (prompt, prompt.flip(0)):
+                        with self.subTest(workers=workers, in_module=in_module):
+                            placed.calls = 0
+                            context = self.assertLogs("densor.hf_generate", "WARNING") if in_module else contextlib.nullcontext()
+                            with context as logs:
+                                out = _run(placed, ids, 16, do_sample=True)
+                            self.assertEqual(out.tolist(), _reference(model, ids, 16, do_sample=True).tolist())
+                            if logs is not None:
+                                self.assertEqual(len(logs.output), 1)
+                                self.assertEqual(placed.calls, 16)
+                            else:
+                                self.assertLess(placed.calls, 8)
 
     def test_later_calls_record_one_step(self) -> None:
         """A second call with another prompt records one step, and a changed model or batch stays correct."""

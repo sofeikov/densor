@@ -34,11 +34,16 @@ _WORKER_ERRORS: tuple[type[Exception], ...] = (WorkerError, OSError, EOFError, M
 _TRACES: weakref.WeakKeyDictionary[Any, dict[tuple[bool, ...], TraceCache]] = weakref.WeakKeyDictionary()
 # Hooks from these packages do the same operations for each new token.
 _KNOWN_HOOKS: tuple[str, ...] = ("densor.", "transformers.")
-_KNOWN_LAYERS: frozenset[str] = frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
+# A linear attention layer updates a state of fixed size in place.
+_KNOWN_LAYERS: frozenset[str] = frozenset(
+    {"DynamicLayer", "DynamicSlidingWindowLayer", "LinearAttentionLayer", "LinearAttentionAndFullAttentionLayer"}
+)
 # These layers hold only keys and values, and each update makes new tensors.
 _PLAIN_LAYERS: frozenset[str] = frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
 # Type of the 4D attention mask that a model accepts, or ``None``, for each attention kernel and weight type.
 _MASK_TYPES: weakref.WeakKeyDictionary[Any, dict[tuple[str, torch.dtype], torch.dtype | None]] = weakref.WeakKeyDictionary()
+# Whether a model puts new tensors into its modules in each step.
+_REPLACES_STATE: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
 
 
 def whole_batches(model: torch.nn.Module) -> AbstractContextManager[None]:
@@ -102,6 +107,39 @@ def _earlier_tokens(input_ids: torch.Tensor, config: Any, kwargs: dict[str, Any]
     mask = kwargs.get("attention_mask")
     length = mask.shape[1] if mask is not None else getattr(config, "_mask_length", -1)
     return 0 if length == input_ids.shape[1] else int(kwargs["cache"].get_seq_length())
+
+
+def _held_tensors(model: Any) -> dict[tuple[int, str, Any], torch.Tensor]:
+    """Collect the tensors that the modules of a model hold in attributes, lists, or dictionaries.
+
+    Args:
+        model: Model that generates.
+
+    Returns:
+        Tensors by module, attribute name, and position.
+    """
+    held: dict[tuple[int, str, Any], torch.Tensor] = {}
+    for module in model.modules():
+        for name, value in vars(module).items():
+            if isinstance(value, torch.Tensor):
+                held[id(module), name, None] = value
+            elif isinstance(value, (dict, list, tuple)):
+                items = value.items() if isinstance(value, dict) else enumerate(value)
+                held.update({(id(module), name, key): item for key, item in items if isinstance(item, torch.Tensor)})
+    return held
+
+
+def _replaced(before: dict[tuple[int, str, Any], torch.Tensor], after: dict[tuple[int, str, Any], torch.Tensor]) -> bool:
+    """Return whether the modules hold other tensors than before.
+
+    Args:
+        before: Result of :func:`_held_tensors` before a model call.
+        after: Result after the call.
+
+    Returns:
+        ``True`` if a tensor is new, gone, or replaced.
+    """
+    return after.keys() != before.keys() or any(after[key] is not tensor for key, tensor in before.items())
 
 
 def _calls_before_full(cache: Any, length: int) -> int | None:
@@ -296,6 +334,9 @@ class _ModelStep:
         self.kwargs: dict[str, Any] = kwargs
         self.worker_argmax: bool = worker_argmax
         self.padding: _Padding | None = None
+        # Whether a step puts new tensors into the modules. The first step finds it out.
+        self.replaces_state: bool | None = None
+        self.prompt_replaces_state: bool = False
 
     def prefill(self, config: Any) -> torch.Tensor:
         """Run the model for the prompt.
@@ -307,7 +348,10 @@ class _ModelStep:
             Same as :meth:`read`.
         """
         first = not getattr(config, "is_assistant", False)
-        return self.read(self.model._prefill(self.input_ids, config, self.kwargs, is_first_iteration=first))
+        held = _held_tensors(self.model)
+        result = self.read(self.model._prefill(self.input_ids, config, self.kwargs, is_first_iteration=first))
+        self.prompt_replaces_state = _replaced(held, _held_tensors(self.model))
+        return result
 
     def keep_mask(self) -> str | None:
         """Keep the attention mask of a batch with padding on a worker during the next steps.
@@ -443,7 +487,12 @@ class _ModelStep:
         inputs = self.model.prepare_inputs_for_generation(self.input_ids, next_sequence_length=1, **kwargs)
         if self.padding is not None:
             self.padding.add_token(inputs)
-        return self.read(self.model(**inputs, return_dict=True))
+        held = _held_tensors(self.model) if self.replaces_state is None else None
+        result = self.read(self.model(**inputs, return_dict=True))
+        if held is not None:
+            self.replaces_state = _replaced(held, _held_tensors(self.model))
+            _REPLACES_STATE[self.model] = self.replaces_state
+        return result
 
 
 class _Decoder:
@@ -518,6 +567,9 @@ class _Decoder:
         self.prepared = True
         if self.restarts > _MAX_RESTARTS:
             return
+        if step.kwargs.get("attention_mask") is not None and _REPLACES_STATE.get(self.model):
+            logger.warning("Each token runs from Python, because the modules of the model keep a state that is not in the cache")
+            return
         if step.kwargs.get("attention_mask") is not None and (reason := step.keep_mask()) is not None:
             logger.warning("Each token runs from Python, because the batch has padding, and %s", reason)
             return
@@ -546,12 +598,20 @@ class _Decoder:
         """
         assert self.step is not None
         token = input_ids[:, -1:]
+        if self.step.kwargs.get("attention_mask") is not None and self.step.prompt_replaces_state and self.model not in _REPLACES_STATE:
+            # The test of the mask runs the model, which can change a state in the modules. So find out first.
+            return self.step(token)
         if not self.prepared:
             self._prepare(self.step)
         if self.replay is None:
             return self.step(token)
         try:
-            return self.replay(token)
+            result = self.replay(token)
+            if self.step.replaces_state:
+                logger.warning("Each token runs from Python, because the modules of the model keep a state that is not in the cache")
+                self.close()
+                self.replay = None
+            return result
         except ReplayGuardError as exc:
             logger.warning("Replay stopped, because the model reads a value in Python that changed. The call runs its %d tokens again and goes on", input_ids.shape[1])
             logger.debug("Failed guard: %s", exc)

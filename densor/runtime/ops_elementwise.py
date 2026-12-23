@@ -33,6 +33,7 @@ from .config import (
     _BOOL_OUT_BINARY_OPS,
     _BOOL_OUT_UNARY_OPS,
     _FLOAT_ONLY_UNARY_OPS,
+    _NO_INTEGER_UNARY_OPS,
     _SCALAR_UNARY_OPS,
     ShardSpec,
     _check_index_range,
@@ -46,6 +47,30 @@ logger = get_logger(__name__)
 
 class _ElementwiseOpsMixin(_CollectivesOpsMixin):
     """Elementwise, reduction, and tensor-shaping op handlers."""
+
+    @staticmethod
+    def _promoted_operand(t: torch.Tensor, op: UnaryOp, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Cast an integer operand to the type in which PyTorch computes the operation.
+
+        For example, PyTorch computes ``torch.tensor([1, 2]) + 0.5`` in ``float32``.
+
+        Args:
+            t: Operand.
+            op: Worker ``UNARY`` operation enum.
+            kwargs: Parameters of the operation.
+
+        Returns:
+            ``t``, or a copy with another type.
+        """
+        if t.is_floating_point() or op in _NO_INTEGER_UNARY_OPS or kwargs.get("rounding_mode") is not None:
+            return t
+        dtype = t.dtype
+        if op in (UnaryOp.ADD_SCALAR, UnaryOp.SUB_SCALAR, UnaryOp.MUL_SCALAR, UnaryOp.DIV_SCALAR, UnaryOp.POW_SCALAR):
+            dtype = torch.result_type(t, kwargs["scalar"])
+        if op in _FLOAT_ONLY_UNARY_OPS and not dtype.is_floating_point:
+            dtype = torch.get_default_dtype()
+        return t.to(dtype)
+
 
     def _handle_unary(
         self,
@@ -69,6 +94,8 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         """
         if t.dtype in FP8_DTYPES and op != UnaryOp.CAST:
             return None
+        if not inplace:
+            t = self._promoted_operand(t, op, kwargs)
         views = self._resolve_shard_views(t)
         if views is None and not inplace:
             t = self._materialize_densor(t)
@@ -197,7 +224,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
             return None
         if small_views[0]["shard"].worker_idx != ref_views[0]["shard"].worker_idx:
             return None
-        if small.dtype != ref.dtype and op != BinaryOp.MASKED_FILL_SCALAR:
+        if small.dtype != ref.dtype and op != BinaryOp.MASKED_FILL_SCALAR and op not in _BINARY_DTYPE_ALIGN_OPS:
             return None
         if inplace and self._get_entry(ref).storage_id == self._get_entry(small).storage_id:
             return None
@@ -267,7 +294,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                 if op == BinaryOp.ADD:
                     return self._handle_unary(b, UnaryOp.ADD_SCALAR, inplace=False, out=out, scalar=a, alpha=alpha)
                 return self._handle_unary(b, _BINARY_TO_SCALAR_UNARY[op], inplace=False, out=out, scalar=a)
-            if op in (BinaryOp.SUB, BinaryOp.DIV, BinaryOp.FLOOR_DIVIDE, BinaryOp.REMAINDER):
+            if op in (BinaryOp.SUB, BinaryOp.DIV, BinaryOp.FLOOR_DIVIDE, BinaryOp.REMAINDER, BinaryOp.POW):
                 a_dt = (
                     b.dtype
                     if isinstance(a, (int, float)) and not isinstance(a, bool) and torch.result_type(b, a) == b.dtype
@@ -298,7 +325,8 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         if op == BinaryOp.REMAINDER and (a_dtype == torch.bool or b_dtype == torch.bool):
             return None
         if op == BinaryOp.DIV and not inplace and rounding_mode is None and not (a.is_floating_point() or b.is_floating_point()):
-            return None
+            a, b = a.to(torch.get_default_dtype()), b.to(torch.get_default_dtype())
+            a_dtype, b_dtype = a.dtype, b.dtype
         if op in (BinaryOp.ADD, BinaryOp.SUB) and isinstance(alpha, float) and not (a.is_floating_point() or b.is_floating_point()):
             return None
         if op == BinaryOp.SUB and a_dtype == torch.bool:
@@ -308,11 +336,6 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
             res_dtype = torch.bool
         elif op == BinaryOp.MASKED_FILL_SCALAR:
             res_dtype = a_dtype
-        elif op == BinaryOp.DIV:
-            if rounding_mode is not None:
-                res_dtype = torch.result_type(a, b)
-            else:
-                res_dtype = torch.promote_types(a_dtype, b_dtype) if (a.is_floating_point() or b.is_floating_point()) else torch.float32
         else:
             res_dtype = torch.result_type(a, b)
         if inplace and res_dtype != a_dtype:
@@ -496,8 +519,8 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
             try:
                 out_shape = tuple(int(d) for d in torch.broadcast_shapes(a_shape, b_shape))
             except RuntimeError:
-                out_shape = ()
-            if out_shape and len(out_shape) == len(a_shape) and out_shape[0] == a_shape[0] and (not inplace or out_shape == a_shape):
+                return None
+            if len(out_shape) == len(a_shape) and out_shape[:1] == a_shape[:1] and (not inplace or out_shape == a_shape):
                 a_entry = self._get_entry(a)
                 out_dt = res_dtype
                 if inplace:
@@ -569,8 +592,8 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
             try:
                 out_shape = tuple(int(d) for d in torch.broadcast_shapes(a_shape, b_shape))
             except RuntimeError:
-                out_shape = ()
-            if out_shape and len(out_shape) == len(b_shape) and out_shape[0] == b_shape[0]:
+                return None
+            if len(out_shape) == len(b_shape) and out_shape[:1] == b_shape[:1]:
                 b_entry = self._get_entry(b)
                 out_dt = res_dtype
                 if out is not None:
@@ -627,6 +650,27 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         return None
 
 
+    def _worker_broadcasts(
+        self, ref_views: list[dict[str, Any]], shape: tuple[int, ...], x: torch.Tensor, views: list[dict[str, Any]]
+    ) -> bool:
+        """Return whether each worker holds the part of an operand that its rows of the result need.
+
+        For example, a causal mask ``[1, 1, S, S]`` on the worker of the scores ``[B, H, S, S]`` stays there.
+
+        Args:
+            ref_views: Shard views that give the rows of each worker.
+            shape: Shape of the result.
+            x: Operand with a smaller shape.
+            views: Shard views of ``x``.
+
+        Returns:
+            ``True`` when the worker can broadcast the operand itself.
+        """
+        if len(ref_views) == len(views) == 1:
+            return int(ref_views[0]["shard"].worker_idx) == int(views[0]["shard"].worker_idx)
+        return x.ndim == len(shape) and int(x.shape[0]) == shape[0] and self._views_match_split(ref_views, views)
+
+
     def _handle_ternary(
         self,
         a: Any,
@@ -652,6 +696,12 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         Returns:
             Output densor tensor, or ``None`` if CPU fallback is needed.
         """
+        if op == TernaryOp.WHERE:
+            # A number has no type of its own, so it takes the type of the result.
+            if isinstance(b, (int, float)) and isinstance(c, torch.Tensor):
+                b = torch.tensor(b, dtype=torch.result_type(c, b))
+            elif isinstance(c, (int, float)) and isinstance(b, torch.Tensor):
+                c = torch.tensor(c, dtype=torch.result_type(b, c))
         ops = (a, b, c)
         if not any(_is_densor(x) for x in ops):
             return None
@@ -668,6 +718,10 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         )
         if inplace and res_dtype != a.dtype:
             return None
+        # An expanded dimension repeats one value, for example in the gradient of a sum. The worker repeats it.
+        compact = tuple(x[tuple(slice(0, 1 if st == 0 else None) for st in x.stride())] if 0 in x.stride() else x for x in ops)
+        if tuple(torch.broadcast_shapes(*(x.shape for x in compact))) == target_shape:
+            ops = compact
 
         resolved: list[list[dict[str, Any]] | None] = []
         ref_views: list[dict[str, Any]] | None = None
@@ -686,6 +740,12 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                     return None
 
         if ref_views is None:
+            # No operand has the shape of the result, so the largest one that can be expanded gives the layout.
+            for x in sorted(ops, key=torch.Tensor.numel, reverse=True):
+                ref_views = self._resolve_shard_views(x.expand(target_shape)) if _is_densor(x) else None
+                if ref_views is not None:
+                    break
+        if ref_views is None:
             return None
         if inplace and (not _is_densor(a) or not self._is_base_view(a, self._get_entry(a))):
             return None
@@ -693,7 +753,7 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
         per_op_payloads: list[tuple[bool, list[dict[str, Any]] | None, bytes, list[int] | None, str | None]] = []
         for idx_op, (x, vx) in enumerate(zip(ops, resolved, strict=True)):
             x_shape = tuple(int(d) for d in x.shape)
-            if vx is not None and x_shape == target_shape:
+            if vx is not None and (x_shape == target_shape or self._worker_broadcasts(ref_views, target_shape, x, vx)):
                 per_op_payloads.append((True, vx, b"", None, None))
             elif self._can_broadcast_small(target_shape, x):
                 x_cpu = self._gather_cpu_tensor(x) if _is_densor(x) else x.detach().to(Backend.CPU)
@@ -973,6 +1033,8 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                 res = stacked.amax()
             elif worker_op == ReduceOp.AMIN:
                 res = stacked.amin()
+            elif worker_op == ReduceOp.ANY:
+                res = stacked.any()
             else:
                 res = stacked.all()
             if op == ReduceOp.MEAN:
@@ -985,6 +1047,8 @@ class _ElementwiseOpsMixin(_CollectivesOpsMixin):
                 res = cat.amax(dim=0, keepdim=True)
             elif worker_op == ReduceOp.AMIN:
                 res = cat.amin(dim=0, keepdim=True)
+            elif worker_op == ReduceOp.ANY:
+                res = cat.any(dim=0, keepdim=True)
             else:
                 res = cat.all(dim=0, keepdim=True)
             if op == ReduceOp.MEAN:

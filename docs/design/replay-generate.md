@@ -178,7 +178,8 @@ The normal loop of `transformers` runs, with one warning that tells the reason, 
 - a batch with padding, if the model does not accept a 4D mask, if the test of the mask has no answer, or if a sliding window is full (section 4.3);
 - a sliding window that becomes full during the call (section 4.2);
 - a `longrope` or `dynamic` rotary embedding that changes its form during the call. *Example:* the border is 4,096 tokens, the prompt has 4,000 tokens, and the call can make 200 new tokens;
-- a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache. Section 4.5 has the rules for a cache that the caller passed;
+- a cache with other layers than the growing, sliding-window, and linear attention layers of `transformers`, such as a static cache. Section 4.5 has the rules for a cache that the caller passed;
+- modules that keep a state outside the cache, such as RecurrentGemma ([more model families](more-model-families.md), section 6). Here the loop of `densor.generate` runs, and calls the model from Python for each token;
 - `output_attentions` or `output_hidden_states`;
 - `inputs_embeds`;
 - inputs on densor together with logits processors, because these processors keep tensors on the device of the inputs. `densor.generate` moves the inputs to the CPU first.
