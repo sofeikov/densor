@@ -7,16 +7,20 @@ import copy
 import gc
 import importlib
 import inspect
+import itertools
 import math
+import re
 import statistics
 import time
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
 
+from .client import WorkerError
 from .enums import Backend, RpcCommand
 from .hf_placement import (
     _OFFLOAD_STORE_ATTR,
@@ -30,6 +34,7 @@ from .hf_placement import (
 )
 from .hf_quant import resolve_quant_spec
 from .logging_utils import get_logger
+from .p2p.controller import is_link_failure
 from .protocol import FP8_DTYPES, dtype_to_name
 from .replay import StepReplay
 from .runtime import RUNTIME
@@ -50,6 +55,13 @@ _MAX_RECORDED_STEPS: int = 12
 _MEASURED_STEPS: int = _MAX_RECORDED_STEPS + _WARM_STEPS + _TIMED_STEPS + 1
 _MAX_CACHE_TOKENS: int = 4096
 _MAX_TOKENS: int = 2048
+# More kinds of layers than this need too much time to measure.
+_MAX_KINDS: int = 6
+# Smaller singular values than this part of the largest one count as zero.
+_RANK_TOLERANCE: float = 1e-3
+# A worker sends the class and the text of its error.
+_MEMORY_ERROR: re.Pattern[str] = re.compile(r"\b\w*MemoryError\b|out of memory|can't allocate memory", re.IGNORECASE)
+_USE_A_MAP: str = 'Give a device_map in place of a plan, for example {"model.layers.0": "densor:worker:1", "": "densor:worker:0"}'
 
 
 @dataclass(frozen=True)
@@ -59,6 +71,10 @@ class ModelBlocks:
     For example, Qwen2 has the embedding in ``first``, one entry in ``layers`` for each decoder
     layer, and the norm and the head in ``last``. ``layer_windows`` has the most tokens that the
     cache of a layer keeps, or ``None`` for a layer that keeps all tokens. It can be empty.
+
+    ``layer_kinds`` has the number of the kind of each layer. Kind 0 has the most layers. For example, a
+    model with two Mamba layers and then one attention layer has ``(0, 0, 1)``. It is empty when all layers
+    are of one kind.
     """
 
     first: tuple[str, ...]
@@ -69,6 +85,18 @@ class ModelBlocks:
     last_bytes: int
     shared_bytes: int = 0
     layer_windows: tuple[int | None, ...] = ()
+    layer_kinds: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class LayerKind:
+    """Size of the layers of one kind, and of their cache for one token of one sequence.
+
+    A layer whose state does not grow with the sequence has a ``cache_token_bytes`` of 0.
+    """
+
+    layer_bytes: int
+    cache_token_bytes: int
 
 
 @dataclass(frozen=True)
@@ -78,6 +106,7 @@ class PromptCosts:
     ``message_ms`` is the time to move the hidden states of the prompt to the worker. ``step_bytes`` is
     the memory for the temporary tensors of the prompt. ``extra_bytes`` is the memory that the
     device holds in addition to the tensors, for example free parts of blocks of the CUDA allocator.
+    ``layer_ms`` is for kind 0, and ``other_layer_ms`` is for the kinds 1, 2, and so on.
     """
 
     stage_ms: float
@@ -86,6 +115,7 @@ class PromptCosts:
     message_ms: float
     step_bytes: int = 0
     extra_bytes: int = 0
+    other_layer_ms: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -96,6 +126,9 @@ class WorkerCosts:
     each token in the cache. ``step_bytes``
     and ``step_token_bytes`` give the memory for the temporary tensors of a step, which grows with the
     number of tokens in the cache.
+
+    ``layer_ms`` and ``layer_token_ms`` are for the most common kind of layer. ``other_layer_ms`` and
+    ``other_layer_token_ms`` are for the kinds 1, 2, and so on.
 
     ``excludes`` has the workers that use the same physical memory. A plan uses only one of them.
     ``prompt`` has the costs of a prompt, if they were measured.
@@ -114,6 +147,8 @@ class WorkerCosts:
     step_token_bytes: float = 0.0
     excludes: tuple[int, ...] = ()
     prompt: PromptCosts | None = None
+    other_layer_ms: tuple[float, ...] = ()
+    other_layer_token_ms: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,31 +188,37 @@ class StageSample:
     """Measured stage of a short test model.
 
     ``tokens`` is the length of the cache, and ``step_bytes`` is the memory for temporary tensors.
+    ``layers`` is the number of layers of kind 0, and ``other_layers`` has those of the kinds 1, 2, and so on.
+    A layer that is larger than the mean of its kind counts more. For example, two layers of kind 0 with 100
+    and 200 bytes and a mean of 100 bytes are ``layers=3.0``.
     """
 
     worker: int
-    layers: int
+    layers: float
     head: bool
     run_ms: float
     message_ms: float
     tokens: float = 0.0
     step_bytes: int = 0
+    other_layers: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
 class PromptSample:
     """Measured stage of a short test model for one prompt.
 
-    ``message_ms`` is ``None`` for the first stage, because it gets only the token numbers.
+    ``message_ms`` is ``None`` for the first stage, because it gets only the token numbers. The layers are
+    counted as in :class:`StageSample`.
     """
 
     worker: int
-    layers: int
+    layers: float
     head: bool
     run_ms: float
     message_ms: float | None
     step_bytes: int = 0
     extra_bytes: int = 0
+    other_layers: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -212,7 +253,9 @@ class PlacementCosts:
 
     ``cache_token_bytes`` is the size of the key-value cache of one layer for one token of one
     sequence. ``batch_size`` is the batch size of the measurement. ``prompt_tokens`` is the length of
-    the measured prompt, or 0.
+    the measured prompt, or 0. ``reference_layer_bytes`` is the mean size of a layer. It and
+    ``cache_token_bytes`` are for the most common kind of layer, and ``other_kinds`` has the sizes of the
+    kinds 1, 2, and so on.
     """
 
     blocks: ModelBlocks
@@ -223,6 +266,40 @@ class PlacementCosts:
     samples: tuple[StageSample, ...] = field(default=(), repr=False)
     prompt_tokens: int = 0
     prompt_samples: tuple[PromptSample, ...] = field(default=(), repr=False)
+    other_kinds: tuple[LayerKind, ...] = ()
+
+    def _by_kind(self, start: int, stop: int, values: Sequence[float]) -> list[float]:
+        """Add the values of some layers for each kind of layer.
+
+        Args:
+            start: First layer.
+            stop: Layer after the last one.
+            values: Value of each layer from ``start`` to ``stop - 1``.
+
+        Returns:
+            Sum of each kind.
+        """
+        if not self.other_kinds:
+            return [sum(values)]
+        sums = [0.0] * (1 + len(self.other_kinds))
+        for kind, value in zip(self.blocks.layer_kinds[start:stop], values, strict=True):
+            sums[kind] += value
+        return sums
+
+    def _cache_bytes(self, start: int, stop: int, tokens: float) -> int:
+        """Return the size of the cache of some layers.
+
+        Args:
+            start: First layer.
+            stop: Layer after the last one.
+            tokens: Length of the sequence.
+
+        Returns:
+            Bytes for all sequences.
+        """
+        sizes = (self.cache_token_bytes, *(kind.cache_token_bytes for kind in self.other_kinds))
+        found = self._by_kind(start, stop, self._cached_tokens(start, stop, tokens))
+        return sum(int(count) * size for count, size in zip(found, sizes, strict=True)) * self.batch_size
 
     def _lengths(self, max_tokens: int | None, prompt_tokens: int, new_tokens: int | None) -> _Lengths:
         """Check the lengths that the caller wants.
@@ -296,25 +373,28 @@ class PlacementCosts:
         """
         blocks = self.blocks
         weights = sum(blocks.layer_bytes[start:stop])
-        size = weights / max(1, self.reference_layer_bytes)
+        sizes = (self.reference_layer_bytes, *(kind.layer_bytes for kind in self.other_kinds))
+        shares = _layer_shares(blocks, sizes, range(start, stop))
+        counts = self._by_kind(start, stop, shares)
         longest = self._cached_tokens(start, stop, tokens.longest)
-        cache = int(sum(longest)) * self.cache_token_bytes * self.batch_size
+        cache = self._cache_bytes(start, stop, tokens.longest)
         cache += costs.step_bytes + math.ceil(costs.step_token_bytes * max(longest, default=0))
         prompt_ms: float | None = None
         if tokens.new is not None and (prompt := costs.prompt) is not None:
-            prompt_cache = int(sum(self._cached_tokens(start, stop, tokens.prompt))) * self.cache_token_bytes
-            cache = max(cache, prompt_cache * self.batch_size + prompt.step_bytes)
-            prompt_ms = prompt.stage_ms + prompt.layer_ms * size
+            cache = max(cache, self._cache_bytes(start, stop, tokens.prompt) + prompt.step_bytes)
+            prompt_ms = prompt.stage_ms + _dot((prompt.layer_ms, *prompt.other_layer_ms), counts)
             prompt_ms += (0.0 if first else prompt.message_ms) + (prompt.head_ms if last else 0.0)
         used = weights + cache + (blocks.first_bytes if first else 0) + (blocks.last_bytes if last else 0)
         if first and last:
             used -= blocks.shared_bytes
         if tokens.new is not None and costs.prompt is not None:
             used += costs.prompt.extra_bytes
-        run_ms = costs.stage_ms + costs.layer_ms * size
+        run_ms = costs.stage_ms + _dot((costs.layer_ms, *costs.other_layer_ms), counts)
         # The time grows evenly with the length, so its mean is the time at the mean length.
         mean = self._cached_tokens(start, stop, tokens.mean)
-        run_ms += costs.stage_token_ms * max(mean, default=0.0) + costs.layer_token_ms * sum(mean)
+        run_ms += costs.stage_token_ms * max(mean, default=0.0)
+        kept = [share * held for share, held in zip(shares, mean, strict=True)]
+        run_ms += _dot((costs.layer_token_ms, *costs.other_layer_token_ms), self._by_kind(start, stop, kept))
         run_ms += costs.head_ms if last else 0.0
         return PlacementStage(costs.worker, costs.name, start, stop, used, run_ms + costs.message_ms, prompt_ms)
 
@@ -432,13 +512,44 @@ class PlacementCosts:
             states = following
         if best is None:
             need = self.blocks.first_bytes + sum(self.blocks.layer_bytes) + self.blocks.last_bytes - self.blocks.shared_bytes
-            need += int(sum(self._cached_tokens(0, total, tokens.longest))) * self.cache_token_bytes * self.batch_size
+            need += self._cache_bytes(0, total, tokens.longest)
             have = ", ".join(f"{costs.name} {costs.capacity_bytes / 1e9:.1f} GB" for costs in self.workers)
             raise RuntimeError(
                 f"No split fits: the weights and the cache need {need / 1e9:.1f} GB, "
                 f"and the workers have this free fast memory: {have}"
             )
         return self._plan_from(best[1], tokens)
+
+
+def _dot(costs: Sequence[float], counts: Sequence[float]) -> float:
+    """Add the costs of the layers of all kinds.
+
+    Args:
+        costs: Cost of one layer of each kind.
+        counts: Number of layers of each kind.
+
+    Returns:
+        Sum of the products.
+    """
+    return sum(cost * count for cost, count in zip(costs, counts, strict=True))
+
+
+def _layer_shares(blocks: ModelBlocks, sizes: Sequence[int], layers: Sequence[int]) -> list[float]:
+    """Compare the size of some layers with the mean size of their kind.
+
+    The time of a layer is in proportion to this value. For example, a layer with 150 bytes counts as 1.5
+    layers of 100 bytes. Layers of one kind have different sizes only if a model has very many shapes.
+
+    Args:
+        blocks: Parts of the model.
+        sizes: Mean size of the layers of each kind.
+        layers: Positions of the layers.
+
+    Returns:
+        Size of each layer divided by the mean size of its kind.
+    """
+    kinds = blocks.layer_kinds
+    return [blocks.layer_bytes[idx] / max(1, sizes[kinds[idx] if kinds else 0]) for idx in layers]
 
 
 def _longest_sequence(max_tokens: int | None, prompt_tokens: int, new_tokens: int | None) -> int:
@@ -530,7 +641,7 @@ def _layer_list(model: torch.nn.Module) -> tuple[str, torch.nn.ModuleList]:
     lists = [(name, module) for name, module in model.named_modules() if isinstance(module, torch.nn.ModuleList)]
     lists = [(name, module) for name, module in lists if _estimate_module_bytes(module) > 0]
     if not lists:
-        raise ValueError(f"{type(model).__name__} has no list of layers")
+        raise ValueError(f"{type(model).__name__} has no list of layers that the planner can divide. {_USE_A_MAP}")
     count = getattr(_text_config(model), "num_hidden_layers", None)
     expected = [(name, module) for name, module in lists if len(module) == count]
     return max(expected or lists, key=lambda item: _estimate_module_bytes(item[1]))
@@ -553,6 +664,60 @@ def _layer_windows(model: torch.nn.Module, count: int) -> tuple[int | None, ...]
     if not isinstance(types, (list, tuple)) or len(types) != count or not window:
         return (None,) * count
     return tuple(int(window) if kind == "sliding_attention" else None for kind in types)
+
+
+def _layer_kinds(
+    model: torch.nn.Module, layers: Sequence[torch.nn.Module], windows: Sequence[int | None]
+) -> tuple[int, ...]:
+    """Find which layers of a model are of the same kind.
+
+    Two layers are of the same kind if they have the same modules with the same shapes of the weights, and
+    the same type in the configuration. A sliding window alone makes no new kind, because such a layer runs
+    the same operations with fewer tokens.
+
+    Args:
+        model: Model with the configuration.
+        layers: Layers.
+        windows: Most tokens that the cache of each layer keeps. Empty if no layer has a window.
+
+    Returns:
+        Kind of each layer. Kind 0 has the most layers. Empty if all layers are of one kind.
+    """
+    types = getattr(_text_config(model), "layer_types", None)
+    if not isinstance(types, (list, tuple)) or len(types) != len(layers):
+        types = ("full_attention",) * len(layers)
+    windows = windows or (None,) * len(layers)
+
+    def _keys(shapes: bool) -> list[Any]:
+        """Describe each layer.
+
+        Args:
+            shapes: Whether the shapes of the weights are a part of the description.
+
+        Returns:
+            Values that are equal for layers of the same kind.
+        """
+        return [
+            (
+                kind if window is None else "full_attention",
+                tuple(
+                    (name, type(m).__qualname__, *((key, p.shape if shapes else None) for key, p in m._parameters.items() if p is not None))
+                    for name, m in layer.named_modules()
+                ),
+            )
+            for layer, kind, window in zip(layers, types, windows, strict=True)
+        ]
+
+    keys = _keys(shapes=True)
+    if len(set(keys)) > _MAX_KINDS:
+        # For example, each layer can have another width. Its time is then in proportion to its bytes.
+        keys = _keys(shapes=False)
+    common = [key for key, _count in Counter(keys).most_common(_MAX_KINDS)]
+    if len(set(keys)) > _MAX_KINDS:
+        logger.warning("The model has more than %d kinds of layers. The planner counts the rare ones as the most common kind", _MAX_KINDS)
+    if len(common) == 1:
+        return ()
+    return tuple(common.index(key) if key in common else 0 for key in keys)
 
 
 def model_blocks(
@@ -638,10 +803,34 @@ def _cache_name(model: torch.nn.Module) -> str:
     return "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
 
 
+def _output_hook(outputs: dict[int, int | None], layers: Sequence[int]) -> Callable[[torch.nn.Module, Any, Any], None]:
+    """Create a hook that finds what a layer returns.
+
+    Args:
+        outputs: Number of values by layer, which the hook fills. ``None`` is for only a tensor.
+        layers: Positions of the layers that return the same as the layer with this hook.
+
+    Returns:
+        Forward hook.
+    """
+
+    def _hook(_module: torch.nn.Module, _args: Any, output: Any) -> None:
+        """Remember how many values the layer returns.
+
+        Args:
+            _module: Layer.
+            _args: Unused.
+            output: Result of the layer.
+        """
+        outputs.update(dict.fromkeys(layers, len(output) if isinstance(output, (tuple, list)) else None))
+
+    return _hook
+
+
 def _run_order(
     model: torch.nn.Module, blocks: ModelBlocks
-) -> tuple[dict[str, bool], tuple[int | None, ...] | None]:
-    """Find which parts of a model run after its layers, and the sliding windows of its cache.
+) -> tuple[dict[str, bool], tuple[int | None, ...] | None, dict[int, int | None]]:
+    """Find which parts of a model run after its layers, the windows of its cache, and what a layer returns.
 
     A model can define its last norm before the layers. This runs a prompt on the ``meta`` device,
     which calculates nothing.
@@ -651,11 +840,13 @@ def _run_order(
         blocks: Parts of ``model`` in the order in which it defines them.
 
     Returns:
-        Whether a part runs after the layers, and the window of each layer. Parts that did not run are
-        not in the first value. The second value is ``None`` if the cache has no entry for each layer.
+        Whether a part runs after the layers, the window of each layer, and the number of values that a
+        layer returns, which is ``None`` for only a tensor. Parts and layers that did not run are not in the
+        first and in the last value. The second value is ``None`` if the cache has no entry for each layer.
     """
     modules = dict(model.named_modules())
     after: dict[str, bool] = {}
+    outputs: dict[int, int | None] = {}
     layers_done = False
 
     def _layer_hook(_module: torch.nn.Module, _args: Any) -> None:
@@ -690,6 +881,7 @@ def _run_order(
         return _hook
 
     handles = [modules[blocks.layers[-1]].register_forward_pre_hook(_layer_hook)]
+    handles += [modules[name].register_forward_hook(_output_hook(outputs, (idx,))) for idx, name in enumerate(blocks.layers)]
     handles += [modules[n].register_forward_pre_hook(_part_hook(n)) for n in (*blocks.first, *blocks.last) if n in modules]
     buffers = [(m, name, b) for m in model.modules() for name, b in m._buffers.items() if b is not None]
     error: Exception | None = None
@@ -705,7 +897,7 @@ def _run_order(
                     out = model(input_ids=torch.zeros((1, 2), dtype=torch.int64, device=Backend.META), use_cache=True)
                 entries = getattr(getattr(out, _cache_name(model), None), "layers", None) or ()
                 windows = tuple(getattr(entry, "sliding_window", None) for entry in entries)
-                return after, windows if len(windows) == len(blocks.layers) else None
+                return after, windows if len(windows) == len(blocks.layers) else None, outputs
             except Exception as exc:  # noqa: BLE001 - a model can need real values
                 error = error or exc
         logger.warning(
@@ -714,7 +906,7 @@ def _run_order(
     finally:
         for handle in handles:
             handle.remove()
-    return after, None
+    return after, None, outputs
 
 
 def _free_physical_memory(info: Mapping[str, Any]) -> int | None:
@@ -854,6 +1046,19 @@ def _probe_lengths(
     return lengths
 
 
+@dataclass(frozen=True)
+class _ProbeStage:
+    """Stage of a test model.
+
+    ``layers`` has the positions of the layers that run. ``counts`` has the number of these layers of each
+    kind, as in :class:`StageSample`.
+    """
+
+    worker: int
+    layers: tuple[int, ...]
+    counts: tuple[float, ...] = ()
+
+
 def _probe_orders(lengths: Mapping[int, tuple[int, int]]) -> list[list[tuple[int, int]]]:
     """Choose short test models that separate the costs of each worker.
 
@@ -882,8 +1087,109 @@ def _probe_orders(lengths: Mapping[int, tuple[int, int]]) -> list[list[tuple[int
     return orders
 
 
+def _probe_pools(blocks: ModelBlocks, workers: int) -> list[list[int]]:
+    """Choose which layers of each kind can run in the test models.
+
+    Args:
+        blocks: Parts of the model.
+        workers: Number of workers.
+
+    Returns:
+        Positions of the layers of each kind, without the layers with a sliding window if there are
+        enough other ones.
+    """
+    count = len(blocks.layers)
+    kinds = blocks.layer_kinds or (0,) * count
+    windows = blocks.layer_windows or (None,) * count
+    pools: list[list[int]] = []
+    for kind in range(max(kinds) + 1):
+        same = [idx for idx in range(count) if kinds[idx] == kind]
+        full = [idx for idx in same if windows[idx] is None]
+        pools.append(full if len(full) >= 2 * workers else same)
+    return pools
+
+
+def _probe_models(pools: Sequence[Sequence[int]], lengths: Sequence[Mapping[int, tuple[int, int]]]) -> list[list[_ProbeStage]]:
+    """Choose the layers of the short test models.
+
+    The layers of a stage come after the layers of the stage before, as in the model. The first test models
+    use only the most common kind. They give the costs of a stage, of such a layer, and of the head. Each
+    other kind needs one more test model, in which each stage has only layers of this kind. If the model
+    has fewer such layers than workers, each worker gets them in its own test model.
+
+    *Example:* a model has 3 dense layers and then 58 layers with experts. Two workers need the three
+    test models with layers 3 to 10, and one with layer 0 on the first worker and layer 1 on the second one.
+
+    Args:
+        pools: Positions of the layers of each kind.
+        lengths: Number of layers of the short and the long stage by worker, for each kind.
+
+    Returns:
+        Stages of each test model.
+    """
+    workers = list(lengths[0])
+    every = sorted(itertools.chain(*pools))
+    models: list[list[_ProbeStage]] = []
+    for kind, pool in enumerate(pools):
+        share = len(pool) // len(workers)
+        if share:
+            orders = [[(worker, min(long, share)) for worker, (_short, long) in lengths[kind].items()]]
+            if kind == 0:
+                # A model with few layers has shorter stages. A chain of two workers has only one long stage.
+                short_most = min(_SHORT_STAGE, max(1, len(pool) // 4))
+                long_most = len(pool) - short_most if len(workers) == 2 else share
+                short_most = min(short_most, max(1, long_most - 1))
+                orders = _probe_orders({w: (min(short, short_most), min(long, long_most)) for w, (short, long) in lengths[0].items()})
+            for order in orders:
+                following = iter(pool)
+                models.append([_ProbeStage(worker, tuple(itertools.islice(following, count))) for worker, count in order])
+            continue
+        for pos, worker in enumerate(workers):
+            layers = pool[: lengths[kind][worker][1]]
+            model = [_ProbeStage(worker, tuple(layers))]
+            if len(workers) > 1:
+                # A worker that waits for another one is slower, so a second worker runs in this test too.
+                partner = workers[(pos + 1) % len(workers)]
+                most = min(by_worker[partner][0] for by_worker in lengths)
+                if after := [idx for idx in every if idx > layers[-1]][:most]:
+                    model.append(_ProbeStage(partner, tuple(after)))
+                elif before := [idx for idx in every if idx < layers[0]][-most:]:
+                    model.insert(0, _ProbeStage(partner, tuple(before)))
+            models.append(model)
+    return models
+
+
+def _sample_row(sample: StageSample | PromptSample) -> list[float]:
+    """Write which costs are in a measured stage.
+
+    Args:
+        sample: Stage.
+
+    Returns:
+        One for the stage, the number of layers of kind 0, one for the head, and the number of layers of
+        the kinds 1, 2, and so on.
+    """
+    return [1.0, float(sample.layers), float(sample.head), *map(float, sample.other_layers)]
+
+
+def _kind_count(row: Sequence[float], kind: int) -> float:
+    """Read the number of layers of one kind.
+
+    Args:
+        row: Result of :func:`_sample_row`.
+        kind: Kind of layer.
+
+    Returns:
+        Number of layers.
+    """
+    return row[1] if kind == 0 else row[2 + kind]
+
+
 def solve_worker_costs(costs: WorkerCosts, samples: Sequence[StageSample], cache_step_bytes: int) -> WorkerCosts:
     """Calculate the costs of one worker from its measured stages.
+
+    The additional time for a longer cache belongs to the layers, if the samples cannot divide it between
+    the layers and the stage. For example, all samples with a long cache have two attention layers.
 
     Args:
         costs: Worker with its name and its free memory.
@@ -896,12 +1202,25 @@ def solve_worker_costs(costs: WorkerCosts, samples: Sequence[StageSample], cache
     """
     lengths = sorted({s.tokens for s in samples})
     both = len(lengths) > 1
-    rows = [[1.0, float(s.layers), float(s.head)] for s in samples]
-    if both:
-        rows = [[*row, s.tokens / lengths[-1], s.layers * s.tokens / lengths[-1]] for row, s in zip(rows, samples, strict=True)]
+    kinds = 1 + max(len(s.other_layers) for s in samples)
+    rows = [_sample_row(s) for s in samples]
+    # The cache of some layers does not grow. Then their samples have only one length.
+    growing = [k for k in range(kinds) if len({s.tokens for s, row in zip(samples, rows, strict=True) if _kind_count(row, k)}) > 1]
+    parts = [s.tokens / lengths[-1] if both else 0.0 for s in samples]
+    table = torch.tensor(
+        [[*row, *(_kind_count(row, k) * part for k in growing)] for row, part in zip(rows, parts, strict=True)], dtype=torch.float64
+    )
+    with_stage = torch.cat([table, torch.tensor(parts, dtype=torch.float64).unsqueeze(1)], dim=1)
+    ranks = [int(torch.linalg.matrix_rank(t, rtol=_RANK_TOLERANCE)) for t in (table, with_stage)]
+    if ranks[1] > ranks[0]:
+        table = with_stage
     times = torch.tensor([[s.run_ms] for s in samples], dtype=torch.float64)
-    solution = torch.linalg.lstsq(torch.tensor(rows, dtype=torch.float64), times, driver="gelsd").solution
-    stage_ms, layer_ms, head_ms, *growth = (float(v) for v in solution.flatten().clamp(min=0.0))
+    solution = torch.linalg.lstsq(table, times, driver="gelsd").solution
+    stage_ms, layer_ms, head_ms, *more = (float(v) for v in solution.flatten().clamp(min=0.0))
+    others, growth = more[: kinds - 1], more[kinds - 1 :]
+    token_ms = [0.0] * kinds
+    for kind, value in zip(growing, growth, strict=False):
+        token_ms[kind] = value / lengths[-1]
     short = max(s.step_bytes for s in samples if s.tokens == lengths[0])
     long = max(s.step_bytes for s in samples if s.tokens == lengths[-1])
     token_bytes = max(0.0, (long - short) / (lengths[-1] - lengths[0])) if both else float(cache_step_bytes)
@@ -911,10 +1230,13 @@ def solve_worker_costs(costs: WorkerCosts, samples: Sequence[StageSample], cache
         layer_ms=layer_ms,
         head_ms=head_ms,
         message_ms=statistics.median(s.message_ms for s in samples),
-        stage_token_ms=growth[0] / lengths[-1] if both else 0.0,
-        layer_token_ms=growth[1] / lengths[-1] if both else 0.0,
-        step_bytes=max(0, math.ceil(short - token_bytes * lengths[0])),
+        stage_token_ms=growth[-1] / lengths[-1] if len(growth) > len(growing) else 0.0,
+        layer_token_ms=token_ms[0],
+        # The kinds can have different lengths, so each sample counts.
+        step_bytes=max(0, *(math.ceil(s.step_bytes - token_bytes * s.tokens) for s in samples)),
         step_token_bytes=token_bytes,
+        other_layer_ms=tuple(others),
+        other_layer_token_ms=tuple(token_ms[1:]),
     )
 
 
@@ -927,23 +1249,25 @@ def solve_prompt_costs(samples: Sequence[PromptSample]) -> PromptCosts:
     Returns:
         Costs that are zero or more, with the smallest squared error.
     """
-    rows = torch.tensor([[1.0, float(s.layers), float(s.head)] for s in samples], dtype=torch.float64)
+    rows = torch.tensor([_sample_row(s) for s in samples], dtype=torch.float64)
     times = torch.tensor([[s.run_ms] for s in samples], dtype=torch.float64)
-    best = [0.0, 0.0, 0.0]
+    columns = int(rows.shape[1])
+    best = [0.0] * columns
     best_error = math.inf
     # A long first run can give a negative cost. Then the best solution is without this cost.
-    for used in ((0, 1, 2), (0, 1), (1, 2), (1,), (0, 2), (0,)):
+    for used in (c for size in range(columns, 0, -1) for c in itertools.combinations(range(columns), size)):
         part = rows[:, list(used)]
         solution = torch.linalg.lstsq(part, times, driver="gelsd").solution
         error = float((part @ solution - times).square().sum())
         if float(solution.min()) >= -1e-6 and error < best_error - 1e-6:
             best_error = error
-            best = [0.0, 0.0, 0.0]
+            best = [0.0] * columns
             for column, value in zip(used, solution.flatten().tolist(), strict=True):
                 best[column] = max(0.0, value)
     messages = [s.message_ms for s in samples if s.message_ms is not None]
     message_ms = statistics.median(messages) if messages else 0.0
-    return PromptCosts(*best, message_ms, max(s.step_bytes for s in samples), max(s.extra_bytes for s in samples))
+    step_bytes, extra_bytes = max(s.step_bytes for s in samples), max(s.extra_bytes for s in samples)
+    return PromptCosts(best[0], best[1], best[2], message_ms, step_bytes, extra_bytes, tuple(best[3:]))
 
 
 def _copy_without_weights(model: torch.nn.Module) -> torch.nn.Module:
@@ -993,34 +1317,63 @@ def _meta_model(model: Any, dtype: torch.dtype | None) -> torch.nn.Module:
     config = transformers.AutoConfig.from_pretrained(model) if isinstance(model, str) else model
     if resolve_quant_spec(config, {}) is not None:
         raise ValueError("The planner cannot size a quantized checkpoint from its name or configuration. Use a device_map")
-    dtype = dtype or getattr(config, "dtype", None) or torch.bfloat16
-    with torch.device(Backend.META):
-        return transformers.AutoModelForCausalLM.from_config(copy.deepcopy(config), dtype=dtype).eval()
+    get_text_config = getattr(config, "get_text_config", None)
+    parts = (config, get_text_config()) if callable(get_text_config) else (config,)
+    dtype = dtype or next((d for part in parts if (d := getattr(part, "dtype", None))), torch.bfloat16)
+    error: ValueError | None = None
+    # A model for text and images has its own class, and the sizes of its decoder are in a part of the configuration.
+    for name in ("AutoModelForCausalLM", "AutoModelForImageTextToText"):
+        try:
+            with torch.device(Backend.META):
+                return getattr(transformers, name).from_config(copy.deepcopy(config), dtype=dtype).eval()
+        except ValueError as exc:
+            error = error or exc
+    assert error is not None
+    raise error
 
 
-def _usual_layer(blocks: ModelBlocks) -> int:
-    """Find a layer with the most common size, without a sliding window if there is one.
+def _skip_layer(outputs: Mapping[int, int | None], idx: int) -> Callable[..., Any]:
+    """Create the forward pass of a layer that does nothing.
 
     Args:
-        blocks: Parts of the model.
+        outputs: Number of values that each layer returns, or ``None`` if it returns only a tensor. It can
+            get the value of this layer before this layer runs.
+        idx: Position of the layer.
 
     Returns:
-        Index of the first such layer.
+        Function that returns its first argument, and ``None`` for the other values.
     """
-    usual = statistics.mode(blocks.layer_bytes)
-    windows = blocks.layer_windows or (None,) * len(blocks.layers)
-    same = [idx for idx, size in enumerate(blocks.layer_bytes) if size == usual]
-    return max(same, key=lambda idx: math.inf if windows[idx] is None else windows[idx])
+
+    def _forward(*args: Any, **kwargs: Any) -> Any:
+        """Return the hidden states without a change.
+
+        Args:
+            args: Arguments of the layer.
+            kwargs: Named arguments of the layer.
+
+        Returns:
+            Hidden states in the form that the model expects.
+        """
+        hidden = args[0] if args else kwargs["hidden_states"]
+        parts = outputs[idx]
+        return hidden if parts is None else (hidden, *(None,) * (parts - 1))
+
+    return _forward
 
 
-def _test_model(model: torch.nn.Module, list_name: str, layer: int, count: int) -> torch.nn.Module:
-    """Create a short model from copies of one layer.
+def _test_model(
+    model: torch.nn.Module, list_name: str, run: Collection[int], outputs: Mapping[int, int | None]
+) -> torch.nn.Module:
+    """Create a short model, in which only some layers of a model run.
+
+    The other layers stay in the list without weights, and give their input to the next layer. So each
+    layer keeps its position, and the configuration and the cache stay valid for all kinds of layers.
 
     Args:
         model: Model without weights.
         list_name: Name of the list of layers.
-        layer: Layer to copy.
-        count: Number of layers.
+        run: Positions of the layers that run.
+        outputs: Number of values that each layer returns, or ``None`` for only a tensor.
 
     Returns:
         New model without weights.
@@ -1028,23 +1381,16 @@ def _test_model(model: torch.nn.Module, list_name: str, layer: int, count: int) 
     new = _copy_without_weights(model)
     layers = new.get_submodule(list_name)
     assert isinstance(layers, torch.nn.ModuleList)
-    source = layers[layer]
-    copies = [_copy_without_weights(source) for _ in range(count)]
-    for idx, item in enumerate(copies):
-        for module in item.modules():
-            if hasattr(module, "layer_idx"):
-                setattr(module, "layer_idx", idx)  # noqa: B010
-    del layers[:]
-    layers.extend(copies)
-    configs = {id(c): c for m in new.modules() if (c := getattr(m, "config", None)) is not None}
-    for config in configs.values():
-        types = getattr(config, "layer_types", None)
-        if isinstance(types, (list, tuple)) and layer < len(types):
-            # Some configurations calculate this value from the number of layers.
-            with contextlib.suppress(AttributeError):
-                config.layer_types = [types[layer]] * count
-        if hasattr(config, "num_hidden_layers"):
-            config.num_hidden_layers = count
+    # Layers can share a module.
+    used = {id(module) for idx in run for module in layers[idx].modules()}
+    for idx, layer in enumerate(layers):
+        if idx in run:
+            continue
+        for module in layer.modules():
+            if id(module) not in used:
+                module._parameters.update(dict.fromkeys(module._parameters))
+                module._buffers.update(dict.fromkeys(module._buffers))
+        layer.forward = _skip_layer(outputs, idx)
     return new
 
 
@@ -1058,8 +1404,11 @@ def _fill_weights(model: torch.nn.Module, device_map: Mapping[str, str]) -> None
     cluster = RUNTIME._get_cluster()
     memo: dict[tuple[int, int], torch.nn.Parameter] = {}
     cpu = torch.device(Backend.CPU)
-    init_module = getattr(model, "_init_weights", None)
+    inits: dict[str, Any] = {}
     for prefix, module in model.named_modules():
+        # Each part of a model can have its own function, which uses the configuration of this part.
+        init_module = getattr(module, "_init_weights", None) or inits.get(prefix.rpartition(".")[0])
+        inits[prefix] = init_module
         for name, param in list(module._parameters.items()):
             if param is None:
                 continue
@@ -1095,41 +1444,124 @@ def _fill_weights(model: torch.nn.Module, device_map: Mapping[str, str]) -> None
     apply_heterogeneous_dispatch(model, device_map)
 
 
-def _lengthen_cache(cache: Any, copies: int) -> bool:
+def _find_outputs(
+    model: torch.nn.Module, list_name: str, kinds: Sequence[int], outputs: dict[int, int | None], worker: int
+) -> None:
+    """Find what each layer returns with a run on a worker, for a model that cannot run on the ``meta`` device.
+
+    The first layer of each class and kind runs. The other layers come after it, and return the same as it.
+
+    Args:
+        model: Model without weights.
+        list_name: Name of the list of layers.
+        kinds: Kind of each layer.
+        outputs: Number of values that each layer returns. This function fills it.
+        worker: Worker index.
+    """
+    layers = model.get_submodule(list_name)
+    assert isinstance(layers, torch.nn.ModuleList)
+    same: dict[tuple[type, int], list[int]] = {}
+    for idx, (layer, kind) in enumerate(zip(layers, kinds, strict=True)):
+        same.setdefault((type(layer), kind), []).append(idx)
+    test = _test_model(model, list_name, {found[0] for found in same.values()}, outputs)
+    layers = test.get_submodule(list_name)
+    assert isinstance(layers, torch.nn.ModuleList)
+    for found in same.values():
+        layers[found[0]].register_forward_hook(_output_hook(outputs, found))
+    _fill_weights(test, {"": f"{Backend.DENSOR}:worker:{worker}"})
+    with torch.no_grad(), RUNTIME.whole_tensors(worker):
+        test(input_ids=torch.tensor([[0, 1]]), use_cache=True)
+    del layers, layer, test
+    gc.collect()
+
+
+def _new_cache(model: torch.nn.Module) -> Any:
+    """Create a cache for a model that does not return one.
+
+    Args:
+        model: Model of ``transformers``.
+
+    Returns:
+        Empty cache with an entry for each layer.
+
+    Raises:
+        RuntimeError: If the cache cannot be created.
+    """
+    try:
+        return importlib.import_module("transformers").DynamicCache(config=_text_config(model))
+    except Exception as exc:
+        raise RuntimeError(f"the model returns no {_cache_name(model)}") from exc
+
+
+def _cache_entries(cache: Any, run: Collection[int]) -> dict[int, Any]:
+    """Return the entries of a cache that have keys and values.
+
+    Args:
+        cache: Cache of a model.
+        run: Positions of the layers that ran.
+
+    Returns:
+        Entry of each layer that keeps tokens. The states of other layers do not grow.
+    """
+    layers = getattr(cache, "layers", None) or []
+    found = {idx: layers[idx] for idx in sorted(run) if idx < len(layers)}
+    return {i: e for i, e in found.items() if all(isinstance(getattr(e, n, None), torch.Tensor) and getattr(e, n).ndim > 1 for n in ("keys", "values"))}
+
+
+def _share_entries(cache: Any, run: Collection[int]) -> None:
+    """Give the layers that do not run the cache entries of layers that run.
+
+    A model reads the length of the sequence from one entry, for example from the first one.
+
+    Args:
+        cache: Cache of a model after the prompt.
+        run: Positions of the layers that ran.
+    """
+    layers = getattr(cache, "layers", None)
+    if not isinstance(layers, list):
+        return
+    ran = [idx for idx in sorted(run) if idx < len(layers)]
+    keep_tokens = list(_cache_entries(cache, run))
+    for idx in set(range(len(layers))) - set(ran):
+        same = [other for other in ran if type(layers[other]) is type(layers[idx])] or keep_tokens
+        if same:
+            layers[idx] = layers[min(same, key=lambda other: abs(other - idx))]
+
+
+def _lengthen_cache(cache: Any, copies: int, run: Collection[int]) -> bool:
     """Add copies of the prompt to a cache, which is faster than a long prompt.
 
     Args:
         cache: Cache of a model, with the ``update`` method of ``transformers``.
         copies: Number of copies to add.
+        run: Positions of the layers that ran.
 
     Returns:
         Whether the cache is longer now.
     """
-    layers = getattr(cache, "layers", None) or []
-    tensors = [t for layer in layers for t in (getattr(layer, "keys", None), getattr(layer, "values", None))]
-    states = [t for t in tensors if isinstance(t, torch.Tensor) and t.ndim == 4]
-    if not callable(getattr(cache, "update", None)) or not states or len(states) != len(tensors):
+    entries = _cache_entries(cache, run)
+    if not callable(getattr(cache, "update", None)) or not entries or any(e.keys.ndim != 4 or e.values.ndim != 4 for e in entries.values()):
         return False
-    for idx, pair in enumerate(zip(states[::2], states[1::2], strict=True)):
+    for idx, entry in entries.items():
         # The result of cat stays on the worker of its inputs.
-        cache.update(torch.cat([pair[0]] * copies, dim=2), torch.cat([pair[1]] * copies, dim=2), idx)
+        cache.update(torch.cat([entry.keys] * copies, dim=2), torch.cat([entry.values] * copies, dim=2), idx)
     return True
 
 
 def _time_stages(
     model: torch.nn.Module,
-    split: Sequence[tuple[int, int]],
+    split: Sequence[_ProbeStage],
     batch_size: int,
     vocab_size: int,
     max_tokens: int,
     spare_layer_bytes: int,
     prompt_tokens: int,
-) -> tuple[list[StageSample], int]:
+) -> tuple[list[StageSample], dict[int, int]]:
     """Decode some tokens with a short and with a long cache, and measure each stage.
 
     Args:
         model: Test model with weights.
-        split: Worker and number of layers of each stage.
+        split: Stages.
         batch_size: Number of sequences.
         vocab_size: Number of token IDs.
         max_tokens: Longest cache that the model allows.
@@ -1137,7 +1569,8 @@ def _time_stages(
         prompt_tokens: Length of the prompt.
 
     Returns:
-        Samples and the cache bytes of one layer for one token of one sequence.
+        Samples, and the cache bytes of each layer for one token of one sequence. Layers with a state that
+        does not grow are not in it.
 
     Raises:
         RuntimeError: If replay does not support the model.
@@ -1156,29 +1589,33 @@ def _time_stages(
         return torch.randint(0, vocab_size, (batch_size, count), generator=generator)
 
     cache_name = _cache_name(model)
+    run = [idx for stage in split for idx in stage.layers]
     samples: list[StageSample] = []
-    cache_bytes = 0
+    cache_bytes: dict[int, int] = {}
     copies = 0
     while True:
-        with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
-            out = model(input_ids=_tokens(prompt_tokens), use_cache=True)
-            cache = getattr(out, cache_name, None)
+        with torch.no_grad(), RUNTIME.whole_tensors(split[0].worker):
+            prompt = _tokens(prompt_tokens)
+            cache = getattr(model(input_ids=prompt, use_cache=True), cache_name, None)
             if cache is None:
-                raise RuntimeError(f"The decode step cannot be measured, because the model returns no {cache_name}")
-            if copies and not _lengthen_cache(cache, copies):
+                cache = _new_cache(model)
+                model(input_ids=prompt, use_cache=True, **{cache_name: cache})
+            if copies and not _lengthen_cache(cache, copies, run):
                 logger.info("The planner measures only a short sequence, because it cannot make this cache longer")
                 return samples, cache_bytes
-            layer = cache.layers[0] if getattr(cache, "layers", None) else None
-            pair = (getattr(layer, "keys", None), getattr(layer, "values", None))
-            states = [t for t in pair if isinstance(t, torch.Tensor) and t.ndim > 1]
+            entries = _cache_entries(cache, run)
             # A layer with a sliding window keeps fewer tokens than it got.
-            length = int(states[0].shape[-2]) if states else prompt_tokens * (1 + copies)
+            length = max((int(e.keys.shape[-2]) for e in entries.values()), default=prompt_tokens * (1 + copies))
             if not copies:
-                cache_bytes = sum(int(t.numel()) * int(t.element_size()) // (length * batch_size) for t in states)
+                for idx, entry in entries.items():
+                    used = sum(int(t.numel()) * int(t.element_size()) for t in (entry.keys, entry.values))
+                    cache_bytes[idx] = used // (int(entry.keys.shape[-2]) * batch_size)
+            _share_entries(cache, run)
             samples.extend(_time_steps(model, cache_name, cache, split, _tokens, length))
         # A step needs space for the cache, for its old tensors, and for other temporary tensors.
-        fits = spare_layer_bytes // max(1, 4 * cache_bytes * batch_size)
-        if copies or not cache_bytes or min(max_tokens, fits) < 4 * _PROMPT_TOKENS:
+        most = max(cache_bytes.values(), default=0)
+        fits = spare_layer_bytes // max(1, 4 * most * batch_size)
+        if copies or not most or min(max_tokens, fits) < 4 * _PROMPT_TOKENS:
             return samples, cache_bytes
         copies = int(min(max_tokens, fits, _MAX_CACHE_TOKENS)) // prompt_tokens - 1
 
@@ -1187,7 +1624,7 @@ def _time_steps(
     model: torch.nn.Module,
     cache_name: str,
     cache: Any,
-    split: Sequence[tuple[int, int]],
+    split: Sequence[_ProbeStage],
     tokens: Callable[[int], torch.Tensor],
     length: int,
 ) -> list[StageSample]:
@@ -1197,7 +1634,7 @@ def _time_steps(
         model: Test model with weights.
         cache_name: Argument of the model for the cache.
         cache: Cache of all layers. It cannot be used after this.
-        split: Worker and number of layers of each stage.
+        split: Stages.
         tokens: Function that chooses the tokens of a step.
         length: Number of tokens in the cache.
 
@@ -1237,11 +1674,13 @@ def _time_steps(
         step_bytes = step.segment_bytes
 
     samples: list[StageSample] = []
-    for pos, (worker, layers) in enumerate(split):
+    for pos, stage in enumerate(split):
+        worker = stage.worker
         run_ms = statistics.median(sum(ms for w, ms in segments if w == worker) for segments, _messages in times)
         message_ms = statistics.median(sum(ms for w, ms in messages if w == worker) for _segments, messages in times)
         used = max((size for w, size in step_bytes if w == worker), default=0)
-        samples.append(StageSample(worker, layers, pos == len(split) - 1, run_ms, message_ms, length, used))
+        last = pos == len(split) - 1
+        samples.append(StageSample(worker, stage.counts[0], last, run_ms, message_ms, length, used, stage.counts[1:]))
     return samples
 
 
@@ -1275,10 +1714,9 @@ def _memory_peaks(workers: Sequence[int]) -> dict[int, dict[str, int]]:
 def _time_prompt(
     model: torch.nn.Module,
     list_name: str,
-    split: Sequence[tuple[int, int]],
+    split: Sequence[_ProbeStage],
     input_ids: torch.Tensor,
-    cache_token_bytes: int,
-    window: int | None = None,
+    cache_bytes: Sequence[int],
 ) -> list[PromptSample]:
     """Run one prompt and measure each stage.
 
@@ -1288,10 +1726,9 @@ def _time_prompt(
     Args:
         model: Test model with weights. It must have run before.
         list_name: Name of the list of layers.
-        split: Worker and number of layers of each stage.
+        split: Stages.
         input_ids: Token IDs of the prompt.
-        cache_token_bytes: Cache of one layer for one token of one sequence.
-        window: Number of tokens that the cache of a layer keeps, or ``None`` for all.
+        cache_bytes: Size of the cache of each stage after the prompt.
 
     Returns:
         One sample for each stage.
@@ -1336,13 +1773,11 @@ def _time_prompt(
         return _hook
 
     handles: list[torch.utils.hooks.RemovableHandle] = []
-    start = 0
-    for pos, (worker, count) in enumerate(split):
-        if pos:
-            handles.append(layers[start].register_forward_pre_hook(_receive(split[pos - 1][0], worker)))
-        start += count
+    for before_stage, stage in itertools.pairwise(split):
+        layer = layers[stage.layers[0]]
+        handles.append(layer.register_forward_pre_hook(_receive(before_stage.worker, stage.worker)))
     keep = {"logits_to_keep": 1} if "logits_to_keep" in inspect.signature(model.forward).parameters else {}
-    workers = [worker for worker, _count in split]
+    workers = [stage.worker for stage in split]
     try:
         before = _memory_peaks(workers)
         # The time of an empty SYNC is not a part of a stage or of a message.
@@ -1354,7 +1789,7 @@ def _time_prompt(
             sync_ms[worker] = min(b - a for a, b in zip(marks, marks[1:], strict=False)) * 1e3
             marks.clear()
         _mark(workers[0])
-        with torch.no_grad(), RUNTIME.whole_tensors(split[0][0]):
+        with torch.no_grad(), RUNTIME.whole_tensors(workers[0]):
             out = model(input_ids=input_ids, use_cache=True, **keep)
             out.logits[:, -1].argmax(dim=-1).cpu()
         marks.append(time.perf_counter())
@@ -1363,16 +1798,14 @@ def _time_prompt(
         for handle in handles:
             handle.remove()
     samples: list[PromptSample] = []
-    for pos, (worker, count) in enumerate(split):
-        last = pos == len(split) - 1
+    for pos, stage in enumerate(split):
+        worker, last = stage.worker, pos == len(split) - 1
         message_ms = max(0.0, (marks[2 * pos] - marks[2 * pos - 1]) * 1e3 - sync_ms[worker]) if pos else None
         run_ms = max(0.0, (marks[2 * pos + 1] - marks[2 * pos]) * 1e3 - (0.0 if last else sync_ms[worker]))
         start_bytes = before[worker]
-        rows, tokens = input_ids.shape
-        kept = rows * (tokens if window is None else min(window, tokens))
-        used = after[worker]["peak"] - start_bytes["device"] - count * cache_token_bytes * kept
+        used = max(0, after[worker]["peak"] - start_bytes["device"] - cache_bytes[pos])
         extra = max(0, start_bytes["device"] - start_bytes["tier0"])
-        samples.append(PromptSample(worker, count, last, run_ms, message_ms, max(0, used), extra))
+        samples.append(PromptSample(worker, stage.counts[0], last, run_ms, message_ms, used, extra, stage.counts[1:]))
     return samples
 
 
@@ -1422,6 +1855,106 @@ def _drop_locals(exc: BaseException) -> None:
         current = current.__cause__ or current.__context__
 
 
+class _NoSpaceError(RuntimeError):
+    """A worker has too little free memory for the measurement."""
+
+
+def _is_temporary(exc: Exception) -> bool:
+    """Return whether an error says nothing about the model.
+
+    Args:
+        exc: Error of a measurement.
+
+    Returns:
+        ``True`` for an error of the connection or of the memory, on the controller or on a worker.
+    """
+    if isinstance(exc, WorkerError):
+        return is_link_failure(exc) or _MEMORY_ERROR.search(exc.remote_error) is not None
+    return isinstance(exc, (OSError, MemoryError, torch.OutOfMemoryError, _NoSpaceError))
+
+
+def _probe_workers(
+    candidates: Sequence[_Candidate], blocks: ModelBlocks, kinds: Sequence[int], *, prompt: bool
+) -> tuple[list[_Candidate], list[dict[int, tuple[int, int]]]]:
+    """Find the workers with space for the test models with each kind of layer.
+
+    Args:
+        candidates: Workers.
+        blocks: Parts of the model.
+        kinds: Kind of each layer.
+        prompt: Whether a prompt is measured.
+
+    Returns:
+        Workers, and the number of layers of their short and long stage for each kind.
+    """
+    found = list(candidates)
+    sizes = [max(size for size, k in zip(blocks.layer_bytes, kinds, strict=True) if k == kind) for kind in range(max(kinds) + 1)]
+    while True:
+        lengths = [_probe_lengths(found, blocks, size, prompt=prompt) for size in sizes]
+        fit = [c for c in found if all(c.worker in by_worker for by_worker in lengths)]
+        if len(fit) == len(found):
+            return found, lengths
+        # A worker that is alone holds the embedding and the head, and has less space for layers.
+        found = fit
+
+
+def _count_layers(blocks: ModelBlocks, sizes: Sequence[int], layers: Sequence[int]) -> tuple[float, ...]:
+    """Count the layers of a stage for each kind, as the plan counts them.
+
+    Args:
+        blocks: Parts of the model.
+        sizes: Mean size of the layers of each kind.
+        layers: Positions of the layers.
+
+    Returns:
+        Number of layers of each kind. A layer that is larger than the mean of its kind counts more.
+    """
+    counts = [0.0] * len(sizes)
+    for idx, share in zip(layers, _layer_shares(blocks, sizes, layers), strict=True):
+        counts[blocks.layer_kinds[idx] if blocks.layer_kinds else 0] += share
+    return tuple(counts)
+
+
+def _cache_span(
+    split: Sequence[_ProbeStage], windows: Sequence[int | None], kinds: Sequence[int], tested: Collection[int], max_tokens: int
+) -> tuple[int, int]:
+    """Choose the length of the prompt and of the long cache of a test model.
+
+    The measured steps make the cache longer. A sliding window must not become full in these steps. All
+    test models with the same kinds of layers get the same lengths.
+
+    Args:
+        split: Stages.
+        windows: Most tokens that the cache of each layer keeps, or ``None``.
+        kinds: Kind of each layer.
+        tested: Layers that run in one of the test models.
+        max_tokens: Longest sequence.
+
+    Returns:
+        Length of the prompt, and longest cache.
+    """
+    here = {kinds[idx] for stage in split for idx in stage.layers}
+    window = min((size for idx in tested if kinds[idx] in here and (size := windows[idx]) is not None), default=None)
+    if window is None:
+        return _PROMPT_TOKENS, max_tokens
+    short = window if window <= _PROMPT_TOKENS + _MEASURED_STEPS else _PROMPT_TOKENS
+    return short, min(max_tokens, window - 1 - _MEASURED_STEPS)
+
+
+def _probe_map(blocks: ModelBlocks, split: Sequence[_ProbeStage]) -> dict[str, str]:
+    """Write the ``device_map`` of a test model.
+
+    Args:
+        blocks: Parts of the model.
+        split: Stages. The layers that do not run belong to the stage before them.
+
+    Returns:
+        Target of each block.
+    """
+    starts = [0, *(stage.layers[0] for stage in split[1:]), len(blocks.layers)]
+    return _device_map(blocks, [(stage.worker, stop - start) for stage, (start, stop) in zip(split, itertools.pairwise(starts), strict=True)])
+
+
 def measure_placement(
     model: Any,
     *,
@@ -1450,110 +1983,151 @@ def measure_placement(
 
     Raises:
         RuntimeError: If no worker has space for the test, if a worker has too little free memory for a
-            prompt, or if replay does not support the model.
+            prompt, or if the model cannot be measured, for example because replay does not support it.
+        WorkerError: If a worker has no memory or no connection during the measurement.
         ValueError: If the model has no list of layers, if its checkpoint is quantized, or if
             ``max_memory`` or ``dtype`` is not valid, or if the prompt is longer than the model allows.
     """
     full = _meta_model(model, dtype)
-    list_name, _layers = _layer_list(full)
-    after, windows = _run_order(_copy_without_weights(full), model_blocks(full, list_name))
+    list_name, layer_list = _layer_list(full)
+    after, windows, outputs = _run_order(_copy_without_weights(full), model_blocks(full, list_name))
     blocks = model_blocks(full, list_name, after)
     if windows is not None:
         blocks = replace(blocks, layer_windows=windows)
-    usual = _usual_layer(blocks)
-    layer_bytes = blocks.layer_bytes[usual]
+    blocks = replace(blocks, layer_kinds=_layer_kinds(full, list(layer_list), blocks.layer_windows))
+    kinds = blocks.layer_kinds or (0,) * len(blocks.layers)
 
-    candidates = _candidates(max_memory)
-    lengths = _probe_lengths(candidates, blocks, layer_bytes, prompt=prompt_tokens > 0)
-    small = ", ".join(f"{c.name} ({c.capacity_bytes / 1e9:.1f} GB)" for c in candidates if c.worker not in lengths)
-    if not lengths:
+    every = _candidates(max_memory)
+    candidates, lengths = _probe_workers(every, blocks, kinds, prompt=prompt_tokens > 0)
+    used = [c.worker for c in candidates]
+    small = ", ".join(f"{c.name} ({c.capacity_bytes / 1e9:.1f} GB)" for c in every if c.worker not in used)
+    if not candidates:
         raise RuntimeError(f"No worker has enough free fast memory for a short test model: {small}")
     if small:
         logger.warning("These workers are not used, because they have too little free fast memory: %s", small)
-    candidates = [c for c in candidates if c.worker in lengths]
+    models = _probe_models(_probe_pools(blocks, len(candidates)), lengths)
+    kind_bytes = [
+        round(statistics.fmean(size for size, k in zip(blocks.layer_bytes, kinds, strict=True) if k == kind)) for kind in range(max(kinds) + 1)
+    ]
+    models = [[replace(stage, counts=_count_layers(blocks, kind_bytes, stage.layers)) for stage in split] for split in models]
+    tested = {idx for split in models for stage in split for idx in stage.layers}
 
     embedding = next((m for m in full.modules() if hasattr(m, "num_embeddings")), None)
     vocab_size = int(getattr(embedding, "num_embeddings", 2))
     samples: list[StageSample] = []
     prompts: list[PromptSample] = []
     prompt_length = 0
-    cache_bytes = 0
-    # The measured steps make the cache longer. A sliding window must not become full in these steps.
-    longest, test_tokens = max_tokens, _PROMPT_TOKENS
-    if (window := blocks.layer_windows[usual]) is not None:
-        test_tokens = window if window <= _PROMPT_TOKENS + _MEASURED_STEPS else _PROMPT_TOKENS
-        longest = min(longest, window - 1 - _MEASURED_STEPS)
-    if (limit := _position_limit(full)) is not None:
-        if limit < test_tokens + _MEASURED_STEPS:
-            raise ValueError(
-                f"The model has {limit} positions, and the measurement needs {test_tokens + _MEASURED_STEPS} or more"
-            )
-        longest = min(longest, limit - _MEASURED_STEPS)
+    # Workers and kinds of layers with a known size for a prompt. The first test model gives it for kind 0.
+    sized: set[tuple[int, int]] = set()
+    cache_bytes: dict[int, int] = {}
+    windows: tuple[int | None, ...] = blocks.layer_windows or (None,) * len(blocks.layers)
+    limit = _position_limit(full)
+    spans = [_cache_span(split, windows, kinds, tested, max_tokens) for split in models]
+    if limit is not None:
+        if limit < (need := max(short for short, _long in spans) + _MEASURED_STEPS):
+            raise ValueError(f"The model has {limit} positions, and the measurement needs {need} or more")
         if prompt_tokens > limit:
             raise ValueError(f"The model has {limit} positions, but the prompt has {prompt_tokens} tokens")
+        spans = [(short, min(long, limit - _MEASURED_STEPS)) for short, long in spans]
     other_bytes = max(blocks.first_bytes, blocks.last_bytes)
     if len(candidates) == 1:
         other_bytes = blocks.first_bytes + blocks.last_bytes - blocks.shared_bytes
-    spare = min((c.capacity_bytes - other_bytes) // lengths[c.worker][1] - layer_bytes for c in candidates)
-    orders = _probe_orders(lengths)
-    for turn, split in enumerate(orders):
-        test = _test_model(full, list_name, usual, sum(count for _worker, count in split))
+    capacity = {c.worker: c.capacity_bytes - other_bytes for c in candidates}
+    stages = [stage for split in models for stage in split]
+    # Free memory of each stage next to its weights.
+    free = {stage: capacity[stage.worker] - sum(blocks.layer_bytes[idx] for idx in stage.layers) for stage in stages}
+    spare = min(size // len(stage.layers) for stage, size in free.items())
+
+    def _kept_bytes(split: Sequence[_ProbeStage], tokens: int) -> list[int]:
+        """Return the size of the cache of each stage.
+
+        Args:
+            split: Stages of a test model.
+            tokens: Length of the prompt.
+
+        Returns:
+            Bytes of each stage for all sequences.
+        """
+        kept = [tokens if size is None else min(size, tokens) for size in windows]
+        return [batch_size * sum(cache_bytes.get(idx, 0) * kept[idx] for idx in stage.layers) for stage in split]
+
+    for turn, split in enumerate(models):
+        test: torch.nn.Module | None = None
         try:
             # The random weights do not change the random numbers of the caller.
             with torch.random.fork_rng(devices=[]):
-                _fill_weights(test, _device_map(model_blocks(test, list_name, after), split))
-                found, cache_bytes = _time_stages(test, split, batch_size, vocab_size, longest, spare, test_tokens)
+                if not turn and len(outputs) < len(blocks.layers):
+                    _find_outputs(full, list_name, kinds, outputs, split[0].worker)
+                test = _test_model(full, list_name, {idx for stage in split for idx in stage.layers}, outputs)
+                _fill_weights(test, _probe_map(blocks, split))
+                test_tokens, longest = spans[turn]
+                found, bytes_now = _time_stages(test, split, batch_size, vocab_size, longest, spare, test_tokens)
+                cache_bytes.update(bytes_now)
                 if prompt_tokens > 0:
                     # The first run of a length is slower on some devices. Each test model gets another
                     # length, so that this time is in all samples.
-                    ids = torch.randint(0, vocab_size, (batch_size, prompt_tokens + len(orders)))
+                    ids = torch.randint(0, vocab_size, (batch_size, prompt_tokens + len(models)))
                     short: list[PromptSample] = []
                     short_length = _PROMPT_TOKENS + 1 + turn
-                    if prompt_tokens > _SHORT_PROMPT:
-                        short = _time_prompt(test, list_name, split, ids[:, :short_length], cache_bytes, window)
                     if not prompt_length:
-                        prompt_length = min(prompt_tokens + len(orders) - 1, _MAX_CACHE_TOKENS, limit or _MAX_CACHE_TOKENS)
-                        if short:
-                            # The memory of the short prompt shows how long a prompt can be.
-                            step_bytes = {sample.worker: sample.step_bytes for sample in short}
-                            room: dict[int, int] = {}
-                            for c in candidates:
-                                layers = lengths[c.worker][1]
-                                token_bytes = 2 * step_bytes[c.worker] // short_length + layers * cache_bytes * batch_size
-                                free = c.capacity_bytes - other_bytes - layers * layer_bytes
-                                room[c.worker] = free // max(1, token_bytes)
-                            least = min(candidates, key=lambda c: room[c.worker])
-                            fits = room[least.worker]
-                            if fits < min(prompt_length, _SHORT_PROMPT + len(orders)):
-                                raise RuntimeError(
-                                    f"Worker {least.name} has too little free fast memory to measure a prompt of "
+                        prompt_length = min(prompt_tokens + len(models) - 1, _MAX_CACHE_TOKENS, limit or _MAX_CACHE_TOKENS)
+                    if prompt_tokens > _SHORT_PROMPT:
+                        short = _time_prompt(test, list_name, split, ids[:, :short_length], _kept_bytes(split, short_length))
+                        # The memory of the short prompt shows how long a prompt can be. The first test model
+                        # stands for all models with this kind of layer. Another kind can need more memory.
+                        here = {(stage.worker, kinds[idx]) for stage in split for idx in stage.layers}
+                        checked = [] if here <= sized else split if turn else stages
+                        sized |= here
+                        step_bytes = {sample.worker: sample.step_bytes for sample in short}
+                        most = max(bytes_now.values(), default=0) * batch_size
+                        room: dict[int, int] = {}
+                        for stage in checked:
+                            if stage.worker in step_bytes:
+                                token_bytes = 2 * step_bytes[stage.worker] // short_length + len(stage.layers) * most
+                                fits = free[stage] // max(1, token_bytes)
+                                room[stage.worker] = min(fits, room.get(stage.worker, fits))
+                        for worker, fits in room.items():
+                            if fits < min(prompt_length, _SHORT_PROMPT + len(models)):
+                                name = next(c.name for c in candidates if c.worker == worker)
+                                raise _NoSpaceError(
+                                    f"Worker {name} has too little free fast memory to measure a prompt of "
                                     f"{prompt_tokens} tokens. Leave it out with max_memory, or plan without new_tokens"
                                 )
-                            prompt_length = min(prompt_length, fits)
+                        prompt_length = min((prompt_length, *room.values()))
                     length = max(1, prompt_length - turn)
-                    long = _time_prompt(test, list_name, split, ids[:, :length], cache_bytes, window)
+                    long = _time_prompt(test, list_name, split, ids[:, :length], _kept_bytes(split, length))
                     if prompt_tokens > length and short:
                         ratio = (prompt_tokens - short_length) / (length - short_length)
                         long = [_longer_prompt(a, b, ratio) for a, b in zip(short, long, strict=True)]
                     prompts.extend(long)
             samples.extend(found)
+            # The workers run the commands later, so an error can still wait here.
+            RUNTIME.synchronize()
         except Exception as exc:
             _drop_locals(exc)
-            raise
+            if _is_temporary(exc):
+                raise
+            # The text of some errors is only a key, or is empty.
+            reason = str(exc).rstrip(".") if type(exc) is RuntimeError else f"{type(exc).__name__}: {exc}".rstrip(".")
+            raise RuntimeError(f"The planner cannot measure {type(full).__name__}: {reason}. {_USE_A_MAP}") from exc
         finally:
             del test
             gc.collect()
-            RUNTIME.synchronize()
+            # An operation that fails usually fails many times. The caller gets the first error.
+            with contextlib.suppress(Exception):
+                RUNTIME.synchronize()
 
+    sizes: list[LayerKind] = []
+    for kind, size in enumerate(kind_bytes):
+        sizes.append(LayerKind(size, max(cache_bytes.get(idx, 0) for idx in tested if kinds[idx] == kind)))
     costs: list[WorkerCosts] = []
+    most = max(size.cache_token_bytes for size in sizes)
     for c in candidates:
         excludes = _excluded_workers(c, candidates)
         empty = WorkerCosts(c.worker, c.name, c.capacity_bytes, 0.0, 0.0, 0.0, 0.0, excludes=excludes)
-        found = [sample for sample in samples if sample.worker == c.worker]
-        solved = solve_worker_costs(empty, found, _LONG_STAGE * cache_bytes * batch_size)
+        solved = solve_worker_costs(empty, [s for s in samples if s.worker == c.worker], _LONG_STAGE * most * batch_size)
         if prompts:
-            prompt = solve_prompt_costs([sample for sample in prompts if sample.worker == c.worker])
-            solved = replace(solved, prompt=prompt)
+            solved = replace(solved, prompt=solve_prompt_costs([s for s in prompts if s.worker == c.worker]))
         costs.append(solved)
     if prompts and prompt_length < prompt_tokens:
         logger.warning(
@@ -1562,12 +2136,13 @@ def measure_placement(
     return PlacementCosts(
         blocks,
         tuple(costs),
-        layer_bytes,
-        cache_bytes,
+        sizes[0].layer_bytes,
+        sizes[0].cache_token_bytes,
         batch_size,
         tuple(samples),
         prompt_tokens if prompts else 0,
         tuple(prompts),
+        tuple(sizes[1:]),
     )
 
 
@@ -1619,6 +2194,7 @@ def plan_placement(
 
 
 __all__ = [
+    "LayerKind",
     "ModelBlocks",
     "PlacementCosts",
     "PlacementPlan",
