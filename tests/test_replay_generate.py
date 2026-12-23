@@ -1410,6 +1410,16 @@ class SpeculativeTests(unittest.TestCase):
                     self.assertTrue(logs.output[0].endswith("RuntimeError: no memory"))
             source = _KnownText(torch.full((2, 60), _VOCAB + 5), 3)
             self.assertEqual(_run(placed, self.ids, 30, guesser=source).tolist(), want)
+            # The source fails in the tests after the call stopped guessing.
+            text = _reference(self.model, self.ids, 60)
+            for limit in (33, 34, 36):
+                source = _KnownText(torch.full_like(text, _VOCAB + 5), 3)
+                guesses = [source(self.ids)] * limit
+                failing = mock.Mock(count=3, free=True, side_effect=[*guesses, ZeroDivisionError("stop")])
+                failing.start.return_value = None
+                with self.subTest(limit=limit), self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                    self.assertEqual(_run(placed, self.ids, 60, guesser=failing).tolist(), text.tolist())
+                    self.assertIn("ZeroDivisionError", logs.output[-1])
 
     def test_changed_value_in_python(self) -> None:
         """A failed guard in a step with guesses starts the call again without guesses."""
@@ -1924,6 +1934,56 @@ class TransformersTests(unittest.TestCase):
                         want = model.generate(ids, max_new_tokens=new, do_sample=False)
                         given = {"assistant_model": small} if source is draft else source
                         self.assertEqual(densor.generate(placed, ids, max_new_tokens=new, do_sample=False, **given).tolist(), want.tolist())
+
+    def test_chat_turn_near_the_last_position(self) -> None:
+        """A turn that passes only its new token goes on without guesses if a block would start before this token."""
+        transformers: Any = importlib.import_module("transformers")
+
+        class _Stop(transformers.StoppingCriteria):
+            """End the call after three new tokens."""
+
+            def __call__(self, ids: torch.Tensor, scores: Any, **kwargs: Any) -> torch.Tensor:
+                """Tell which rows ended."""
+                return torch.full((ids.shape[0],), ids.shape[1] >= 4)
+
+        torch.manual_seed(0)
+        sizes: dict[str, Any] = {"vocab_size": 97, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4}
+        model = transformers.LlamaForCausalLM(transformers.LlamaConfig(**sizes, max_position_embeddings=64, eos_token_id=None, pad_token_id=0)).eval()
+        text = torch.arange(3, 64)[None]
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            placed = apply_heterogeneous_dispatch(copy.deepcopy(model), {"": "densor:worker:0"})
+            for past, count in ((56, 8), (59, 8), (60, 7), (56, 4)):
+                found = []
+                for run, options in ((model.generate, {}), (functools.partial(densor.generate, placed), {"prompt_lookup_num_tokens": count})):
+                    cache = transformers.DynamicCache(config=model.config)
+                    model(input_ids=text[:, :past], cache=cache, use_cache=True)
+                    turn = {"cache": cache, "attention_mask": torch.ones(1, past + 1, dtype=torch.long), "max_new_tokens": 50, **options}
+                    stop = transformers.StoppingCriteriaList([_Stop()])
+                    found.append(run(text[:, past : past + 1], do_sample=False, stopping_criteria=stop, **turn).tolist())
+                with self.subTest(past=past, count=count):
+                    self.assertEqual(found[1], found[0])
+
+    def test_lookup_settings(self) -> None:
+        """The call decides before its configuration, and 0 or ``None`` in the call switches the guesses off."""
+        transformers: Any = importlib.import_module("transformers")
+        config = transformers.Qwen2Config(
+            vocab_size=97, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2, eos_token_id=None
+        )
+        model = transformers.Qwen2ForCausalLM(config).eval()
+        given = transformers.GenerationConfig(prompt_lookup_num_tokens=4, max_matching_ngram_size=5, max_new_tokens=4, eos_token_id=None)
+        cases: tuple[tuple[dict[str, Any], tuple[int, int] | None], ...] = (
+            ({}, (4, 5)),
+            ({"prompt_lookup_num_tokens": 0}, None),
+            ({"prompt_lookup_num_tokens": None}, None),
+            ({"prompt_lookup_num_tokens": 3}, (3, 5)),
+            ({"prompt_lookup_num_tokens": 3, "max_matching_ngram_size": 2}, (3, 2)),
+        )
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            placed = apply_heterogeneous_dispatch(model, {"": "densor:worker:0"})
+            for options, want in cases:
+                with self.subTest(options=options), mock.patch("densor.hf_generate.PromptLookup", wraps=PromptLookup) as made:
+                    densor.generate(placed, torch.arange(3, 15)[None], generation_config=given, **options)
+                    self.assertEqual([call.args for call in made.call_args_list], [] if want is None else [want])
 
     def test_number_of_guesses(self) -> None:
         """The number comes from the call, from its configuration, or from the draft model. A prompt needs one row of logits."""
