@@ -20,7 +20,7 @@ out = densor.generate(model, **inputs, max_new_tokens=128, do_sample=True, strea
 
 The inputs keep their names. Many processors of `transformers` return only keyword inputs, and the first parameter of `generate()` is not the token IDs for each model. *Example:* Whisper gets `densor.generate(model, input_features=features)`. `densor.generate` keeps token IDs and masks on the CPU, because the controller chooses the tokens. It moves all other tensors, such as `input_features` or `pixel_values`, to the device of the model.
 
-`prompt_lookup_num_tokens` and `assistant_model` do not change the tokens, but they make generation faster in `transformers`. densor does not use them, and logs a warning.
+`prompt_lookup_num_tokens` and `assistant_model` do not change the tokens, but they make generation faster. With them, each step checks several guessed tokens: see [speculative decoding](speculative-decoding.md).
 
 ## 3. Inputs of a step
 
