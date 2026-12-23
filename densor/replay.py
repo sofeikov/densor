@@ -1618,8 +1618,8 @@ class StepReplay:
         Args:
             tensor: Tensor of the step function, for example the keys of a cache layer.
             dim: Dimension that grows. It is not the first one.
-            growth: Number of values that each step adds in this dimension. The tensor must then use
-                its whole storage.
+            growth: Number of values that all replayed steps added together in this dimension. If it is
+                not zero, the tensor must use its whole storage.
 
         Returns:
             Tensor on the same worker that stays valid after :meth:`close`. If the steps do not make this
@@ -1641,7 +1641,7 @@ class StepReplay:
             return RUNTIME.clone_in_place(whole.as_strided(size, tensor.stride(), tensor.storage_offset()))
         if size != base:
             raise ReplayError("A growing tensor must use its whole storage")
-        base[dim] += growth * self._step
+        base[dim] += growth
         return RUNTIME.clone_in_place(RUNTIME._wrap_shards(tuple(base), tensor.dtype, shards))
 
     def close(self) -> None:

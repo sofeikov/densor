@@ -7,6 +7,7 @@ import copy
 import functools
 import importlib.util
 import logging
+import math
 import unittest
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import densor
 from densor.client import WorkerError
 from densor.enums import Backend
 from densor.hf_generate import _MASK_TYPES
+from densor.hf_guesses import DraftModel, PromptLookup
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
 from densor.replay import (
@@ -60,6 +62,15 @@ class DynamicLayer:
         self.values = torch.cat([v[:, :, :0] if self.values is None else self.values, v], dim=2)
         return self.keys, self.values
 
+    def crop(self, count: int) -> None:
+        """Remove the last tokens.
+
+        Args:
+            count: Number of tokens as a negative number, or 0.
+        """
+        if count and self.keys is not None and self.values is not None:
+            self.keys, self.values = self.keys[:, :, :count], self.values[:, :, :count]
+
 
 class DynamicSlidingWindowLayer(DynamicLayer):
     """Cache of one layer that keeps the last tokens of a window, with the rules of ``transformers``."""
@@ -73,6 +84,27 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         super().__init__()
         self.sliding_window: int = sliding_window
         self.cumulative_length: int = 0
+        self.record_past: bool = False
+
+    def activate_past_recording(self) -> None:
+        """Keep all tokens until the next :meth:`crop`."""
+        self.record_past = True
+
+    def crop(self, count: int) -> None:
+        """Remove the last tokens, and then the ones before the window.
+
+        Args:
+            count: Number of tokens as a negative number, or 0.
+
+        Raises:
+            RuntimeError: If the window dropped tokens that are necessary now.
+        """
+        if self.cumulative_length >= self.sliding_window and not self.record_past:
+            raise RuntimeError("the window dropped old tokens")
+        super().crop(count)
+        self.cumulative_length += count
+        if self.keys is not None and self.values is not None:
+            self.keys, self.values = (t[:, :, 1 - self.sliding_window :] for t in (self.keys, self.values))
 
     def update(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Append keys and values, and keep one token less than the window.
@@ -86,6 +118,8 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         """
         keys, values = super().update(k, v)
         self.cumulative_length += k.shape[2]
+        if self.record_past:
+            return keys, values
         self.keys, self.values = (t[:, :, 1 - self.sliding_window :] for t in (keys, values))
         return keys, values
 
@@ -132,6 +166,15 @@ class _Cache:
         keys = self.layers[0].keys
         return 0 if keys is None else int(keys.shape[2])
 
+    def crop(self, count: int) -> None:
+        """Remove the last tokens from each layer.
+
+        Args:
+            count: Number of tokens as a negative number, or 0.
+        """
+        for layer in self.layers:
+            layer.crop(count)
+
 
 class _Layer(torch.nn.Module):
     """Attention layer with a small MLP."""
@@ -162,7 +205,9 @@ class _Layer(torch.nn.Module):
         k, v = cache.update(k, v)
         new, seen = q.shape[2], k.shape[2]
         if mask is None and not first and new > 1:
-            mask = torch.ones(new, seen, dtype=torch.bool).tril(seen - new).to(x.device)
+            # As in ``transformers``, each worker makes the mask, because its size changes.
+            last = torch.arange(new, device=x.device).unsqueeze(1) + (seen - new)
+            mask = (torch.arange(seen, device=x.device).unsqueeze(0) <= last)[None, None]
         x = x + F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=first and mask is None).squeeze(1)
         return x + F.silu(self.mlp(x))
 
@@ -186,6 +231,14 @@ class _FakeLM(torch.nn.Module):
         self.wide_mask: str = "use"
         # Number of positions that the model has.
         self.positions: int = 1 << 20
+
+    def get_input_embeddings(self) -> torch.nn.Embedding:
+        """Return the table of the tokens.
+
+        Returns:
+            Embedding.
+        """
+        return self.embed
 
     def _attention_mask(self, mask: torch.Tensor, count: int, device: torch.device) -> torch.Tensor | None:
         """Create the mask of the layers, with the rules of ``transformers``.
@@ -218,13 +271,13 @@ class _FakeLM(torch.nn.Module):
         return causal[None, None].to(device) & mask.bool()[:, None, None, :]
 
     def forward(
-        self, input_ids: torch.Tensor, position_ids: torch.Tensor, cache: Any, attention_mask: torch.Tensor | None = None, **_: Any
+        self, input_ids: torch.Tensor, position_ids: torch.Tensor | None = None, cache: Any = None, attention_mask: torch.Tensor | None = None, **_: Any
     ) -> Any:
         """Compute logits.
 
         Args:
             input_ids: Token IDs.
-            position_ids: Position of each token.
+            position_ids: Position of each token. ``None`` continues after the cache.
             cache: Key-value cache.
             attention_mask: Mask of the padding, or ``None``.
             **_: Unused arguments.
@@ -242,6 +295,9 @@ class _FakeLM(torch.nn.Module):
         input_ids = input_ids.to(device)
         for token in self.watched:
             (input_ids[:, -1:] == token).any().item()
+        if position_ids is None:
+            start = cache.get_seq_length()
+            position_ids = torch.arange(start, start + input_ids.shape[1])[None]
         x = self.embed(input_ids)
         x = x + torch.sin(position_ids.to(device).to(torch.float32) * 0.7).unsqueeze(-1)
         # One mask on the first worker serves all layers with a window.
@@ -471,7 +527,7 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         new: Maximum number of new tokens.
         eos: Token ID that ends a row.
         processors: Logits processors.
-        **options: ``do_sample``, ``streamer``, ``windows`` of the cache, ``mask`` of the padding, and the
+        **options: ``do_sample``, ``streamer``, number of guesses for the ``lookup``, ``guesser``, ``windows`` of the cache, ``mask`` of the padding, and the
             ``cache`` of an earlier call.
 
     Returns:
@@ -487,6 +543,7 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         output_logits=False,
         _pad_token_tensor=torch.tensor(0),
         _mask_length=options.get("length", prompt.shape[1]),
+        prompt_lookup_num_tokens=options.get("lookup"),
     )
     torch.manual_seed(11)
     mask: torch.Tensor | None = options.get("mask")
@@ -500,6 +557,7 @@ def _run(model: _FakeLM, prompt: torch.Tensor, new: int, *, eos: int | None = No
         criteria,
         config,
         streamer=options.get("streamer"),
+        guesser=options.get("guesser"),
         use_cache=True,
         cache=cache if cache is not None else _StateCache() if isinstance(model, _StateLM) else _Cache(2, options.get("windows", ())),
         position_ids=_positions(torch.ones(prompt.shape[0], config._mask_length) if mask is None else mask)[:, -prompt.shape[1] :],
@@ -1028,7 +1086,7 @@ class ReplayGenerateTests(unittest.TestCase):
                     self.assertEqual(cache.get_seq_length(), expected.shape[1] - 1)
 
     def test_inputs_of_generate(self) -> None:
-        """Keyword inputs keep their names, floating inputs go to the workers, and ignored options give a warning."""
+        """Keyword inputs keep their names, and floating inputs go to the workers."""
 
         class _Vision(torch.nn.Linear):
             """Model whose first input is an image."""
@@ -1041,19 +1099,11 @@ class ReplayGenerateTests(unittest.TestCase):
         with LocalCluster(num_workers=2, device=Backend.CPU):
             model = apply_heterogeneous_dispatch(_Vision(4, 2), {"": "densor:worker:1"})
             for args, kwargs in (((), {"pixel_values": image}), ((image,), {})):
-                with self.assertLogs("densor.hf_generate", "WARNING") as logs:
-                    got = densor.generate(model, *args, input_ids=ids, attention_mask=ids, assistant_model=model, **kwargs)
-                self.assertIn("assistant_model", logs.output[0])
+                got = densor.generate(model, *args, input_ids=ids, attention_mask=ids, assistant_model=_FakeLM(), **kwargs)
                 self.assertEqual(got["pixel_values"].device.type, Backend.DENSOR)
                 self.assertEqual(got["pixel_values"].cpu().tolist(), image.tolist())
                 self.assertEqual((got["input_ids"].device.type, got["attention_mask"].device.type), ("cpu", "cpu"))
                 self.assertNotIn("assistant_model", got)
-        lm: Any = _FakeLM()
-        lm._sample = mock.Mock(return_value="sample")
-        with self.assertLogs("densor.hf_generate", "WARNING") as logs:
-            config = SimpleNamespace(num_beams=1, prompt_lookup_num_tokens=3)
-            densor.replay_generate(lm, ids, _Processors(), SimpleNamespace(), config, use_cache=False)
-        self.assertIn("prompt_lookup_num_tokens", logs.output[0])
 
     def test_whole_batches(self) -> None:
         """A forward and a backward step give the CPU values, and each hidden state stays on one worker."""
@@ -1095,6 +1145,313 @@ class ReplayGenerateTests(unittest.TestCase):
             split = copy.deepcopy(model).to("densor:0")
             with densor.whole_batches(split):
                 self.assertEqual(len(densor.RUNTIME._plan_shards((4, 2))), 2)
+
+
+class _KnownText:
+    """Source that knows the right text and gives wrong guesses in a part of it."""
+
+    def __init__(self, text: torch.Tensor, count: int, wrong: range = range(0)) -> None:
+        """Create the source.
+
+        Args:
+            text: Right tokens of the whole call.
+            count: Number of guesses for each row.
+            wrong: Positions at which all guesses are wrong.
+        """
+        self.text: torch.Tensor = torch.cat([text, text[:, :count]], dim=1)
+        self.count: int = count
+        self.free: bool = True
+        self.wrong: range = wrong
+        self.closed: int = 0
+
+    def start(self, ids: torch.Tensor, max_length: int | None) -> str | None:
+        """Do nothing.
+
+        Args:
+            ids: Prompt.
+            max_length: Longest result.
+
+        Returns:
+            ``None``.
+        """
+        return None
+
+    def __call__(self, ids: torch.Tensor) -> torch.Tensor:
+        """Guess.
+
+        Args:
+            ids: All token IDs so far.
+
+        Returns:
+            Guesses.
+        """
+        length = ids.shape[1]
+        guesses = self.text[:, length : length + self.count]
+        return (guesses + 1) % _VOCAB if length in self.wrong else guesses.clone()
+
+    def close(self) -> None:
+        """Count the calls."""
+        self.closed += 1
+
+
+def _ends_first_row(length: int, call: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+    """Make criteria that also end the first row at one length.
+
+    Args:
+        length: Number of tokens at which the row ends.
+        call: Method that combines the other criteria.
+
+    Returns:
+        New method.
+    """
+
+    def _call(self: _Criteria, ids: torch.Tensor, scores: Any) -> torch.Tensor:
+        """Combine the criteria."""
+        done = call(self, ids, scores)
+        done[0] |= ids.shape[1] >= length and len(self) == 0
+        return done
+
+    return _call
+
+
+class SpeculativeTests(unittest.TestCase):
+    """The model checks several guessed tokens in one step, and the result does not change."""
+
+    def setUp(self) -> None:
+        """Create a model, a prompt, and the cache of a draft model without ``transformers``."""
+        self.model: _FakeLM = _FakeLM()
+        self.ids: torch.Tensor = torch.randint(1, _VOCAB, (2, 14), generator=torch.Generator().manual_seed(4))
+        patch = mock.patch("densor.hf_guesses._new_cache", lambda config: _Cache(2, getattr(config, "windows", ())))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_prompt_lookup(self) -> None:
+        """The longest match wins, a match near the end continues with its guesses, and other rows repeat a token."""
+        source = PromptLookup(4, 2)
+        ids = torch.tensor([[1, 2, 3, 9, 2, 5, 6, 1, 2], [7, 8, 7, 8, 7, 8, 7, 8, 7], [1, 2, 3, 4, 5, 6, 7, 8, 9]])
+        self.assertIsNone(source.start(ids[:, :5], None))
+        self.assertEqual(source(ids).tolist(), [[3, 9, 2, 5], [8, 7, 8, 7], [9, 9, 9, 9]])
+        ids = torch.cat([ids, torch.tensor([[3], [8], [4]])], dim=1)
+        self.assertEqual(source(ids).tolist(), [[9, 2, 5, 6], [7, 8, 7, 8], [5, 6, 7, 8]])
+        self.assertEqual(PromptLookup(2).max_ngram, 3)
+
+    def test_same_tokens_with_fewer_steps(self) -> None:
+        """Greedy and sampled tokens, ended rows, processors, and full windows give the tokens of the CPU model."""
+        new, start = 30, self.ids.shape[1]
+        cases: list[tuple[str, dict[str, Any], tuple[int | None, ...]]] = [
+            ("greedy", {}, ()),
+            ("sample", {"do_sample": True}, ()),
+            ("processors", {"processors": [_no_repeat], "do_sample": True}, ()),
+            ("eos", {"do_sample": True, "eos": 0}, ()),
+            ("full window", {"do_sample": True}, (8, None)),
+        ]
+        with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
+            for name, options, windows in cases:
+                placed = _placed(self.model, 2)
+                if name == "eos":
+                    text = _reference(self.model, self.ids, new, do_sample=True)
+                    options["eos"] = int(text[0, start + 11])
+                want = _reference(self.model, self.ids, new, windows=windows, **options)
+                for count, wrong in ((3, range(start + 5, start + 9)), (1, range(0)), (6, range(0, 100, 5))):
+                    with self.subTest(name, count=count):
+                        padded = torch.cat([want, torch.zeros(2, new, dtype=torch.long)], dim=1)
+                        source, streamer = _KnownText(padded, count, wrong), _Streamer()
+                        placed.calls = 0
+                        out = _run(placed, self.ids, new, guesser=source, streamer=streamer, windows=windows, **options)
+                        self.assertEqual(out.tolist(), want.tolist())
+                        self.assertEqual(torch.stack(streamer.tokens, dim=1).tolist(), want[:, start:].tolist())
+                        # The prompt and the recorded steps run from Python. All others run on the workers.
+                        self.assertLess(placed.calls, 10)
+                        self.assertGreater(source.closed, 0)
+                self.assertEqual(_run(placed, self.ids, new, lookup=3, windows=windows, **options).tolist(), want.tolist())
+            self.assertFalse(any(w.replay_traces for w in cluster.workers))
+
+    def test_draft_model(self) -> None:
+        """A draft model on one worker, on both workers, or on the CPU gives the same tokens."""
+        want = _reference(self.model, self.ids, 30)
+        other = copy.deepcopy(self.model)
+        torch.nn.init.normal_(other.head.weight, generator=torch.Generator().manual_seed(1))
+        with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
+            placed = _placed(self.model, 2)
+            for name, small, right in (
+                ("one worker", _placed(self.model, 1), True),
+                ("two workers", _placed(self.model, 2), True),
+                ("cpu", copy.deepcopy(self.model), True),
+                ("other weights", _placed(other, 1), False),
+            ):
+                for count, lengths in ((1, (14,)), (4, (14, 2))):
+                    with self.subTest(name, count=count):
+                        for length in lengths:
+                            placed.calls = 0
+                            expected = want if length == 14 else _reference(self.model, self.ids[:, :2], 30)
+                            source = DraftModel(small, count)
+                            asked = mock.Mock(side_effect=source._guess)
+                            with mock.patch.object(source, "_guess", asked):
+                                out = _run(placed, self.ids[:, :length], 30, guesser=source)
+                            self.assertEqual(out.tolist(), expected.tolist())
+                            if right:
+                                # At most eight steps read the prompt, and each later step gives all its tokens.
+                                self.assertLessEqual(asked.call_count, 8 + math.ceil(30 / (count + 1)) + 2)
+            self.assertFalse(any(w.replay_traces for w in cluster.workers))
+
+    def test_draft_model_that_cannot_guess(self) -> None:
+        """The call goes on without guesses and gives the reason."""
+        want = _reference(self.model, self.ids, 20).tolist()
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            cases: list[tuple[str, dict[str, Any]]] = [
+                ("sliding window of the draft model", {"windows": (20, None)}),
+                ("only 30 positions", {"max_position_embeddings": 30}),
+                ("rotary embedding", {"rope_scaling": {"rope_type": "dynamic", "original_max_position_embeddings": 16}}),
+                ("an encoder and a decoder", {"is_encoder_decoder": True}),
+            ]
+            for text, config in cases:
+                small = _placed(self.model, 1)
+                small.config = SimpleNamespace(**{"is_encoder_decoder": False, **config})
+                with self.subTest(text), self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                    self.assertEqual(_run(placed, self.ids, 20, guesser=DraftModel(small, 3)).tolist(), want)
+                    self.assertIn(text, logs.output[0])
+
+    def test_calls_without_guesses(self) -> None:
+        """Padding and states that cannot go back switch the guesses off. Short calls do so without a warning."""
+        mask = torch.ones_like(self.ids)
+        mask[1, :5] = 0
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                out = _run(placed, self.ids, 12, lookup=3, mask=mask)
+                self.assertEqual(out.tolist(), _reference(self.model, self.ids, 12, mask=mask).tolist())
+                self.assertIn("padding", logs.output[0])
+                for in_module in (False, True):
+                    state = _StateLM(in_module)
+                    out = _run(_placed(state, 2), self.ids, 12, lookup=3)
+                    self.assertEqual(out.tolist(), _reference(state, self.ids, 12).tolist())
+                    self.assertTrue(any(("not in the cache" if in_module else "cannot go back") in line for line in logs.output))
+            with self.assertNoLogs("densor", "WARNING"):
+                for new in (1, 2, 3, 4):
+                    out = _run(placed, self.ids[:, :1], new, lookup=4)
+                    self.assertEqual(out.tolist(), _reference(self.model, self.ids[:, :1], new).tolist())
+
+    def test_stop_and_resume(self) -> None:
+        """A call stops guessing if the guesses are wrong, tests them, and guesses again."""
+        want = _reference(self.model, self.ids, 150, do_sample=True)
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            for windows in ((), (8, None)):
+                want = _reference(self.model, self.ids, 150, do_sample=True, windows=windows)
+                source, cache = _KnownText(want, 3, range(20, 80)), _Cache(2, windows)
+                with self.subTest(windows=windows), self.assertLogs("densor.hf_generate", "INFO") as logs:
+                    out = _run(placed, self.ids, 150, guesser=source, do_sample=True, cache=cache)
+                self.assertEqual(out.tolist(), want.tolist())
+                self.assertIn("without guesses", logs.output[0])
+                self.assertIn("guesses again", logs.output[1])
+                self.assertEqual((len(logs.output), cache.get_seq_length()), (2, want.shape[1] - 1))
+
+    def test_cache_after_guesses(self) -> None:
+        """The cache has all tokens except the last one, also if the last guesses were wrong."""
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            for windows in ((), (8, None)):
+                for new in (3, 17, 18):
+                    with self.subTest(windows=windows, new=new):
+                        want = _reference(self.model, self.ids, new, windows=windows)
+                        cache, wanted = _Cache(2, windows), _Cache(2, windows)
+                        out = _run(placed, self.ids, new, guesser=_KnownText(want, 3, range(0, 100, 3)), cache=cache)
+                        self.assertEqual(out.tolist(), want.tolist())
+                        with torch.no_grad():
+                            self.model(want[:, :-1], None, wanted)
+                        self.assertEqual(cache.get_seq_length(), wanted.get_seq_length())
+                        for a, b in zip(cache.layers, wanted.layers, strict=True):
+                            torch.testing.assert_close(a.keys.cpu(), b.keys)
+                            torch.testing.assert_close(a.values.cpu(), b.values)
+                            self.assertFalse(getattr(a, "record_past", False))
+
+    def test_rows_that_ended(self) -> None:
+        """Rows end at different steps. With an end token they get padding, and else they go on with their own tokens."""
+        new, start = 40, self.ids.shape[1]
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            text = _reference(self.model, self.ids, new)
+            for eos in (None, next(t for t in text[0, start + 4 :].tolist() if t not in text[1])):
+                want = _reference(self.model, self.ids, new, eos=eos)
+                self.assertEqual(want.shape[1], start + new)
+                # The guesses for the row that ends first are always wrong.
+                source = _KnownText(torch.stack([(text[0] + 1) % _VOCAB, want[1]]), 3)
+                cache, wanted = _Cache(2), _Cache(2)
+                with self.subTest(eos=eos), mock.patch.object(_Criteria, "__call__", _ends_first_row(start + 9, _Criteria.__call__)):
+                    out = _run(placed, self.ids, new, guesser=source, eos=eos, cache=cache)
+                    self.assertEqual(out.tolist(), want.tolist())
+                    with torch.no_grad():
+                        self.model(want[:, :-1], None, wanted)
+                    for a, b in zip(cache.layers, wanted.layers, strict=True):
+                        torch.testing.assert_close(a.keys.cpu(), b.keys)
+
+    def test_source_that_fails(self) -> None:
+        """An error of the source costs only the guesses, and a token that the large model does not have is no error."""
+        want = _reference(self.model, self.ids, 30).tolist()
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            for call in (0, 1, 6):
+                source = _KnownText(torch.tensor(want), 3)
+                steps = iter(range(1, 100))
+
+                def _guess(ids: torch.Tensor, steps: Any = steps, call: int = call, source: _KnownText = source) -> torch.Tensor:
+                    """Fail at one call."""
+                    if next(steps) == call:
+                        raise RuntimeError("no memory\nstack")
+                    return source.text[:, ids.shape[1] : ids.shape[1] + 3]
+
+                failing = mock.Mock(count=3, free=True, side_effect=_guess)
+                failing.start.side_effect = RuntimeError("no memory\nstack") if call == 0 else None
+                failing.start.return_value = None
+                with self.subTest(call=call), self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                    self.assertEqual(_run(placed, self.ids, 30, guesser=failing).tolist(), want)
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertTrue(logs.output[0].endswith("RuntimeError: no memory"))
+            source = _KnownText(torch.full((2, 60), _VOCAB + 5), 3)
+            self.assertEqual(_run(placed, self.ids, 30, guesser=source).tolist(), want)
+            # The source fails in the tests after the call stopped guessing.
+            text = _reference(self.model, self.ids, 60)
+            for limit in (33, 34, 36):
+                source = _KnownText(torch.full_like(text, _VOCAB + 5), 3)
+                guesses = [source(self.ids)] * limit
+                failing = mock.Mock(count=3, free=True, side_effect=[*guesses, ZeroDivisionError("stop")])
+                failing.start.return_value = None
+                with self.subTest(limit=limit), self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                    self.assertEqual(_run(placed, self.ids, 60, guesser=failing).tolist(), text.tolist())
+                    self.assertIn("ZeroDivisionError", logs.output[-1])
+
+    def test_changed_value_in_python(self) -> None:
+        """A failed guard in a step with guesses starts the call again without guesses."""
+        want = _reference(self.model, self.ids, 40, do_sample=True)
+        steps = want[:, 14:].T.tolist()
+        token = next(row[0] for i, row in enumerate(steps) if i > 24 and all(row[0] not in old for old in steps[:i]))
+        with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
+            placed = _placed(self.model, 2)
+            placed.watched = (token,)
+            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                out = _run(placed, self.ids, 40, guesser=_KnownText(want, 3), do_sample=True)
+            self.assertEqual(out.tolist(), want.tolist())
+            self.assertIn("runs its", logs.output[0])
+            self.assertFalse(any(w.replay_traces for w in cluster.workers))
+
+    def test_text_that_repeats_one_token(self) -> None:
+        """Equal blocks in each step do not prevent the replay."""
+        with torch.no_grad():
+            self.model.head.weight.zero_()
+            self.model.head.weight[7] = self.model.embed.weight[7]
+            self.model.embed.weight[7] *= 50
+            self.model.head.weight[7] *= 50
+        ids = torch.full((1, 9), 7)
+        want = _reference(self.model, ids, 40)
+        self.assertEqual(want.unique().tolist(), [7])
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            cases: list[dict[str, Any]] = [{"lookup": 3}, {"guesser": DraftModel(_placed(self.model, 1), 3)}]
+            for options in cases:
+                placed.calls = 0
+                self.assertEqual(_run(placed, ids, 40, **options).tolist(), want.tolist())
+                self.assertLess(placed.calls, 8)
 
 
 class StepArgumentTests(unittest.TestCase):
@@ -1518,6 +1875,133 @@ class TransformersTests(unittest.TestCase):
                 self.assertEqual(found[0].tolist(), found[1].tolist())
                 self.assertEqual(caches[0].get_seq_length(), caches[1].get_seq_length())
                 ids = torch.cat([found[0], ids[:, :3]], dim=1)
+
+    def test_guesses(self) -> None:
+        """Guesses from the text and from a draft model give the tokens, the scores, and the cache of ``generate``."""
+        transformers: Any = importlib.import_module("transformers")
+
+        sizes: dict[str, Any] = {"vocab_size": 97, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4}
+        sizes |= {"num_key_value_heads": 2, "head_dim": 8, "max_position_embeddings": 256, "sliding_window": 16}
+        ids = torch.randint(3, 97, (1, 24), generator=torch.Generator().manual_seed(1))
+        for name in ("Qwen2", "Gemma2"):
+            torch.manual_seed(0)
+            model = getattr(transformers, f"{name}ForCausalLM")(getattr(transformers, f"{name}Config")(**sizes)).eval()
+            model.generation_config.eos_token_id = None
+            with LocalCluster(num_workers=2, device=Backend.CPU):
+                last = {"model.norm": "densor:worker:1", "lm_head": "densor:worker:1", "model.layers.1": "densor:worker:1"}
+                placed = apply_heterogeneous_dispatch(copy.deepcopy(model), {"model": "densor:worker:0", **last})
+                small = apply_heterogeneous_dispatch(copy.deepcopy(model), {"": "densor:worker:1"})
+                for source in ({"prompt_lookup_num_tokens": 3}, {"assistant_model": small}, {"assistant_model": small, "num_assistant_tokens": 2}):
+                    for sample in (False, True):
+                        with self.subTest(name, source=list(source), sample=sample):
+                            options: dict[str, Any] = {"max_new_tokens": 30, "do_sample": sample, "return_dict_in_generate": True, "output_scores": True}
+                            torch.manual_seed(3)
+                            want = model.generate(ids, **options)
+                            torch.manual_seed(3)
+                            out = densor.generate(placed, ids, **source, **options)
+                            self.assertEqual(out.sequences.tolist(), want.sequences.tolist())
+                            self.assertEqual(len(out.scores), 30)
+                            torch.testing.assert_close(torch.stack(out.scores), torch.stack(want.scores), atol=1e-3, rtol=1e-3)
+                            for a, b in zip(out.cache.layers, want.cache.layers, strict=True):
+                                torch.testing.assert_close(a.keys.cpu(), b.keys, atol=1e-3, rtol=1e-3)
+
+    def test_guesses_at_the_limits_of_a_model(self) -> None:
+        """Borders of positions and rotary embeddings, short prompts, and a model without a cache give the right tokens."""
+        transformers: Any = importlib.import_module("transformers")
+        sizes: dict[str, Any] = {"vocab_size": 97, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4}
+        sizes |= {"num_key_value_heads": 2, "bos_token_id": 1, "eos_token_id": None, "pad_token_id": 0}
+        long = {"rope_type": "longrope", "short_factor": [1.0] * 4, "long_factor": [2.0] * 4, "original_max_position_embeddings": 40}
+        text = torch.randint(3, 97, (1, 80), generator=torch.Generator().manual_seed(1))
+        lookup, draft = {"prompt_lookup_num_tokens": 4}, {"assistant_model": None}
+        cases: list[tuple[str, dict[str, Any], dict[str, Any], tuple[tuple[int, int], ...]]] = [
+            ("Phi3", {"rope_parameters": {"rope_theta": 1e4, **long}, "max_position_embeddings": 200}, lookup, ((41, 4), (43, 20), (50, 60))),
+            ("Llama", {"rope_parameters": {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1e4}, "max_position_embeddings": 32}, lookup, ((40, 20), (57, 30), (10, 15))),
+            ("GPT2LMHead", {"n_positions": 64, "n_embd": 32, "n_layer": 2, "n_head": 4}, lookup, ((50, 14), (30, 34))),
+            ("OpenAIGPTLMHead", {"n_positions": 64, "n_embd": 32, "n_layer": 2, "n_head": 4}, lookup, ((24, 20),)),
+            ("Gemma3", {"head_dim": 8, "sliding_window": 128}, draft, ((1, 20), (7, 20), (20, 20))),
+        ]
+        for name, options, source, calls in cases:
+            torch.manual_seed(0)
+            kind = name.removesuffix("LMHead")
+            config = getattr(transformers, f"{kind}{'Text' if kind == 'Gemma3' else ''}Config")(**{**sizes, **options})
+            model = getattr(transformers, f"{name}Model" if name != kind else f"{name}ForCausalLM")(config).eval()
+            with LocalCluster(num_workers=1, device=Backend.CPU):
+                placed = apply_heterogeneous_dispatch(copy.deepcopy(model), {"": "densor:worker:0"})
+                small = apply_heterogeneous_dispatch(copy.deepcopy(model), {"": "densor:worker:0"})
+                for prompt, new in calls:
+                    with self.subTest(name, prompt=prompt, new=new):
+                        ids = text[:, :prompt]
+                        want = model.generate(ids, max_new_tokens=new, do_sample=False)
+                        given = {"assistant_model": small} if source is draft else source
+                        self.assertEqual(densor.generate(placed, ids, max_new_tokens=new, do_sample=False, **given).tolist(), want.tolist())
+
+    def test_chat_turn_near_the_last_position(self) -> None:
+        """A turn that passes only its new token goes on without guesses if a block would start before this token."""
+        transformers: Any = importlib.import_module("transformers")
+
+        class _Stop(transformers.StoppingCriteria):
+            """End the call after three new tokens."""
+
+            def __call__(self, ids: torch.Tensor, scores: Any, **kwargs: Any) -> torch.Tensor:
+                """Tell which rows ended."""
+                return torch.full((ids.shape[0],), ids.shape[1] >= 4)
+
+        torch.manual_seed(0)
+        sizes: dict[str, Any] = {"vocab_size": 97, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4}
+        model = transformers.LlamaForCausalLM(transformers.LlamaConfig(**sizes, max_position_embeddings=64, eos_token_id=None, pad_token_id=0)).eval()
+        text = torch.arange(3, 64)[None]
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            placed = apply_heterogeneous_dispatch(copy.deepcopy(model), {"": "densor:worker:0"})
+            for past, count in ((56, 8), (59, 8), (60, 7), (56, 4)):
+                found = []
+                for run, options in ((model.generate, {}), (functools.partial(densor.generate, placed), {"prompt_lookup_num_tokens": count})):
+                    cache = transformers.DynamicCache(config=model.config)
+                    model(input_ids=text[:, :past], cache=cache, use_cache=True)
+                    turn = {"cache": cache, "attention_mask": torch.ones(1, past + 1, dtype=torch.long), "max_new_tokens": 50, **options}
+                    stop = transformers.StoppingCriteriaList([_Stop()])
+                    found.append(run(text[:, past : past + 1], do_sample=False, stopping_criteria=stop, **turn).tolist())
+                with self.subTest(past=past, count=count):
+                    self.assertEqual(found[1], found[0])
+
+    def test_lookup_settings(self) -> None:
+        """The call decides before its configuration, and 0 or ``None`` in the call switches the guesses off."""
+        transformers: Any = importlib.import_module("transformers")
+        config = transformers.Qwen2Config(
+            vocab_size=97, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2, eos_token_id=None
+        )
+        model = transformers.Qwen2ForCausalLM(config).eval()
+        given = transformers.GenerationConfig(prompt_lookup_num_tokens=4, max_matching_ngram_size=5, max_new_tokens=4, eos_token_id=None)
+        cases: tuple[tuple[dict[str, Any], tuple[int, int] | None], ...] = (
+            ({}, (4, 5)),
+            ({"prompt_lookup_num_tokens": 0}, None),
+            ({"prompt_lookup_num_tokens": None}, None),
+            ({"prompt_lookup_num_tokens": 3}, (3, 5)),
+            ({"prompt_lookup_num_tokens": 3, "max_matching_ngram_size": 2}, (3, 2)),
+        )
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            placed = apply_heterogeneous_dispatch(model, {"": "densor:worker:0"})
+            for options, want in cases:
+                with self.subTest(options=options), mock.patch("densor.hf_generate.PromptLookup", wraps=PromptLookup) as made:
+                    densor.generate(placed, torch.arange(3, 15)[None], generation_config=given, **options)
+                    self.assertEqual([call.args for call in made.call_args_list], [] if want is None else [want])
+
+    def test_number_of_guesses(self) -> None:
+        """The number comes from the call, from its configuration, or from the draft model. A prompt needs one row of logits."""
+        transformers: Any = importlib.import_module("transformers")
+        config = transformers.Qwen2Config(
+            vocab_size=97, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2
+        )
+        small = transformers.Qwen2ForCausalLM(config).eval()
+        given = transformers.GenerationConfig(num_assistant_tokens=2)
+        with mock.patch.object(small, "generate") as called:
+            for options, own, count in (({}, None, 4), ({}, 7, 7), ({"generation_config": given}, 7, 2), ({"generation_config": given, "num_assistant_tokens": 3}, 7, 3)):
+                small.generation_config.num_assistant_tokens = own
+                densor.generate(small, torch.ones(1, 3, dtype=torch.long), assistant_model=small, **options)
+                self.assertEqual(called.call_args.kwargs["custom_generate"].keywords["guesser"].count, count)
+        hook = small.register_forward_hook(lambda _module, _args, out: self.assertEqual(out.logits.shape[1], 1))
+        self.addCleanup(hook.remove)
+        self.assertIsNone(DraftModel(small, 3).start(torch.randint(3, 97, (2, 30)), None))
+
 
 
 if __name__ == "__main__":

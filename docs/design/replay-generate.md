@@ -20,7 +20,7 @@ out = densor.generate(model, **inputs, max_new_tokens=128, do_sample=True, strea
 
 The inputs keep their names. Many processors of `transformers` return only keyword inputs, and the first parameter of `generate()` is not the token IDs for each model. *Example:* Whisper gets `densor.generate(model, input_features=features)`. `densor.generate` keeps token IDs and masks on the CPU, because the controller chooses the tokens. It moves all other tensors, such as `input_features` or `pixel_values`, to the device of the model.
 
-`prompt_lookup_num_tokens` and `assistant_model` do not change the tokens, but they make generation faster in `transformers`. densor does not use them, and logs a warning.
+`prompt_lookup_num_tokens` and `assistant_model` do not change the tokens, but they make generation faster. With them, each step checks several guessed tokens: see [speculative decoding](speculative-decoding.md).
 
 ## 3. Inputs of a step
 
@@ -177,7 +177,7 @@ The normal loop of `transformers` runs, with one warning that tells the reason, 
 - beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
 - a batch with padding, if the model does not accept a 4D mask, if the test of the mask has no answer, or if a sliding window is full (section 4.3);
 - a sliding window that becomes full during the call (section 4.2);
-- a `longrope` or `dynamic` rotary embedding that changes its form during the call. *Example:* the border is 4,096 tokens, the prompt has 4,000 tokens, and the call can make 200 new tokens;
+- a `longrope` or `dynamic` rotary embedding that changes its form during the call. *Example:* the border is 4,096 tokens, the prompt has 4,000 tokens, and the call can make 200 new tokens. A `dynamic` embedding changes with each longest text, so each call that goes beyond the border uses the normal loop;
 - a cache with other layers than the growing, sliding-window, and linear attention layers of `transformers`, such as a static cache. Section 4.5 has the rules for a cache that the caller passed;
 - modules that keep a state outside the cache, such as RecurrentGemma ([more model families](more-model-families.md), section 6). Here the loop of `densor.generate` runs, and calls the model from Python for each token;
 - `output_attentions` or `output_hidden_states`;
