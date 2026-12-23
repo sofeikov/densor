@@ -47,6 +47,101 @@ class LongAttentionTests(unittest.TestCase):
         error = (ops_llm.attention_with_matmul(q, k, v).double() - expected).norm() / expected.norm()
         self.assertLess(float(error), 0.005)
 
+    def test_parts_of_a_long_prompt(self) -> None:
+        """Parts of the queries give the result of one call for each kind of mask, and causal parts read fewer keys."""
+        torch.manual_seed(0)
+        q, k, v = torch.randn(2, 6, 20, 8), torch.randn(2, 3, 20, 8), torch.randn(2, 3, 20, 5)
+        for name, mask, causal in (
+            ("no mask", None, False),
+            ("causal", None, True),
+            ("bool", torch.rand(2, 1, 20, 20) > 0.3, False),
+            ("one row", torch.rand(1, 20) > 0.3, False),
+            ("additive", torch.randn(20, 20), False),
+        ):
+            expected = ops_llm.attention_with_matmul(q, k, v, mask, is_causal=causal, scale=0.4)
+            for rows in (1, 7, 19, 20):
+                with (
+                    self.subTest(mask=name, rows=rows),
+                    mock.patch.object(ops_llm, "_MATMUL_SCORES", rows * 2 * 6 * 20),
+                    mock.patch.object(torch, "softmax", side_effect=torch.softmax) as softmax,
+                ):
+                    found = ops_llm.attention_with_matmul(q, k, v, mask, is_causal=causal, scale=0.4)
+                    torch.testing.assert_close(found, expected)
+                    self.assertEqual(softmax.call_count, -(-20 // rows))
+                    self.assertEqual(softmax.call_args_list[0].args[0].shape[-1], rows if causal else 20)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_large_scores_on_mps(self) -> None:
+        """Scores as in a real model, far from zero and close to each other, are not rounded to 16 bits."""
+        generator = torch.Generator().manual_seed(0)
+        with LocalCluster(num_workers=1, device=Backend.MPS):
+            shapes = ((1, 60, 64), (1, 1100, 64), (1, 60, 80), (1, 60, 256), (1, 3, 128), (5, 1100, 64), (17, 60, 64), (60, 60, 64))
+            for queries, keys, width in shapes:
+                shared = torch.randn(width, generator=generator)
+                q = 3 * shared + torch.randn(1, 8, queries, width, generator=generator)
+                k = 3 * shared + torch.randn(1, 2, keys, width, generator=generator)
+                v = torch.randn(1, 2, keys, width, generator=generator)
+                allowed = torch.ones(queries, keys, dtype=torch.bool).tril(keys - queries)
+                for dtype in (torch.bfloat16, torch.float16):
+                    q, k, v = (t.to(dtype) for t in (q, k, v))
+                    added = torch.zeros(queries, keys).masked_fill(~allowed, float("-inf"))
+                    for name, options in (
+                        ("no mask", {}),
+                        ("bool", {"attn_mask": allowed}),
+                        ("additive", {"attn_mask": added.to(dtype)}),
+                        ("causal", {"is_causal": True}),
+                    ):
+                        for share in (1, 4):
+                            with self.subTest(queries=queries, keys=keys, width=width, dtype=dtype, mask=name, share=share):
+                                heads = [t if share == 4 else t.repeat_interleave(4, 1) for t in (k, v)]
+                                placed = {n: t.to("densor:0") if isinstance(t, torch.Tensor) else t for n, t in options.items()}
+                                found = F.scaled_dot_product_attention(
+                                    q.to("densor:0"), *(t.to("densor:0") for t in heads), enable_gqa=share == 4, **placed
+                                ).cpu()
+                                full = {n: t.double() if isinstance(t, torch.Tensor) and t.is_floating_point() else t for n, t in options.items()}
+                                expected = F.scaled_dot_product_attention(
+                                    q.double(), *(t.double().repeat_interleave(4, 1) for t in (k, v)), **full
+                                )
+                                error = float((found.double() - expected).norm() / expected.norm())
+                                self.assertLess(error, 0.006)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_query_without_an_allowed_key_on_mps(self) -> None:
+        """Such a query gives zeros as on CPU and CUDA, and a NaN in the inputs stays."""
+        torch.manual_seed(0)
+        with LocalCluster(num_workers=1, device=Backend.MPS):
+            for queries, keys, dtype in (
+                (1, 30, torch.bfloat16),
+                (3, 1100, torch.float16),
+                (20, 30, torch.bfloat16),
+                (20, 30, torch.float32),
+                (2, 30, torch.float32),
+            ):
+                q, k = torch.randn(1, 4, queries, 64, dtype=dtype), torch.randn(1, 4, keys, 64, dtype=dtype)
+                allowed = torch.ones(queries, keys, dtype=torch.bool)
+                allowed[0] = False
+                for mask in (allowed, torch.zeros(queries, keys, dtype=dtype).masked_fill(~allowed, float("-inf"))):
+                    with self.subTest(queries=queries, keys=keys, dtype=dtype, mask=mask.dtype):
+                        found = F.scaled_dot_product_attention(q.to("densor:0"), k.to("densor:0"), k.to("densor:0"), mask.to("densor:0")).cpu()
+                        self.assertTrue(bool((found[:, :, 0] == 0).all()))
+                        self.assertTrue(bool(found.isfinite().all()))
+                        q[0, 1, 0] = float("nan")
+                        found = F.scaled_dot_product_attention(q.to("densor:0"), k.to("densor:0"), k.to("densor:0")).cpu()
+                        self.assertTrue(bool(found[0, 1, 0].isnan().all()))
+                        q[0, 1, 0] = 1.0
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+    def test_numbers_of_heads_on_mps(self) -> None:
+        """Heads broadcast as on the CPU, and a wrong number of shared heads raises an error."""
+        torch.manual_seed(0)
+        q, k, v = (torch.randn(1, heads, n, 16, dtype=torch.bfloat16) for heads, n in ((4, 20), (1, 30), (4, 30)))
+        with LocalCluster(num_workers=1, device=Backend.MPS):
+            found = F.scaled_dot_product_attention(q.to("densor:0"), k.to("densor:0"), v.to("densor:0")).cpu()
+            expected = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
+            torch.testing.assert_close(found.float(), expected, rtol=0.05, atol=0.02)
+            with self.assertRaisesRegex(RuntimeError, "2 query heads cannot share 4 key heads"):
+                F.scaled_dot_product_attention(q[:, :2].to("densor:0"), v.to("densor:0"), v.to("densor:0"), enable_gqa=True).cpu()
+
     @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
     def test_mps_worker_does_not_use_the_fused_kernel(self) -> None:
         """Few queries and many keys give the result of the CPU, and other shapes keep the fused kernel."""
@@ -62,7 +157,10 @@ class LongAttentionTests(unittest.TestCase):
                 (1, 1024, torch.bfloat16, True, (1, 0)),
                 (1, 1024, torch.float32, False, (1, 1)),
                 (1, 1023, torch.bfloat16, False, (0, 0)),
-                (9, 1024, torch.bfloat16, False, (0, 0)),
+                (9, 1024, torch.bfloat16, False, (1, 0)),
+                (16, 1025, torch.bfloat16, False, (1, 1)),
+                (17, 100, torch.bfloat16, False, (0, 1)),
+                (9, 1024, torch.float32, False, (0, 0)),
             ):
                 with self.subTest(queries=queries, keys=keys, dtype=dtype, masked=masked):
                     products.reset_mock()

@@ -219,7 +219,7 @@ class SharedHeadsTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
     def test_mps_worker_does_not_copy_the_keys(self) -> None:
-        """One new token joins the heads. Many keys or several tokens use the Metal kernel, and a prompt uses the old way."""
+        """One new token joins the heads. A mask, many keys, or several tokens use the Metal kernel or matrix products."""
         torch.manual_seed(0)
         with (
             LocalCluster(num_workers=1, device=Backend.MPS),
@@ -227,7 +227,14 @@ class SharedHeadsTests(unittest.TestCase):
             mock.patch.object(ops_llm, "attention_with_joined_heads", side_effect=ops_llm.attention_with_joined_heads) as joined,
             mock.patch.object(ops_llm, "metal_attention", side_effect=ops_llm.metal_attention) as metal,
         ):
-            for queries, keys, calls in ((1, 30, (0, 1)), (2, 1023, (0, 1)), (1, 1024, (1, 0)), (3, 30, (1, 0)), (9, 1100, (1, 0)), (17, 30, (0, 0))):
+            for queries, keys, plain, masked in (
+                (1, 30, (0, 1, 0), (1, 0, 0)),
+                (2, 1023, (0, 1, 0), (1, 0, 0)),
+                (1, 1024, (1, 0, 0), (1, 0, 0)),
+                (3, 30, (1, 0, 0), (1, 0, 0)),
+                (9, 1100, (1, 0, 0), (1, 0, 0)),
+                (17, 30, (0, 0, 1), (0, 0, 1)),
+            ):
                 for mask in (None, torch.rand(1, 1, queries, keys) > 0.3, torch.randn(1, 1, queries, keys)):
                     with self.subTest(queries=queries, keys=keys, mask=None if mask is None else mask.dtype):
                         products.reset_mock()
@@ -241,7 +248,7 @@ class SharedHeadsTests(unittest.TestCase):
                         copies = [t.float().repeat_interleave(4, 1) for t in (k, v)]
                         expected = F.scaled_dot_product_attention(q.float(), copies[0], copies[1], mask)
                         torch.testing.assert_close(found.float(), expected, rtol=0.05, atol=0.03)
-                        self.assertEqual((metal.call_count, joined.call_count, products.call_count), (*calls, 0))
+                        self.assertEqual((metal.call_count, joined.call_count, products.call_count), plain if mask is None else masked)
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
     def test_mps_worker_uses_all_arguments(self) -> None:
