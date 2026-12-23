@@ -206,12 +206,14 @@ def _natural_key(name: str) -> list[tuple[int, int, str, int]]:
 def model_weight_transforms(
     model: torch.nn.Module,
     key_mapping: Mapping[str, str] | None = None,
+    quantizer: Any | None = None,
 ) -> list[Any] | None:
     """Read the renames and conversions of ``transformers`` for ``model``.
 
     Args:
         model: Target model.
         key_mapping: Optional ``key_mapping`` argument of ``from_pretrained``.
+        quantizer: Optional quantizer of ``transformers`` that adds the steps to expand its format.
 
     Returns:
         Ordered entries, or ``None`` when ``model`` is not a ``transformers`` model or the
@@ -228,7 +230,8 @@ def model_weight_transforms(
     get_mapping = getattr(mapping, "get_model_conversion_mapping", None)
     if not callable(get_mapping):
         return None
-    transforms: Any = get_mapping(model, dict(key_mapping) if key_mapping else None)
+    options = {} if quantizer is None else {"hf_quantizer": quantizer}
+    transforms: Any = get_mapping(model, dict(key_mapping) if key_mapping else None, **options)
     return list(transforms)
 
 
@@ -237,6 +240,7 @@ def resolve_checkpoint_names(
     ckpt_keys: Collection[str],
     *,
     key_mapping: Mapping[str, str] | None = None,
+    quantizer: Any | None = None,
 ) -> CheckpointNames:
     """Apply the renames and conversions of ``transformers`` to checkpoint names.
 
@@ -247,11 +251,12 @@ def resolve_checkpoint_names(
         model: Target model skeleton, before quantization replaces modules.
         ckpt_keys: Tensor names in the checkpoint.
         key_mapping: Optional ``key_mapping`` argument of ``from_pretrained``.
+        quantizer: Optional quantizer of ``transformers`` that adds the steps to expand its format.
 
     Returns:
         New names and the conversion of each part.
     """
-    transforms = model_weight_transforms(model, key_mapping)
+    transforms = model_weight_transforms(model, key_mapping, quantizer)
     if transforms is None:
         return CheckpointNames({key: key for key in ckpt_keys})
     renames = [entry for entry in transforms if not hasattr(entry, "operations")]
@@ -312,7 +317,9 @@ def convert_parts(
     quantized = [
         key for key, part in parts.items() if part.dtype in FP8_DTYPES or not part.is_floating_point()
     ]
-    if quantized and expected.is_floating_point and expected not in FP8_DTYPES:
+    # A step of a quantizer expands the parts itself.
+    expands = any(hasattr(step, "hf_quantizer") for step in getattr(conversion.converter, "operations", ()))
+    if quantized and not expands and expected.is_floating_point and expected not in FP8_DTYPES:
         raise ValueError(
             "densor cannot merge or split quantized checkpoint tensors: "
             f"{quantized[:3]}. Conversion: {conversion.describe()}"

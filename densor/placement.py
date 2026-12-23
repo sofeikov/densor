@@ -32,7 +32,7 @@ from .hf_placement import (
     resolve_key_target,
     resolve_worker_index,
 )
-from .hf_quant import resolve_quant_spec
+from .hf_quant import resolve_dequantizer, resolve_quant_spec
 from .logging_utils import get_logger
 from .p2p.controller import is_link_failure
 from .protocol import FP8_DTYPES, dtype_to_name
@@ -1315,7 +1315,7 @@ def _meta_model(model: Any, dtype: torch.dtype | None) -> torch.nn.Module:
         return _copy_without_weights(model)
     transformers = importlib.import_module("transformers")
     config = transformers.AutoConfig.from_pretrained(model) if isinstance(model, str) else model
-    if resolve_quant_spec(config, {}) is not None:
+    if resolve_dequantizer(config, {}) is None and resolve_quant_spec(config, {}) is not None:
         raise ValueError("The planner cannot size a quantized checkpoint from its name or configuration. Use a device_map")
     get_text_config = getattr(config, "get_text_config", None)
     parts = (config, get_text_config()) if callable(get_text_config) else (config,)

@@ -27,7 +27,8 @@ The earlier tests of model families use small models with random weights. They s
 | `rtx`, `mac` | densor with one worker |
 | `split` | densor with the layers on both workers |
 
-- **Error:** the largest difference to the `reference`, divided by the largest value of the tensor. *Example:* the logits go up to 20 and one of them differs by 0.02, so the error is 0.001.
+- **Error:** the length of the difference to the `reference`, divided by the length of the reference, for the worst tensor of the output. *Example:* if all logits differ by about 0.1%, the error is 0.001.
+  The largest single difference is not a good measure. In 16 bits, one unusual value can differ by half in two correct programs, and then each error would pass.
 - **Noise:** the error of `second`. Two correct programs have this difference, because they round in different places.
 
 ## 4. When a mode passes

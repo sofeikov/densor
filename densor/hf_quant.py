@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 from collections.abc import Mapping
@@ -159,6 +160,39 @@ def _parse_compute_dtype(raw: Any) -> torch.dtype | None:
         name = raw.replace("torch.", "").strip().lower()
         return getattr(torch, name, None)
     return None
+
+
+def resolve_dequantizer(config: Any, kwargs: Mapping[str, Any]) -> Any | None:
+    """Return the quantizer of ``transformers`` for a format that it can expand while it loads.
+
+    Densor has its own layers for some formats. For another format, the steps of ``transformers`` can give
+    plain weights. *Example:* a checkpoint with ``quant_method="mxfp4"`` has a tensor with blocks of 4 bits
+    and a tensor with scales. One step makes the plain weight from both.
+
+    Args:
+        config: Model configuration object (may expose ``quantization_config``).
+        kwargs: ``from_pretrained`` keyword arguments.
+
+    Returns:
+        Quantizer, or ``None`` if densor knows the format, or if ``transformers`` cannot expand it.
+    """
+    raw_cfg = kwargs.get("quantization_config")
+    if raw_cfg is None:
+        raw_cfg = getattr(config, "quantization_config", None)
+    if raw_cfg is None:
+        return None
+    cfg_dict = _quant_config_to_dict(raw_cfg)
+    method = str(cfg_dict.get("quant_method") or "").strip().lower()
+    if not method or method in _QUANT_METHOD_ALIASES:
+        return None
+    try:
+        auto: Any = importlib.import_module("transformers.quantizers.auto")
+        found = auto.AutoQuantizationConfig.from_dict({**cfg_dict, "dequantize": True})
+        quantizer = auto.AutoHfQuantizer.from_config(found, pre_quantized=True)
+        steps = getattr(quantizer, "get_load_operations", dict)()
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return None
+    return quantizer if getattr(found, "dequantize", False) and "dequantize" in steps else None
 
 
 def resolve_quant_spec(config: Any, kwargs: Mapping[str, Any]) -> QuantSpec | None:
@@ -1517,5 +1551,6 @@ __all__ = [
     "quantize_linear_to_bnb8",
     "quantize_linear_to_fp8",
     "quantize_weight_on_the_fly",
+    "resolve_dequantizer",
     "resolve_quant_spec",
 ]

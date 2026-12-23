@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import gc
 import importlib
 import inspect
@@ -55,6 +56,7 @@ from .hf_quant import (
     finalize_quantized_modules,
     prepare_model_for_quantization,
     quantize_weight_on_the_fly,
+    resolve_dequantizer,
     resolve_quant_spec,
 )
 from .legacy_loader import (
@@ -702,16 +704,26 @@ def _resolve_safetensors_entries(
 
         # 1. Prefer already-cached local HF snapshot when available (and attach hf_hub_url for remote workers).
         try:
-            cached_snap = Path(
-                huggingface_hub.snapshot_download(
+            cache = str(cache_dir) if cache_dir is not None else None
+            try:
+                found = huggingface_hub.snapshot_download(
                     repo_id=raw,
                     revision=revision,
-                    cache_dir=str(cache_dir) if cache_dir is not None else None,
+                    cache_dir=cache,
                     allow_patterns=patterns,
                     local_files_only=True,
                     token=token,
                 )
-            )
+            except Exception:
+                # A repository can have more weight files than the model needs. Then the main file is enough.
+                main_file = None
+                if variant is None:
+                    options = {"cache_dir": cache, "revision": revision}
+                    main_file = huggingface_hub.try_to_load_from_cache(raw, f"{prefix}model.safetensors", **options)
+                if not isinstance(main_file, str):
+                    raise
+                found = main_file.removesuffix(f"/{prefix}model.safetensors")
+            cached_snap = Path(found)
             cached_files = _resolve_directory_safetensors(cached_snap, subfolder=subfolder, variant=variant)
             entries: list[_ResolvedSafetensorsFile] = []
             for f in cached_files:
@@ -3288,7 +3300,16 @@ def _from_pretrained_direct(
         if cfg_key in kwargs and kwargs[cfg_key] is not None:
             setattr(config, cfg_key, kwargs[cfg_key])
 
-    quant_spec: QuantSpec | None = resolve_quant_spec(config, kwargs)
+    dequantizer = resolve_dequantizer(config, kwargs)
+    quant_spec: QuantSpec | None = None
+    if dequantizer is None:
+        quant_spec = resolve_quant_spec(config, kwargs)
+    else:
+        # The loaded model has plain weights, so its config must not name the old format.
+        logger.info("The weights are expanded from %s while the model loads.", dequantizer.quantization_config.quant_method)
+        config = copy.deepcopy(config)
+        if hasattr(config, "quantization_config"):
+            del config.quantization_config
     if raw_dtype == "auto" and dtype_arg is None:
         config_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
         dtype_arg = _parse_dtype_arg(config_dtype)
@@ -3372,7 +3393,7 @@ def _from_pretrained_direct(
         ckpt_keys = list(info_map)
     else:
         ckpt_keys = _legacy_checkpoint_keys(legacy_paths, legacy_metas if legacy_all_zip else [])
-    ckpt_names = resolve_checkpoint_names(model, ckpt_keys, key_mapping=kwargs.get("key_mapping"))
+    ckpt_names = resolve_checkpoint_names(model, ckpt_keys, key_mapping=kwargs.get("key_mapping"), quantizer=dequantizer)
     if ckpt_names.transforms is None:
         _validate_model_for_direct_load(model)
     if quant_spec is not None:

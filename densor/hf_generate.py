@@ -1090,6 +1090,8 @@ def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = 
         chosen = kwargs.get("num_assistant_tokens") or _first_setting("num_assistant_tokens", given, getattr(small, "generation_config", None))
         guesser = DraftModel(small, int(chosen or DEFAULT_GUESSES))
     device = next(model.parameters()).device
+    # Without token IDs, the masks belong to sound or images, which stay on the workers.
+    has_ids = kwargs.get("input_ids") is not None or (inputs is not None and not inputs.is_floating_point())
 
     def _move(name: str, value: Any) -> Any:
         """Put an argument where the call needs it.
@@ -1104,7 +1106,7 @@ def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = 
         if not isinstance(value, torch.Tensor):
             return value
         # Processors keep tensors on the device of the token IDs, and the controller chooses the tokens.
-        if name.endswith(("_ids", "_mask")):
+        if name.endswith(("_ids", "_mask")) and (has_ids or name.startswith("decoder_")):
             return value.cpu()
         return value.to(device) if device.type == Backend.DENSOR else value
 
