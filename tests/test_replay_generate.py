@@ -16,10 +16,21 @@ import torch
 import torch.nn.functional as F
 
 import densor
+from densor.client import WorkerError
 from densor.enums import Backend
+from densor.hf_generate import _MASK_TYPES
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
-from densor.replay import RecordedStep, StepTrace, TraceCache, TraceMismatchError, build_trace, rebase_trace
+from densor.replay import (
+    RecordedStep,
+    ReplayError,
+    StepTrace,
+    TraceCache,
+    TraceMismatchError,
+    build_trace,
+    rebase_trace,
+)
+from densor.worker.replay import ReplayTrace
 
 _VOCAB = 61
 _HAS_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
@@ -169,8 +180,11 @@ class _FakeLM(torch.nn.Module):
         self.calls: int = 0
         # Tokens that the model looks for in Python in each step, as GPT-2 does for its padding token.
         self.watched: tuple[int, ...] = ()
-        # What the model does with a mask with four dimensions: "use", "ignore", or "reject".
+        # What the model does with a mask with four dimensions: "use", "add" to the scores also if it is
+        # ``bool``, "ignore", "reject", or "fail" because of a worker.
         self.wide_mask: str = "use"
+        # Number of positions that the model has.
+        self.positions: int = 1 << 20
 
     def _attention_mask(self, mask: torch.Tensor, count: int, device: torch.device) -> torch.Tensor | None:
         """Create the mask of the layers, with the rules of ``transformers``.
@@ -185,8 +199,13 @@ class _FakeLM(torch.nn.Module):
 
         Raises:
             ValueError: If the model does not accept the mask.
+            WorkerError: If the test asks for an error of a worker.
         """
         if mask.ndim == 4:
+            if self.wide_mask == "fail":
+                raise WorkerError("worker:0", "OutOfMemoryError: no memory")
+            if self.wide_mask == "add":
+                return mask.to(self.embed.weight.dtype)
             if self.wide_mask == "reject":
                 raise ValueError("the mask needs two dimensions")
             return mask if self.wide_mask == "use" else None
@@ -211,8 +230,13 @@ class _FakeLM(torch.nn.Module):
 
         Returns:
             Object with ``logits`` and ``cache``.
+
+        Raises:
+            IndexError: If a position is too large.
         """
         self.calls += 1
+        if cache.get_seq_length() + input_ids.shape[1] > self.positions:
+            raise IndexError("the model has no such position")
         device = self.embed.weight.device
         input_ids = input_ids.to(device)
         for token in self.watched:
@@ -660,6 +684,9 @@ class ReplayGenerateTests(unittest.TestCase):
         static = _Cache(1)
         static.layers = [SimpleNamespace(is_sliding=True, sliding_window=8)]
         model.config.sliding_window = 8
+        config_length = {"_mask_length": 6}
+        window = _Cache(1, (10,))
+        window.layers[0].update(torch.zeros(1, 1, 4, 4), torch.zeros(1, 1, 4, 4))
         other: Any = _Cache(1)
         other._is_user_defined = True
         filled = _Cache(1)
@@ -670,6 +697,8 @@ class ReplayGenerateTests(unittest.TestCase):
             ("no cache", {}, {"use_cache": False}),
             ("plain growing", {}, {"cache": static}),
             ("sliding window", {}, {"cache": _Cache(1, (8,))}),
+            # The cache has 4 tokens, and the call gets 2 tokens and makes 6. The window is full with 9 tokens.
+            ("a max_length of 6 or less", config_length, {"cache": window}),
             ("passed a cache with other layers", {}, {"cache": other}),
             ("passed a cache without the sliding window", {}, {"cache": filled}),
             ("hidden states", {"output_hidden_states": True}, {}),
@@ -682,9 +711,10 @@ class ReplayGenerateTests(unittest.TestCase):
                 self.assertLogs("densor.hf_generate", "WARNING") as logs,
                 mock.patch("densor.hf_generate._PLAIN_LAYERS", plain),
             ):
+                limit = 8 if options is config_length else None
                 config = SimpleNamespace(**{"num_beams": 1, **options})
                 call: dict[str, Any] = {"use_cache": True, "cache": _Cache(1), "attention_mask": None, **kwargs}
-                out = densor.replay_generate(model, ids, _Processors(), SimpleNamespace(), config, **call)
+                out = densor.replay_generate(model, ids, _Processors(), SimpleNamespace(max_length=limit), config, **call)
                 self.assertEqual(out, "beams" if text == "beam" else "sample")
                 self.assertIn(text, logs.output[0])
 
@@ -704,7 +734,7 @@ class ReplayGenerateTests(unittest.TestCase):
                     placed = _placed(source, workers)
                     placed.wide_mask = kind
                     # The prompt, the comparison of the masks in the first call, and the recorded steps.
-                    for length, options, calls in ((12, {"do_sample": True}, 7), (10, {"processors": [_no_repeat]}, 2)):
+                    for length, options, calls in ((12, {"do_sample": True}, 8), (10, {"processors": [_no_repeat]}, 2)):
                         with self.subTest(kind=kind, dtype=dtype, workers=workers, length=length):
                             call: dict[str, Any] = {**options, "mask": mask[:, -length:]}
                             expected = _reference(source, ids[:, -length:], 11, **call)
@@ -718,6 +748,77 @@ class ReplayGenerateTests(unittest.TestCase):
                             else:
                                 self.assertGreaterEqual(placed.calls, 11)
                                 self.assertIn("4D attention mask", logs.output[1])
+
+    def test_first_padded_batch_does_not_decide(self) -> None:
+        """One padding token in a long prompt does not change the logits. The mask of later batches is still right."""
+        model = _FakeLM()
+        ids = torch.randint(1, _VOCAB, (2, 3000), generator=torch.Generator().manual_seed(4))
+        mask = torch.ones_like(ids)
+        mask[1, 0] = 0
+        short = torch.ones(2, 12, dtype=torch.long)
+        short[1, :8] = 0
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(model, 2)
+            placed.wide_mask = "add"
+            for first, second, new, sample in ((ids, mask, 2, False), (ids[:, :12], short, 12, True)):
+                expected = _reference(model, first, new, mask=second, do_sample=sample)
+                out = _run(placed, first, new, mask=second, do_sample=sample)
+                self.assertEqual(out.tolist(), expected.tolist())
+                self.assertEqual(list(_MASK_TYPES[placed].values()), [torch.float32])
+            # Without attention, no mask changes the logits. Such a test has no answer.
+            state = model.state_dict()
+            for i in range(2):
+                state[f"layers.{i}.qkv.2.weight"].zero_()
+            placed = _placed(model, 2)
+            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                out = _run(placed, ids[:, :12], 6, mask=short)
+            self.assertEqual(out.tolist(), _reference(model, ids[:, :12], 6, mask=short).tolist())
+            self.assertIn("almost no effect", logs.output[0])
+            self.assertEqual(_MASK_TYPES[placed], {})
+
+    def test_padded_prompt_that_uses_each_position(self) -> None:
+        """The test of the mask does not run a step that the call does not need."""
+        model = _FakeLM()
+        ids = torch.randint(1, _VOCAB, (2, 12), generator=torch.Generator().manual_seed(4))
+        mask = torch.ones_like(ids)
+        mask[1, :5] = 0
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(model, 2)
+            placed.positions = 12
+            self.assertEqual(_run(placed, ids, 1, mask=mask).tolist(), _reference(model, ids, 1, mask=mask).tolist())
+            self.assertEqual(placed.calls, 1)
+
+    def test_worker_errors(self) -> None:
+        """A worker error is no answer of the model about the mask, and it is no changed value."""
+        model = _FakeLM()
+        ids = torch.randint(1, _VOCAB, (2, 12), generator=torch.Generator().manual_seed(4))
+        mask = torch.ones_like(ids)
+        mask[1, :5] = 0
+        options: dict[str, Any] = {"mask": mask, "do_sample": True}
+        expected = _reference(model, ids, 11, **options).tolist()
+        run = ReplayTrace.run
+
+        def _fail(trace: ReplayTrace, *args: Any, **kwargs: Any) -> Any:
+            """Fail in the third replayed step."""
+            if any(segment.step >= 2 for segment in trace.segments.values()):
+                raise RuntimeError("no memory")
+            return run(trace, *args, **kwargs)
+
+        with LocalCluster(num_workers=2, device=Backend.CPU) as cluster:
+            placed = _placed(model, 2)
+            placed.wide_mask = "fail"
+            with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                self.assertEqual(_run(placed, ids, 11, **options).tolist(), expected)
+            self.assertIn("OutOfMemoryError: no memory", logs.output[0])
+            placed.wide_mask, placed.calls = "use", 0
+            self.assertEqual(_run(placed, ids, 11, **options).tolist(), expected)
+            self.assertLess(placed.calls, 11)
+            placed.calls = 0
+            with mock.patch.object(ReplayTrace, "run", _fail), self.assertRaises(ReplayError) as caught:
+                _run(placed, ids, 11, **options)
+            self.assertIs(type(caught.exception), ReplayError)
+            self.assertLess(placed.calls, 11)
+            self.assertFalse(any(w.replay_traces for w in cluster.workers))
 
     def test_changed_value_in_python(self) -> None:
         """A value that the model reads in Python changes. The call goes on with the same tokens and random numbers."""
@@ -798,6 +899,27 @@ class ReplayGenerateTests(unittest.TestCase):
             self.assertEqual(cache.layers[1].keys.cpu().tolist(), keys.tolist())
             self.assertFalse(any(w.replay_traces for w in cluster.workers))
 
+    def test_changed_value_in_a_chat_turn(self) -> None:
+        """A restart in a later turn keeps the tokens of the earlier turns."""
+        model = _FakeLM()
+        first = torch.randint(0, _VOCAB, (2, 9), generator=torch.Generator().manual_seed(4))
+        ids = torch.cat([_reference(model, first, 10, do_sample=True), first[:, :4]], dim=1)
+        expected = _reference(model, ids, 20, do_sample=True)
+        steps = expected[:, ids.shape[1] :].T.tolist()
+        token = next(row[0] for i, row in enumerate(steps) if i > 7 and all(row[0] not in old for old in steps[:i]))
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            for only_new in (False, True):
+                with self.subTest(only_new=only_new):
+                    placed, cache = _placed(model, 2), _Cache(2)
+                    _run(placed, first, 10, cache=cache, do_sample=True)
+                    placed.watched = (token,)
+                    seen = cache.get_seq_length() if only_new else 0
+                    with self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                        out = _run(placed, ids[:, seen:], 20, cache=cache, length=ids.shape[1], do_sample=True)
+                    self.assertEqual(out.tolist(), expected[:, seen:].tolist())
+                    self.assertIn("runs its", logs.output[0])
+                    self.assertEqual(cache.get_seq_length(), expected.shape[1] - 1)
+
     def test_inputs_of_generate(self) -> None:
         """Keyword inputs keep their names, floating inputs go to the workers, and ignored options give a warning."""
 
@@ -838,9 +960,28 @@ class ReplayGenerateTests(unittest.TestCase):
             shards: list[int] = []
             for layer in placed.layers:
                 layer.register_forward_hook(lambda _m, _a, out: shards.append(len(densor.RUNTIME._get_entry(out).shards)))
+            planned: list[int] = []
+            plan = densor.RUNTIME._plan_shards
+
+            def _count(*args: Any, **kwargs: Any) -> Any:
+                """Record the number of shards of each new tensor."""
+                found = plan(*args, **kwargs)
+                planned.append(len(found))
+                return found
+
             with densor.whole_batches(placed):
-                placed(ids, pos, _Cache(2)).logits.square().mean().backward()
+                loss = placed(ids, pos, _Cache(2)).logits.square().mean()
+                with mock.patch.object(densor.RUNTIME, "_plan_shards", _count):
+                    loss.backward()
             self.assertEqual(shards, [1, 1])
+            # Autograd runs the backward pass in another thread.
+            self.assertEqual(set(planned), {1})
+            # The normal loop of ``transformers`` has the same rule. It ends with the context.
+            placed_model: Any = placed
+            placed_model._sample = lambda *_args, **_kwargs: len(plan((4, 2)))
+            config = SimpleNamespace(num_beams=1)
+            self.assertEqual(densor.replay_generate(placed, ids, _Processors(), SimpleNamespace(), config, use_cache=False), 1)
+            self.assertEqual(len(plan((4, 2))), 2)
             for a, b in zip(placed.parameters(), model.parameters(), strict=True):
                 assert a.grad is not None and b.grad is not None
                 torch.testing.assert_close(a.grad.cpu(), b.grad)
