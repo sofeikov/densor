@@ -366,7 +366,7 @@ class CounterReplayTests(unittest.TestCase):
 
     def test_default_device_is_densor(self) -> None:
         """The check of the counters sends no commands if new tensors go to densor by default."""
-        with LocalCluster(num_workers=1, device=Backend.CPU), densor.default():
+        with LocalCluster(num_workers=1, device=Backend.CPU), torch.device("densor:0"):
             data = torch.arange(40.0, device="cpu").to("densor:0")
             with densor.StepReplay(lambda n: (data[n : n + 1] * 2).cpu()) as step:
                 for n in (1, 3, 4, 8):

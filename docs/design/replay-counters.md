@@ -146,7 +146,7 @@ A step with one token has no such view, so its commands do not change.
 1. A small decoder with two layers, a rotary embedding, and a cache that grows and is cut runs on two CPU workers. The number of accepted tokens is random, with a batch of 1 and of 2. The logits of each step are equal to plain CPU torch within the rounding of `float32`. Each step after the recording sends one message for each segment.
 2. A number with a wrong rate, counters that do not vary enough, a counter that never changes, counters that repeat, and a number that is not linear do not start a replay with wrong values.
 3. A second call with a `TraceCache` and another prompt length records one step. A step whose numbers do not fit its counters is rejected.
-4. Replay with counters also starts inside `densor.default()`.
+4. Replay with counters also starts if densor is the default device of PyTorch.
 5. A transposed elementwise result has the same values as before, also if a later operation reads the shard in its base shape, and also through the normal handler.
 6. The replay messages and the direct kernels of a step with one token are the same as before the change. This was compared for small Qwen2, Llama, Gemma 2, and Mistral models with random weights, with a batch of 1 and of 2.
 7. The same four models give the greedy tokens of `transformers` on the CPU in an experimental loop with three guesses, on two CPU workers. This includes full sliding windows, a batch of three, sampling, and a stop token.
