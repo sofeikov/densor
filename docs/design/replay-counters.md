@@ -158,3 +158,14 @@ A step with one token has no such view, so its commands do not change.
 | `ALLOC_EMPTY` | 30 | 6 |
 | `BINARY` and `UNARY` in the normal handler | 24 | 0 |
 | `BINARY` and `UNARY` in a direct kernel | 77 | 101 |
+
+**Times.** The model has 20.8 GB of weights and fits on neither GPU. The Mac (M1 Pro) has 10 layers and an RTX 5070 Ti has 30. The prompt has 1,000 tokens, and each step cuts the cache by a changing number. The table has the median of 28 or 29 replayed steps from one run:
+
+| Tokens per step | Time of a step | Mac part | RTX part |
+|---|---|---|---|
+| 1 | 79.5 ms | 43 ms | 29 ms |
+| 3 | 117 ms | 75 ms | 34 ms |
+| 5 | 122 ms | 80 ms | 33 ms |
+| 9 | 146 ms | 95 ms | 34 ms |
+
+The table compares steps of one version, not two versions. A step with several tokens is slower on the Mac mostly because `transformers` then copies each key and value head for all of its query heads. A call of `densor.generate` uses one token per step, and its time did not change: 67 to 68 ms per token.
