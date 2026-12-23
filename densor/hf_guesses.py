@@ -218,6 +218,8 @@ class DraftModel:
                 # depend on both counters, and the steps differ also if the prompt repeats one token.
                 tokens, kept = torch.stack([tokens[:, 0], torch.full_like(tokens[:, 1], number % self.vocab_size)], dim=1), 1
             self._guess(tokens, at)
+            if number == 0 and self.cache.get_seq_length() != self.physical:
+                return "the draft model does not use the cache"
             at += kept
             # The guesses of this step are also in the cache, so only the kept tokens count.
             if self.replay.replaying and at >= length:

@@ -783,9 +783,26 @@ class _GuessDecoder(_Decoder):
         Returns:
             Whether the call must guess again from this step on.
         """
-        length = input_ids.shape[1]
         if self.idle is None or self.replay is None or not self.replay.replaying:
             return False
+        try:
+            return self._test_guesses(self.idle, input_ids)
+        except Exception as exc:
+            logger.warning("The call goes on without guesses, because their source failed: %s", _first_line(exc))
+            self.idle = None
+            return False
+
+    def _test_guesses(self, source: Guesser, input_ids: torch.Tensor) -> bool:
+        """Compare the guesses of the last test with the text, and start the next test.
+
+        Args:
+            source: Source of the guesses.
+            input_ids: All token IDs on the CPU.
+
+        Returns:
+            Whether enough guesses were right.
+        """
+        length = input_ids.shape[1]
         if self.test is not None:
             start, guesses = self.test
             count = length - start
@@ -794,8 +811,8 @@ class _GuessDecoder(_Decoder):
             equal = (input_ids[:, start:] == guesses[:, :count]).all(dim=0).tolist()
             self.tests.append(equal.index(False) if False in equal else count)
         elif not self.tests:
-            self.idle.start(input_ids, self.max_length)
-        self.test = (length, self.idle(input_ids))
+            source.start(input_ids, self.max_length)
+        self.test = (length, source(input_ids))
         return len(self.tests) == _TESTS and sum(self.tests) >= _TESTS and (self.max_length is None or self.max_length - length > _CHECKED_STEPS)
 
     def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -841,6 +858,9 @@ class _GuessDecoder(_Decoder):
         again = int(not self.replay.replaying and self.cuts[-2:] == [cut, cut] and len(self.cuts) < _MAX_RECORD)
         if self.border is not None:
             again = max(again, length + count + 1 - self.border)
+        if again >= self.known:
+            # In a chat turn, the tokens before the new ones are only in the cache.
+            return self._without_guesses(input_ids)
         try:
             guesses = self.guesser(input_ids)[:, : count - again]
         except Exception as exc:
@@ -1028,6 +1048,19 @@ def replay_generate(
     return output_type(sequences=sequences, scores=scores, logits=raw_logits, cache=cache)
 
 
+def _first_setting(name: str, *configs: Any) -> Any:
+    """Return a setting from the first configuration that has it.
+
+    Args:
+        name: Name of the setting.
+        *configs: Generation configurations or ``None``.
+
+    Returns:
+        Value, or ``None``.
+    """
+    return next((value for config in configs if (value := getattr(config, name, None))), None)
+
+
 def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = None, **kwargs: Any) -> Any:
     """Run ``model.generate()`` with step trace replay.
 
@@ -1048,12 +1081,14 @@ def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = 
         raise ValueError("densor.generate sets custom_generate itself")
     guesser: Guesser | None = None
     small = kwargs.pop("assistant_model", None)
-    if count := kwargs.pop("prompt_lookup_num_tokens", None):
-        guesser = PromptLookup(int(count), kwargs.pop("max_matching_ngram_size", None))
+    given = kwargs.get("generation_config")
+    if kwargs.get("prompt_lookup_num_tokens"):
+        count = int(kwargs.pop("prompt_lookup_num_tokens"))
+        size = kwargs.pop("max_matching_ngram_size", None) or _first_setting("max_matching_ngram_size", given, getattr(model, "generation_config", None))
+        guesser = PromptLookup(count, size)
     elif small is not None:
-        configs = (kwargs.get("generation_config"), getattr(small, "generation_config", None))
-        counts = (kwargs.get("num_assistant_tokens"), *(getattr(config, "num_assistant_tokens", None) for config in configs))
-        guesser = DraftModel(small, int(next((count for count in counts if count), DEFAULT_GUESSES)))
+        chosen = kwargs.get("num_assistant_tokens") or _first_setting("num_assistant_tokens", given, getattr(small, "generation_config", None))
+        guesser = DraftModel(small, int(chosen or DEFAULT_GUESSES))
     device = next(model.parameters()).device
 
     def _move(name: str, value: Any) -> Any:
