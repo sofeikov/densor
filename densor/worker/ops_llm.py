@@ -34,8 +34,12 @@ logger = get_logger(__name__)
 # MPS uses another kernel for at most this number of queries and at least this number of keys.
 _MPS_VECTOR_QUERIES: int = 8
 _MPS_VECTOR_KEYS: int = 1024
-# With shared keys, the kernel of densor is faster than a copy of the keys for at most this number of queries.
+# With shared keys, PyTorch needs a copy of the keys. For at most this number of queries, other ways are faster.
 _MPS_SHARED_QUERIES: int = 16
+# With more queries times keys, matrix products are faster than the kernel of densor for more than one query.
+_MPS_KERNEL_SCORES: int = 4096
+# Largest number of attention scores that are in memory at one time (0.5 GB in ``float32``).
+_MATMUL_SCORES: int = 1 << 27
 # With 32-bit numbers, the general kernel of CUDA with shared keys is faster than a copy of the keys for few queries.
 _CUDA_SHARED_QUERIES: int = 64
 # Random numbers for dropout that are in memory at one time.
@@ -53,10 +57,15 @@ def attention_with_matmul(
 ) -> torch.Tensor:
     """Calculate scaled dot-product attention with matrix products.
 
-    PyTorch 2.8 on MPS can return NaN or wrong values for few queries and 1024 or more keys, in the
+    The scores have 32 bits, because rounded or too large scores change the result of softmax. The general
+    attention kernel of PyTorch on MPS rounds them to the type of the inputs. *Example:* a ``bfloat16``
+    score near 100 is a multiple of 0.5, and an error of 0.25 in one score changes its weight by 28%.
+
+    PyTorch 2.8 on MPS can also return NaN or wrong values for few queries and 1024 or more keys, in the
     types with 16 bits. This is the decode step of a language model with a long sequence.
 
-    The scores have 32 bits, because rounded or too large scores change the result of softmax.
+    A long prompt runs in parts, so the scores of all queries are never in memory together. With
+    ``is_causal``, a part does not read the keys after its last query.
 
     Args:
         q: Query tensor ``[..., H, L, D]``.
@@ -72,6 +81,20 @@ def attention_with_matmul(
     Raises:
         ValueError: If the number of key heads does not divide the number of query heads.
     """
+    total, keys = q.shape[-2], k.shape[-2]
+    rows = max(1, _MATMUL_SCORES // max(1, math.prod(q.shape[:-2]) * keys))
+    if total > rows:
+        parts: list[torch.Tensor] = []
+        for start in range(0, total, rows):
+            size = min(rows, total - start)
+            seen = min(keys, start + size) if is_causal else keys
+            part = mask
+            if is_causal:
+                part = torch.ones(size, seen, dtype=torch.bool, device=q.device).tril(start)
+            elif mask is not None and mask.ndim >= 2 and mask.shape[-2] == total:
+                part = mask.narrow(-2, start, size)
+            parts.append(attention_with_matmul(q.narrow(-2, start, size), *(t.narrow(-2, 0, seen) for t in (k, v)), part, scale=scale))
+        return torch.cat(parts, dim=-2)
     shared = q.ndim >= 3 and k.shape[-3] != q.shape[-3]
     if shared:
         heads, groups, count = q.shape[-3], k.shape[-3], q.shape[-2]
@@ -405,14 +428,19 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                     share = q.shape[-3] // max(1, k.shape[-3]) if enable_gqa and min(q.ndim, k.ndim) >= 3 else 1
                     # The kernels of PyTorch need a copy of shared keys for more than eight joined queries.
                     copies = share > 1 and _MPS_VECTOR_QUERIES < share * q.shape[-2] and q.shape[-2] <= _MPS_SHARED_QUERIES
-                    if (many_keys or copies) and not is_causal:
+                    # With 16-bit inputs, only the kernel for at most eight joined queries without a mask has exact scores.
+                    rounds = q.dtype in (torch.float16, torch.bfloat16) and (
+                        mask is not None or is_causal or share * q.shape[-2] > _MPS_VECTOR_QUERIES
+                    )
+                    small = q.shape[-2] == 1 or (q.shape[-2] <= _MPS_SHARED_QUERIES and q.shape[-2] * k.shape[-2] <= _MPS_KERNEL_SCORES)
+                    if (many_keys or copies or rounds) and small and not is_causal:
                         # A mask in 16 bits can get infinite values, and a query without a finite score gives NaN.
                         bias = mask if mask is None or mask.dtype in (torch.bool, q.dtype) else mask.float()
                         found = metal_attention(q, k, v, bias, scale=scale)
                         if found is not None:
                             return found
                     # The kernel of PyTorch gives a result with the width of the queries.
-                    if many_keys or v.shape[-1] != q.shape[-1]:
+                    if many_keys or copies or rounds or v.shape[-1] != q.shape[-1]:
                         return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
                 queries, keys, values = prepare_for_mps_attention(q, k, v, scale=scale, enable_gqa=enable_gqa)
                 factor = None
