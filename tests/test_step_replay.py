@@ -753,16 +753,69 @@ class FoldStepTests(unittest.TestCase):
                 _cmd(RpcCommand.UNARY, in_id=9, out_id=1),
                 _cmd(RpcCommand.UNARY, in_id=9, out_id=2, out_view=view),
                 _cmd(RpcCommand.FREE, shard_ids=[3]),
+                _cmd(RpcCommand.GET, shard_id=1),
                 _cmd(RpcCommand.FREE, shard_ids=[1]),
                 _cmd(RpcCommand.GET, shard_id=2),
                 _cmd(RpcCommand.FREE, shard_ids=[2]),
             ]
         )
         kinds = [c.req["cmd"] for c in out]
-        self.assertEqual(kinds, [RpcCommand.UNARY, RpcCommand.ALLOC_EMPTY, RpcCommand.UNARY, RpcCommand.GET, RpcCommand.FREE])
+        get, unary = RpcCommand.GET, RpcCommand.UNARY
+        self.assertEqual(kinds, [unary, RpcCommand.ALLOC_EMPTY, unary, get, get, RpcCommand.FREE])
         self.assertEqual(out[0].req["alloc_shape"], [2])
         self.assertEqual(out[1].req["shard_id"], 2)
         self.assertEqual(out[-1].req["shard_ids"], [1, 2])
+
+    def test_results_that_nothing_reads_disappear(self) -> None:
+        """A chain of unused results goes away. A result stays if it is read, sent, or alive after the step."""
+
+        def _cmd(cmd: RpcCommand, response: bytes = b"", **fields: Any) -> RecordedCommand:
+            """Build a command for worker 0."""
+            return RecordedCommand(0, {"cmd": cmd, **fields}, response=response)
+
+        def _new(sid: int, source: int) -> RecordedCommand:
+            """Build an operation that makes a shard."""
+            return _cmd(RpcCommand.UNARY, in_id=source, out_id=sid, alloc_shape=[2], alloc_dtype="float32")
+
+        out = fold_step(
+            [
+                _cmd(RpcCommand.ALLOC_EMPTY, shard_id=1, shape=[2], dtype="int64"),
+                _cmd(RpcCommand.PUT, shard_id=1),
+                _new(2, 1),  # 1 and 2 are not used
+                _new(3, 90),
+                _new(4, 3),  # 3 is used by 4, and 4 stays alive
+                _new(5, 90),
+                _cmd(RpcCommand.CUMSUM, in_id=5, out_id=6),  # not a command that can disappear
+                _cmd(RpcCommand.UNARY, in_id=90, out_id=80),  # writes to a shard of an earlier step
+                _cmd(RpcCommand.FREE, shard_ids=[1, 2, 3, 5, 6, 80]),
+            ]
+        )
+        made = [c.req.get("out_id") for c in out[:-1]]
+        self.assertEqual(made, [3, 4, 5, 6])
+        self.assertEqual(out[-1].req["shard_ids"], [3, 5, 6, 80])
+
+    def test_unused_argument_values_are_not_sent(self) -> None:
+        """Steps replay with the right results if a layer copies a changing argument and does not read it."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            weight = torch.arange(6.0).to("densor:0")
+
+            def _step(x: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
+                """Move the position to the worker for each layer, but use it only once."""
+                y = x.to("densor:0")
+                for layer in range(3):
+                    place = position.to("densor:0")
+                    y = y * weight + (place if layer == 0 else 1.0)
+                return y.cpu()
+
+            with densor.StepReplay(_step) as step:
+                for i in range(9):
+                    x, position = torch.randn(6), torch.tensor([i * i + 7.0])
+                    want = ((x * torch.arange(6.0) + position) * torch.arange(6.0) + 1.0) * torch.arange(6.0) + 1.0
+                    torch.testing.assert_close(step(x, position), want)
+                self.assertTrue(step.replaying, step.reason)
+                assert step._trace is not None
+                kinds = [c.req["cmd"] for c in step._trace.commands]
+        self.assertEqual(kinds.count(RpcCommand.PUT), 2)
 
     def test_fold_accepts_only_views_of_the_whole_shard(self) -> None:
         """An elementwise command that fills the shard in another memory order replaces the allocation."""

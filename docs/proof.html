@@ -254,6 +254,9 @@ Sun Dec 13 19:31:48 2026
           <strong>With a cache that is cut (prototype):</strong> <code>tests/test_replay_counters.py</code> runs a small decoder on two CPU workers. Each step has four tokens, and the next step keeps a random number of them. <code>densor.StepReplay</code> gets the two lengths as counters. The results are equal to plain CPU torch within the rounding of <code>float32</code>, and each replayed step sends one message for each segment. Counters that do not vary enough, or a number that does not follow them, give no replay. This is a check of the results and not a measurement of speed.
         </p>
         <p>
+          <strong>Several tokens in one step (prototype):</strong> A model of 20.8 GB that fits on neither GPU has 10 layers on a Mac M1 Pro and 30 on an RTX 5070 Ti, with 1,000 tokens in the cache. A replayed step with 5 tokens needs <strong>89 ms</strong>, and it needed 122 ms before the worker shared the key heads and before unused results disappeared. A step with 9 tokens needs 102 ms instead of 145 ms. These are medians of 29 steps from one run of each version.
+        </p>
+        <p>
           <strong>With automatic placement (prototype):</strong> <code>densor.plan_placement</code> puts 9 layers of the same 20.8 GB model on the Mac and 31 layers and the head on the RTX. With real weights this needs <code>74&ndash;77 ms</code> per token. CPU offload needs <code>488 ms</code> at its best setting (28 layers on the RTX). Predicted and measured times, with random weights unless noted:
         </p>
         <div class="table-wrap">

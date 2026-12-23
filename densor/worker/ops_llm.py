@@ -400,35 +400,40 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                         limit = torch.finfo(q.dtype).max
                         additive = torch.where(mask.isinf(), mask, mask.clamp(-limit, limit)).to(q.dtype)
             shares = enable_gqa and queries.ndim >= 3 and queries.shape[-3] != keys.shape[-3]
+            # On CUDA, shared heads with a mask use the slow general kernel of PyTorch. Copies use a fast one.
+            copy_heads = shares and additive is not None and q.device.type == Backend.CUDA
             try:
                 # More joined queries would use another kernel, which is less exact in 16 bits.
                 if q.device.type == Backend.MPS and shares and dropout_p == 0.0:
                     share, rest = divmod(queries.shape[-3], keys.shape[-3])
                     if rest == 0 and share * queries.shape[-2] <= _MPS_VECTOR_QUERIES:
                         return attention_with_joined_heads(queries, keys, values, additive, is_causal=is_causal)
-                return torch.nn.functional.scaled_dot_product_attention(
-                    queries,
-                    keys,
-                    values,
-                    attn_mask=additive,
-                    dropout_p=dropout_p,
-                    is_causal=is_causal,
-                    scale=factor,
-                    enable_gqa=enable_gqa,
-                )
+                if not copy_heads:
+                    return torch.nn.functional.scaled_dot_product_attention(
+                        queries,
+                        keys,
+                        values,
+                        attn_mask=additive,
+                        dropout_p=dropout_p,
+                        is_causal=is_causal,
+                        scale=factor,
+                        enable_gqa=enable_gqa,
+                    )
             except (NotImplementedError, RuntimeError):
                 if not shares:
                     raise
-                copies = queries.shape[-3] // keys.shape[-3]
-                return torch.nn.functional.scaled_dot_product_attention(
-                    queries,
-                    keys.repeat_interleave(copies, dim=-3),
-                    values.repeat_interleave(copies, dim=-3),
-                    attn_mask=additive,
-                    dropout_p=dropout_p,
-                    is_causal=is_causal,
-                    scale=factor,
-                )
+            if queries.shape[-3] % keys.shape[-3]:
+                raise ValueError(f"{queries.shape[-3]} query heads cannot share {keys.shape[-3]} key heads")
+            copies = queries.shape[-3] // keys.shape[-3]
+            return torch.nn.functional.scaled_dot_product_attention(
+                queries,
+                keys.repeat_interleave(copies, dim=-3),
+                values.repeat_interleave(copies, dim=-3),
+                attn_mask=additive,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=factor,
+            )
 
         if dropout_p > 0.0 and seed is not None:
             # The backward step makes the same mask again. The kernels of PyTorch do not tell which mask they use.
