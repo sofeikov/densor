@@ -600,6 +600,29 @@ def run(
 ) -> None:
     """Run one case in one mode, and write its tensors and a summary."""
     configure_logging()
+    # The result of an earlier run must not hide that this one failed, also if the process is killed.
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{name}.{mode}.pt").unlink(missing_ok=True)
+    summary = out / f"{name}.{mode}.json"
+    summary.write_text(json.dumps({"case": name, "mode": mode, "failed": "the process stopped"}))
+    try:
+        _run_case(name, mode, out, audio, part)
+    except Exception as exc:
+        reason = (str(exc).strip().splitlines() or [""])[0][:200]
+        summary.write_text(json.dumps({"case": name, "mode": mode, "failed": f"{type(exc).__name__}: {reason}"}))
+        raise
+
+
+def _run_case(name: str, mode: Mode, out: Path, audio: Path, part: float) -> None:
+    """Run one case in one mode, and write its result.
+
+    Args:
+        name: Name of the case.
+        mode: Place where the case runs.
+        out: Directory for the results.
+        audio: File with the spoken sentence.
+        part: Part of the bytes on the Mac in the split mode.
+    """
     case = CASES[name]
     if case.task in (Task.IMAGE_GENERATION, Task.VIDEO_GENERATION):
         plain = mode in (Mode.REFERENCE, Mode.SECOND)
@@ -670,7 +693,6 @@ def _write(out: Path, name: str, mode: Mode, record: dict[str, Any], tensors: di
     """
     if mode in (Mode.REFERENCE, Mode.SECOND) and densor.RUNTIME._storages:
         raise RuntimeError("A plain run used densor, so its result is not a reference")
-    out.mkdir(parents=True, exist_ok=True)
     torch.save(tensors, out / f"{name}.{mode}.pt")
     (out / f"{name}.{mode}.json").write_text(json.dumps(record))
     typer.echo(json.dumps(record))
@@ -731,8 +753,8 @@ def _seconds(record: dict[str, Any] | None) -> str:
     Returns:
         Text for the table.
     """
-    if record is None:
-        return "-"
+    if record is None or "failed" in record:
+        return "-" if record is None else "failed"
     last = f"{record['forward_s'][-1]:.3g} s"
     return f"{last} / {record['generate_s']:.3g} s" if "generate_s" in record else last
 
@@ -741,20 +763,25 @@ def _seconds(record: dict[str, Any] | None) -> str:
 def report(out: Annotated[Path, typer.Option(help="Directory with the results.")] = Path("model-checks")) -> None:
     """Compare all results with the reference and write two tables."""
     configure_logging()
-    exact = ["| Case | Task | Noise | rtx | mac | split | Final result | Fallbacks |", "|---|---|---|---|---|---|---|---|"]
-    times = ["| Case | plain CUDA | rtx | mac | split |", "|---|---|---|---|---|"]
+    exact = ["| Checkpoint | Task | Noise | rtx | mac | split | Final result | CPU fallbacks |", "|---|---|---|---|---|---|---|---|"]
+    times = ["| Checkpoint | plain CUDA | rtx | mac | split |", "|---|---|---|---|---|"]
     for name, case in CASES.items():
         records = {mode: json.loads(path.read_text()) for mode in Mode if (path := out / f"{name}.{mode}.json").exists()}
-        if Mode.REFERENCE not in records:
+        layers = case.config.get("num_hidden_layers")
+        label = f"`{case.repo}`{f' (only {layers} layers)' if layers else ''}"
+        failed = {mode: str(record["failed"]) for mode, record in records.items() if "failed" in record}
+        if Mode.REFERENCE not in records or Mode.REFERENCE in failed:
+            exact.append(f"| {label} | {case.task} | - | - | - | - | {failed.get(Mode.REFERENCE, 'no reference')} | - |")
             continue
         wanted = torch.load(out / f"{name}.{Mode.REFERENCE}.pt")
-        errors = {m: error_of(torch.load(out / f"{name}.{m}.pt"), wanted) for m in records if m != Mode.REFERENCE}
+        errors = {m: error_of(torch.load(out / f"{name}.{m}.pt"), wanted) for m in records if m != Mode.REFERENCE and m not in failed}
         noise = errors.get(Mode.SECOND)
         first = records[Mode.REFERENCE]
-        cells, notes = [], []
+        cells: list[str] = []
+        notes = [f"{mode}: {reason}" for mode, reason in failed.items()]
         for mode in (Mode.SECOND, Mode.RTX, Mode.MAC, Mode.SPLIT):
-            if mode not in records:
-                cells += ["-"] if mode != Mode.SECOND else []
+            if mode not in errors:
+                cells += [] if mode == Mode.SECOND else ["FAILED" if mode in failed else "-"]
                 continue
             if mode != Mode.SECOND:
                 cells.append(f"{errors[mode]:.1e}{'' if errors[mode] <= max(2 * (noise or 0.0), _LIMIT) else ' HIGH'}")
@@ -768,9 +795,9 @@ def report(out: Annotated[Path, typer.Option(help="Directory with the results.")
         for mode in (Mode.RTX, Mode.MAC, Mode.SPLIT):
             used |= Counter(records.get(mode, {}).get("fallbacks", {})) | Counter(records.get(mode, {}).get("generate_fallbacks", {}))
         shown = ", ".join(f"{op.removeprefix('aten::')} {n}" for op, n in used.most_common(4)) or "none"
-        exact.append(f"| {name} | {case.task} | {'-' if noise is None else f'{noise:.1e}'} | {' | '.join(cells)} | {'; '.join(notes) or 'equal'} | {shown} |")
+        exact.append(f"| {label} | {case.task} | {'-' if noise is None else f'{noise:.1e}'} | {' | '.join(cells)} | {'; '.join(notes) or 'equal'} | {shown} |")
         shown_times = " | ".join(_seconds(records.get(mode)) for mode in (Mode.REFERENCE, Mode.RTX, Mode.MAC, Mode.SPLIT))
-        times.append(f"| {name} | {shown_times} |")
+        times.append(f"| {label} | {shown_times} |")
     typer.echo("\n".join([*exact, "", *times]))
 
 
