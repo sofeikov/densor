@@ -109,6 +109,37 @@ class MetalKernelTests(unittest.TestCase):
         assert without is not None
         self.assertFalse(bool(without.isnan().any()))
 
+    def test_mask_kernels(self) -> None:
+        """Masks of each type, shape, and layout change the scores as PyTorch does, and rows without a key are found."""
+        shapes = ((5, 40), (1, 33), (1, 5, 40), (6, 5, 40), (2, 1, 5, 40), (2, 6, 5, 16), (2, 1, 1, 7))
+        for dtype, shape in itertools.product((torch.bool, *_TYPES), shapes):
+            keys = shape[-1]
+            keep = torch.rand(shape, device="mps") > 0.4
+            keep[..., 0, :] = False
+            mask = keep if dtype == torch.bool else torch.randn(shape, device="mps").to(dtype).masked_fill(~keep, float("-inf"))
+            wide = torch.zeros((*shape[:-1], keys + 9), dtype=dtype, device="mps")
+            wide[..., 4 : keys + 4] = mask
+            for name, part in (("whole", mask), ("slice", wide[..., 4 : keys + 4])):
+                with self.subTest(dtype=dtype, shape=shape, layout=name):
+                    scores = torch.randn(2, 6, 5, keys, device="mps")
+                    expected = scores.masked_fill(~part, float("-inf")) if dtype == torch.bool else scores + part
+                    self.assertTrue(metal_ops.metal_add_mask(scores, part))
+                    self.assertTrue(torch.equal(scores, expected))
+                    allowed = metal_ops.metal_allowed_rows(part)
+                    assert allowed is not None
+                    self.assertTrue(torch.equal(allowed, keep.any(dim=-1, keepdim=True)))
+        one = torch.zeros(5, 1, dtype=torch.bool, device="mps")
+        one[2] = True
+        allowed = metal_ops.metal_allowed_rows(one.expand(5, 40))
+        assert allowed is not None
+        self.assertEqual(allowed.tolist(), one.tolist())
+        scores = torch.zeros(5, 40, device="mps")
+        for refused in (one, one.expand(5, 40), torch.zeros(5, 40), torch.zeros(5, 40, dtype=torch.int32, device="mps")):
+            self.assertFalse(metal_ops.metal_add_mask(scores, refused))
+        self.assertFalse(metal_ops.metal_add_mask(torch.zeros(40, 5, device="mps").t(), torch.zeros(5, 40, device="mps")))
+        self.assertTrue(bool((scores == 0).all()))
+        self.assertIsNone(metal_ops.metal_allowed_rows(torch.zeros(5, 0, device="mps")))
+
     def test_product_refuses_other_tensors(self) -> None:
         """The kernel leaves many rows, other types, and other layouts to PyTorch."""
         a, b = torch.randn(3, 8, device="mps").bfloat16(), torch.randn(6, 8, device="mps").bfloat16().t()
