@@ -56,6 +56,8 @@ After replay starts, the Python objects that `decode_one` holds, such as `past_k
 
 For four steps `s1..s4`, each integer must have the same difference between neighbours. Every other value must be equal. A shard ID must have the step `0` or the number of shard IDs that one step uses. Otherwise the steps do not fit. `storage_id` is telemetry on the worker, so it stays fixed.
 
+If the caller gives counters, an integer that is not a shard ID can also grow with them ([trace replay with counters](replay-counters.md)).
+
 ### 4.2 Payloads
 
 A command can carry bytes that came from an earlier response, for example a `PUT` of an activation that a `GET` read on another worker. The recorder looks for the source of each payload by comparing bytes in all recorded steps:
@@ -141,7 +143,7 @@ A **segment** is the longest command list of one worker that needs no new data f
 
 The controller also shortens the command list:
 
-- it folds an `ALLOC_EMPTY` into the later command that replaces the shard, even when other commands are between them;
+- it folds an `ALLOC_EMPTY` into the later command that replaces the shard, even when other commands are between them. This includes an elementwise command that fills the shard in a transposed memory order ([details](replay-counters.md#6-elementwise-results-in-a-transposed-memory-order));
 - it collects `FREE` commands into groups of up to 64 shards, and a group waits for at most 16 other commands. A later `FREE` is always correct, because shard IDs are not used twice.
 
 ### 5.1 Direct kernels
@@ -150,7 +152,7 @@ A normal command checks free memory, tiers, and metadata, and refreshes the sess
 
 `UNARY`, `BINARY`, `MM`, `CAT`, `REDUCE_TO_SHARD`, `COPY_VIEW`, and `SDPA_FWD` have a direct kernel that calls the same helper as the command handler. The normal handler runs the command in these cases:
 
-- the command works in place, writes through a view, or carries a payload;
+- the command works in place, writes through a view that does not fill the shard, or carries a payload;
 - an operand is not in Tier-0;
 - the kernel runs out of memory.
 

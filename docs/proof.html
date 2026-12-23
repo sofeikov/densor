@@ -250,6 +250,9 @@ Sun Dec 13 19:31:48 2026
           <strong>With experts (prototype):</strong> small Mixtral and Qwen3-MoE models with random weights and four layers, on CPU workers with <code>transformers</code> 5.27.1. A decode step needed <code>18</code> round trips on one worker and <code>23</code> on two, and did not replay. A replayed step now needs <code>1</code> and <code>2</code>, and all 44 tokens are equal to <code>transformers</code> on the CPU. This counts messages and is not a measurement of speed. <code>tests/test_step_replay.py</code> checks a model whose chosen experts change during replay.
         </p>
         <p>
+          <strong>With a cache that is cut (prototype):</strong> <code>tests/test_replay_counters.py</code> runs a small decoder on two CPU workers. Each step has four tokens, and the next step keeps a random number of them. <code>densor.StepReplay</code> gets the two lengths as counters. The results are equal to plain CPU torch within the rounding of <code>float32</code>, and each replayed step sends one message for each segment. Counters that do not vary enough, or a number that does not follow them, give no replay. This is a check of the results and not a measurement of speed.
+        </p>
+        <p>
           <strong>With automatic placement (prototype):</strong> <code>densor.plan_placement</code> puts 9 layers of the same 20.8 GB model on the Mac and 31 layers and the head on the RTX. With real weights this needs <code>74&ndash;77 ms</code> per token. CPU offload needs <code>488 ms</code> at its best setting (28 layers on the RTX). Predicted and measured times, with random weights unless noted:
         </p>
         <div class="table-wrap">
