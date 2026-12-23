@@ -131,8 +131,10 @@ def _transposed_shard(x: torch.Tensor) -> torch.Tensor:
     """Write into the result of a kernel that keeps a transposed layout."""
     y = torch.relu(x.transpose(1, 2))
     y[:, 1] = 7
-    z = torch.neg(x.transpose(1, 2))
+    # A write through a view changes the layout of a shard, so this needs a new result.
+    z = torch.relu(x.transpose(1, 2))
     z[:, 2].zero_()
+    z = z + torch.relu(x.transpose(1, 2))[:, :1].fill_(2)
     return y + z
 
 
@@ -303,6 +305,30 @@ def test_norm_uses_the_weight_on_its_worker(
         torch.testing.assert_close(a.detach().cpu(), b.detach(), rtol=0, atol=limit)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("norm", [F.layer_norm, F.rms_norm])
+def test_norm_over_all_dimensions_with_a_gradient_on_another_worker(
+    cluster: LocalCluster, norm: Callable[..., torch.Tensor], dtype: torch.dtype
+) -> None:
+    """The statistics have one row and the input has four, and the backward pass accepts both.
+
+    Args:
+        cluster: Running cluster.
+        norm: Function of the norm.
+        dtype: Type of the input and the weight.
+    """
+    del cluster
+    torch.manual_seed(7)
+    x, weight, grad = (torch.randn(4, 8).to(dtype) for _ in range(3))
+    xd = _pin(x, 0).requires_grad_()
+    x.requires_grad_()
+    norm(x, (4, 8), weight).backward(grad)
+    norm(xd, (4, 8), _on(0, weight)).backward(_pin(grad, 1))
+    assert x.grad is not None and xd.grad is not None and xd.grad.dtype == dtype
+    limit = float(x.grad.abs().max()) * (0.025 if dtype == torch.bfloat16 else 1e-5)
+    torch.testing.assert_close(xd.grad.cpu(), x.grad, rtol=0, atol=limit)
+
+
 def test_layer_norm_with_mixed_types(cluster: LocalCluster) -> None:
     """A 16-bit input with 32-bit weights has the CPU results and gradients.
 
@@ -420,6 +446,21 @@ def test_embedding_checks_an_index_on_the_worker(cluster: LocalCluster) -> None:
     assert torch.equal(F.embedding(_on(1, index), td).cpu(), table[index])
 
 
+def test_views_of_an_empty_tensor(cluster: LocalCluster) -> None:
+    """An operation on a view of an empty tensor gives an empty result.
+
+    Args:
+        cluster: Running cluster.
+    """
+    del cluster
+    table, index = torch.randn(5, 3), torch.zeros(1, 0, dtype=torch.long)
+    td = _on(0, table)
+    assert F.embedding(_on(0, index).t(), td).cpu().shape == (0, 1, 3)
+    assert F.embedding(_on(0, index)[0], td).cpu().shape == (0, 3)
+    assert torch.index_select(td, 0, _on(0, index)[0]).cpu().shape == (0, 3)
+    assert torch.relu(_on(0, index).t()).cpu().shape == (0, 1)
+
+
 def test_copy_into_a_new_tensor_stays_with_the_source(cluster: LocalCluster) -> None:
     """The result of a cast is not split when the source is whole and a tensor is pinned.
 
@@ -439,4 +480,28 @@ def test_copy_into_a_new_tensor_stays_with_the_source(cluster: LocalCluster) -> 
     y.copy_(xd)
     assert len(densor.RUNTIME._get_entry(y).shards) == 2
     assert torch.equal(y.cpu(), x.float())
+    del pinned
+
+
+def test_a_copy_that_repeats_rows_is_split(cluster: LocalCluster) -> None:
+    """One row that gives many rows does not fill one worker, and a repetition in each row stays with the source.
+
+    Args:
+        cluster: Running cluster.
+    """
+    del cluster
+    pinned = _pin(torch.ones(1), 0)
+    row, heads = torch.randn(1, 4), torch.randn(4, 2, 1, 3)
+    rd, hd = _on(1, row), _on(1, heads)
+    repeats: list[Callable[[torch.Tensor], torch.Tensor]] = [torch.clone, torch.Tensor.contiguous, torch.Tensor.double]
+    for repeat in repeats:
+        with _payload_bytes() as moved, _no_waits():
+            got = repeat(rd.expand(100, 4))
+        assert [(sh.worker_idx, sh.start, sh.end) for sh in densor.RUNTIME._get_entry(got).shards] == [(0, 0, 50), (1, 50, 100)]
+        assert sum(moved) <= 2 * row.numel() * 4
+        assert torch.equal(got.cpu(), repeat(row.expand(100, 4)))
+    with _payload_bytes() as moved, _no_waits():
+        got = hd.expand(4, 2, 5, 3).reshape(4, 10, 3)
+    assert sum(moved) == 0
+    assert torch.equal(got.cpu(), heads.expand(4, 2, 5, 3).reshape(4, 10, 3))
     del pinned
