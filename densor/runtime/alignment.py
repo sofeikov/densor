@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import weakref
 from functools import cache
 from typing import Any
 
 import torch
 
+from ..enums import RpcCommand
 from ..protocol import dtype_to_name
 from .collectives import _CollectivesOpsMixin
 from .config import (
     ReplicaKey,
     StorageEntry,
+    _is_async_enabled,
     _is_densor,
     _map_nested,
     _num_elements,
@@ -406,6 +409,53 @@ class _AlignmentMixin(_CollectivesOpsMixin):
                 src, views = packed, self._resolve_shard_views(packed)
         dst = self._wrap_shards(shape, src.dtype, self._plan_shards(shape, worker_idx=worker_idx))
         dst_entry = self._get_entry(dst)
+        if views is not None and self._relay_copy(src, dst, views, dst_entry):
+            return dst
         if views is None or not self._p2p_reshard_copy(src, dst, views, dst_entry):
             self._scatter_base_cpu(dst_entry, self._gather_cpu_tensor(src).contiguous())
         return dst
+
+    def _relay_copy(
+        self, src: torch.Tensor, dst: torch.Tensor, src_views: list[dict[str, Any]], dst_entry: StorageEntry
+    ) -> bool:
+        """Queue a copy through the controller, and do not wait for the source worker.
+
+        Args:
+            src: Source densor tensor.
+            dst: New tensor with one shard on another worker.
+            src_views: Resolved source shard views.
+            dst_entry: Storage entry of ``dst``.
+
+        Returns:
+            Whether the copy is in the queues.
+        """
+        whole = len(src_views) == len(dst_entry.shards) == 1 and src_views[0]["view"] is None
+        if not whole or src.numel() == 0 or not _is_async_enabled():
+            return False
+        source, target = src_views[0]["shard"], dst_entry.shards[0]
+        cluster = self._get_cluster()
+        pair = [int(source.worker_idx), int(target.worker_idx)]
+        if self._p2p_ready(pair) is not None and not any(cluster.workers[w].same_machine for w in pair):
+            return False
+        self._note_write(dst_entry)
+        cluster.relay(
+            (source.worker_idx, {"cmd": RpcCommand.GET, "shard_id": source.shard_id}),
+            (
+                target.worker_idx,
+                {
+                    "cmd": RpcCommand.PUT,
+                    "shard_id": target.shard_id,
+                    "shape": list(dst.shape),
+                    "dtype": dst_entry.dtype_name,
+                    "storage_id": dst_entry.storage_id,
+                    "session_id": self.session_id,
+                    "owner_pid": os.getpid(),
+                    "start": target.start,
+                    "end": target.end,
+                },
+            ),
+            dst.numel() * dst.element_size(),
+            op_name=getattr(self._tls, "current_op", None),
+            call_site=getattr(self._tls, "current_call_site", None),
+        )
+        return True
