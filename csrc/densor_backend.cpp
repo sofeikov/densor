@@ -9,6 +9,7 @@
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/view_native.h>
 #include <c10/core/Allocator.h>
+#include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/core/Event.h>
 #include <c10/core/GeneratorImpl.h>
@@ -27,6 +28,7 @@
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/extension.h>
 #include <torch/library.h>
+#include <torch/version.h>
 
 #include <algorithm>
 #include <atomic>
@@ -69,8 +71,44 @@ static void densor_deleter(void* ctx) {
   g_freed_ids.push_back(sid);
 }
 
-struct DensorAllocator final : public c10::Allocator {
+// PyTorch 2.9 and later call this interface for torch.accelerator.empty_cache() and memory_allocated().
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9)
+#define DENSOR_HAS_DEVICE_ALLOCATOR 1
+using DensorAllocatorBase = c10::DeviceAllocator;
+#else
+using DensorAllocatorBase = c10::Allocator;
+#endif
+
+struct DensorAllocator final : public DensorAllocatorBase {
   DensorAllocator() = default;
+
+#ifdef DENSOR_HAS_DEVICE_ALLOCATOR
+  bool initialized() override {
+    // A program that only imports densor must not connect to the workers here.
+    return g_next_storage_id.load(std::memory_order_relaxed) > 1;
+  }
+
+  void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+    py::gil_scoped_acquire gil;
+    py::module_::import("densor.device_module").attr("empty_cache")();
+  }
+
+  void recordStream(const c10::DataPtr& /*ptr*/, c10::Stream /*stream*/) override {}
+
+  c10::CachingDeviceAllocator::DeviceStats getDeviceStats(c10::DeviceIndex /*device*/) override {
+    c10::CachingDeviceAllocator::DeviceStats stats;
+    py::gil_scoped_acquire gil;
+    const auto bytes = py::module_::import("densor.device_module").attr("memory_allocated")().cast<int64_t>();
+    for (auto* stat : {&stats.allocated_bytes[0], &stats.reserved_bytes[0], &stats.active_bytes[0]}) {
+      stat->increase(bytes);
+    }
+    return stats;
+  }
+
+  // The workers do not count a peak, so there is nothing to reset.
+  void resetAccumulatedStats(c10::DeviceIndex /*device*/) override {}
+  void resetPeakStats(c10::DeviceIndex /*device*/) override {}
+#endif
 
   c10::DataPtr allocate(size_t nbytes) override {
     uint64_t sid = g_next_storage_id.fetch_add(1, std::memory_order_relaxed);

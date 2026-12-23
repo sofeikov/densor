@@ -40,23 +40,32 @@ The number types `complex64` and `complex128` now exist in the backend, on the w
 
 **Operations.** The older commands expect real numbers. So an operation with a complex tensor goes to `ATEN`, which has a second list for it (`COMPLEX_ATEN_OPS`). Copies, `cat`, and the selection of rows work with any number type and keep their commands.
 
-## 4. Errors
+## 4. Memory functions of `torch.accelerator`
+
+PyTorch has one current accelerator, and an import of densor makes densor this accelerator. PyTorch 2.9 and later ask its allocator to free or to count memory. *Example:* `transformers` calls `torch.accelerator.empty_cache()` for some checkpoints. The allocator of densor did not have this interface, so the call failed, even in a program that used only CUDA.
+
+The allocator now has it. `empty_cache()` frees the cache of all workers, and `memory_allocated()` counts the shards of all workers. If the program has no densor tensor yet, the functions do nothing and do not connect to a worker. The workers do not count a peak, so the peak functions return the current value.
+
+A device with only a number, such as `torch.device(0)`, also means densor after the import. Use `"cuda:0"` for CUDA.
+
+## 5. Errors
 
 - The worker checks the name, the shard IDs, and the number of results. An error reaches the controller at the next sync, as for the other commands.
 - If the GPU is out of memory, the worker moves shards to the host memory and tries again.
 - An operation that would write into a conjugated view raises `NotImplementedError`. It does not give a wrong value.
 
-## 5. Compatibility
+## 6. Compatibility
 
 An old worker does not know the command `ATEN` and answers with an error. Use the same version of densor on all machines. The older commands do not change.
 
-## 6. Limits
+## 7. Limits
 
 - Complex tensors with rows on several workers use the CPU fallback. The result is right but slow. The layers of a pinned model stay whole on one worker, so this does not concern them.
 - An MPS device has no `complex128`.
 - Random numbers and operations with a result of unknown size, such as `nonzero`, are not in the list.
 
-## 7. Verification
+## 8. Verification
 
 - `tests/test_aten_ops.py` compares each listed kind of operation with the CPU, on one and on two workers, and checks that a name outside the list is refused.
 - `tests/test_complex_numbers.py` compares 21 cases with the CPU. With one worker, they run in the strict mode, so no fallback is possible.
+- `tests/test_accelerator_memory.py` calls the memory functions. It needs PyTorch 2.9 or later.
