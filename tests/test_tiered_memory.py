@@ -94,6 +94,7 @@ class ShardStoreUnitTests(unittest.TestCase):
         got1, mv1 = store.ensure_in_vram(1)
         self.assertEqual(mv1.promotions, 0)
         self.assertTrue(torch.equal(got1, t1))
+        store.uses.clock += 10
 
         mv_put = store.put_tier0(3, t3)
         self.assertEqual(mv_put.evictions, 1)

@@ -151,6 +151,15 @@ class HostMemoryPool:
         free = self._query_free()
         return free is None or free + idle + int(freeable) - size >= self.reserve
 
+    def is_low(self) -> bool:
+        """Return whether other programs left less free RAM than the reserve, also without the idle blocks.
+
+        Returns:
+            ``True`` if the worker should give more RAM back.
+        """
+        free = self._query_free() if self.reserve > 0 else None
+        return free is not None and free + self.idle_bytes < self.reserve
+
     def allocate(self, shape: tuple[int, ...], dtype: torch.dtype, nbytes: int) -> torch.Tensor:
         """Return an uninitialized host tensor on its own block.
 

@@ -43,25 +43,25 @@ Three results need an explanation:
 
 ## Models that do not fit on the RTX
 
-Each row has the time of one forward pass and the time for 32 new tokens. Plain PyTorch keeps a part of these models in the memory of the host. densor with the RTX alone is the slowest way: it moves the weights in and out in each step.
+Each row has the time of one forward pass and the time for 32 new tokens. Plain PyTorch keeps a part of these models in the memory of the host. The column "densor before" has the times of the first test, where the worker moved all weights in and out in each step. The next column has the times with [the change for models larger than the GPU](../design/oversized-models.md). The tokens are the same, and the error is 0.
 
-| Checkpoint | Size | Plain PyTorch with CPU offload | densor, RTX alone | densor, RTX and Mac |
-|---|---|---|---|---|
-| `Qwen/Qwen3-14B` | 28 GB | 1.19 s / 39 s | 2.72 s / 88.7 s | 0.542 s / 5.22 s |
-| `google/gemma-4-12B-it` | 24 GB | 0.961 s / 21.9 s | 3.05 s / 80.8 s | 2.38 s / 8.05 s |
-| `Qwen/Qwen3.5-9B` | 19 GB | 3.79 s / 19.4 s | 5.95 s / 71.6 s | 3.88 s / 6.54 s |
+| Checkpoint | Size | Plain PyTorch with CPU offload | densor before, RTX alone | densor now, RTX alone | densor, RTX and Mac |
+|---|---|---|---|---|---|
+| `Qwen/Qwen3-14B` | 28 GB | 1.19 s / 39 s | 2.72 s / 88.7 s | 1.13 s / 22.1 s | 0.542 s / 5.22 s |
+| `google/gemma-4-12B-it` | 24 GB | 0.961 s / 21.9 s | 3.05 s / 80.8 s | 0.777 s / 12.7 s | 2.38 s / 8.05 s |
+| `Qwen/Qwen3.5-9B` | 19 GB | 3.79 s / 19.4 s | 5.95 s / 71.6 s | 4.14 s / 12.5 s | 3.88 s / 6.54 s |
 
 ## Times of all models
 
-The first number is one forward pass, or one step for images and videos. The second number is the whole generation: 32 tokens, one image, or one video. These are the times without tuning. In `split`, the Mac had 40% of the bytes of the small models, 20% for speech recognition, and 10% to 50% of the large models. Plain PyTorch puts at most 10 GiB of weights on the RTX, so `Hy-MT3-7B` and `Qwen-Image-2.1` also use the memory of the host in the first column.
+The first number is one forward pass, or one step for images and videos. The second number is the whole generation: 32 tokens, one image, or one video. These are the times without tuning. The three models that do not fit on the RTX have their new times in the column `rtx`. In `split`, the Mac had 40% of the bytes of the small models, 20% for speech recognition, and 10% to 50% of the large models. Plain PyTorch puts at most 10 GiB of weights on the RTX, so `Hy-MT3-7B` and `Qwen-Image-2.1` also use the memory of the host in the first column.
 
 | Checkpoint | plain CUDA | rtx | mac | split |
 |---|---|---|---|---|
-| `Qwen/Qwen3-14B` | 1.19 s / 39 s | 2.72 s / 88.7 s | - | 0.542 s / 5.22 s |
+| `Qwen/Qwen3-14B` | 1.19 s / 39 s | 1.13 s / 22.1 s | - | 0.542 s / 5.22 s |
 | `tencent/Hy-MT3-7B` | 0.257 s / 8.07 s | 0.241 s / 1.19 s | - | 0.243 s / 1.75 s |
 | `openai/gpt-oss-20b` (only 4 layers) | 0.022 s / 0.17 s | 0.055 s / 0.48 s | - | 0.125 s / 1.24 s |
-| `Qwen/Qwen3.5-9B` | 3.79 s / 19.4 s | 5.95 s / 71.6 s | - | 3.88 s / 6.54 s |
-| `google/gemma-4-12B-it` | 0.961 s / 21.9 s | 3.05 s / 80.8 s | - | 2.38 s / 8.05 s |
+| `Qwen/Qwen3.5-9B` | 3.79 s / 19.4 s | 4.14 s / 12.5 s | - | 3.88 s / 6.54 s |
+| `google/gemma-4-12B-it` | 0.961 s / 21.9 s | 0.777 s / 12.7 s | - | 2.38 s / 8.05 s |
 | `google/gemma-4-E2B-it` | 0.108 s / 0.5 s | 0.794 s / 1.96 s | - | 1.76 s / 16.7 s |
 | `CohereLabs/cohere-transcribe-2.0` | 0.034 s / 0.14 s | 0.929 s / 2.38 s | 1.12 s / 4.41 s | 0.713 s / 2.77 s |
 | `openai/whisper-large-v3-turbo` | 0.13 s / 0.3 s | 0.141 s / 0.63 s | 1.41 s / 6.3 s | 0.669 s / 2.2 s |

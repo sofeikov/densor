@@ -388,7 +388,7 @@ Sun Dec 13 19:31:48 2026
           Every PR and push to <code>main</code> runs parallel Linux and macOS test suites (<code>linux-unit</code>, <code>linux-judge</code>, <code>macos-unit</code>, <code>macos-judge</code>) covering:
         </p>
         <ul>
-          <li><strong><code>densor.judge</code> differential fuzzing &amp; zero-leak assertions:</strong> Tests randomized tensor shapes, dtypes (<code>float32</code>, <code>float16</code>, <code>bfloat16</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>), non-contiguous strided views, autograd backward passes, and forced Tier-0 &harr; Tier-1 LRU eviction under tight <code>--vram-budget</code> caps, asserting zero stranded shards after every case.</li>
+          <li><strong><code>densor.judge</code> differential fuzzing &amp; zero-leak assertions:</strong> Tests randomized tensor shapes, dtypes (<code>float32</code>, <code>float16</code>, <code>bfloat16</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>), non-contiguous strided views, autograd backward passes, and forced Tier-0 &harr; Tier-1 eviction under tight <code>--vram-budget</code> caps, asserting zero stranded shards after every case.</li>
           <li><strong>Full Transformer training under <code>densor.strict("error")</code>:</strong> <code>tests/test_llm_ops_and_strict.py</code> verifies an end-to-end multi-layer Transformer (<code>Embedding &rarr; 2&times; [RMSNorm &rarr; QKV Linear &rarr; SDPA &rarr; Proj &rarr; SwiGLU MLP] &rarr; RMSNorm &rarr; LM Head &rarr; CrossEntropy &rarr; backward &rarr; AdamW / _fused_adamw_</code>) executes with zero CPU fallbacks (<code>prof.result.fallback_ops == 0</code>), zero shard leaks, and full <code>torch.allclose</code> parity against CPU PyTorch.</li>
           <li><strong><code>densor doctor</code> end-to-end diagnostics (<code>#25</code>):</strong> <code>tests/test_doctor.py</code> verifies local checks run in under <code>3 s</code>, broken/stale <code>densor._C</code> builds and missing Linux NVML driver symbols fail with exact remediation commands, live in-process worker probes measure RTT, TCP throughput, and <code>BENCH_DMA</code> Tier-1 bandwidth with zero leaked shards, and RPC auth tokens never appear in text or JSON output.</li>
           <li><strong>Auto-reconnect &amp; graceful degradation (<code>#24</code>):</strong> <code>tests/test_reconnect_degradation.py</code> verifies that a worker computing for longer than the probe timeout and lease TTL stays online and keeps its tensors, exponential backoff + jitter, OS TCP keepalive, simulated sleep/wake &amp; IP-roam detection, HMAC-signed UDP rejoin beacon verification &amp; replay rejection, mock-<code>Popen</code> <code>SshTunnelSupervisor</code> restarts/wake recycles, sub-second <code>DEGRADED</code> detection on stopped and blackholed sockets, surviving allocations + hot-rejoin sharding expansion, preserved <code>WorkerError</code> propagation on <code>cluster_info(allow_degraded=True)</code>, transparent P2P <code>PeerLink</code> reconnect, 91-column <code>densor-smi</code> <code>DEGRADED</code> tables, 4 KiB NVML header ordering, and live dashboard degraded/rejoin event reporting.</li>
@@ -436,16 +436,16 @@ Sun Dec 13 19:31:48 2026
         </div>
 
         <h3>Models that do not fit on the RTX</h3>
-        <p>Time of one forward pass and of 32 new tokens. Plain PyTorch keeps a part of these models in the memory of the host. The Mac is connected over Wi-Fi.</p>
+        <p>Time of one forward pass and of 32 new tokens. Plain PyTorch keeps a part of these models in the memory of the host. The Mac is connected over Wi-Fi. "Before" is the worker that evicts the shard with the oldest use and always copies it back. Now the worker evicts the shard that is needed last, and copies only shards that changed. The tokens are the same as in plain PyTorch, with an error of 0. One token of <code>Qwen3-14B</code> moves 13.6 GB to the GPU, which takes 0.55 of the 0.62 s. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/oversized-models.md">the design</a>.</p>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Checkpoint</th><th>Size</th><th>Plain PyTorch with CPU offload</th><th>densor, RTX alone</th><th>densor, RTX and Mac</th></tr>
+              <tr><th>Checkpoint</th><th>Size</th><th>Plain PyTorch with CPU offload</th><th>densor before, RTX alone</th><th>densor now, RTX alone</th><th>densor, RTX and Mac</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>Qwen/Qwen3-14B</code></td><td>28 GB</td><td>1.19 s / 39 s</td><td>2.72 s / 88.7 s</td><td>0.542 s / 5.22 s</td></tr>
-              <tr><td><code>google/gemma-4-12B-it</code></td><td>24 GB</td><td>0.961 s / 21.9 s</td><td>3.05 s / 80.8 s</td><td>2.38 s / 8.05 s</td></tr>
-              <tr><td><code>Qwen/Qwen3.5-9B</code></td><td>19 GB</td><td>3.79 s / 19.4 s</td><td>5.95 s / 71.6 s</td><td>3.88 s / 6.54 s</td></tr>
+              <tr><td><code>Qwen/Qwen3-14B</code></td><td>28 GB</td><td>1.19 s / 39 s</td><td>2.72 s / 88.7 s</td><td>1.13 s / 22.1 s</td><td>0.542 s / 5.22 s</td></tr>
+              <tr><td><code>google/gemma-4-12B-it</code></td><td>24 GB</td><td>0.961 s / 21.9 s</td><td>3.05 s / 80.8 s</td><td>0.777 s / 12.7 s</td><td>2.38 s / 8.05 s</td></tr>
+              <tr><td><code>Qwen/Qwen3.5-9B</code></td><td>19 GB</td><td>3.79 s / 19.4 s</td><td>5.95 s / 71.6 s</td><td>4.14 s / 12.5 s</td><td>3.88 s / 6.54 s</td></tr>
             </tbody>
           </table>
         </div>

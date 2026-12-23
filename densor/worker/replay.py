@@ -344,7 +344,8 @@ class ReplayTrace:
         temporary: dict[int, torch.Tensor] = {}
         growth: dict[tuple[int, ...], int] = {}
         worker = self.worker
-        tier0 = worker.store.tier0
+        store = worker.store
+        tier0 = store.tier0
         start_bytes = peak_bytes = tier0.total_bytes
 
         def _load(sid: int) -> torch.Tensor:
@@ -352,8 +353,10 @@ class ReplayTrace:
             found = temporary.get(sid)
             if found is None:
                 found = tier0.get(sid)
+                if store.tracks_uses:
+                    store.uses.note(sid)
             if found is None:
-                worker.store.ensure_in_vram(sid, protect={sid})
+                store.ensure_in_vram(sid, protect={sid})
                 found = tier0.get(sid)
                 if found is None:
                     raise _NotInVramError
@@ -364,6 +367,7 @@ class ReplayTrace:
             return tier0.total_bytes + sum(worker.store.nbytes(t) for t in temporary.values())
 
         for command in segment.commands:
+            store.uses.clock += 1
             for owner, key, delta in command.changes:
                 owner[key] += delta
             for owner, key, rates in command.counted:
