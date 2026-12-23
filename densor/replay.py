@@ -36,6 +36,17 @@ _NON_SHARD_ID_KEYS: frozenset[str] = frozenset({"storage_id", "session_id", "own
 _INPUT_KEYS: frozenset[str] = frozenset(
     {"a_id", "b_id", "bias_id", "in_id", "in_ids", "index_id", "k_id", "mask_id", "q_id", "src_id", "weight_id"}
 )
+# These commands only fill the shard in the given field, so a step does not need them if nothing reads the shard.
+_FILL_KEYS: dict[RpcCommand, str] = {
+    RpcCommand.ALLOC_EMPTY: "shard_id",
+    RpcCommand.PUT: "shard_id",
+    RpcCommand.COPY_VIEW: "dst_id",
+    RpcCommand.UNARY: "out_id",
+    RpcCommand.BINARY: "out_id",
+    RpcCommand.CAT: "out_id",
+    RpcCommand.MM: "out_id",
+    RpcCommand.INDEX_SELECT: "out_id",
+}
 
 # Growth of an integer: a constant for each step, or one factor for each counter of the step.
 Rate = int | tuple[int, ...]
@@ -394,7 +405,8 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     An ``ALLOC_EMPTY`` merges into the later command that replaces the shard. This includes an
     elementwise command that fills the shard in a transposed memory order. ``FREE`` commands are
     collected into groups. A group ends after a fixed number of shards or of other commands, so the
-    memory that waits does not grow with the length of the step.
+    memory that waits does not grow with the length of the step. Attention reads shared key heads
+    directly (:func:`_share_key_heads`).
 
     Args:
         commands: Recorded commands in order.
@@ -445,6 +457,108 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     out.extend(allocs.values())
     for worker in list(frees):
         _flush_frees(worker)
+    return _share_key_heads(out)
+
+
+def _shared_heads(copy: dict[str, Any], view: dict[str, Any] | None, dtypes: dict[int, str]) -> tuple[int, dict[str, Any]] | None:
+    """Find the heads that a copy repeats for attention.
+
+    *Example:* a copy with the shape ``[1, 4, 7, 100, 128]`` and the stride ``0`` for the dimension of
+    size 7 gives 28 heads. Attention can read the 4 heads of the source.
+
+    Args:
+        copy: ``COPY_VIEW`` request.
+        view: View of the copy that attention reads.
+        dtypes: Type of each shard that the step made.
+
+    Returns:
+        Number of times that each head is repeated and the view of the source, or ``None`` if the copy
+        is something else.
+    """
+    source, dtype = copy.get("in_view"), copy.get("alloc_dtype")
+    if not source or not view or copy.get("out_view") is not None or copy.get("inplace"):
+        return None
+    shape, stride = list(source["shape"]), list(source.get("stride") or ())
+    if len(shape) < 4 or len(stride) != len(shape) or shape[-3] < 2 or stride[-3] != 0:
+        return None
+    if any(n > 1 and s == 0 for n, s in zip(shape[:-3] + shape[-2:], stride[:-3] + stride[-2:], strict=True)):
+        return None
+    # The type of the source is known only if this step made it.
+    if dtype is None or dtype != copy.get("dtype") or dtypes.get(int(copy["src_id"])) != dtype or copy.get("alloc_shape") != shape:
+        return None
+    groups, times, count, width = shape[-4:]
+    seen, steps = list(view["shape"]), list(view["stride"])
+    if [*seen[:-2], seen[-1]] != [*shape[:-4], groups * times, width]:
+        return None
+    # The attention can use a part of the positions, but it must read the heads in the order of the copy.
+    first, rest = divmod(int(view.get("offset") or 0), width)
+    if rest or first + seen[-2] > count:
+        return None
+    wanted = [1] * len(seen)
+    for d, size in zip(range(len(seen) - 2, -1, -1), (width, count, groups * times, *reversed(shape[1:-4])), strict=False):
+        wanted[d] = wanted[d + 1] * size
+    if any(n > 1 and a != b for n, a, b in zip(seen, steps, wanted, strict=True)):
+        return None
+    heads = {
+        **source,
+        "shape": [*shape[:-3], seen[-2], width],
+        "stride": [*stride[:-3], *stride[-2:]],
+        "offset": int(source.get("offset") or 0) + first * stride[-2],
+    }
+    return shape[-3], heads
+
+
+def _share_key_heads(commands: list[RecordedCommand]) -> list[RecordedCommand]:
+    """Let attention read key and value heads from the source of a copy that repeats them.
+
+    Some models repeat each key head for all of its query heads before they call attention. The worker
+    can share the heads itself. Usually nothing else reads the copy, and :func:`_find_unused` finds it.
+
+    Args:
+        commands: Commands of a step.
+
+    Returns:
+        New command list with the same length.
+    """
+    uses: dict[tuple[int, int], list[int]] = {}
+    dtypes: dict[int, dict[int, str]] = {}
+    out: list[RecordedCommand] = []
+
+    def _writes(worker: int, sid: int, first: int) -> bool:
+        """Return whether a command after ``first`` can change or free a shard."""
+        later = (commands[at].req for at in uses.get((worker, sid), ()) if at > first)
+        return any(ref == sid and name not in _INPUT_KEYS for req in later for name, ref in _shard_refs(req))
+
+    def _source(c: RecordedCommand, key: str) -> tuple[int, int, dict[str, Any]] | None:
+        """Return how often the copy repeats each head, the source shard, and its view."""
+        sid = int(c.req[f"{key}_id"])
+        made = next((at for at in reversed(uses.get((c.worker, sid), ())) if commands[at].req.get("dst_id") == sid), None)
+        if made is None or commands[made].req["cmd"] != RpcCommand.COPY_VIEW:
+            return None
+        source = int(commands[made].req["src_id"])
+        found = _shared_heads(commands[made].req, c.req.get(f"{key}_view"), dtypes.get(c.worker, {}))
+        if found is None or _writes(c.worker, sid, made) or _writes(c.worker, source, made):
+            return None
+        return found[0], source, found[1]
+
+    for at, c in enumerate(commands):
+        req = c.req
+        query = req.get("q_view")
+        if req["cmd"] == RpcCommand.SDPA_FWD and query and not req.get("enable_gqa") and not req.get("dropout_p"):
+            keys, values = _source(c, "k"), _source(c, "v")
+            if keys is not None and values is not None and keys[0] == values[0]:
+                times, k_id, k_view = keys
+                heads = [*k_view["shape"][:-3], k_view["shape"][-3] * times]
+                if list(query["shape"][:-2]) == heads:
+                    shares = {"k_id": k_id, "k_view": k_view, "v_id": values[1], "v_view": values[2], "enable_gqa": True}
+                    c = replace(c, req={**req, **shares})
+        out.append(c)
+        # The rules above see only the commands before this one.
+        for sid in dict.fromkeys(ref for _, ref in _shard_refs(req)):
+            uses.setdefault((c.worker, sid), []).append(at)
+        made_id = req.get("out_id", req.get("dst_id"))
+        if made_id is not None:
+            dtypes.setdefault(c.worker, {})[int(made_id)] = str(req.get("alloc_dtype"))
     return out
 
 
@@ -826,8 +940,43 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     )
 
 
+def _find_unused(trace: StepTrace) -> set[int]:
+    """Find the commands that the result of a step does not need.
+
+    Such a command fills a shard that the step frees before anything reads it, or it only sends data for
+    such a command. *Example:* ``accelerate`` copies the position numbers to the device of each layer, but
+    most layers use only the rotary embedding that the model made from them.
+
+    Args:
+        trace: Trace without segments. All checks of the recorded steps are done.
+
+    Returns:
+        Positions of the unused commands. A ``FREE`` always stays, and a free of a missing shard does nothing.
+    """
+    unused: set[int] = set()
+    # From the end to the start, a shard is unused between its FREE and its last reader.
+    freed: set[int] = set()
+    # The next step needs these responses, and Python read the values with a guard.
+    sent = {trace.result, *trace.guards, *(s.command for s in trace.sources.values() if s.previous_step)}
+    for pos in range(len(trace.commands) - 1, -1, -1):
+        c = trace.commands[pos]
+        if c.req["cmd"] == RpcCommand.FREE:
+            freed.update(int(sid) for sid in c.req.get("shard_ids", ()))
+            continue
+        target = _FILL_KEYS.get(c.req["cmd"])
+        fills = target is not None and not c.response and c.req.get(target) in freed
+        if fills or (c.req["cmd"] == RpcCommand.GET and pos not in sent):
+            unused.add(pos)
+            continue
+        freed -= {ref for _, ref in _shard_refs(c.req)}
+        source = trace.sources.get(pos)
+        if source is not None and source.command is not None:
+            sent.add(source.command)
+    return unused
+
+
 def _assemble(trace: StepTrace) -> StepTrace:
-    """Divide the commands of a trace into segments.
+    """Divide the commands of a trace into segments, without the commands that nothing needs.
 
     Args:
         trace: Trace without segments. Its commands have the responses of step ``0``.
@@ -835,10 +984,12 @@ def _assemble(trace: StepTrace) -> StepTrace:
     Returns:
         The same trace with its segments and with the responses that a later step can need.
     """
-    last, sources = trace.commands, trace.sources
+    last, unused = trace.commands, _find_unused(trace)
+    needed = [(pos, c) for pos, c in enumerate(last) if pos not in unused]
+    sources = {pos: src for pos, src in trace.sources.items() if pos not in unused}
     levels: dict[int, int] = {}
     current: dict[int, int] = {}
-    for pos, c in enumerate(last):
+    for pos, c in needed:
         level = current.get(c.worker, 0)
         src = sources.get(pos)
         if src is not None and src.command is not None and not src.previous_step:
@@ -849,7 +1000,7 @@ def _assemble(trace: StepTrace) -> StepTrace:
         if src.command is not None and (src.previous_step or last[src.command].worker != last[pos].worker):
             sent.add(src.command)
     plans: dict[tuple[int, int], SegmentPlan] = {}
-    for pos, c in enumerate(last):
+    for pos, c in needed:
         key = (levels[pos], c.worker)
         plan = plans.setdefault(key, SegmentPlan(worker=c.worker, level=key[0]))
         record: dict[str, Any] = {"req": c.req, "changes": trace.changes[pos]}

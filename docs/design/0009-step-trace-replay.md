@@ -143,6 +143,7 @@ A **segment** is the longest command list of one worker that needs no new data f
 
 The controller also shortens the command list:
 
+- it removes copies of key heads and results that nothing reads ([shorter replayed steps](shorter-replay-steps.md)),
 - it folds an `ALLOC_EMPTY` into the later command that replaces the shard, even when other commands are between them. This includes an elementwise command that fills the shard in a transposed memory order ([details](replay-counters.md#6-elementwise-results-in-a-transposed-memory-order));
 - it collects `FREE` commands into groups of up to 64 shards, and a group waits for at most 16 other commands. A later `FREE` is always correct, because shard IDs are not used twice.
 

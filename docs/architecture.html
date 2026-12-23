@@ -168,6 +168,9 @@
           With more than one token in a step, PyTorch keeps a transposed memory order for the results of elementwise operations, for example in a rotary embedding. Such a result fills its shard in another order of the dimensions. The worker runs the operation in the order of the memory, so it stays a direct kernel and needs no empty shard.
         </p>
         <p>
+          A replayed step does only the work that its result needs. If a model repeats each key head for its query heads, attention reads the heads before the copy, and the copy command disappears. The worker copies the heads itself only where its fast attention kernel needs that, for example on CUDA with a mask. A result that the step frees before anything reads it also disappears. For example, <code>accelerate</code> copies the position numbers to the device of each layer, and most layers do not read them.
+        </p>
+        <p>
           Data that is the same in each step goes to the workers once, with <code>REPLAY_DEFINE</code>. For example, all layers of a model use one attention mask for a full sliding window. If the original of such data changes on its worker, the worker reports it and the step raises <code>ReplayError</code>. Data that depends on the cache or on the last token is not taken as constant, also when it repeats in the recorded steps. A model that is split evenly over several workers does not fit a trace, because the half of the vocabulary with the token changes. Put each weight on one worker with a <code>device_map</code>.
           </p>
           <p>
@@ -292,6 +295,7 @@
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/relay-without-waiting.md"><code>docs/design/relay-without-waiting.md</code></a> — The controller hands a tensor from one worker to another without stopping Python.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0009-step-trace-replay.md"><code>docs/design/0009-step-trace-replay.md</code></a> — Records a repeated step and runs later steps from the workers, with direct kernels and retry-safe segments.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-counters.md"><code>docs/design/replay-counters.md</code></a> — Replays a step whose sequence length grows by a different number each time, which is the base for speculative decoding.</li>
+          <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/shorter-replay-steps.md"><code>docs/design/shorter-replay-steps.md</code></a> — Removes copies of key heads and unused results from replayed steps.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/0014-automatic-placement.md"><code>docs/design/0014-automatic-placement.md</code></a> — Chooses the layer split from measured costs: short test models, a linear cost model for the steps and the prompt, and an exact search.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-awake-workers.md"><code>docs/design/replay-awake-workers.md</code></a> — Why workers poll between replay segments, and the time that this saves.</li>
           <li><a href="https://github.com/sofeikov/densor/blob/main/docs/design/replay-generate.md"><code>docs/design/replay-generate.md</code></a> — Uses trace replay for <code>model.generate()</code>: the chosen token is an input of each step, so sampling, processors, and streaming work.</li>
