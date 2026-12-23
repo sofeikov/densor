@@ -146,7 +146,7 @@ For example, with 3 workers and a controller-only 120 MiB tensor sharded as 40 M
 ## Concurrency, Error Propagation, and Backward Compatibility
 
 - **Locking:** Both HTTP Range network I/O and local `safe_open` run outside `DensorWorker.lock`. The worker acquires `self.lock` only for budget checks, shard commits, and telemetry counter updates.
-- **Connection reuse and retries:** `HttpRangeClient` pools keep-alive sockets per `(scheme, host, port)` with a lock and retries transient HTTP/socket failures (`429`, `500`, `502`, `503`, `504`, `ConnectionResetError`, `RemoteDisconnected`, `TimeoutError`, `BrokenPipeError`) up to 3 attempts with short bounded backoff (`0.05 s`, `0.15 s`, honoring capped `Retry-After`).
+- **Connection reuse and retries:** `HttpRangeClient` pools keep-alive sockets per `(scheme, host, port)` with a lock and retries transient HTTP/socket failures (`429`, `500`, `502`, `503`, `504`, `ConnectionResetError`, `RemoteDisconnected`, `TimeoutError`, `BrokenPipeError`) up to 3 attempts with short bounded backoff (`0.05 s`, `0.15 s`, honoring capped `Retry-After`). A stream into a tensor continues at the byte where it stopped, and gives up after five attempts without new data.
 - **Cleanup:** Both donor-worker and seed-worker scatter paths free temporary shards in `finally:` blocks, including on P2P failure.
 - **Explicit vs. auto scatter:** `scatter="p2p"` raises immediately when P2P is unavailable or fails. `scatter="auto"` falls back to `_stream_missing_shards` and increments `RUNTIME._p2p_fallback_count`.
 - **Tier tracking:** `_execute_send_shard` (local branch) and `_execute_recv_shard` include `"tier"` in their result dicts so `load_safetensors(..., prefetch=True)` queues Tier-2 shards received via P2P scatter.

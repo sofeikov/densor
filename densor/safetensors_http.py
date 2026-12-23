@@ -12,7 +12,8 @@ import socket
 import ssl
 import threading
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +33,8 @@ _MAX_RANGE_CONCURRENCY: int = 16
 _MAX_REDIRECTS: int = 10
 _MAX_RETRIES: int = 3
 _RETRY_BACKOFF_S: tuple[float, ...] = (0.05, 0.15)
+# A stream takes longer than a small read, so it also survives a longer break of the connection.
+_STREAM_BACKOFF_S: tuple[float, ...] = (0.05, 0.25, 1.0, 3.0)
 _RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset({"authorization", "cookie", "proxy-authorization"})
@@ -398,6 +401,20 @@ def _build_ssl_context() -> ssl.SSLContext:
     if cafile and os.path.isfile(cafile):
         return ssl.create_default_context(cafile=cafile)
     return ssl.create_default_context()
+
+
+class _BrokenStreamError(ConnectionError):
+    """A stream stopped, and another request can read the rest."""
+
+    def __init__(self, message: str, delay: float | None = None) -> None:
+        """Create the error.
+
+        Args:
+            message: Description.
+            delay: Seconds that the server asks to wait, or ``None``.
+        """
+        super().__init__(message)
+        self.delay: float | None = delay
 
 
 def _origin_key(parsed: urllib.parse.ParseResult) -> tuple[str, str, int]:
@@ -796,7 +813,7 @@ class HttpRangeClient:
                 raise HttpRangeError(f"HTTP {status} for Range {range_hdr} from {redact_url(final_url)}")
             except (PermissionError, HttpRangeNotSupportedError, ValueError):
                 raise
-            except (ConnectionResetError, http.client.RemoteDisconnected, TimeoutError, BrokenPipeError, OSError) as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 last_exc = exc
                 if attempt + 1 >= _MAX_RETRIES:
                     raise HttpRangeError(
@@ -846,19 +863,79 @@ class HttpRangeClient:
             raise ValueError(f"Invalid HTTP byte range [{start}, {end})")
         if end == start:
             return 0
-        expected = end - start
         step = max(64 * 1024, int(chunk_size))
+        received = attempt = 0
+        while start + received < end:
+            before = received
+            with closing(
+                self._read_chunks(url, start + received, end, step, headers=headers, allowed_http_hosts=allowed_http_hosts)
+            ) as chunks:
+                while True:
+                    try:
+                        chunk = next(chunks, None)
+                    except PermissionError:
+                        raise
+                    except (OSError, http.client.HTTPException) as exc:
+                        broken: Exception = exc
+                        break
+                    if chunk is None:
+                        return received
+                    # An error of the receiver must stop the stream: a second request would give it the same bytes again.
+                    sink_fn(chunk)
+                    received += len(chunk)
+            # A long load can break several times, so only failures without new data count together.
+            attempt = 0 if received - before >= step else attempt
+            if attempt >= len(_STREAM_BACKOFF_S):
+                raise HttpRangeError(
+                    f"HTTP Range stream failed for {redact_url(url)} after {received} of {end - start} bytes "
+                    f"and {attempt + 1} attempts: {broken}"
+                ) from broken
+            logger.warning(
+                "The HTTP stream from %s stopped after %d of %d bytes (%s); it continues there",
+                redact_url(url), received, end - start, broken,
+            )  # fmt: skip
+            self._closed.wait(getattr(broken, "delay", None) or _STREAM_BACKOFF_S[attempt])
+            attempt += 1
+        return received
+
+    def _read_chunks(
+        self,
+        url: str,
+        start: int,
+        end: int,
+        step: int,
+        *,
+        headers: Mapping[str, str] | None,
+        allowed_http_hosts: Sequence[str] | None,
+    ) -> Generator[bytes]:
+        """Read a byte range with one request.
+
+        Args:
+            url: Target HTTP/HTTPS URL.
+            start: First byte.
+            end: Byte after the last one.
+            step: Maximum number of bytes of a chunk.
+            headers: Optional extra HTTP request headers.
+            allowed_http_hosts: Optional host allowlist checked on initial URL and redirects.
+
+        Yields:
+            Chunks in their order.
+
+        Raises:
+            HttpRangeNotSupportedError: If the server ignores the range.
+            HttpRangeError: If the server gives another status or another range.
+            _BrokenStreamError: If the server is busy, or if it ends the stream too early.
+        """
+        expected = end - start
         range_hdr = f"bytes={start}-{end - 1}"
-        conn: http.client.HTTPConnection | None = None
-        origin: tuple[str, str, int] | None = None
+        conn, resp, origin, final_url, _eff_headers = self._send_with_redirects(
+            url,
+            req_headers=headers,
+            range_header=range_hdr,
+            allowed_http_hosts=allowed_http_hosts,
+        )
         reusable = False
         try:
-            conn, resp, origin, final_url, _eff_headers = self._send_with_redirects(
-                url,
-                req_headers=headers,
-                range_header=range_hdr,
-                allowed_http_hosts=allowed_http_hosts,
-            )
             status = resp.status
             if status == 206:
                 cr_raw = resp.getheader("Content-Range")
@@ -875,27 +952,20 @@ class HttpRangeClient:
                     raise HttpRangeNotSupportedError(
                         f"Server did not honor HTTP Range request (status 200) for {redact_url(final_url)}"
                     )
+            elif status in _RETRYABLE_STATUSES:
+                raise _BrokenStreamError(f"HTTP {status}", _retry_after_delay(resp.getheader("Retry-After"), 0.0))
             else:
                 raise HttpRangeError(f"HTTP {status} for Range {range_hdr} from {redact_url(final_url)}")
-
             received = 0
             while received < expected:
-                to_read = min(step, expected - received)
-                chunk = resp.read(to_read)
+                chunk = resp.read(min(step, expected - received))
                 if not chunk:
-                    break
-                sink_fn(chunk)
+                    raise _BrokenStreamError(f"stream length mismatch: got {received} bytes, expected {expected}")
                 received += len(chunk)
-            if received != expected:
-                raise HttpRangeError(
-                    f"HTTP Range stream length mismatch for {redact_url(final_url)}: "
-                    f"got {received} bytes, expected {expected}"
-                )
-            reusable = not resp.will_close
-            return received
+                reusable = received == expected and not resp.will_close
+                yield chunk
         finally:
-            if conn is not None and origin is not None:
-                self._release_conn(origin, conn, reusable=reusable)
+            self._release_conn(origin, conn, reusable=reusable)
 
     def fetch_json(
         self,
