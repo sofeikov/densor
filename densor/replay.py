@@ -20,7 +20,7 @@ import torch
 from .client import ClusterClient, PendingPayload, WorkerError, fold_redundant_alloc
 from .enums import RpcCommand
 from .logging_utils import get_logger
-from .protocol import dtype_to_name, pack_tensor
+from .protocol import ChangedGuardError, dtype_to_name, pack_tensor
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
@@ -39,6 +39,13 @@ _INPUT_KEYS: frozenset[str] = frozenset(
 
 class ReplayError(RuntimeError):
     """Raised when a replayed step cannot give the result of the recorded function."""
+
+
+class ReplayGuardError(ReplayError):
+    """Raised when a value that the step function read in Python changes, so other commands can be needed.
+
+    The workers have no error. The caller can run the step function again from its start.
+    """
 
 
 class TraceMismatchError(ValueError):
@@ -1120,8 +1127,8 @@ class StepReplay:
             Result of the step as a CPU tensor.
 
         Raises:
-            ReplayError: If the replay is closed, a replayed step failed, a fixed argument changed, or
-                ``max_calls`` calls ran.
+            ReplayError: If the replay is closed, a replayed step failed, or ``max_calls`` calls ran.
+            ReplayGuardError: If an argument or a response changed that the recorded steps used as a fixed value.
             ValueError: If an argument is not on the CPU, or changes its shape or type during replay.
         """
         if self._closed:
@@ -1137,7 +1144,7 @@ class StepReplay:
             data = [pack_tensor(a) for a in args]
             for number, start, expected in self._trace.argument_guards:
                 if data[number][start : start + len(expected)] != expected:
-                    raise ReplayError(f"Argument {number} changed, but the recorded steps used it as a fixed value")
+                    raise ReplayGuardError(f"Argument {number} changed, but the recorded steps used it as a fixed value")
             return self._replay_step(self._trace, data)
         if self._recorded >= self.max_record:
             return self.step_fn(*args)
@@ -1254,7 +1261,8 @@ class StepReplay:
             Result of the step.
 
         Raises:
-            ReplayError: If a worker fails, a fixed response changes, or the reserved shard IDs are used up.
+            ReplayError: If a worker fails, or the reserved shard IDs are used up.
+            ReplayGuardError: If a fixed response changes.
         """
         if self._step >= self.max_steps:
             raise ReplayError(f"StepReplay reached max_steps={self.max_steps}")
@@ -1301,13 +1309,54 @@ class StepReplay:
             if self.trace_cache is not None and self._cached_trace is not None:
                 self.trace_cache.remove(self._cached_trace)
             self.close()
-            raise ReplayError(f"Replay step {self._step} failed: {exc}") from exc
+            changed = isinstance(exc, WorkerError) and exc.remote_error.startswith(ChangedGuardError.__name__)
+            raise (ReplayGuardError if changed else ReplayError)(f"Replay step {self._step} failed: {exc}") from exc
         self._responses = now
         self.segment_ms = segment_ms
         self.message_ms = message_ms
         self.segment_bytes = segment_bytes
         assert self._result is not None
         return torch.frombuffer(bytearray(now[trace.result]), dtype=self._result.dtype).view(self._result.shape)
+
+    @property
+    def replayed_steps(self) -> int:
+        """Return the number of steps that ran from the workers.
+
+        Returns:
+            Number of steps.
+        """
+        return self._step
+
+    def latest(self, tensor: torch.Tensor, dim: int, growth: int) -> torch.Tensor:
+        """Copy a tensor of the last recorded step, as the last replayed step made it.
+
+        Args:
+            tensor: Tensor of the step function, for example the keys of a cache layer.
+            dim: Dimension that grows. It is not the first one.
+            growth: Number of values that each step adds in this dimension. The tensor must then use
+                its whole storage.
+
+        Returns:
+            Tensor that stays valid after :meth:`close`. If the steps do not make this tensor, it is the same object.
+
+        Raises:
+            ReplayError: If the replay is closed, or if a growing tensor is a part of a larger one.
+        """
+        if self._trace is None:
+            raise ReplayError("This StepReplay has no replayed steps")
+        entry = RUNTIME._get_entry(tensor)
+        if any(shard.shard_id < self._trace.first_shard_id for shard in entry.shards):
+            return tensor
+        moved = self._step * self._trace.shards_per_step
+        base, size = list(entry.base_shape), list(tensor.shape)
+        shards = [replace(shard, shard_id=shard.shard_id + moved) for shard in entry.shards]
+        if growth == 0:
+            whole = RUNTIME._wrap_shards(tuple(base), tensor.dtype, shards)
+            return whole.as_strided(size, tensor.stride(), tensor.storage_offset()).clone()
+        if size != base:
+            raise ReplayError("A growing tensor must use its whole storage")
+        base[dim] += growth * self._step
+        return RUNTIME._wrap_shards(tuple(base), tensor.dtype, shards).clone()
 
     def close(self) -> None:
         """Remove the trace and free the shards that replay created. This can run more than once."""
@@ -1326,4 +1375,4 @@ class StepReplay:
                 logger.warning("Could not free the replay shards on worker %d: %s", worker, exc)
 
 
-__all__ = ["ReplayError", "StepReplay", "TraceCache", "TraceMismatchError", "build_trace", "fold_step", "rebase_trace"]
+__all__ = ["ReplayError", "ReplayGuardError", "StepReplay", "TraceCache", "TraceMismatchError", "build_trace", "fold_step", "rebase_trace"]

@@ -17,6 +17,11 @@ _HEADER_STRUCT = struct.Struct("!QI")
 # Use !QQ (uint64 header_len, uint64 payload_len) so tensors >4 GiB work too.
 _FRAME_STRUCT = struct.Struct("!QQ")
 
+
+class ChangedGuardError(ValueError):
+    """Raised by a worker when a replayed step gives another value for Python than the recorded steps."""
+
+
 DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "float32": torch.float32,
     "float": torch.float32,

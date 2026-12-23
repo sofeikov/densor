@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from ..enums import Backend, BinaryOp, MatmulOp, RpcCommand, UnaryOp
-from ..protocol import name_to_dtype
+from ..protocol import ChangedGuardError, name_to_dtype
 from .hardware import _is_oom_error
 from .matmul import matrix_product
 from .metal_ops import join_tensors
@@ -276,7 +276,8 @@ class ReplayTrace:
             Tuple of ``(response_header_dict, joined_outputs)``.
 
         Raises:
-            ValueError: If ``step`` is not the next step, or if a response with a guard changed.
+            ValueError: If ``step`` is not the next step.
+            ChangedGuardError: If a response with a guard changed.
         """
         segment = self.segments[segment_id]
         if step == segment.step and segment.last_response is not None:
@@ -355,7 +356,7 @@ class ReplayTrace:
                 data = inputs[slot] if kind == "input" else self.kept[slot]
             _resp, raw = worker._handle_command(req, data)
             if command.guard is not None and bytes(raw) != command.guard:
-                raise ValueError("A value that the step function reads changed, so the recorded operations may be wrong")
+                raise ChangedGuardError("A value that the step function reads changed, so the recorded operations may be wrong")
             if command.keep is not None:
                 self.kept[command.keep] = bytes(raw)
             if command.send:
