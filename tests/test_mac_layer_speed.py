@@ -232,7 +232,7 @@ class SharedHeadsTests(unittest.TestCase):
                 (2, 1023, (0, 1, 0), (1, 0, 0)),
                 (1, 1024, (1, 0, 0), (1, 0, 0)),
                 (3, 30, (1, 0, 0), (1, 0, 0)),
-                (9, 1100, (0, 0, 1), (0, 0, 1)),
+                (9, 1100, (1, 0, 0), (1, 0, 0)),
                 (17, 30, (0, 0, 1), (0, 0, 1)),
             ):
                 for mask in (None, torch.rand(1, 1, queries, keys) > 0.3, torch.randn(1, 1, queries, keys)):

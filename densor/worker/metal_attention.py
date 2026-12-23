@@ -102,8 +102,10 @@ kernel void attention(
   if (lane == 0) { best[group] = top; sums[group] = sum; }
   for (uint i = 0; i < widths; i++) parts[group * MAX_WIDTH + w0 + i] = sum_of[i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float peak = -INFINITY, total = 0;
-  for (uint g = 0; g < groups; g++) peak = max(peak, best[g]);
+  float peak = -INFINITY, total = 0, any = 0;
+  for (uint g = 0; g < groups; g++) { peak = max(peak, best[g]); any += sums[g]; }
+  // A query without any allowed key gives zeros, as in PyTorch on CPU and CUDA. A NaN in the inputs stays.
+  bool blocked = peak == -INFINITY && any == 0;
   float weights[MAX_GROUPS];
   for (uint g = 0; g < groups; g++) {
     weights[g] = exp(best[g] - peak);
@@ -112,7 +114,7 @@ kernel void attention(
   for (uint d = group * lanes + lane; d < width; d += groups * lanes) {
     float found = 0;
     for (uint g = 0; g < groups; g++) found += parts[g * MAX_WIDTH + d] * weights[g];
-    out[ulong(row) * width + d] = store(found / total * UP);
+    out[ulong(row) * width + d] = blocked ? ushort(0) : store(found / total * UP);
   }
 }
 """

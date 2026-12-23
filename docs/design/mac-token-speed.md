@@ -66,7 +66,7 @@ This helps also a step that checks several guessed tokens at the same time.
 
 - A tensor without values, an integer cast, a complex tensor, and a view with more than four separate dimensions go to PyTorch.
 - `beta = 0` ignores the bias, also if it has a NaN.
-- A query without any allowed key gives NaN, as in PyTorch.
+- A query without any allowed key gives zeros, as in PyTorch on CPU and CUDA. See [exact attention scores](mac-attention-precision.md).
 - An additive mask with another type than the queries becomes `float32`. *Example:* the smallest `float32` value would become minus infinity in `bfloat16`, and a query that has it for all keys would give NaN.
 - A NaN keeps its meaning in a cast, but not its bits.
 - A PyTorch version without `torch.mps.compile_shader`, or a GPU with another SIMD width, uses the kernels of PyTorch.

@@ -142,7 +142,7 @@ class MetalKernelTests(unittest.TestCase):
                     torch.testing.assert_close(found.cpu().double(), expected, rtol=0.01, atol=0.01)
         nothing = metal_attention(q.to("mps"), k.to("mps"), v.to("mps"), torch.zeros(keys, dtype=torch.bool, device="mps"))
         assert nothing is not None
-        self.assertTrue(bool(nothing.isnan().all()))
+        self.assertTrue(bool((nothing == 0).all()))
         other = torch.zeros(keys, dtype=torch.bfloat16, device="mps")
         self.assertIsNone(metal_attention(q.to("mps"), k.to("mps"), v.to("mps"), other))
 
