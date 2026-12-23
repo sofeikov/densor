@@ -65,13 +65,13 @@ from .hf_compat import (
     is_hf_enabled,
     is_peft_enabled,
 )
-from .hf_generate import generate, replay_generate
+from .hf_generate import generate, replay_generate, whole_batches
 from .hf_peft import load_lora_adapter
 from .llm_ops import register_native_llm_ops
 from .logging_utils import configure_logging, get_logger
 from .placement import PlacementCosts, PlacementPlan, measure_placement, plan_placement
 from .profiler import ProfileResult, profile
-from .replay import ReplayError, StepReplay
+from .replay import ReplayError, ReplayGuardError, StepReplay
 from .runtime import RUNTIME, StrictFallbackError, _StrictModeGuard
 from .safetensors_loader import (
     load_and_assign_into_model,
@@ -330,6 +330,7 @@ __all__ = [
     "QuantMethod",
     "ReduceOp",
     "ReplayError",
+    "ReplayGuardError",
     "RpcCommand",
     "SafetensorsDtype",
     "SafetensorsScatterMode",
@@ -376,6 +377,7 @@ __all__ = [
     "measure_placement",
     "plan_placement",
     "replay_generate",
+    "whole_batches",
     "install_transformers_from_pretrained_hook",
     "load_and_assign_into_model",
     "prefetch",
