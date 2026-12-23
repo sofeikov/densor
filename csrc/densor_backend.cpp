@@ -5,6 +5,8 @@
 #include <ATen/ops/_reshape_alias_native.h>
 #include <ATen/ops/alias_native.h>
 #include <ATen/ops/as_strided_native.h>
+#include <ATen/ops/view_as_complex_native.h>
+#include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/view_native.h>
 #include <c10/core/Allocator.h>
 #include <c10/core/DeviceGuard.h>
@@ -249,6 +251,8 @@ static std::string scalar_type_to_name(c10::ScalarType st) {
     case c10::ScalarType::Bool: return "bool";
     case c10::ScalarType::Float8_e4m3fn: return "float8_e4m3fn";
     case c10::ScalarType::Float8_e5m2: return "float8_e5m2";
+    case c10::ScalarType::ComplexFloat: return "complex64";
+    case c10::ScalarType::ComplexDouble: return "complex128";
     default:
       TORCH_CHECK(false, "Unsupported densor scalar type: ", c10::toString(st));
   }
@@ -342,6 +346,15 @@ static at::Tensor densor_alias(const at::Tensor& self) {
   return at::native::alias(self);
 }
 
+// Both share the storage of their input. The controller sends the other number type with the view.
+static at::Tensor densor_view_as_real(const at::Tensor& self) {
+  return at::native::view_as_real(self);
+}
+
+static at::Tensor densor_view_as_complex(const at::Tensor& self) {
+  return at::native::view_as_complex(self);
+}
+
 static const at::Tensor& densor_resize_(
     const at::Tensor& self,
     at::IntArrayRef size,
@@ -399,6 +412,18 @@ static void densor_boxed_fallback(const c10::OperatorHandle& op, torch::jit::Sta
   }
 }
 
+// PyTorch gives a tensor with a lazy conjugation or minus sign its real values with a copy. The copy itself
+// must see the mark, or PyTorch would call it again and again.
+TORCH_LIBRARY_IMPL(aten, Conjugate, m) {
+  m.impl("_copy_from", torch::CppFunction::makeFallthrough());
+  m.impl("_copy_from_and_resize", torch::CppFunction::makeFallthrough());
+}
+
+TORCH_LIBRARY_IMPL(aten, Negative, m) {
+  m.impl("_copy_from", torch::CppFunction::makeFallthrough());
+  m.impl("_copy_from_and_resize", torch::CppFunction::makeFallthrough());
+}
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("empty.memory_format", TORCH_FN(densor_empty_memory_format));
   m.impl("empty_strided", TORCH_FN(densor_empty_strided));
@@ -406,6 +431,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("view", TORCH_FN(densor_view));
   m.impl("_reshape_alias", TORCH_FN(densor_reshape_alias));
   m.impl("alias", TORCH_FN(densor_alias));
+  m.impl("view_as_real", TORCH_FN(densor_view_as_real));
+  m.impl("view_as_complex", TORCH_FN(densor_view_as_complex));
   m.impl("resize_", TORCH_FN(densor_resize_));
 }
 

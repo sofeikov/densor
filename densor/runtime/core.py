@@ -37,6 +37,7 @@ from ..enums import (
 from ..formatting import compute_corner_plan
 from ..logging_utils import get_logger
 from ..protocol import (
+    cast_storage,
     dtype_to_name,
     pack_tensor,
     pack_tensor_payload,
@@ -1465,10 +1466,7 @@ class _RuntimeCore:
         if self._is_base_view(t, entry):
             return base_cpu
         # View may interpret raw storage with matching or reinterpreted dtype
-        dt = t.dtype
-        if dtype_to_name(dt) != entry.dtype_name:
-            base_cpu = base_cpu.view(dt)
-        return base_cpu.as_strided(tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
+        return cast_storage(base_cpu, t.dtype).as_strided(tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
 
 
     def _scatter_base_cpu(self, entry: StorageEntry, cpu_tensor: torch.Tensor) -> None:
@@ -1706,7 +1704,7 @@ class _RuntimeCore:
         """
         entry = self._rebind_if_resized(t, self._get_entry(t))
         if dtype_to_name(t.dtype) != entry.dtype_name:
-            return None
+            return self._resolve_cast_views(t, entry)
 
         t_shape = tuple(int(d) for d in t.shape)
         t_strides = tuple(int(s) for s in t.stride())
@@ -1843,6 +1841,34 @@ class _RuntimeCore:
                             ]
 
         return None
+
+
+    def _resolve_cast_views(self, t: torch.Tensor, entry: StorageEntry) -> list[dict[str, Any]] | None:
+        """Map a view with another number type, such as ``torch.view_as_complex(x)``, onto the shards.
+
+        Args:
+            t: View whose number type is not the one of its storage.
+            entry: Storage of the view.
+
+        Returns:
+            The same form as :meth:`_resolve_shard_views`, with the number type in each view, or ``None``.
+        """
+        shape, name = [int(d) for d in t.shape], dtype_to_name(t.dtype)
+        if len(entry.shards) == 1:
+            view = {"shape": shape, "stride": [int(s) for s in t.stride()], "offset": int(t.storage_offset()), "dtype": name}
+            return [{"shard": entry.shards[0], "view": view, "start": 0, "end": shape[0] if shape else 0}]
+        same_rows = bool(shape) and shape[0] == entry.base_shape[0] and int(t.storage_offset()) == 0 and t.is_contiguous()
+        if not same_rows or t.numel() * t.element_size() != _num_elements(entry.base_shape) * _dtype_nbytes(entry.dtype_name):
+            return None
+        return [
+            {
+                "shard": sh,
+                "view": {"shape": [sh.end - sh.start, *shape[1:]], "stride": None, "offset": 0, "dtype": name},
+                "start": sh.start,
+                "end": sh.end,
+            }
+            for sh in entry.shards
+        ]
 
 
     def _materialize_densor(self, t: torch.Tensor) -> torch.Tensor:

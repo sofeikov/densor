@@ -17,6 +17,7 @@ from ..enums import (
 )
 from ..logging_utils import get_logger
 from ..protocol import (
+    cast_storage,
     dtype_to_name,
     name_to_dtype,
     normalize_dtype,
@@ -796,7 +797,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
                 self._scatter_base_cpu(dst_entry, src_cpu.to(dtype=dst.dtype))
             elif not self._write_view(src_cpu, dst, dst_entry):
                 base_cpu = self._gather_base_cpu(dst_entry)
-                base_cpu.as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(src_cpu)
+                cast_storage(base_cpu, dst.dtype).as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(src_cpu)
                 self._scatter_base_cpu(dst_entry, base_cpu)
             return dst
 
@@ -871,7 +872,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
                 self._scatter_base_cpu(dst_entry, src_cpu.to(dtype=dst.dtype))
             else:
                 base_cpu = self._gather_base_cpu(dst_entry)
-                base_cpu.as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(src_cpu)
+                cast_storage(base_cpu, dst.dtype).as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(src_cpu)
                 self._scatter_base_cpu(dst_entry, base_cpu)
             return dst
 

@@ -276,9 +276,9 @@ class ProfilerTests(_ClusterTestBase):
             h = torch.relu(x)
             y = h @ w
             _ = y.sum()
-            lgamma_vals = torch.lgamma(y.abs() + 1.0)
-            cum_vals = torch.cumprod(lgamma_vals, dim=-1)
-            _ = cum_vals.relu()
+            bessel_vals = torch.i0(y.abs() + 1.0)
+            gamma_vals = torch.igamma(bessel_vals, bessel_vals)
+            _ = gamma_vals.relu()
 
         self.assertGreater(prof.native_ops, 0)
         self.assertGreaterEqual(prof.fallback_ops, 2)
@@ -289,8 +289,8 @@ class ProfilerTests(_ClusterTestBase):
         self.assertGreater(prof.elapsed_ms, 0.0)
 
         fb_names = [stat.op_name for stat in prof.fallback_breakdown]
-        self.assertTrue(any("lgamma" in name for name in fb_names), fb_names)
-        self.assertTrue(any("cumprod" in name for name in fb_names), fb_names)
+        self.assertTrue(any("i0" in name for name in fb_names), fb_names)
+        self.assertTrue(any("igamma" in name for name in fb_names), fb_names)
         for stat in prof.fallback_breakdown:
             self.assertGreaterEqual(stat.calls, 1)
             self.assertGreater(stat.total_ms, 0.0)
@@ -301,7 +301,7 @@ class ProfilerTests(_ClusterTestBase):
         self.assertIn("_cpu_fallback", summary)
         self.assertIn("Tier-1 DMA:", summary)
         self.assertIn("Network:", summary)
-        self.assertIn("lgamma", summary)
+        self.assertIn("i0", summary)
 
         d = prof.to_dict()
         self.assertEqual(d["native_ops"], prof.native_ops)

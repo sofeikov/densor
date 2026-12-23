@@ -46,9 +46,9 @@ from .hardware import (
     _is_oom_error,
 )
 from .matmul import matrix_product
+from .ops_aten import _WorkerAtenOpsMixin
 from .ops_core import _WorkerCoreOpsMixin
 from .ops_llm import _WorkerLlmOpsMixin
-from .ops_qwen4 import _WorkerQwen4OpsMixin
 from .replay import ReplayTrace
 from .safetensors import _WorkerSafetensorsMixin
 from .store import (
@@ -96,7 +96,7 @@ class DensorWorker(
     _WorkerTelemetryMixin,
     _WorkerCoreOpsMixin,
     _WorkerLlmOpsMixin,
-    _WorkerQwen4OpsMixin,
+    _WorkerAtenOpsMixin,
     _WorkerSafetensorsMixin,
 ):
     """Heterogeneous GPU worker executing sharded ATen ops and P2P transfers."""
@@ -1525,6 +1525,7 @@ class DensorWorker(
                 or self._handle_attention_loss_opt_cmd_locked(cmd, req, payload)
                 or self._handle_conv_fp8_cmd_locked(cmd, req, payload)
                 or self._handle_qwen4_moe_ops_cmd_locked(cmd, req, payload)
+                or self._handle_aten_cmd_locked(cmd, req, payload)
             )
             if llm_resp is not None:
                 return llm_resp
