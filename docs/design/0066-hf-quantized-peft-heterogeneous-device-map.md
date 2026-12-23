@@ -155,7 +155,7 @@ Each tensor routes immediately to its target (`DENSOR`, `DENSOR_WORKER`, `CPU`, 
 ## 7. Concurrency, Error Propagation, and Backward Compatibility
 
 - **Zero-leak invariant:** any failure during header inspection, quantization, state assignment, adapter loading, finalization, or legacy streaming frees newly created worker shards, removes orphaned `RUNTIME._storages` entries, and closes any temporary `DensorDiskOffloadStore` directory.
-- **No unexpected CPU materialization:** unsupported options that still fail fast (`state_dict=`, `gguf_file=`, `weight_conversions=`, `_checkpoint_conversion_mapping`) raise `ValueError` before allocating shards.
+- **No unexpected CPU materialization:** unsupported options that still fail fast (`state_dict=`, `gguf_file=`, `weight_conversions=`, and `_checkpoint_conversion_mapping` when transformers has no mapping table) raise `ValueError` before allocating shards.
 - **Backward compatibility:**
   - `import densor` does not import or patch `transformers`, `accelerate`, or `peft`.
   - Uniform `device_map="densor:0"` takes the existing direct safetensors path with no forward hooks attached.

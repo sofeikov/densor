@@ -108,8 +108,8 @@ The loader sets the same attribute.
 
 | Case | Error |
 | --- | --- |
-| An operation of transformers fails | `ValueError` with the target, the operations, and the names of the parts |
-| The result has a different shape, for example because an expert is missing | `ValueError` with both shapes and the names of the parts. With `ignore_mismatched_sizes=True`, the target goes into `mismatched_keys` |
+| An operation of transformers fails, for example because an expert is missing | `ValueError` with the target, the operations, and the number and names of the parts for each source pattern |
+| The result has a different shape than the model | `ValueError` with both shapes and the parts. With `ignore_mismatched_sizes=True`, the target goes into `mismatched_keys` |
 | The parts are quantized | `ValueError` with the names of the parts |
 | No entry fits, and a parameter gets no data | `RuntimeError` with the names of the parameters and of the unused checkpoint tensors |
 
@@ -135,3 +135,33 @@ A model that sets `_checkpoint_conversion_mapping` or `_weight_conversions` stil
 - One test uses real transformers and skips when it is not installed.
 - Tiny random models are saved with `save_pretrained` and loaded with one worker, and with two workers and pinned layers. The outputs must be equal to the CPU model.
 - The peak controller memory of a merge is measured with a larger random tensor.
+
+### Results
+
+The models are 22 tiny random models of transformers 5.27.1, on CPU workers.
+They include the seven models from the problem above, and also OLMoE, DeepSeek-V3, Granite-MoE, Phi-MoE, Jamba, Nomic-BERT, Swin, SegFormer, and VideoMAE.
+
+| Run | Weights | Largest difference of the outputs |
+| --- | --- | --- |
+| One worker | equal | 0 |
+| Two workers, pinned layers, checkpoint in many files | equal | 0 |
+| Two workers, pinned layers, some layers on the CPU | equal | 0 |
+| Two workers, pinned layers, `.bin` file | equal | 0 |
+| Two workers, rows split over the workers | equal | 7.7e-07 |
+| Two workers, `dtype=torch.float16` | equal | not compared |
+
+`save_pretrained` after the load wrote the original tensor names for all models.
+
+The peak memory of the controller was measured with a Mixtral checkpoint of random numbers.
+Each layer has 16 experts, and its largest target has 256 MiB.
+The worker ran in its own process.
+
+| Layers | Checkpoint | Growth of the anonymous memory |
+| --- | --- | --- |
+| 1 | 400 MiB | 520 MiB |
+| 2 | 800 MiB | 261 to 518 MiB |
+| 4 | 1,600 MiB | 517 to 518 MiB |
+
+Each size had three runs.
+The memory was read every 3 ms, so a very short peak can be missing.
+The growth does not follow the size of the checkpoint.
