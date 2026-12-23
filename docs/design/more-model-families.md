@@ -41,6 +41,7 @@ Operands get the result type of PyTorch before the kernel runs. *Example:* `expm
 |---|---|
 | `max(dim)`, `min(dim)` | `amax` and `argmax`, or `amin` and `argmin` |
 | `clamp` with tensor limits | `maximum`, then `minimum` |
+| `var`, `std`, `var_mean`, `std_mean` | two reductions, in `float32` for 16-bit numbers. New versions of PyTorch use `var_mean` for group norm |
 | `baddbmm` | `bmm`, then `add` |
 | `isin` with at most 64 values | `eq` with each value, then `any` |
 | `logical_and`, `logical_or`, `logical_xor`, `logical_not` | comparison with zero, then the bitwise operation |
