@@ -281,7 +281,7 @@ model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B", device_map="de
 
         <h2 id="judge"><code>densor.judge</code> correctness, eviction &amp; leak verifier</h2>
         <p>
-          Run <code>python -m densor.judge</code> (or <code>densor-judge</code>) against your live cluster or ephemeral loopback workers (<code>--local</code>) to run differential op fuzzing vs. CPU PyTorch across shapes, dtypes (<code>float32</code>, <code>float16</code>, <code>bfloat16</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>), and non-contiguous views, autograd forward/backward gradient checks, forced Tier-0 ↔ Tier-1 LRU eviction stress tests (via <code>DensorWorker --vram-budget</code>), and strict zero-leak shard assertions after every case.
+          Run <code>python -m densor.judge</code> (or <code>densor-judge</code>) against your live cluster or ephemeral loopback workers (<code>--local</code>) to run differential op fuzzing vs. CPU PyTorch across shapes, dtypes (<code>float32</code>, <code>float16</code>, <code>bfloat16</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>), and non-contiguous views, autograd forward/backward gradient checks, forced Tier-0 ↔ Tier-1 eviction stress tests (via <code>DensorWorker --vram-budget</code>), and strict zero-leak shard assertions after every case.
         </p>
         <pre class="code"><code># Verify active cluster (auto-falls back to local workers if none running)
 .venv/bin/python -m densor.judge              # or: .venv/bin/densor-judge
