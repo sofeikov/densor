@@ -198,7 +198,8 @@ class BackoffPolicy:
         Returns:
             Delay duration in seconds with optional jitter applied.
         """
-        exp = max(0, int(attempt) - 1)
+        # A client that failed very often must not leave the range of a float.
+        exp = min(max(0, int(attempt) - 1), 64)
         base = min(self.max_s, self.initial_s * (self.factor**exp))
         if self.jitter <= 0.0:
             return base

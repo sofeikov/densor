@@ -9,6 +9,7 @@ import json
 import math
 import os
 import struct
+import sys
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2383,6 +2384,55 @@ def _recompute_rope_inv_freq(
     return False
 
 
+def _create_missing_parameters(
+    model: torch.nn.Module,
+    names: Sequence[str],
+    unexpected_keys: Sequence[str],
+) -> bool:
+    """Create parameters that the checkpoint does not have, so ``transformers`` can give them start values.
+
+    Some checkpoints leave out a layer that the model does not use. ``transformers`` gives such a layer
+    new values and writes a warning. The function refuses if a tensor of the checkpoint that matches no
+    parameter has the same end of its name, because then the tensor probably only has another name.
+
+    Args:
+        model: Model after the loading of the checkpoint.
+        names: Names of the parameters without data.
+        unexpected_keys: Checkpoint keys that match no model tensor.
+
+    Returns:
+        ``True`` if the parameters now exist on the CPU.
+    """
+    # Older versions of transformers have no functions that skip the loaded tensors of a module.
+    if not callable(getattr(model, "initialize_weights", None)) or "transformers.initialization" not in sys.modules:
+        return False
+
+    def _end(name: str) -> tuple[str, ...]:
+        """Return the last two parts of a name."""
+        return tuple(name.split(".")[-2:])
+
+    if {_end(name) for name in names} & {_end(name) for name in unexpected_keys}:
+        return False
+    logger.warning("The checkpoint has no values for %s. They get new start values.", ", ".join(names[:10]))
+    created: dict[int, torch.nn.Parameter] = {}
+    for name in names:
+        module_name, _, own_name = name.rpartition(".")
+        module = model.get_submodule(module_name)
+        old = module._parameters[own_name]
+        assert old is not None
+        if id(old) not in created:
+            empty = torch.zeros(tuple(old.shape), dtype=old.dtype, device=Backend.CPU)
+            created[id(old)] = torch.nn.Parameter(empty, requires_grad=old.requires_grad)
+    # A tied parameter has one name in the list, but several modules use it.
+    for module in model.modules():
+        for own_name, param in module._parameters.items():
+            if param is not None and id(param) in created:
+                module._parameters[own_name] = created[id(param)]
+        if hasattr(module, "_is_hf_initialized") and any(id(p) in {id(c) for c in created.values()} for p in module._parameters.values()):
+            del module._is_hf_initialized
+    return True
+
+
 def _finalize_loaded_model(
     model: torch.nn.Module,
     missing_keys: Collection[str] = (),
@@ -2430,6 +2480,8 @@ def _finalize_loaded_model(
         for name, param in model.named_parameters()
         if param.device.type == Backend.META and name not in disk_set
     ]
+    if remaining_meta_params and _create_missing_parameters(model, remaining_meta_params, unexpected_keys):
+        remaining_meta_params = []
     if remaining_meta_params:
         raise RuntimeError(
             "Missing checkpoint parameter(s) remained on meta device after loading and tie_weights(): "

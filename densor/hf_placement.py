@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -433,6 +434,11 @@ def _estimate_module_bytes(module: torch.nn.Module) -> int:
 def _collect_placement_blocks(model: torch.nn.Module) -> list[tuple[str, int]]:
     """Collect ordered ``(module_prefix, byte_size)`` blocks for ``device_map="auto"`` inference.
 
+    The items of a ``ModuleList`` are blocks, at any depth. *Example:* the blocks of an encoder-decoder
+    model are ``model.encoder.layers.0`` and so on. A ``Sequential`` counts as a list if one of its
+    items has modules of its own, as in the stages of a convolutional network. A block does not
+    become smaller blocks, even if it has a list of its own, such as the experts of a layer.
+
     Args:
         model: Meta-initialized or materialized model.
 
@@ -440,35 +446,32 @@ def _collect_placement_blocks(model: torch.nn.Module) -> list[tuple[str, int]]:
         Ordered list of leaf/block module prefixes with estimated byte sizes.
     """
     blocks: list[tuple[str, int]] = []
-    for child_name, child in model.named_children():
-        if isinstance(child, torch.nn.ModuleList):
-            for idx, item in enumerate(child):
-                blocks.append((f"{child_name}.{idx}", _estimate_module_bytes(item)))
-            continue
-        subchildren = list(child.named_children())
-        has_module_list = any(isinstance(sub, torch.nn.ModuleList) for _, sub in subchildren)
-        if has_module_list:
-            for sub_name, sub in subchildren:
-                if isinstance(sub, torch.nn.ModuleList):
-                    for idx, item in enumerate(sub):
-                        blocks.append((f"{child_name}.{sub_name}.{idx}", _estimate_module_bytes(item)))
-                else:
-                    blocks.append((f"{child_name}.{sub_name}", _estimate_module_bytes(sub)))
-            # Include direct parameters/buffers attached to `child` itself.
-            direct_bytes = sum(
-                int(p.numel()) * int(p.element_size())
-                for p in child.parameters(recurse=False)
-            ) + sum(
-                int(b.numel()) * int(b.element_size())
-                for b in child.buffers(recurse=False)
-                if b is not None
-            )
-            if direct_bytes > 0:
-                blocks.append((child_name, direct_bytes))
-        else:
-            blocks.append((child_name, _estimate_module_bytes(child)))
-    if not blocks:
-        blocks.append(("", _estimate_module_bytes(model)))
+
+    def _is_list(module: torch.nn.Module) -> bool:
+        """Tell if the items of a module are blocks."""
+        if isinstance(module, torch.nn.ModuleList):
+            return True
+        return isinstance(module, torch.nn.Sequential) and any(len(item._modules) > 0 for item in module)
+
+    def _visit(module: torch.nn.Module, name: str) -> None:
+        """Add the blocks of a module."""
+        if name and not any(_is_list(part) for part in module.modules()):
+            blocks.append((name, _estimate_module_bytes(module)))
+            return
+        own = [*module.parameters(recurse=False), *module.buffers(recurse=False)]
+        if name and own:
+            # Longer names win over this one, so it holds only the tensors of the module itself.
+            blocks.append((name, sum(int(t.numel()) * int(t.element_size()) for t in own)))
+        for child_name, child in module.named_children():
+            path = f"{name}.{child_name}" if name else child_name
+            if _is_list(module):
+                blocks.append((path, _estimate_module_bytes(child)))
+            else:
+                _visit(child, path)
+
+    _visit(model, "")
+    if not blocks or any(True for _ in model.parameters(recurse=False)) or any(True for _ in model.buffers(recurse=False)):
+        blocks.append(("", _estimate_module_bytes(model) - sum(size for _, size in blocks)))
     return blocks
 
 
@@ -853,10 +856,18 @@ def _move_tensors_to_device(obj: Any, device: torch.device, *, skip_keys: Collec
     if isinstance(obj, list):
         return [_move_tensors_to_device(x, device, skip_keys=skip_keys) for x in obj]
     if isinstance(obj, dict):
-        return {
+        moved_items = {
             k: (v if k in skip_keys else _move_tensors_to_device(v, device, skip_keys=skip_keys))
             for k, v in obj.items()
         }
+        if type(obj) is dict:
+            return moved_items
+        # The output class of a model is a dict that also has attributes and integer indices.
+        same = copy.copy(obj)
+        for k, v in moved_items.items():
+            if v is not obj[k]:
+                same[k] = v
+        return same
     return obj
 
 
@@ -1054,8 +1065,44 @@ class _StageInputHook:
             _module: Module that runs next.
             args: Positional arguments of the module.
         """
+        RUNTIME.move_model_run(self.worker_idx)
         if args:
             RUNTIME._enter_stage(args[0], self.worker_idx)
+
+
+class _ModelRunHook:
+    """Keep the new tensors of a pinned model whole on its workers while the model runs.
+
+    *Example:* a model on worker 1 makes a table of 2,048 positions. Without the rule, each worker gets a
+    part of the table, and the parts must cross the network before the model can use them.
+    """
+
+    def __init__(self, worker_idx: int) -> None:
+        """Create the hook.
+
+        Args:
+            worker_idx: Worker of the first layers.
+        """
+        self.worker_idx: int = worker_idx
+
+    def before(self, _module: torch.nn.Module, _args: tuple[Any, ...]) -> None:
+        """Start the rule.
+
+        Args:
+            _module: Model that runs next.
+            _args: Positional arguments of the model.
+        """
+        RUNTIME.start_model_run(self.worker_idx)
+
+    def after(self, _module: torch.nn.Module, _args: tuple[Any, ...], _output: Any) -> None:
+        """End the rule, also after an error of the model.
+
+        Args:
+            _module: Model that ran.
+            _args: Positional arguments of the model.
+            _output: Result of the model.
+        """
+        RUNTIME.end_model_run()
 
 
 def _clone_cross_device_tied_weights(
@@ -1318,6 +1365,16 @@ def apply_heterogeneous_dispatch(
                 continue
             handle = mod.register_forward_pre_hook(_StageInputHook(resolve_worker_index(target.worker_spec, cluster)))
             setattr(mod, _HOOK_HANDLES_ATTR, [*getattr(mod, _HOOK_HANDLES_ATTR, []), handle])
+
+        targets = [parse_device_target(target) for target in normalized.values()]
+        workers = [resolve_worker_index(t.worker_spec, cluster) for t in targets if t.worker_spec is not None]
+        if len(workers) == len(targets):
+            run_hook = _ModelRunHook(workers[0])
+            handles = [
+                model.register_forward_pre_hook(run_hook.before, prepend=True),
+                model.register_forward_hook(run_hook.after, always_call=True),
+            ]
+            setattr(model, _HOOK_HANDLES_ATTR, [*getattr(model, _HOOK_HANDLES_ATTR, []), *handles])
 
     setattr(model, "hf_device_map", dict(normalized))  # noqa: B010
     if active_store is not None:

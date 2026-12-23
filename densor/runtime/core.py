@@ -889,6 +889,40 @@ class _RuntimeCore:
             torch._C._stash_obj_in_tls(_WHOLE_KEY, before)
 
 
+    def start_model_run(self, worker_idx: int) -> None:
+        """Start the rule of :meth:`whole_tensors` for one call of a pinned model.
+
+        Args:
+            worker_idx: Worker of the first layers.
+        """
+        rules: list[tuple[bool, int | None]] = self._tls.__dict__.setdefault("model_runs", [])
+        before = self._whole_worker()
+        # A caller that already set the rule, such as ``densor.generate``, keeps its choice.
+        own = before is None
+        rules.append((own, before))
+        if own:
+            torch._C._stash_obj_in_tls(_WHOLE_KEY, int(worker_idx))
+
+
+    def move_model_run(self, worker_idx: int) -> None:
+        """Use the worker of the next layers for new tensors, if a call of a pinned model set the rule.
+
+        Args:
+            worker_idx: Worker of the layers that run next.
+        """
+        if any(own for own, _ in getattr(self._tls, "model_runs", ())):
+            torch._C._stash_obj_in_tls(_WHOLE_KEY, int(worker_idx))
+
+
+    def end_model_run(self) -> None:
+        """End the rule of the last :meth:`start_model_run`."""
+        rules = getattr(self._tls, "model_runs", None)
+        if rules:
+            own, before = rules.pop()
+            if own:
+                torch._C._stash_obj_in_tls(_WHOLE_KEY, before)
+
+
     def clone_in_place(self, tensor: torch.Tensor) -> torch.Tensor:
         """Copy a tensor on the worker that has it.
 
