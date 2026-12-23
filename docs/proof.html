@@ -436,16 +436,16 @@ Sun Dec 13 19:31:48 2026
         </div>
 
         <h3>Models that do not fit on the RTX</h3>
-        <p>Time of one forward pass and of 32 new tokens. Plain PyTorch keeps a part of these models in the memory of the host. The Mac is connected over Wi-Fi.</p>
+        <p>Time of one forward pass and of 32 new tokens. Plain PyTorch keeps a part of these models in the memory of the host. The Mac is connected over Wi-Fi. "Before" is the worker that evicts the shard with the oldest use and always copies it back. Now the worker evicts the shard that is needed last, and copies only shards that changed. The tokens are the same as in plain PyTorch, with an error of 0. One token of <code>Qwen3-14B</code> moves 13.6 GB to the GPU, which takes 0.55 of the 0.62 s. See <a href="https://github.com/sofeikov/densor/blob/main/docs/design/oversized-models.md">the design</a>.</p>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Checkpoint</th><th>Size</th><th>Plain PyTorch with CPU offload</th><th>densor, RTX alone</th><th>densor, RTX and Mac</th></tr>
+              <tr><th>Checkpoint</th><th>Size</th><th>Plain PyTorch with CPU offload</th><th>densor before, RTX alone</th><th>densor now, RTX alone</th><th>densor, RTX and Mac</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>Qwen/Qwen3-14B</code></td><td>28 GB</td><td>1.19 s / 39 s</td><td>2.72 s / 88.7 s</td><td>0.542 s / 5.22 s</td></tr>
-              <tr><td><code>google/gemma-4-12B-it</code></td><td>24 GB</td><td>0.961 s / 21.9 s</td><td>3.05 s / 80.8 s</td><td>2.38 s / 8.05 s</td></tr>
-              <tr><td><code>Qwen/Qwen3.5-9B</code></td><td>19 GB</td><td>3.79 s / 19.4 s</td><td>5.95 s / 71.6 s</td><td>3.88 s / 6.54 s</td></tr>
+              <tr><td><code>Qwen/Qwen3-14B</code></td><td>28 GB</td><td>1.19 s / 39 s</td><td>2.72 s / 88.7 s</td><td>1.13 s / 22.1 s</td><td>0.542 s / 5.22 s</td></tr>
+              <tr><td><code>google/gemma-4-12B-it</code></td><td>24 GB</td><td>0.961 s / 21.9 s</td><td>3.05 s / 80.8 s</td><td>0.777 s / 12.7 s</td><td>2.38 s / 8.05 s</td></tr>
+              <tr><td><code>Qwen/Qwen3.5-9B</code></td><td>19 GB</td><td>3.79 s / 19.4 s</td><td>5.95 s / 71.6 s</td><td>4.14 s / 12.5 s</td><td>3.88 s / 6.54 s</td></tr>
             </tbody>
           </table>
         </div>
