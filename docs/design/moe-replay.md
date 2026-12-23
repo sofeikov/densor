@@ -99,10 +99,10 @@ Small versions of eight other families with the same experts code ran in the sam
 
 | Result | Families |
 |---|---|
-| Replay, planner result, and equal tokens on one and two workers | OLMoE, Qwen2-MoE, GLM-4-MoE, ERNIE 4.5 MoE, Granite MoE |
-| Normal loop with equal tokens, and a planner error | DeepSeek-V3, gpt-oss, Phi-MoE |
+| Replay, planner result, and equal tokens on one and two workers | OLMoE, Qwen2-MoE, GLM-4-MoE, ERNIE 4.5 MoE, Granite MoE, gpt-oss, Phi-MoE |
+| Each token from Python with equal tokens, and a planner error | DeepSeek-V3 |
 
-In the second group, the controller no longer reads indexes or offsets. Other parts of these models cause the reads: `view_as_complex` for the positions in DeepSeek-V3, a scalar in `where` in gpt-oss, and the weights of `layer_norm` in Phi-MoE.
+In DeepSeek-V3, the controller no longer reads indexes or offsets. `view_as_complex` for the positions still causes reads. gpt-oss and Phi-MoE replay since they have [worker versions of more operations](more-model-families.md).
 
 No GPU was used for the runs above.
 

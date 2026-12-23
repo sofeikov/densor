@@ -60,6 +60,8 @@ Operations with two operands and `where` now accept more shapes:
 - An operand that must be repeated on its worker. *Example:* `where(mask, scores, -inf)` with a mask `[1, 1, 4, 4]` and scores `[2, 8, 4, 4]`.
 - An operand that `expand` made. The worker gets the small tensor and repeats it.
 
+The stored result must have its full shape. So an expanded operand stays expanded when no other operand gives the shape of the result. *Example:* `where(mask, 0.0, -1.5)` with a mask `[1, 1, 12, 12]` that is expanded to `[2, 1, 12, 12]` stores two rows. If the worker stored one row, a read of the whole result would still look right, and a read of the second row would fail.
+
 ### 3.4 Errors that this work fixes
 
 - `any` over the first dimension of a tensor on several workers joined the results of the workers with `all`. *Example:* `[True, False, False, False].any()` on two workers gave `False`.
@@ -111,15 +113,17 @@ The check has no model names. In the first step after the prompt, `densor.genera
 - A tensor that is split over several workers and transposed still uses the fallback for elementwise operations, because each worker has a part of each row.
 - The gradients of batch norm, group norm, and `upsample_nearest` use the fallback.
 - `index_copy_` accepts a negative index, and PyTorch raises an error.
+- `plan_placement` still gives an error for Nemotron-H, Jamba, LFM2, Qwen3-Next, Zamba2, Granite MoE hybrid, and GPT-Neo. Its test models do not fit these families. `densor.generate` with a `device_map` works.
+- `pickle` of a densor tensor still fails.
 
 ## 8. Verification
 
-1. The new operations give the CPU result without a fallback, on one and two workers: with `NaN`, integers, mixed types, broadcasting, views, `out=`, and in-place writes.
+1. The new operations give the CPU result without a fallback, on one and two workers: with `NaN`, integers, mixed types, broadcasting, views, `out=`, and in-place writes. The tests also read single elements at the end of the stored data, to find a result with missing rows.
 2. LSTM, GRU, multi-head attention, and the encoder give the CPU results and gradients.
 3. `densor.judge` has cases for the new operations.
-4. Small models with random weights from `transformers` 5.27.1 give the CPU tokens on two CPU workers, with greedy decoding and with sampling.
+4. Small models with random weights from `transformers` 5.27.1 give the CPU tokens on two CPU workers, with greedy decoding, with sampling, with prompts of other lengths, and with a batch of two.
 
-Results of check 4, with 24 new tokens in each call. In all of these calls the tokens are equal to the plain CPU model.
+Results of check 4, with 16 or 24 new tokens in each call. In all of these calls the tokens are equal to the plain CPU model. The first two rows also ran with `bfloat16` weights, except Falcon-Mamba, Bamba, LFM2-MoE, OLMo hybrid, and Falcon with ALiBi.
 
 | Families | Replay before | Replay now |
 |---|---|---|
