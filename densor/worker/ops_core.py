@@ -786,7 +786,8 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype)}
             if rstd_id is not None:
                 dims = tuple(range(x.ndim - len(norm_shape), x.ndim))
-                eps_eff = eps_f if eps_f is not None else float(torch.finfo(x.dtype).eps)
+                # PyTorch calculates 16-bit inputs in float32, so the default epsilon is the one of float32.
+                eps_eff = eps_f if eps_f is not None else float(torch.finfo(torch.promote_types(x.dtype, torch.float32)).eps)
                 rstd = torch.rsqrt(x.float().pow(2).mean(dim=dims, keepdim=True) + eps_eff)
                 stats = stats + self._store_shard_locked(int(rstd_id), rstd, req, src_sid=in_id, protect=protect)
                 resp["rstd_shape"] = list(rstd.shape)

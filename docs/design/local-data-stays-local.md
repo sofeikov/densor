@@ -71,6 +71,8 @@ The controller must know the type of the mean and of the inverse deviation, whic
 
 Now the controller chooses the type: `float32` for a 16-bit input, and the type of the input in all other cases. The worker converts the two tensors to this type (`stat_dtype`). In the backward pass, the worker converts them to the type that its device needs. No value is lost, because `float32` contains all values of the 16-bit types.
 
+The backward pass of RMS norm used a wrong default epsilon for 16-bit inputs. PyTorch calculates these inputs in `float32` and uses the epsilon of `float32`. The worker used the epsilon of the 16-bit type, and the gradients had an error of up to 4%. The worker now uses the epsilon of `float32` too. *Example:* `F.rms_norm(x, (8,))` with a `bfloat16` input uses 1.2e-7, and not 0.0078.
+
 A gradient that is not split like the input is first copied to the places of the input. *Example:* the input has 16 bits and the weight has 32 bits. The CPU fallback cannot run this backward pass, so the native way must accept it.
 
 ### 3.6 Attention mask

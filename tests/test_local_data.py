@@ -273,6 +273,7 @@ def test_norm_uses_the_weight_on_its_worker(
         dtype: Type of the input and the weights.
     """
     del cluster
+    torch.manual_seed(7)
     layer = norm(8).to(dtype)
     with torch.no_grad():
         for p in layer.parameters():
@@ -297,8 +298,9 @@ def test_norm_uses_the_weight_on_its_worker(
     pairs = [(got, out), (xd.grad, x.grad), *((a.grad, b.grad) for a, b in zip(params, layer.parameters(), strict=True))]
     for a, b in pairs:
         assert a is not None and b is not None and a.dtype == b.dtype
-        # Two workers add their parts of the weight gradient in 16 bits.
-        torch.testing.assert_close(a.detach().cpu(), b.detach(), rtol=0.05 if dtype == torch.bfloat16 else 1e-5, atol=0.05 if dtype == torch.bfloat16 else 1e-5)
+        # The CPU itself has an error of 1% of the largest value in 16 bits, and two workers add their parts.
+        limit = float(b.detach().abs().max()) * (0.025 if dtype == torch.bfloat16 else 1e-5)
+        torch.testing.assert_close(a.detach().cpu(), b.detach(), rtol=0, atol=limit)
 
 
 def test_layer_norm_with_mixed_types(cluster: LocalCluster) -> None:
@@ -316,6 +318,23 @@ def test_layer_norm_with_mixed_types(cluster: LocalCluster) -> None:
         F.layer_norm(xd, (8,), None if w is None else _on(0, w)).float().pow(2).sum().backward()
         assert x.grad is not None and xd.grad is not None
         torch.testing.assert_close(xd.grad.cpu(), x.grad)
+
+
+def test_rms_norm_gradient_of_small_16_bit_values(cluster: LocalCluster) -> None:
+    """The backward pass uses the default epsilon of the forward pass.
+
+    Args:
+        cluster: Running cluster.
+    """
+    del cluster
+    torch.manual_seed(7)
+    x = (torch.randn(4, 8) * 0.1).to(torch.bfloat16).requires_grad_()
+    grad = torch.randn(4, 8).to(torch.bfloat16)
+    xd = _on(1, x.detach()).requires_grad_()
+    F.rms_norm(x, (8,)).backward(grad)
+    F.rms_norm(xd, (8,)).backward(_on(1, grad))
+    assert x.grad is not None and xd.grad is not None
+    torch.testing.assert_close(xd.grad.cpu(), x.grad, rtol=0, atol=0.02 * float(x.grad.abs().max()))
 
 
 def _masks(rows: int) -> dict[str, torch.Tensor]:
