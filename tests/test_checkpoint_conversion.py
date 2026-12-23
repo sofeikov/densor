@@ -23,6 +23,7 @@ import densor
 from densor import safetensors_loader
 from densor.enums import Backend
 from densor.hf_conversion import resolve_checkpoint_names
+from densor.hf_quant import DensorFP8Linear, quantize_linear_to_fp8
 from densor.judge.cluster import LocalCluster
 from densor.safetensors_loader import _from_pretrained_direct, load_and_assign_into_model
 
@@ -235,6 +236,7 @@ def _table(model: Any, key_mapping: dict[str, str] | None = None) -> list[Any]:
         _Rename(r"\.LayerNorm\.", ".norm."),
         _Converter([r"experts\.\d+\.up", r"experts\.\d+\.gate"], ["experts"], "merge"),
         _Converter([r"qv\.weight"], ["q.weight", "v.weight"], "split"),
+        _Rename(r"^no_such_name\.", ""),
     ]
 
 
@@ -317,7 +319,9 @@ class CheckpointConversionTests(unittest.TestCase):
         """The controller reads only the parts of merges and splits, one conversion at a time."""
         ckpt, expected = _checkpoint()
         reads: list[list[str]] = []
+        events: list[str] = []
         original = safetensors_loader._read_safetensors_tensors
+        original_flush = densor.RUNTIME._flush_cluster
 
         def _read(keys: Any, *args: Any) -> dict[str, torch.Tensor]:
             """Record the keys that the controller reads.
@@ -330,13 +334,22 @@ class CheckpointConversionTests(unittest.TestCase):
                 Tensors of the original function.
             """
             reads.append(list(keys))
+            events.append("read")
             return original(keys, *args)
+
+        def _flush() -> None:
+            """Record that the controller waits for the workers."""
+            events.append("flush")
+            original_flush()
 
         with self._environment() as root:
             path = root / "model.safetensors"
             save_file({**ckpt, "extra": torch.ones(1)}, path)
             model = _meta_model()
-            with mock.patch.object(safetensors_loader, "_read_safetensors_tensors", _read):
+            with (
+                mock.patch.object(safetensors_loader, "_read_safetensors_tensors", _read),
+                mock.patch.object(densor.RUNTIME, "_flush_cluster", _flush),
+            ):
                 missing, unexpected = load_and_assign_into_model(model, path, finalize=True)
             self.assertEqual((missing, unexpected), ([], ["extra"]))
             self._assert_state(model, expected)
@@ -344,6 +357,7 @@ class CheckpointConversionTests(unittest.TestCase):
             self.assertIs(model.head.weight, layers[0].norm.weight)
         self.assertEqual(sorted(len(keys) for keys in reads), [1, 1, 2 * _EXPERTS, 2 * _EXPERTS])
         self.assertFalse([key for keys in reads for key in keys if "LayerNorm" in key])
+        self.assertNotIn("read read", " ".join(events))
 
     def test_files_dtype_and_mixed_device_map(self) -> None:
         """Parts in different files go to one worker, the CPU, or the disk with the asked dtype."""
@@ -376,8 +390,12 @@ class CheckpointConversionTests(unittest.TestCase):
             self.assertTrue(torch.equal(layers[1].v.weight.cpu(), expected["model.layers.1.v.weight"].half()))
 
     def test_from_pretrained_with_legacy_file_and_key_mapping(self) -> None:
-        """``from_pretrained`` applies the table and ``key_mapping`` and keeps the used entries."""
+        """``from_pretrained`` applies the table and ``key_mapping`` and keeps the used entries.
+
+        One tensor already has the base prefix, so the plan must decide about the prefix for each tensor.
+        """
         ckpt, expected = _checkpoint()
+        ckpt["model.layers.1.norm.weight"] = ckpt.pop("encoder.layer.1.LayerNorm.weight")
         with self._environment() as root:
             torch.save({f"old_{key}": value for key, value in ckpt.items()}, root / "pytorch_model.bin")
             model = _from_pretrained_direct(
@@ -387,7 +405,10 @@ class CheckpointConversionTests(unittest.TestCase):
             self.assertEqual(len(model._weight_conversions), 5)
 
     def test_result_of_a_split_is_quantized_on_the_fly(self) -> None:
-        """A projection that comes from a split gets the requested quantization."""
+        """A projection that comes from a split gets the requested quantization.
+
+        ``save_pretrained`` cannot merge the quantized projections, so it must not get the split entry.
+        """
         ckpt, expected = _checkpoint()
         with self._environment() as root:
             save_file(ckpt, root / "model.safetensors")
@@ -401,6 +422,36 @@ class CheckpointConversionTests(unittest.TestCase):
                 self.assertEqual(module.weight.dtype, torch.int8)
                 out = module(torch.eye(4).to("densor:0")).cpu().T
                 self.assertTrue(torch.allclose(out, expected[f"model.layers.1.{name}.weight"], atol=0.05))
+            kept = [entry.operations for entry in model._weight_conversions if isinstance(entry, _Converter)]
+            self.assertEqual(kept, [["merge"]])
+
+    def test_quantized_checkpoint_with_old_names(self) -> None:
+        """A renamed FP8 weight finds its scale, and the scale keeps its dtype."""
+        ckpt, expected = _checkpoint()
+        for layer in range(2):
+            name = f"encoder.layer.{layer}.LayerNorm.weight"
+            ckpt[name], ckpt[f"{name}_scale_inv"] = quantize_linear_to_fp8(ckpt[name])
+        scale = ckpt["encoder.layer.1.LayerNorm.weight_scale_inv"]
+        with self._environment() as root:
+            save_file(ckpt, root / "model.safetensors")
+            quantization = {"quant_method": "fp8", "modules_to_not_convert": ["head", "q", "v"]}
+            model = _from_pretrained_direct(
+                _Model,
+                root,
+                config=SimpleNamespace(),
+                device_map="densor:0",
+                dtype=torch.float16,
+                quantization_config=quantization,
+            )
+            layers: Any = model.model.layers
+            norm = layers[1].norm
+            self.assertIsInstance(norm, DensorFP8Linear)
+            self.assertTrue(torch.equal(norm.weight.cpu(), ckpt["encoder.layer.1.LayerNorm.weight"]))
+            self.assertEqual(norm.weight_scale_inv.dtype, torch.float32)
+            self.assertTrue(torch.equal(norm.weight_scale_inv.cpu(), scale))
+            self.assertEqual(layers[1].q.weight.dtype, torch.float16)
+            out = norm(torch.eye(4).to("densor:0")).cpu().T
+            self.assertTrue(torch.allclose(out, expected["model.layers.1.norm.weight"], atol=0.2))
 
     def test_errors_name_the_checkpoint_tensors_and_free_the_shards(self) -> None:
         """Missing, unknown, and quantized parts give a clear error."""

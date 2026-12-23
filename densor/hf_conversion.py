@@ -28,11 +28,18 @@ class TensorConversion:
 
     For example, the parts ``experts.0.w1.weight`` and ``experts.1.w1.weight`` give one
     target ``experts.gate_up_proj``.
+
+    Attributes:
+        target_key: Model key of the first target.
+        converter: Entry of the mapping table.
+        parts: Checkpoint tensors in merge order.
+        quantized: ``True`` when the load quantized a result.
     """
 
     target_key: str
     converter: Any
     parts: list[ConversionPart] = field(default_factory=list)
+    quantized: bool = False
 
     @property
     def ckpt_keys(self) -> list[str]:
@@ -93,13 +100,25 @@ class CheckpointNames:
         """
         return {key for key, name in self.names.items() if name in names}
 
-    def used_transforms(self) -> list[Any]:
-        """Return the entries that matched a checkpoint tensor.
+    def transforms_for_save(self, conversions: Collection[TensorConversion]) -> list[Any]:
+        """Return the entries that ``save_pretrained`` must revert.
+
+        An entry with a quantized result is not in the list. Quantized tensors cannot be merged,
+        so they keep their new names in the saved files.
+
+        Args:
+            conversions: Conversions of the load.
 
         Returns:
-            Used entries, or all entries when this version of ``transformers`` does not track them.
+            Entries that matched a checkpoint tensor, or all entries when this version of
+            ``transformers`` does not track them.
         """
-        return [entry for entry in self.transforms or [] if getattr(entry, "was_used", lambda: True)()]
+        quantized = [conversion.converter for conversion in conversions if conversion.quantized]
+        return [
+            entry
+            for entry in self.transforms or []
+            if getattr(entry, "was_used", lambda: True)() and not any(entry is other for other in quantized)
+        ]
 
     def renamed_metadata(
         self,

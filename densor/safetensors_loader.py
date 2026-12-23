@@ -3067,6 +3067,7 @@ def _load_converted_tensors(
                 )
             tensors = {target_key: result}
             if quant_spec is not None:
+                conversion.quantized = True
                 quantized = quantize_weight_on_the_fly(result, quant_spec)
                 tensors = {f"{mod_name}.{suffix}": value for suffix, value in quantized.items()}
             target = resolve_key_target(target_key, device_map)
@@ -3611,7 +3612,7 @@ def _from_pretrained_direct(
 
     if ckpt_names.transforms is not None:
         # save_pretrained of transformers reverts these entries, so that the saved names stay the same.
-        model._weight_conversions = ckpt_names.used_transforms()
+        model._weight_conversions = ckpt_names.transforms_for_save(plan.conversions)
     model.eval()
     model.config = config
     model.hf_device_map = dict(normalized_dm)
