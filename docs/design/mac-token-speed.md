@@ -83,6 +83,8 @@ This helps also a step that checks several guessed tokens at the same time.
 4. Real weights give the same tokens, except where two tokens have almost the same score.
 5. Times for a model that does not fit on one device.
 
+For item 4, four prompts of about 1,000 tokens gave 64 tokens each with a model of 20.8 GB. Three calls gave the same tokens as before. In the other call, the two best tokens had the scores 10.0 and 9.9375, which are neighbours in `bfloat16`, and they changed places.
+
 ## 7. Results
 
 The local step of section 1, median of 30 replayed steps:
