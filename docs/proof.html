@@ -394,6 +394,62 @@ Sun Dec 13 19:31:48 2026
           <li><strong>Auto-reconnect &amp; graceful degradation (<code>#24</code>):</strong> <code>tests/test_reconnect_degradation.py</code> verifies that a worker computing for longer than the probe timeout and lease TTL stays online and keeps its tensors, exponential backoff + jitter, OS TCP keepalive, simulated sleep/wake &amp; IP-roam detection, HMAC-signed UDP rejoin beacon verification &amp; replay rejection, mock-<code>Popen</code> <code>SshTunnelSupervisor</code> restarts/wake recycles, sub-second <code>DEGRADED</code> detection on stopped and blackholed sockets, surviving allocations + hot-rejoin sharding expansion, preserved <code>WorkerError</code> propagation on <code>cluster_info(allow_degraded=True)</code>, transparent P2P <code>PeerLink</code> reconnect, 91-column <code>densor-smi</code> <code>DEGRADED</code> tables, 4 KiB NVML header ordering, and live dashboard degraded/rejoin event reporting.</li>
         </ul>
 
+        <h2 id="checkpoints">27 real checkpoints against plain PyTorch</h2>
+        <p>
+          <code>scripts/check_models.py</code> runs real checkpoints with real inputs, and compares each output tensor and the final result with plain PyTorch on CUDA. A mode passes if the error of each tensor is at most twice the difference between two plain PyTorch runs (or 1e-4), and if the final result is equal. 26 of the 27 checkpoints pass. In two of them, one token of <code>split</code> differs where the two best tokens have almost the same score. <code>cohere-transcribe-2.0</code> gives the same text, but the hidden states of its encoder are above the limit. <em>Noise</em> is that difference. A "-" is a mode that did not run. See <a href="https://github.com/sofeikov/densor/blob/main/docs/reports/checkpoint-compatibility.md">all results and times</a> and <a href="https://github.com/sofeikov/densor/blob/main/docs/design/checkpoint-compatibility.md">the method</a>.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Checkpoint</th><th>Task</th><th>Noise</th><th>rtx</th><th>mac</th><th>split</th><th>Final result</th><th>CPU fallbacks</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Qwen/Qwen3-14B</code></td><td>text</td><td>2.1e-02</td><td>0.0e+00</td><td>-</td><td>1.8e-02</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>tencent/Hy-MT3-7B</code></td><td>text</td><td>6.9e-03</td><td>0.0e+00</td><td>-</td><td>6.1e-03</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>openai/gpt-oss-20b</code> (only 4 layers)</td><td>text</td><td>0.0e+00</td><td>0.0e+00</td><td>-</td><td>0.0e+00</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>Qwen/Qwen3.5-9B</code></td><td>image-text</td><td>1.7e-01</td><td>0.0e+00</td><td>-</td><td>1.4e-01</td><td>equal</td><td>repeat_interleave 4, nonzero 2, masked_scatter_ 1</td></tr>
+              <tr><td><code>google/gemma-4-12B-it</code></td><td>image-text</td><td>7.4e-02</td><td>0.0e+00</td><td>-</td><td>7.1e-02</td><td>split: another token at 8</td><td>nonzero 2, masked_scatter_ 1</td></tr>
+              <tr><td><code>google/gemma-4-E2B-it</code></td><td>image-text</td><td>5.3e-02</td><td>0.0e+00</td><td>-</td><td>4.5e-02</td><td>equal</td><td>nonzero 2</td></tr>
+              <tr><td><code>CohereLabs/cohere-transcribe-2.0</code></td><td>speech</td><td>1.4e-02</td><td>1.5e-02</td><td>4.0e-02 HIGH</td><td>6.1e-02 HIGH</td><td>mac: error of <code>encoder_last_hidden_state</code> is 4.0e-02; split: error of <code>encoder_last_hidden_state</code> is 6.1e-02</td><td>none</td></tr>
+              <tr><td><code>openai/whisper-large-v3-turbo</code></td><td>speech</td><td>9.4e-04</td><td>0.0e+00</td><td>9.4e-04</td><td>9.4e-04</td><td>equal</td><td>isin 19</td></tr>
+              <tr><td><code>nvidia/nemotron-3.5-asr-streaming-0.6b</code></td><td>speech</td><td>3.5e-04</td><td>3.8e-08</td><td>3.5e-04</td><td>5.3e-04</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>mistralai/Voxtral-Mini-3B-2507</code></td><td>audio-chat</td><td>2.6e-01</td><td>0.0e+00</td><td>-</td><td>3.9e-01</td><td>second: another token at 6; split: another token at 3</td><td>nonzero 1</td></tr>
+              <tr><td><code>Roboflow/rf-detr-nano</code></td><td>detection</td><td>2.0e-01</td><td>0.0e+00</td><td>2.0e-01</td><td>1.3e-01</td><td>equal</td><td>linspace 2, cat 1</td></tr>
+              <tr><td><code>PekingU/rtdetr_r101vd_coco_o365</code></td><td>detection</td><td>5.0e-01</td><td>2.2e-01</td><td>5.0e-01</td><td>4.9e-01</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>facebook/sam2.1-hiera-large</code></td><td>mask</td><td>2.4e-04</td><td>1.0e-07</td><td>2.4e-04</td><td>5.1e-05</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>facebook/mask2former-swin-large-ade-semantic</code></td><td>segmentation</td><td>2.4e-04</td><td>2.4e-05</td><td>2.4e-04</td><td>7.3e-05</td><td>equal</td><td>linspace 6</td></tr>
+              <tr><td><code>depth-anything/Depth-Anything-V2-Small-hf</code></td><td>depth</td><td>2.1e-04</td><td>0.0e+00</td><td>2.1e-04</td><td>2.0e-04</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>google/siglip2-base-patch16-224</code></td><td>image-text-pair</td><td>1.2e-05</td><td>0.0e+00</td><td>1.3e-05</td><td>0.0e+00</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>facebook/dinov2-large</code></td><td>features</td><td>1.0e-05</td><td>0.0e+00</td><td>9.6e-06</td><td>9.2e-06</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>facebook/vjepa2-vitl-fpc64-256</code></td><td>video</td><td>1.1e-04</td><td>0.0e+00</td><td>1.1e-04</td><td>1.1e-04</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>timm/resnet50.a1_in1k</code></td><td>classes</td><td>4.1e-04</td><td>6.2e-05</td><td>4.1e-04</td><td>4.0e-04</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>google/embeddinggemma-2</code></td><td>embedding</td><td>8.5e-07</td><td>0.0e+00</td><td>1.2e-06</td><td>0.0e+00</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>answerdotai/ModernBERT-base</code></td><td>fill-mask</td><td>2.0e-06</td><td>0.0e+00</td><td>1.8e-06</td><td>1.3e-06</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>google-t5/t5-base</code></td><td>translation</td><td>4.1e-07</td><td>0.0e+00</td><td>5.4e-07</td><td>4.7e-07</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>google/timesfm-2.5-200m-transformers</code></td><td>forecast</td><td>4.4e-07</td><td>2.5e-07</td><td>5.5e-07</td><td>4.0e-07</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>stable-diffusion-v1-5/stable-diffusion-v1-5</code></td><td>image-generation</td><td>4.4e-02</td><td>4.5e-02</td><td>-</td><td>4.2e-02</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>black-forest-labs/FLUX.2-klein-4B</code></td><td>image-generation</td><td>7.8e-02</td><td>1.8e-03</td><td>-</td><td>8.5e-02</td><td>equal</td><td>none</td></tr>
+              <tr><td><code>Qwen/Qwen-Image-2.1</code></td><td>image-generation</td><td>1.0e-02</td><td>7.3e-04</td><td>-</td><td>7.0e-03</td><td>equal</td><td>repeat_interleave 20, nonzero 10</td></tr>
+              <tr><td><code>Wan-AI/Wan2.1-T2V-1.3B-Diffusers</code></td><td>video-generation</td><td>6.1e-02</td><td>5.6e-02</td><td>-</td><td>6.4e-02</td><td>equal</td><td>_linalg_solve_ex 8</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Models that do not fit on the RTX</h3>
+        <p>Time of one forward pass and of 32 new tokens. Plain PyTorch keeps a part of these models in the memory of the host. The Mac is connected over Wi-Fi.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Checkpoint</th><th>Size</th><th>Plain PyTorch with CPU offload</th><th>densor, RTX alone</th><th>densor, RTX and Mac</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Qwen/Qwen3-14B</code></td><td>28 GB</td><td>1.19 s / 39 s</td><td>2.72 s / 88.7 s</td><td>0.542 s / 5.22 s</td></tr>
+              <tr><td><code>google/gemma-4-12B-it</code></td><td>24 GB</td><td>0.961 s / 21.9 s</td><td>3.05 s / 80.8 s</td><td>2.38 s / 8.05 s</td></tr>
+              <tr><td><code>Qwen/Qwen3.5-9B</code></td><td>19 GB</td><td>3.79 s / 19.4 s</td><td>5.95 s / 71.6 s</td><td>3.88 s / 6.54 s</td></tr>
+            </tbody>
+          </table>
+        </div>
+
         <h2 id="walls">Why <code>densor:0</code> instead of spoofing <code>cuda:0</code>?</h2>
         <p>
           Making PyTorch select literal <code>torch.device("cuda:0")</code> across an NVIDIA GPU and an Apple Silicon GPU hits two hard physical and software walls:
@@ -428,6 +484,7 @@ Sun Dec 13 19:31:48 2026
         <li><a href="#p2p-mesh">P2P mesh &amp; ring collectives</a></li>
         <li><a href="#async-batching">Async &amp; BATCH benchmarks</a></li>
         <li><a href="#judge-verification">densor.judge &amp; LLM parity</a></li>
+        <li><a href="#checkpoints">27 real checkpoints</a></li>
         <li><a href="#walls">Why not cuda:0?</a></li>
       </ul>
     </aside>

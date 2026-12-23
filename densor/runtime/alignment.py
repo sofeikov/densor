@@ -193,7 +193,7 @@ class _AlignmentMixin(_CollectivesOpsMixin):
     ) -> bool:
         """Return whether small operands give a large result on one worker.
 
-        *Example:* ``torch.where(mask, scale, 0)`` gives 17 MB from a mask with 1,047 tokens and a row
+        *Example:* ``torch.where(mask, scale, 0)`` gives 8.6 MB in ``bfloat16`` from a mask with 1,047 tokens and a row
         with 4,096 numbers.
 
         Args:
