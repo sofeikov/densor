@@ -95,3 +95,12 @@ The local step of section 1, median of 30 replayed steps:
 | 30 | 45 ms | 35 ms |
 | 1,000 | 47-48 ms | 37 ms |
 | 3,000 | 53-58 ms | 42 ms |
+
+A model of 20.8 GB that does not fit on one device, with 10 layers on the Mac and 30 on the RTX 5070 Ti. Each call has 1,000 + 64 tokens. The old and the new Mac worker ran in turns, two runs of four calls each. Other programs used a part of the Mac CPU, so the ranges are wide:
+
+| | Before | After |
+|---|---|---|
+| One token | 80-90 ms | 68-75 ms |
+| Whole call, without the first call of a run | 7.8-8.4 s | 7.1-7.6 s |
+
+The prompt did not change.
