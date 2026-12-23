@@ -257,6 +257,9 @@ Sun Dec 13 19:31:48 2026
           <strong>Several tokens in one step (prototype):</strong> A model of 20.8 GB that fits on neither GPU has 10 layers on a Mac M1 Pro and 30 on an RTX 5070 Ti, with 1,000 tokens in the cache. A replayed step with 5 tokens needs <strong>89 ms</strong>, and it needed 122 ms before the replay left out the copies of key heads and the unused results. A step with 9 tokens needs 102 ms instead of 145 ms. These are medians of 28 or 29 steps from one run of each version.
         </p>
         <p>
+          <strong>With more model families:</strong> small models with random weights from <code>transformers</code> 5.27.1, split over two CPU workers. 21 families that ran each token from Python now replay, such as Mamba, Falcon-H1, Jamba, LFM2, Qwen3-Next, GPT-OSS, and Apertus. 52 other families still replay as before. RecurrentGemma keeps its state in its modules, so it runs each token from Python. Greedy decoding, sampling, and a batch of two give the tokens of the plain CPU model. <a href="https://github.com/sofeikov/densor/blob/main/docs/design/more-model-families.md">The design</a> lists the families. <code>tests/test_worker_ops.py</code> compares each new operation with the CPU and allows no fallback.
+        </p>
+        <p>
           <strong>With automatic placement (prototype):</strong> <code>densor.plan_placement</code> puts 9 layers of the same 20.8 GB model on the Mac and 31 layers and the head on the RTX. With real weights this needs <code>74&ndash;77 ms</code> per token. CPU offload needs <code>488 ms</code> at its best setting (28 layers on the RTX). Predicted and measured times, with random weights unless noted:
         </p>
         <div class="table-wrap">

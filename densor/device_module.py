@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
+
+import torch
 
 from .enums import WorkerStatus
 from .logging_utils import ensure_logging, get_logger
+from .protocol import dtype_to_name
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
+
+_TORCH_DEEPCOPY: Any = None
 
 
 def is_available() -> bool:
@@ -212,6 +218,62 @@ def print_status() -> None:
     ensure_logging()
     for line in format_status().splitlines():
         logger.info("%s", line)
+
+
+def get_amp_supported_dtype() -> list[torch.dtype]:
+    """Return the types that ``torch.autocast("densor")`` can use.
+
+    Returns:
+        List of 16-bit floating-point types.
+    """
+    return [torch.bfloat16, torch.float16]
+
+
+def _copy_tensor(t: torch.Tensor, memo: dict[Any, Any]) -> torch.Tensor:
+    """Copy the values of a tensor. Tensors that share memory share it again after the copy.
+
+    Args:
+        t: Densor tensor.
+        memo: Copies of this ``copy.deepcopy`` call.
+
+    Returns:
+        New tensor on the same workers.
+    """
+    entry = RUNTIME._rebind_if_resized(t, RUNTIME._get_entry(t))
+    if dtype_to_name(t.dtype) != entry.dtype_name:
+        return t.clone()
+    copies: dict[int, torch.Tensor] = memo.setdefault("densor", {})
+    if entry.storage_id not in copies:
+        whole = torch.empty(entry.base_shape, device="meta")
+        copies[entry.storage_id] = t.as_strided(whole.shape, whole.stride(), 0).clone()
+    return copies[entry.storage_id].as_strided(t.shape, t.stride(), t.storage_offset())
+
+
+def install_deepcopy_hook() -> None:
+    """Make ``copy.deepcopy`` work for densor tensors.
+
+    PyTorch copies the storage of a tensor and builds a tensor on it. densor keeps the values on the
+    workers, so it copies the tensor instead. Later calls do nothing.
+    """
+    global _TORCH_DEEPCOPY
+    if _TORCH_DEEPCOPY is not None:
+        return
+    _TORCH_DEEPCOPY = torch.Tensor.__deepcopy__
+
+    def _deepcopy(self: torch.Tensor, memo: dict[Any, Any]) -> torch.Tensor:
+        """Copy a densor tensor, or use the PyTorch function for another tensor."""
+        if type(self) is not torch.Tensor or self.device.type != "densor" or not self.is_leaf or id(self) in memo:
+            return _TORCH_DEEPCOPY(self, memo)
+        with torch.no_grad():
+            copied = _copy_tensor(self, memo).requires_grad_(self.requires_grad)
+            if self.grad is not None:
+                copied.grad = copy.deepcopy(self.grad, memo)
+        copied.__dict__ = copy.deepcopy(self.__dict__, memo)
+        memo[id(self)] = copied
+        return copied
+
+    tensor_type: Any = torch.Tensor
+    tensor_type.__deepcopy__ = _deepcopy
 
 
 def _is_in_bad_fork() -> bool:

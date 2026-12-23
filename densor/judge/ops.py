@@ -362,6 +362,22 @@ def _case_copy_cast_and_inits(rng: random.Random) -> list[tuple[str, Callable[[]
     return cases
 
 
+_NOT_FOR_BOOL: frozenset[str] = frozenset(
+    {
+        UnaryOp.RELU,
+        UnaryOp.NEG,
+        UnaryOp.ABS,
+        "sub_scalar_i",
+        UnaryOp.CLAMP,
+        "pow_scalar_2",
+        UnaryOp.FLOOR,
+        UnaryOp.CEIL,
+        UnaryOp.ROUND,
+        UnaryOp.TRUNC,
+    }
+)
+
+
 def _unary_specs() -> list[tuple[str, str, bool, Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], Any] | None, Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None]]:
     """Return ``(name, mode, float_only, fn, inplace_fn, out_fn)`` specs for unary ops.
 
@@ -382,6 +398,13 @@ def _unary_specs() -> list[tuple[str, str, bool, Callable[[torch.Tensor], torch.
         ("gelu_none", "general", True, lambda t: torch.nn.functional.gelu(t, approximate="none"), None, None),
         ("gelu_tanh", "general", True, lambda t: torch.nn.functional.gelu(t, approximate="tanh"), None, None),
         (UnaryOp.SILU, "general", True, torch.nn.functional.silu, None, None),
+        (UnaryOp.LEAKY_RELU, "general", True, lambda t: torch.nn.functional.leaky_relu(t, 0.1), lambda t: torch.nn.functional.leaky_relu_(t, 0.1), None),
+        (UnaryOp.FLOOR, "general", False, torch.floor, lambda t: t.floor_(), lambda t, o: torch.floor(t, out=o)),
+        (UnaryOp.CEIL, "general", False, torch.ceil, lambda t: t.ceil_(), lambda t, o: torch.ceil(t, out=o)),
+        (UnaryOp.ROUND, "general", False, torch.round, lambda t: t.round_(), lambda t, o: torch.round(t, out=o)),
+        (UnaryOp.TRUNC, "general", False, torch.trunc, lambda t: t.trunc_(), lambda t, o: torch.trunc(t, out=o)),
+        (UnaryOp.EXPM1, "bounded", True, torch.expm1, lambda t: t.expm1_(), lambda t, o: torch.expm1(t, out=o)),
+        (UnaryOp.RECIPROCAL, "nonzero", True, torch.reciprocal, lambda t: t.reciprocal_(), lambda t, o: torch.reciprocal(t, out=o)),
         (UnaryOp.CLAMP, "general", False, lambda t: torch.clamp(t, min=-1, max=1), None, lambda t, o: torch.clamp(t, min=-1, max=1, out=o)),
         ("add_scalar_i", "general", False, lambda t: t + 2, lambda t: t.add_(2), None),
         ("add_scalar_f", "general", True, lambda t: t + 1.5, lambda t: t.add_(1.5), None),
@@ -408,7 +431,7 @@ def _unary_compatible_dtypes(op_name: str, float_only: bool, all_dtypes: tuple[t
         return [dt for dt in all_dtypes if dt in FLOAT_DTYPES]
     out: list[torch.dtype] = []
     for dt in all_dtypes:
-        if dt == torch.bool and op_name in {UnaryOp.RELU, UnaryOp.NEG, UnaryOp.ABS, "sub_scalar_i", UnaryOp.CLAMP, "pow_scalar_2"}:
+        if dt == torch.bool and op_name in _NOT_FOR_BOOL:
             continue
         out.append(dt)
     return out
@@ -529,13 +552,16 @@ def _case_binary_matrix(rng: random.Random, *, quick: bool) -> list[tuple[str, C
         (BinaryOp.SUB, "general", lambda a, b: torch.sub(a, b, alpha=1), lambda a, b: a.sub_(b), lambda a, b, o: torch.sub(a, b, out=o)),
         (BinaryOp.MUL, "general", torch.mul, lambda a, b: a.mul_(b), lambda a, b, o: torch.mul(a, b, out=o)),
         (BinaryOp.DIV, "nonzero", torch.div, lambda a, b: a.div_(b), lambda a, b, o: torch.div(a, b, out=o)),
+        (BinaryOp.MAXIMUM, "general", torch.maximum, None, lambda a, b, o: torch.maximum(a, b, out=o)),
+        (BinaryOp.MINIMUM, "general", torch.minimum, None, lambda a, b, o: torch.minimum(a, b, out=o)),
+        (BinaryOp.POW, "bounded", lambda a, b: torch.pow(a.abs(), b), None, lambda a, b, o: torch.pow(a.abs(), b, out=o)),
         (BinaryOp.THRESHOLD_BACKWARD, "general", lambda a, b: torch.ops.aten.threshold_backward(a, b, 0.2), None, lambda a, b, o: torch.ops.aten.threshold_backward(a, b, 0.2, grad_input=o)),
     ]
 
     for op_name, b_mode, fn, inplace_fn, out_fn in bin_ops:
         if op_name == BinaryOp.DIV:
             dts = FLOAT_DTYPES + (torch.int64,)
-        elif op_name == BinaryOp.THRESHOLD_BACKWARD:
+        elif op_name in {BinaryOp.THRESHOLD_BACKWARD, BinaryOp.POW}:
             dts = FLOAT_DTYPES
         elif op_name in {BinaryOp.SUB, "add_alpha2"}:
             dts = FLOAT_DTYPES + (torch.int64,)
@@ -670,6 +696,13 @@ def _case_reductions_and_matmul(rng: random.Random) -> list[tuple[str, Callable[
                     err = compare_tensors(d_s, c_s, scale=4.0, label=f"sum[{_dtype_label(dt)},dim={dim_arg},kd={keepdim}]")
                     if err:
                         return err
+
+            for pair_fn in (torch.max, torch.min):
+                for dim in (0, 1, -1):
+                    for got, want, part in zip(pair_fn(d, dim), pair_fn(c, dim), ("values", "indices"), strict=True):
+                        err = compare_tensors(got, want, label=f"{pair_fn.__name__}.{part}[{_dtype_label(dt)},dim={dim}]")
+                        if err:
+                            return err
 
             # sum with explicit dtype & sum(..., out=...)
             c_s64 = c.sum(dim=[0, 2], dtype=torch.float64)

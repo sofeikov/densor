@@ -216,6 +216,13 @@ class UnaryOp(StrEnum):
     SQRT = "sqrt"
     RSQRT = "rsqrt"
     ISNEGINF = "isneginf"
+    FLOOR = "floor"
+    CEIL = "ceil"
+    ROUND = "round"
+    TRUNC = "trunc"
+    EXPM1 = "expm1"
+    RECIPROCAL = "reciprocal"
+    LEAKY_RELU = "leaky_relu"
     TRIL = "tril"
     TRIU = "triu"
     GELU = "gelu"
@@ -268,6 +275,9 @@ class BinaryOp(StrEnum):
     BITWISE_OR = "bitwise_or"
     BITWISE_XOR = "bitwise_xor"
     MASKED_FILL_SCALAR = "masked_fill_scalar"
+    MAXIMUM = "maximum"
+    MINIMUM = "minimum"
+    POW = "pow"
 
 
 class TernaryOp(StrEnum):

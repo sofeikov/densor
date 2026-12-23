@@ -1145,7 +1145,12 @@ class DensorWorker(
                 protect = {int(s) for s in (a_id, b_id, c_id) if s is not None}
                 op_protect = protect | ({out_id} if out_view is not None else set())
                 stats = self._ensure_many_locked(sorted(protect), op_protect)
-                any_host = any(self._is_host_tier_locked(sid) for sid in protect)
+                sent = [name_to_dtype(req[key]) for key in ("a_dtype", "b_dtype", "c_dtype") if req.get(key)]
+                types = [self.shards[sid].dtype for sid in protect] + sent
+                # A type that MPS does not have, such as float64, moves the operation to the CPU of the worker.
+                any_host = any(self._is_host_tier_locked(sid) for sid in protect) or any(
+                    self._target_device(dtype).type != self.device.type for dtype in types
+                )
 
                 def _exec_ternary(*, cpu_only: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
                     comp_dev = torch.device(Backend.CPU) if cpu_only else self.shards[next(iter(protect))].device
