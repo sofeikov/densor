@@ -11,7 +11,7 @@ A model with some layers on a Mac gave other logits than the same model on CUDA.
 | 0 of 28 | 0.00 | 0.00 |
 | 4 of 28 | 4.58 | 1.28 |
 
-Two runs on CUDA alone, one with single tokens and one with the whole text, differ by at most 0.34. So 4.58 is much more than the normal rounding.
+These numbers are for one pass over the whole text. On CUDA alone, one pass and single tokens differ by at most 0.50. So 4.58 is much more than the normal rounding.
 
 The reason is the attention of PyTorch 2.8 on MPS. It has a fast kernel for a few queries without a mask, and a general one. The general kernel rounds the scores to the type of the inputs before softmax. A `bfloat16` number has 8 significant bits. *Example:* the real score is 100.24, and `bfloat16` near 100 has only multiples of 0.5. The kernel uses 100.0. Softmax is an exponential function, so the weight of this key changes by 21%.
 
@@ -63,10 +63,13 @@ The Metal kernel `metal_attention` also has 32-bit scores, and it is faster for 
 
 ## 6. Results
 
-| Layers on the Mac | Largest difference before | Now |
-|---|---|---|
-| 4 of 28 | 4.58 | 0.38 |
-| 12 of 28 | not measured | 0.32 |
+The largest difference of a logit to plain PyTorch on CUDA:
+
+| Layers on the Mac | One pass over the text, before | Now | Single tokens, before | Now |
+|---|---|---|---|---|
+| 0 of 28 | 0.00 | 0.00 | 0.00 | 0.00 |
+| 4 of 28 | 4.58 | 0.38 | 2.74 | 0.62 |
+| 12 of 28 | not measured | 0.32 | not measured | 0.56 |
 
 The 20.8 GB model that does not fit on one device (10 layers on a Mac M1 Pro, 30 on the RTX) keeps its speed: 67 to 70 ms per token, and 7.1 to 7.3 s for a prompt of 1,000 tokens and 64 new tokens. Before, a call took 7.2 to 7.6 s.
 
