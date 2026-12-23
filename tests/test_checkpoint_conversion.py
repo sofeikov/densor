@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import importlib
 import importlib.util
+import json
 import re
 import sys
 import tempfile
@@ -452,6 +453,54 @@ class CheckpointConversionTests(unittest.TestCase):
             self.assertEqual(layers[1].q.weight.dtype, torch.float16)
             out = norm(torch.eye(4).to("densor:0")).cpu().T
             self.assertTrue(torch.allclose(out, expected["model.layers.1.norm.weight"], atol=0.2))
+
+    def test_adapter_with_old_names(self) -> None:
+        """A LoRA adapter gets the renames of the base checkpoint, and unused tensors are reported."""
+        ckpt, expected = _checkpoint()
+        factors = {"A": torch.randn(2, 4), "B": torch.randn(4, 2)}
+        saved = torch.randn(4, 4)
+
+        def _adapter(path: Path, modules: list[str]) -> dict[str, torch.Tensor]:
+            """Write an adapter.
+
+            Args:
+                path: New directory.
+                modules: Names of the modules with LoRA factors.
+
+            Returns:
+                Content of the adapter file.
+            """
+            path.mkdir()
+            tensors = {
+                f"base_model.model.{module}.lora_{kind}.weight": factor.clone()
+                for module in modules
+                for kind, factor in factors.items()
+            }
+            config = {"peft_type": "LORA", "base_model_name_or_path": str(path.parent), "r": 2, "lora_alpha": 2}
+            config["alpha_pattern"] = {"encoder.layer.0.LayerNorm": 6}
+            (path / "adapter_config.json").write_text(json.dumps(config), encoding="utf-8")
+            save_file(tensors, path / "adapter_model.safetensors")
+            return tensors
+
+        options: dict[str, Any] = {"config": SimpleNamespace(), "device_map": "densor:0"}
+        with self._environment() as root:
+            save_file(ckpt, root / "model.safetensors")
+            # The base weight ``qv`` is split, so its factors have no module.
+            unused = _adapter(root / "unused", ["encoder.layer.0.qv", "encoder.layer.7.LayerNorm"])
+            tensors = _adapter(root / "adapter", ["encoder.layer.0.LayerNorm"])
+            saved_key = "base_model.model.encoder.layer.1.LayerNorm.modules_to_save.default.weight"
+            save_file({**tensors, **unused, saved_key: saved}, root / "adapter" / "adapter_model.safetensors")
+            with self.assertLogs("densor.hf_peft", "WARNING") as logs:
+                model, info = _from_pretrained_direct(_Model, root / "adapter", output_loading_info=True, **options)
+            self.assertEqual(set(info["unexpected_keys"]), set(unused))
+            self.assertIn("encoder.layer.0.qv.lora_A", logs.output[0])
+            layers: Any = model.model.layers
+            out = layers[0].norm(torch.eye(4).to("densor:0")).cpu().T
+            merged = expected["model.layers.0.norm.weight"] + 3 * factors["B"] @ factors["A"]
+            self.assertTrue(torch.allclose(out, merged, atol=1e-5))
+            self.assertTrue(torch.equal(layers[1].norm.weight.cpu(), saved))
+            with self.assertRaisesRegex(ValueError, r"can use no tensor of the adapter.*encoder\.layer\.0\.qv"):
+                _from_pretrained_direct(_Model, root / "unused", **options)
 
     def test_errors_name_the_checkpoint_tensors_and_free_the_shards(self) -> None:
         """Missing, unknown, and quantized parts give a clear error."""

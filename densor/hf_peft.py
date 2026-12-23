@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .enums import Backend, DeviceTargetKind, PeftType
+from .hf_conversion import resolve_checkpoint_names
 from .hf_placement import (
     DensorDiskOffloadStore,
     ParsedDeviceTarget,
@@ -556,6 +557,24 @@ def _resolve_model_module_name(model: torch.nn.Module, candidate: str) -> str | 
     return None
 
 
+def _can_adapt(module: torch.nn.Module, kind: str, attr: str | None) -> bool:
+    """Return whether ``module`` can take an adapter tensor of ``kind``.
+
+    Args:
+        module: Base module, without a LoRA wrapper.
+        kind: Tensor kind from :func:`_normalize_adapter_key`.
+        attr: Attribute name of a ``modules_to_save`` tensor.
+
+    Returns:
+        ``True`` when densor can attach the tensor.
+    """
+    if kind in ("lora_A", "lora_B"):
+        return isinstance(module, (torch.nn.Linear, *_QUANTIZED_LINEAR_TYPES))
+    if kind in ("lora_embedding_A", "lora_embedding_B"):
+        return isinstance(module, (torch.nn.Embedding, *_QUANTIZED_EMBEDDING_TYPES))
+    return attr is not None and hasattr(module, attr)
+
+
 def _infer_base_module_target(
     base_module: torch.nn.Module,
     mod_name: str,
@@ -775,11 +794,15 @@ def load_lora_adapter(
     token: str | bool | None = None,
     use_safetensors: bool | None = None,
     dtype: torch.dtype | str | None = None,
+    key_mapping: Mapping[str, str] | None = None,
+    unused_keys: list[str] | None = None,
 ) -> torch.nn.Module:
     """Attach and stream a PEFT/LoRA adapter directly onto ``model``.
 
     Each adapter's ``lora_A`` and ``lora_B`` tensors are routed to the exact same
     device or pinned worker as the wrapped base layer (including quantized QLoRA layers).
+    Module names get the same renames as the base checkpoint. A warning names the adapter
+    tensors that the model cannot use.
 
     Args:
         model: Loaded base model (on ``densor:0``, heterogeneous devices, or ``cpu``).
@@ -793,13 +816,16 @@ def load_lora_adapter(
         token: Optional HF auth token.
         use_safetensors: Explicit format preference (``True``, ``False``, or ``None``).
         dtype: Optional floating-point dtype cast for adapter weights.
+        key_mapping: Optional ``key_mapping`` argument of ``from_pretrained``.
+        unused_keys: Optional list that receives the names of the adapter tensors without a module.
 
     Returns:
         The modified ``model`` with LoRA adapter layers attached and populated.
 
     Raises:
         FileNotFoundError: If ``adapter_config.json`` or adapter weights are missing.
-        ValueError: If the adapter type is unsupported or has invalid shapes.
+        ValueError: If the adapter type is unsupported or has invalid shapes, or if the model
+            can use no tensor of the adapter.
     """
     from .safetensors_loader import load_safetensors
 
@@ -860,16 +886,40 @@ def load_lora_adapter(
     parsed_entries: list[tuple[str, str, str, str | None]] = []
     module_targets: dict[str, ParsedDeviceTarget] = {}
     module_ranks: dict[str, int] = {}
+    # The patterns in the adapter config use the module names of the adapter.
+    config_names: dict[str, str] = {}
+    unused: list[str] = []
+
+    # The mapping table of transformers has names of base tensors, so rename the weight of each module.
+    base_names: dict[str, str] = {}
+    for rk in raw_keys:
+        cand_mod, kind, _explicit_adp, attr = _normalize_adapter_key(rk)
+        base_names[rk] = f"{cand_mod}.{attr if kind == 'modules_to_save' else 'weight'}"
+    ckpt_names = resolve_checkpoint_names(model, set(base_names.values()), key_mapping=key_mapping)
 
     for rk in raw_keys:
         cand_mod, kind, _explicit_adp, attr = _normalize_adapter_key(rk)
-        if kind not in ("lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B", "modules_to_save"):
+        if kind == "other":
+            unused.append(rk)
             continue
-        mod_name = _resolve_model_module_name(model, cand_mod)
+        mod_name: str | None = None
+        # LoRA factors cannot follow a merge or a split of the base weight.
+        if base_names[rk] not in ckpt_names.converters:
+            new_mod, _, new_attr = ckpt_names.names[base_names[rk]].rpartition(".")
+            mod_name = _resolve_model_module_name(model, new_mod)
+            if mod_name is not None and kind == "modules_to_save":
+                attr = new_attr
         if mod_name is None:
+            mod_name = _resolve_model_module_name(model, cand_mod)
+        if mod_name is None:
+            unused.append(rk)
             continue
         mod = model.get_submodule(mod_name)
         base_mod = mod.base_layer if isinstance(mod, (DensorLoraLinear, DensorLoraEmbedding)) else mod
+        if not _can_adapt(base_mod, kind, attr):
+            unused.append(rk)
+            continue
+        config_names[mod_name] = cand_mod
         target = _infer_base_module_target(base_mod, mod_name, norm_map)
         module_targets[mod_name] = target
         parsed_entries.append((rk, mod_name, kind, attr))
@@ -883,6 +933,20 @@ def load_lora_adapter(
             disk_targets.append(rk)
         else:
             non_densor_targets[rk] = target
+
+    if unused:
+        shown = f"{unused[:10]}{'...' if len(unused) > 10 else ''}"
+        if not parsed_entries:
+            raise ValueError(f"The model can use no tensor of the adapter {adapter_source!r}: {shown}")
+        logger.warning(
+            "The model cannot use %d of %d tensor(s) of the adapter %r: %s",
+            len(unused),
+            len(raw_keys),
+            adapter_source,
+            shown,
+        )
+        if unused_keys is not None:
+            unused_keys.extend(unused)
 
     # Stream adapter weights onto their matching device/worker targets.
     loaded_state: dict[str, torch.Tensor] = {}
@@ -949,23 +1013,20 @@ def load_lora_adapter(
         target = module_targets[mod_name]
         current_mod = model.get_submodule(mod_name)
         if kind == "modules_to_save" and attr is not None:
-            if hasattr(current_mod, attr):
-                setattr(current_mod, attr, torch.nn.Parameter(tensor, requires_grad=False))
+            setattr(current_mod, attr, torch.nn.Parameter(tensor, requires_grad=False))
             continue
 
         if kind in ("lora_A", "lora_B"):
             if not isinstance(current_mod, DensorLoraLinear):
-                if not isinstance(current_mod, (torch.nn.Linear, *_QUANTIZED_LINEAR_TYPES)):
-                    continue
                 wrapper = DensorLoraLinear(current_mod)
                 _replace_submodule(model, mod_name, wrapper)
                 current_mod = wrapper
             if adapter_name not in current_mod.lora_A:
-                rank = module_ranks.get(mod_name, cfg.rank_for(mod_name))
+                rank = module_ranks.get(mod_name, cfg.rank_for(config_names[mod_name]))
                 current_mod.add_adapter(
                     adapter_name,
                     r=rank,
-                    scaling=cfg.scaling_for(mod_name),
+                    scaling=cfg.scaling_for(config_names[mod_name]),
                     dropout=cfg.lora_dropout,
                     fan_in_fan_out=cfg.fan_in_fan_out,
                     device=Backend.META,
@@ -1004,17 +1065,15 @@ def load_lora_adapter(
                 proj.weight = torch.nn.Parameter(tensor, requires_grad=False)
         elif kind in ("lora_embedding_A", "lora_embedding_B"):
             if not isinstance(current_mod, DensorLoraEmbedding):
-                if not isinstance(current_mod, (torch.nn.Embedding, *_QUANTIZED_EMBEDDING_TYPES)):
-                    continue
                 emb_wrapper = DensorLoraEmbedding(current_mod)
                 _replace_submodule(model, mod_name, emb_wrapper)
                 current_mod = emb_wrapper
             if adapter_name not in current_mod.lora_embedding_A:
-                rank = module_ranks.get(mod_name, cfg.rank_for(mod_name))
+                rank = module_ranks.get(mod_name, cfg.rank_for(config_names[mod_name]))
                 current_mod.add_adapter(
                     adapter_name,
                     r=rank,
-                    scaling=cfg.scaling_for(mod_name),
+                    scaling=cfg.scaling_for(config_names[mod_name]),
                     device=Backend.META,
                     dtype=tensor.dtype,
                 )
@@ -1084,6 +1143,7 @@ def load_peft_from_pretrained(
     else:
         model = base_out
         loading_info = None
+    unused_keys: list[str] = []
     load_lora_adapter(
         model,
         adapter_source,
@@ -1096,8 +1156,11 @@ def load_peft_from_pretrained(
         token=token,
         use_safetensors=kwargs.get("use_safetensors"),
         dtype=kwargs.get("dtype") if kwargs.get("dtype") is not None else kwargs.get("torch_dtype"),
+        key_mapping=kwargs.get("key_mapping"),
+        unused_keys=unused_keys,
     )
-    if output_loading_info:
+    if loading_info is not None:
+        loading_info["unexpected_keys"] = [*loading_info["unexpected_keys"], *unused_keys]
         return model, loading_info
     return model
 
