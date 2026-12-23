@@ -255,7 +255,7 @@ A model of 20.8 GB that does not fit on one device, with 10 layers on a Mac M1 P
 
 All tokens are equal before and after. The other results of this section are from small models on CPU workers.
 
-The table is from `transformers` 5.27.1 on two local CPU workers. The models have four layers and random weights. Each batch has four rows of 30 tokens with 0, 3, 6, and 9 padding tokens, and 24 new tokens. That is the prompt and 23 steps. All tokens are equal to plain `transformers` on the CPU: greedy, sampling with top-p, and sampling with logits. The returned logits and caches are equal too.
+The next table is from `transformers` 5.27.1 on two local CPU workers. The models have four layers and random weights. Each batch has four rows of 30 tokens with 0, 3, 6, and 9 padding tokens, and 24 new tokens. That is the prompt and 23 steps. All tokens are equal to plain `transformers` on the CPU: greedy, sampling with top-p, and sampling with logits. The returned logits and caches are equal too.
 
 | Model | Replayed steps, first sampled call | Replayed steps, later call |
 |---|---|---|
