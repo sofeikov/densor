@@ -62,7 +62,13 @@ Operations with two operands and `where` now accept more shapes:
 
 The stored result must have its full shape. So an expanded operand stays expanded when no other operand gives the shape of the result. *Example:* `where(mask, 0.0, -1.5)` with a mask `[1, 1, 12, 12]` that is expanded to `[2, 1, 12, 12]` stores two rows. If the worker stored one row, a read of the whole result would still look right, and a read of the second row would fail.
 
-### 3.4 Errors that this work fixes
+The operand that gives the layout of the result always stays on its worker, also when its type is not the type of the result. The worker converts it. The other operands go to that worker in the request if they are elsewhere. *Example:* `where(x > 0, x, n)` with `x` of shape `[5]` on two workers and an integer `n` of shape `[1, 1]` runs on the worker of `n`.
+
+### 3.4 Types of `out=`
+
+An operation calculates in the common type of its operands, and then writes to `out`. `clamp` with tensor limits follows this rule too. *Example:* `clamp` of the `int64` value `2**33` to the limits 0 and 10 with an `int32` destination gives 10. If PyTorch does not allow the conversion, for example from `float32` to `int64`, the call raises the PyTorch error.
+
+### 3.5 Errors that this work fixes
 
 - `any` over the first dimension of a tensor on several workers joined the results of the workers with `all`. *Example:* `[True, False, False, False].any()` on two workers gave `False`.
 - `batch_norm` in training mode did not update the running mean and variance.
@@ -87,15 +93,17 @@ Two details follow the CPU:
 
 ## 5. Copies and autocast
 
-`copy.deepcopy` of a densor tensor copies the values on the workers. Tensors that share memory share it again after the copy. *Example:* in `copy.deepcopy([table, table[1:4]])`, the new slice is a view of the new table. The function replaces `torch.Tensor.__deepcopy__` for densor tensors only.
+`copy.deepcopy` of a densor tensor copies the values on the workers. Tensors that share memory share it again after the copy. *Example:* in `copy.deepcopy([table, table[1:4]])`, the new slice is a view of the new table. A view with another type, such as `view(torch.int32)`, gets its own memory. The function replaces `torch.Tensor.__deepcopy__` for densor tensors only.
 
 `torch.autocast("densor", dtype=torch.bfloat16)` has three groups of operations:
 
-- Matrix products, convolutions, attention, and recurrent cells use the chosen type.
-- Functions such as `softmax`, `exp`, `log`, `layer_norm`, and the losses use `float32`.
+- Matrix products, convolutions, attention, recurrent cells, and `prelu` use the chosen type.
+- `softmax`, `log_softmax`, `softplus`, `exp`, `expm1`, `log`, `pow`, `reciprocal`, `rsqrt`, layer norm, group norm, and the losses use `float32`.
 - All other operations keep the types of their operands.
 
 *Example:* a `float32` model in this context multiplies its weights in `bfloat16` and calculates the loss in `float32`. The weights and their gradients stay `float32`. A type that is not `bfloat16` or `float16` switches autocast off with a warning.
+
+`torch.autocast("cpu")` has the same rules for products, convolutions, `prelu`, and losses, except for `mv` and `addmv`. densor also has these two, as GPU backends do. A rule belongs to one overload of an operation. *Example:* `nn.Conv1d(8, 4, 3, padding="same")` calls `conv1d.padding`, not `conv1d`, so both names are in the list.
 
 ## 6. Replay with a linear attention cache
 
@@ -114,16 +122,18 @@ The check has no model names. In the first step after the prompt, `densor.genera
 - The gradients of batch norm, group norm, and `upsample_nearest` use the fallback.
 - `index_copy_` accepts a negative index, and PyTorch raises an error.
 - `plan_placement` still gives an error for Nemotron-H, Jamba, LFM2, Qwen3-Next, Zamba2, Granite MoE hybrid, and GPT-Neo. Its test models do not fit these families. `densor.generate` with a `device_map` works.
+- `scaled_dot_product_attention` still fails on several workers when the mask is a view that is split at other rows than the batch. `nn.MultiheadAttention` has such a view for a mask `[batch * heads, L, S]` when it does not use the operation of section 4, for example with gradients enabled and `need_weights=False`. *Example:* two workers split 6 masks as 3 + 3, and a batch of 3 as 2 + 1. The attention handler sends the whole mask to each worker. The operation of section 4 gives the CPU result for this mask.
 - `pickle` of a densor tensor still fails.
 
 ## 8. Verification
 
-1. The new operations give the CPU result without a fallback, on one and two workers: with `NaN`, integers, mixed types, broadcasting, views, `out=`, and in-place writes. The tests also read single elements at the end of the stored data, to find a result with missing rows.
+1. The new operations give the CPU result without a fallback, on one and two workers: with `NaN`, integers, mixed types, broadcasting, views, `out=`, and in-place writes. The tests also read single elements at the end of the stored data, to find a result with missing rows. `where`, `addcmul`, and `addcdiv` also run with operands of different types on different workers.
 2. LSTM, GRU, multi-head attention, and the encoder give the CPU results and gradients.
-3. `densor.judge` has cases for the new operations.
-4. Small models with random weights from `transformers` 5.27.1 give the CPU tokens on two CPU workers, with greedy decoding, with sampling, with prompts of other lengths, and with a batch of two.
+3. Each autocast rule has a case that checks the type of the result. If `torch.autocast("cpu")` has the same rule, the test also compares the type and the values with the CPU.
+4. `densor.judge` has cases for the new operations.
+5. Small models with random weights from `transformers` 5.27.1 give the CPU tokens on two CPU workers, with greedy decoding, with sampling, with prompts of other lengths, and with a batch of two.
 
-Results of check 4, with 16 or 24 new tokens in each call. In all of these calls the tokens are equal to the plain CPU model. The first three rows also ran with `bfloat16` weights.
+Results of check 5, with 16 or 24 new tokens in each call. In all of these calls the tokens are equal to the plain CPU model. The first three rows also ran with `bfloat16` weights.
 
 | Families | Replay before | Replay now |
 |---|---|---|
