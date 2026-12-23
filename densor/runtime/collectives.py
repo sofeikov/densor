@@ -13,6 +13,7 @@ from ..enums import (
     InplaceInitOp,
     ReduceOp,
     RpcCommand,
+    UnaryOp,
 )
 from ..logging_utils import get_logger
 from ..protocol import (
@@ -22,6 +23,7 @@ from ..protocol import (
 )
 from .config import (
     StorageEntry,
+    _is_async_enabled,
     _is_densor,
     _num_elements,
 )
@@ -612,6 +614,152 @@ class _CollectivesOpsMixin(_RuntimeCore):
         return self._wrap_shards(mm_out_shape, a.dtype, out_shards)
 
 
+    def _copy_to_worker(self, src: torch.Tensor, worker_idx: int) -> torch.Tensor:
+        """Copy a densor tensor or view to one worker, directly between workers if possible.
+
+        Args:
+            src: Source densor tensor or view.
+            worker_idx: Destination worker index.
+
+        Returns:
+            New contiguous tensor on ``worker_idx``.
+        """
+        shape = tuple(int(d) for d in src.shape)
+        views = self._resolve_shard_views(src)
+        if views is not None and any(v["view"] is not None for v in views):
+            # Pack the view on its own worker, so that only its elements move.
+            packed = self._handle_to_copy((src, None, None, None, None, None, None))
+            if packed is not None:
+                src, views = packed, self._resolve_shard_views(packed)
+        dst = self._wrap_shards(shape, src.dtype, self._plan_shards(shape, worker_idx=worker_idx))
+        dst_entry = self._get_entry(dst)
+        if views is not None and self._relay_copy(src, dst, views, dst_entry):
+            return dst
+        if views is None or not self._p2p_reshard_copy(src, dst, views, dst_entry):
+            self._scatter_base_cpu(dst_entry, self._gather_cpu_tensor(src).contiguous())
+        return dst
+
+    def _relay_copy(
+        self, src: torch.Tensor, dst: torch.Tensor, src_views: list[dict[str, Any]], dst_entry: StorageEntry
+    ) -> bool:
+        """Queue a copy through the controller, and do not wait for the source worker.
+
+        Args:
+            src: Source densor tensor.
+            dst: New tensor with one shard on another worker.
+            src_views: Resolved source shard views.
+            dst_entry: Storage entry of ``dst``.
+
+        Returns:
+            Whether the copy is in the queues.
+        """
+        whole = len(src_views) == len(dst_entry.shards) == 1 and src_views[0]["view"] is None
+        if not whole or src.numel() == 0 or not _is_async_enabled():
+            return False
+        source, target = src_views[0]["shard"], dst_entry.shards[0]
+        cluster = self._get_cluster()
+        pair = [int(source.worker_idx), int(target.worker_idx)]
+        if self._p2p_ready(pair) is not None and not any(cluster.workers[w].same_machine for w in pair):
+            return False
+        self._note_write(dst_entry)
+        cluster.relay(
+            (source.worker_idx, {"cmd": RpcCommand.GET, "shard_id": source.shard_id}),
+            (
+                target.worker_idx,
+                {
+                    "cmd": RpcCommand.PUT,
+                    "shard_id": target.shard_id,
+                    "shape": list(dst.shape),
+                    "dtype": dst_entry.dtype_name,
+                    "storage_id": dst_entry.storage_id,
+                    "session_id": self.session_id,
+                    "owner_pid": os.getpid(),
+                    "start": target.start,
+                    "end": target.end,
+                },
+            ),
+            dst.numel() * dst.element_size(),
+            op_name=getattr(self._tls, "current_op", None),
+            call_site=getattr(self._tls, "current_call_site", None),
+        )
+        return True
+
+
+    def _part_on_worker(self, part: torch.Tensor, worker_idx: int) -> dict[str, Any]:
+        """Find or make the shard that gives a worker the values of a tensor.
+
+        Args:
+            part: Source tensor (densor or CPU).
+            worker_idx: Worker that needs the values.
+
+        Returns:
+            ``{"shard", "view", "tensor"}``. ``tensor`` must live until the command that reads the shard is queued.
+        """
+        shape = part.shape
+        # A repeated dimension moves once. The worker expands it again.
+        for dim, (size, stride) in enumerate(zip(part.shape, part.stride(), strict=True)):
+            if size > 1 and stride == 0:
+                part = part.narrow(dim, 0, 1)
+        if not _is_densor(part):
+            rows = tuple(int(d) for d in part.shape)
+            cpu, part = part, self._wrap_shards(rows, part.dtype, self._plan_shards(rows, worker_idx=worker_idx))
+            self._scatter_base_cpu(self._get_entry(part), cpu)
+        elif self._shard_on_worker(part, worker_idx) is None:
+            part = self._copy_to_worker(part, worker_idx)
+        part = part.expand(shape)
+        local = self._shard_on_worker(part, worker_idx)
+        assert local is not None
+        return {**local, "tensor": part}
+
+
+    def _write_view(self, src: torch.Tensor, dst: torch.Tensor, entry: StorageEntry) -> bool:
+        """Write into a view on the workers that hold it, and move only the values that they need.
+
+        Args:
+            src: Source tensor (densor or CPU) with the shape of ``dst``.
+            dst: Densor view to write.
+            entry: Storage entry of ``dst``.
+
+        Returns:
+            ``False`` if the elements of ``dst`` overlap, or if one row of ``dst`` is on two workers.
+        """
+        dst_views = self._resolve_shard_views(dst)
+        if dst_views is None or not self._is_non_overlapping_strided(dst):
+            return False
+        if dst.numel() == 0:
+            return True
+        if len(dst_views) > 1 and _is_densor(src) and self._resolve_shard_views(src) is None:
+            # Read a source once if each of its rows is on several workers.
+            src = self._gather_cpu_tensor(src)
+        parts = [
+            self._part_on_worker(src if len(dst_views) == 1 else src[dv["start"] : dv["end"]], int(dv["shard"].worker_idx))
+            for dv in dst_views
+        ]
+        owner_pid = os.getpid()
+        items = [
+            (
+                dv["shard"].worker_idx,
+                {
+                    "cmd": RpcCommand.UNARY,
+                    "op": UnaryOp.CAST,
+                    "in_id": sv["shard"].shard_id,
+                    "in_view": sv["view"],
+                    "out_id": dv["shard"].shard_id,
+                    "out_view": dv["view"],
+                    "inplace": False,
+                    "dtype": dtype_to_name(dst.dtype),
+                    "session_id": self.session_id,
+                    "owner_pid": owner_pid,
+                },
+                b"",
+            )
+            for sv, dv in zip(parts, dst_views, strict=True)
+        ]
+        self._note_write(entry)
+        self._dispatch_rpc(items, fire_and_forget=True)
+        return True
+
+
     def _handle_copy_from(self, src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
         """Execute ``aten::_copy_from`` across CPU and densor tensors.
 
@@ -624,6 +772,8 @@ class _CollectivesOpsMixin(_RuntimeCore):
         """
         src_is_d = _is_densor(src)
         dst_is_d = _is_densor(dst)
+        if dst_is_d and src.shape != dst.shape:
+            src = src.expand(dst.shape)
 
         if src_is_d and not dst_is_d:
             self._flush_cluster()
@@ -637,7 +787,7 @@ class _CollectivesOpsMixin(_RuntimeCore):
             src_cpu = src.detach().to(Backend.CPU)
             if self._is_base_view(dst, dst_entry):
                 self._scatter_base_cpu(dst_entry, src_cpu.to(dtype=dst.dtype))
-            else:
+            elif not self._write_view(src_cpu, dst, dst_entry):
                 base_cpu = self._gather_base_cpu(dst_entry)
                 base_cpu.as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(src_cpu)
                 self._scatter_base_cpu(dst_entry, base_cpu)
@@ -702,6 +852,9 @@ class _CollectivesOpsMixin(_RuntimeCore):
                 and tuple(int(d) for d in src.shape) == dst_entry.base_shape
                 and self._p2p_reshard_copy(src, dst, src_views, dst_entry)
             ):
+                return dst
+
+            if not self._is_base_view(dst, dst_entry) and self._write_view(src, dst, dst_entry):
                 return dst
 
             src_cpu = self._gather_cpu_tensor(src)
@@ -809,20 +962,23 @@ class _CollectivesOpsMixin(_RuntimeCore):
             **kwargs: Extra parameters forwarded in the worker RPC payload.
 
         Returns:
-            Modified tensor ``t``, or ``None`` if ``t`` is a non-base view.
+            Modified tensor ``t``, or ``None`` if the workers cannot write the view ``t``.
         """
-        self._flush_cluster()
         entry = self._get_entry(t)
+        views: list[dict[str, Any]] | None = self._shards_to_views(entry.shards)
         if not self._is_base_view(t, entry):
+            # Random values of a slice come from the generator of the controller.
+            fills = op in (InplaceInitOp.ZERO, InplaceInitOp.FILL)
+            views = self._resolve_shard_views(t) if fills and self._is_non_overlapping_strided(t) else None
+        if views is None:
             return None
         items = [
             (
-                sh.worker_idx,
-                {"cmd": RpcCommand.INPLACE_INIT, "shard_id": sh.shard_id, "op": op, **kwargs},
+                v["shard"].worker_idx,
+                {"cmd": RpcCommand.INPLACE_INIT, "shard_id": v["shard"].shard_id, "view": v["view"], "op": op, **kwargs},
                 b"",
             )
-            for sh in entry.shards
+            for v in views
         ]
         self._dispatch_rpc(items, fire_and_forget=True)
         return t
-

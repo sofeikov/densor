@@ -1807,7 +1807,8 @@ class _WorkerCore:
         if not force_tier1 and self._is_host_tier_locked(out_id) and self.store.fits_in_tier0(self._nbytes(self.shards[out_id])):
             _, promo_stats = self._ensure_in_tier0_locked(out_id, out_protect)
             stats = stats + promo_stats
-        base_out = self.shards[out_id]
+        # A view counts the elements in the normal order. The shard itself is stored again below.
+        base_out = self.shards[out_id].contiguous()
         dst = self._materialize_view(base_out, out_view)
         if dst.dtype in FP8_DTYPES and dst.device.type == Backend.CPU and res.device.type != Backend.CPU:
             res_cast = res.detach().to(device=dst.device).to(dtype=dst.dtype)
