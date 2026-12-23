@@ -165,12 +165,14 @@ class CpuFallbackWritebackTests(unittest.TestCase):
                 arguments=[
                     SimpleNamespace(
                         name="self",
+                        type="Tensor[]",
                         kwarg_only=False,
                         is_out=False,
                         alias_info=SimpleNamespace(is_write=True),
                     ),
                     SimpleNamespace(
                         name="scalar",
+                        type="Scalar",
                         kwarg_only=False,
                         is_out=False,
                         alias_info=None,

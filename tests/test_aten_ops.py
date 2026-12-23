@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from collections.abc import Callable
 from typing import Any
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -113,6 +114,92 @@ class AtenOpsTests(unittest.TestCase):
                 with self.subTest(name):
                     for have, want in zip(_leaves(op(x.to("densor:0"))), _leaves(op(x)), strict=True):
                         torch.testing.assert_close(have, want, rtol=1e-5, atol=1e-6)
+
+    def test_dimension_with_one_element(self) -> None:
+        """A reduced dimension goes away, also if it has one element."""
+        ops: dict[str, _Op] = {
+            "norm": lambda x: x[:, :1, 0, 0].norm(dim=-1),
+            "norm of order 1": lambda x: torch.linalg.vector_norm(x[:, :1, 0, 0], 1, -1),
+            "all": lambda x: torch.linalg.vector_norm(x[0, 0, 0, :1], dim=0),
+            "keep": lambda x: x[:, :1, 0, 0].norm(dim=1, keepdim=True),
+            "median": lambda x: x[:, :1].median(1),
+        }
+        self._check(ops, workers=1)
+
+    def test_python_number_for_a_tensor(self) -> None:
+        """A number keeps the type rules of PyTorch."""
+        ops: dict[str, _Op] = {
+            "remainder": lambda x: torch.fmod(x, 2),
+            "in place": lambda x: x.clone().fmod_(0.7),
+            "half": lambda x: torch.fmod(x.half(), 0.5),
+            "integer": lambda x: torch.fmod((x * 9).int(), 2),
+            "integer and fraction": lambda x: torch.fmod((x * 9).int(), 1.5),
+        }
+        self._check(ops, workers=1)
+
+    def test_other_default_type(self) -> None:
+        """The worker does not decide the type of a result with its own default type."""
+        x = torch.tensor([1, 2, 3])
+        with LocalCluster(num_workers=1, device=Backend.CPU), mock.patch.object(torch, "get_default_dtype", return_value=torch.float64):
+            self.assertEqual(densor.RUNTIME._run_by_name("aten::erf", "", (x.to("densor:0"),)), (False, None))
+            self.assertTrue(densor.RUNTIME._run_by_name("aten::erf", "", (x.float().to("densor:0"),))[0])
+
+    def test_several_destinations(self) -> None:
+        """Results go to all destinations, also if one is a part of another tensor."""
+
+        def _median(d: str) -> list[torch.Tensor]:
+            """Write two results. The second destination is a column."""
+            values, places = torch.zeros(2, device=d), torch.zeros(2, 2, dtype=torch.long, device=d)
+            torch.median(x[:2].to(d), dim=1, out=(values, places[:, 0]))
+            return _leaves([values, places])
+
+        x = torch.randn(4, 6)
+        for workers in (1, 2):
+            with LocalCluster(num_workers=workers, device=Backend.CPU):
+                for have, want in zip(_median("densor:0"), _median("cpu"), strict=True):
+                    torch.testing.assert_close(have, want)
+
+    def test_gradient_of_sign(self) -> None:
+        """PyTorch uses a tensor without data for this gradient."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            x = torch.randn(3, device="densor:0", requires_grad=True)
+            (grad,) = torch.autograd.grad(torch.sgn(x).sum(), x)
+            self.assertEqual(grad.cpu().tolist(), [0, 0, 0])
+
+    def test_replay_knows_the_changed_tensor(self) -> None:
+        """An operation in place that changed nothing in the recorded steps still counts as a change."""
+
+        def _step(x: torch.Tensor, device: str = "densor:0") -> torch.Tensor:
+            """Change the uploaded tensor, read it, and upload the input again."""
+            d = x.to(device, copy=True)
+            F.hardswish(d, inplace=True)
+            d.cpu()
+            return (x.to(device) * 10 + d).cpu()
+
+        x = torch.tensor([4.5, 5.0, 6.0])
+        with LocalCluster(num_workers=1, device=Backend.CPU), densor.StepReplay(_step, max_record=6) as step:
+            for i in range(8):
+                step(x + i)
+            torch.testing.assert_close(step(-x / 3), _step(-x / 3, "cpu"))
+
+    def test_worker_checks_shape_and_type(self) -> None:
+        """A result that differs from the registered tensor is an error."""
+        with LocalCluster(num_workers=1, device=Backend.CPU) as cluster:
+            worker = cluster.workers[0]
+            worker.handle({"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 9001, "shape": [2], "dtype": "float32"}, b"")
+            req = {"cmd": RpcCommand.ATEN, "op": "erf", "overload": "default", "args": [{"input": 0}], "in_ids": [9001], "in_views": [None]}
+            for dtype, shape in (("float64", [2]), ("float32", [2, 1])):
+                with self.subTest(dtype), self.assertRaisesRegex(ValueError, "controller expects"):
+                    worker.handle({**req, "out_ids": [9002], "out_views": [None], "out_types": [dtype], "out_shapes": [shape]}, b"")
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "needs a Mac GPU")
+    def test_double_precision_on_a_mac(self) -> None:
+        """A Mac GPU has no float64, so its worker keeps these tensors in host memory."""
+        x = torch.randn(3, 4, dtype=torch.float64)
+        ops: list[_Op] = [torch.erf, lambda t: t.flip(0), lambda t: t.cumprod(1), torch.linalg.vector_norm]
+        with LocalCluster(num_workers=1, device=Backend.MPS):
+            for op in ops:
+                torch.testing.assert_close(op(x.to("densor:0")).cpu(), op(x))
 
     def test_wrong_arguments_give_the_error_of_pytorch(self) -> None:
         """A wrong argument gives an error at the call, not later."""
