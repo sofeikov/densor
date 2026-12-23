@@ -22,7 +22,30 @@ _MAX_STEPS: int = 1 << 20
 _TRACES: weakref.WeakKeyDictionary[Any, dict[tuple[bool, ...], TraceCache]] = weakref.WeakKeyDictionary()
 # Hooks from these packages do the same operations for each new token.
 _KNOWN_HOOKS: tuple[str, ...] = ("densor.", "transformers.")
-_KNOWN_LAYERS: frozenset[str] = frozenset({"DynamicLayer", "DynamicSlidingWindowLayer"})
+# A linear attention layer updates a state of fixed size in place.
+_KNOWN_LAYERS: frozenset[str] = frozenset(
+    {"DynamicLayer", "DynamicSlidingWindowLayer", "LinearAttentionLayer", "LinearAttentionAndFullAttentionLayer"}
+)
+
+
+def _held_tensors(model: Any) -> dict[tuple[int, str, Any], torch.Tensor]:
+    """Collect the tensors that the modules of a model hold in attributes, lists, or dictionaries.
+
+    Args:
+        model: Model that generates.
+
+    Returns:
+        Tensors by module, attribute name, and position.
+    """
+    held: dict[tuple[int, str, Any], torch.Tensor] = {}
+    for module in model.modules():
+        for name, value in vars(module).items():
+            if isinstance(value, torch.Tensor):
+                held[id(module), name, None] = value
+            elif isinstance(value, (dict, list, tuple)):
+                items = value.items() if isinstance(value, dict) else enumerate(value)
+                held.update({(id(module), name, key): item for key, item in items if isinstance(item, torch.Tensor)})
+    return held
 
 
 def _calls_before_full(cache: Any, length: int) -> int | None:
@@ -181,6 +204,8 @@ class _ModelStep:
         self.input_ids: torch.Tensor = input_ids
         self.kwargs: dict[str, Any] = kwargs
         self.worker_argmax: bool = worker_argmax
+        # Whether a step puts new tensors into the modules. The first step finds it out.
+        self.replaces_state: bool | None = None
         workers = [RUNTIME.get_tensor_worker_idx(p) for p in model.parameters()]
         # When each weight is on one worker, a batch stays whole on the worker of the current layer.
         self.first_worker: int | None = workers[0] if workers and None not in workers else None
@@ -229,9 +254,14 @@ class _ModelStep:
             Same as :meth:`read`.
         """
         self.input_ids = torch.cat([self.input_ids, token], dim=-1)
+        held = _held_tensors(self.model) if self.replaces_state is None else None
         with self._placement():
             inputs = self.model.prepare_inputs_for_generation(self.input_ids, next_sequence_length=1, **self.kwargs)
-            return self.read(self.model(**inputs, return_dict=True))
+            result = self.read(self.model(**inputs, return_dict=True))
+        if held is not None:
+            now = _held_tensors(self.model)
+            self.replaces_state = now.keys() != held.keys() or any(now[key] is not t for key, t in held.items())
+        return result
 
 
 @torch.no_grad()
@@ -295,6 +325,7 @@ def replay_generate(
     traces = _trace_cache(model, model_kwargs["cache"], ids.shape[1])
     model_step = _ModelStep(model, ids, model_kwargs, worker_argmax)
     result = model_step.prefill(config)
+    warned = False
     steps = max(1, limit - ids.shape[1]) if limit is not None else _MAX_STEPS
     with StepReplay(model_step, max_record=_MAX_RECORD, max_steps=steps, max_calls=calls, trace_cache=traces) as step:
         while True:
@@ -319,7 +350,10 @@ def replay_generate(
             unfinished = unfinished & ~stopping_criteria(ids, scores)
             if int(unfinished.max()) == 0:
                 break
-            result = step(tokens[:, None])
+            result = model_step(tokens[:, None]) if model_step.replaces_state else step(tokens[:, None])
+            if model_step.replaces_state and not warned:
+                warned = True
+                logger.warning("Each token runs from Python, because the modules of the model keep a state that is not in the cache")
     if streamer is not None:
         streamer.end()
     sequences = ids.to(input_ids.device)
