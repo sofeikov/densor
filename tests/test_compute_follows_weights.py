@@ -579,7 +579,16 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         rows = torch.where(maskd, scaled, zerod)
         tiled = scaled + maskd
         small = scaled + zerod
-        self.assertEqual([_worker_of(t) for t in (hidden, rows, tiled, small)], [1, 1, 1, 0])
+        wide = torch.where(maskd, scaled.expand(1, 300, 256), zerod.expand(1, 300, 256))
+        self.assertEqual([_worker_of(t) for t in (hidden, rows, tiled, wide, small)], [1, 1, 1, 1, 0])
+        torch.testing.assert_close(wide.cpu(), torch.where(mask, scale, zero))
+        kept = xd + 0
+        self.assertEqual(_worker_of(xd), 0)
+        held = _worker_of(kept)
+        densor.RUNTIME._set_stage(1 - held)
+        torch.add(scaled, maskd, out=kept)
+        self.assertEqual(_worker_of(kept), held)
+        torch.testing.assert_close(kept.cpu(), scale + mask)
         got = (hidden * (1 + rows)).cpu()
         torch.testing.assert_close(got, (x @ weight) * (1 + torch.where(mask, scale, zero)), atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(tiled.cpu(), scale + mask)
