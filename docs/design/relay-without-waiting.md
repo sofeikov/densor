@@ -76,3 +76,15 @@ A writer thread can wait only for a `GET` that was queued before its `PUT`. Each
 3. An error of the source worker reaches the caller once, and the next relay works. A lost source does not degrade the target. A lost idle connection of either worker does not stop the relay.
 4. A recorded step with a relay starts a replay with the right values.
 5. Times for the prompt of a model that does not fit on one device.
+
+## 8. Results
+
+A 20.8 GB model, which does not fit on one device, has 10 layers on a Mac M1 Pro and 30 layers on an RTX 5070 Ti. The controller runs on the machine of the RTX. The link has 35-50 MB/s. "Lookup" is the change that keeps the rows of a table on its worker ([compute follows the weights](compute-follows-weights.md), section 4.4). The values are later calls on two idle machines, and the tokens are equal.
+
+| | Before | With lookup | With lookup and relay |
+|---|---|---|---|
+| Prompt of 1,000 tokens, model call only | 2.66-2.69 s | 2.32-2.37 s | 2.27-2.30 s |
+| Python is free again after | 2.65-2.67 s | 2.32-2.35 s | 0.31-0.36 s |
+| Call with 1,000 + 64 tokens | 8.63-8.69 s | - | 7.91-8.20 s |
+
+The relay itself saves only 0.05-0.1 s here, because the RTX needs almost as long as Python for its layers. The time per token does not change, because replay already runs the steps on the workers.
