@@ -103,7 +103,7 @@ A batch of prompts with different lengths has padding on the left. *Example:* th
 
 `transformers` gives this 2D mask to the model in each step. The model reads its sum in Python, because a mask of ones needs no operation. The sum changes in each step, so the steps do not fit a trace.
 
-A mask with four dimensions, `[B, 1, 1, S]`, is already in the form of the attention scores. `transformers` uses it as it is and reads nothing. So `densor.generate` keeps such a mask on a worker. Each step adds one column to it. The position IDs grow by one in each row, so they come from the controller as before.
+A mask with four dimensions, `[B, 1, 1, S]`, is already in the form of the attention scores. `transformers` uses it as it is and reads nothing. So `densor.generate` keeps such a mask on a worker. Each step adds one column to it. The position IDs also stay on a worker, and each step adds one to them. If they came from the controller, a later call with other padding would not fit the trace. *Example:* the next positions are `[3, 1]` in one call and `[4, 1]` in the next, so only one row moved.
 
 Not each model accepts this mask. *Example:* a model with ALiBi positions computes them from the 2D mask. There is no attribute that tells this for all models. So `densor.generate` compares:
 
@@ -241,7 +241,8 @@ The table is from `transformers` 5.27.1 on two local CPU workers. The models hav
 | Gemma 2 with a full window | 0, normal loop | 0, normal loop |
 | Falcon with ALiBi, BLOOM | 0, no 4D mask | 0, no 4D mask |
 
-- The numbers are the same without padding. Llama, Gemma 2, GPT-2, OPT, Falcon, and Mixtral were also tested with `attn_implementation="eager"`, and Llama, GPT-2, and Mixtral in `bfloat16`.
+- Later calls with other lengths and other padding also record one step. This was tested with Llama and with Qwen2-VL, which has three positions for each token.
+- The numbers are the same without padding, except GPT-2 with 19 steps in the later call. Llama, Gemma 2, GPT-2, OPT, Falcon, and Mixtral were also tested with `attn_implementation="eager"`, and Llama, GPT-2, and Mixtral in `bfloat16`.
 - Greedy decoding of a random model often repeats tokens. Such steps are ambiguous (section 3), so fewer steps replay. *Example:* GPT-2 with padding replays 6 of 23 greedy steps, and Falcon replays none, with or without padding.
 - GPT-2 with a padding token that sampling chooses: the call stopped with `ReplayError` before. Now it restarts one or two times in 60 tokens and replays 47 to 51 of 59 steps. The tokens and the next random number are equal to the CPU.
 - Three chat turns with 8 new tokens each: Llama replays 15 of 21 steps with one cache, and gives the tokens and the cache of the CPU. The same is true for a batch, for padding, and when only the new tokens are the input.
