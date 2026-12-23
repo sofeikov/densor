@@ -235,6 +235,19 @@ Before, the planner gave an error for the three models with a window, on two wor
 
 Mixtral and Qwen3-MoE gave an error before the choice of experts stayed on the worker ([replay for mixture-of-experts models](moe-replay.md)). That document also lists other families with experts. The planner uses the `experts_implementation` of the configuration that it gets.
 
+These families have layers of different kinds. Small versions of them get a plan, with a configuration and with a model: Jamba, Bamba, Zamba2, Nemotron-H, Granite hybrid, LFM2, LFM2-MoE, Qwen3-Next, and OLMo-hybrid.
+
+For some models the planner runs the layers, but replay stops because an operation reads data on the controller. This is a gap of the runtime, and not of the planner:
+
+| Family | Operation that stops replay |
+|---|---|
+| DeepSeek-V3 | copy into a slice of a tensor |
+| Qwen3.5 | copy into a slice of a tensor, and a value of the position that Python reads |
+| Gemma 3n | copy into a slice, `repeat`, and `stack` |
+| Gemma 4 | the embedding reads its token numbers on the controller |
+| GPT-Neo | `where` with a mask that needs broadcasting |
+| RecurrentGemma | `baddbmm` |
+
 These assumptions remain:
 
 - **One list of layers.** The planner divides one list. *Example:* an encoder-decoder model has two lists, and the smaller one stays in the first stage as one block.

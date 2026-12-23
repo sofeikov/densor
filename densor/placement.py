@@ -1996,7 +1996,8 @@ def measure_placement(
             _drop_locals(exc)
             if isinstance(exc, (OSError, MemoryError, _NoSpaceError)):
                 raise
-            reason = str(exc).rstrip(".") or type(exc).__name__
+            # The text of some errors is only a key, or is empty.
+            reason = str(exc).rstrip(".") if type(exc) is RuntimeError else f"{type(exc).__name__}: {exc}".rstrip(".")
             raise RuntimeError(f"The planner cannot measure {type(full).__name__}: {reason}. {_USE_A_MAP}") from exc
         finally:
             del test

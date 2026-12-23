@@ -1222,6 +1222,15 @@ class PlacementMeasurementTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a densor worker"):
                 densor.plan_placement(model, max_memory={"cuda:0": "1GiB"})
 
+    def test_a_model_that_cannot_run_is_an_error(self) -> None:
+        """The error names the model and the reason, also when the text of the reason is only a key."""
+        with (
+            LocalCluster(num_workers=1, device=Backend.CPU),
+            mock.patch("densor.placement._time_steps", side_effect=KeyError("full_attention")),
+            self.assertRaisesRegex(RuntimeError, "cannot measure _TinyLM: KeyError: 'full_attention'. Give a device_map"),
+        ):
+            densor.measure_placement(_TinyLM(layers=2), max_tokens=8)
+
     def test_a_model_without_replay_is_an_error_and_frees_its_memory(self) -> None:
         """The reason of the replay reaches the caller."""
         with (
