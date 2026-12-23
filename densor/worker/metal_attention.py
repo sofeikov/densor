@@ -123,6 +123,7 @@ _MASKS: dict[torch.dtype | None, str] = {
     torch.bool: "#define MASK uchar\n#define BIAS(value) ((value) ? 0.0f : -INFINITY)\n",
     torch.bfloat16: "#define MASK ushort\n#define BIAS(value) load(value)\n",
     torch.float16: "#define MASK ushort\n#define BIAS(value) load(value)\n",
+    torch.float32: "#define MASK float\n#define BIAS(value) (value)\n",
 }
 
 
@@ -132,7 +133,7 @@ def _library(dtype: torch.dtype, mask: torch.dtype | None) -> Any | None:
 
     Args:
         dtype: ``bfloat16`` or ``float16``.
-        mask: ``bool`` or ``dtype``, or ``None`` for attention without a mask.
+        mask: ``bool``, ``float32``, or ``dtype``, or ``None`` for attention without a mask.
 
     Returns:
         Compiled Metal library, or ``None`` if this PyTorch or this device cannot run the kernel.
@@ -163,7 +164,7 @@ def metal_attention(
         q: Query tensor ``[B, H, L, D]`` or ``[H, L, D]``.
         k: Key tensor with ``G`` heads. ``G`` divides ``H``.
         v: Value tensor with the heads of ``k``.
-        mask: Optional boolean mask, or additive mask with the type of ``q``. It broadcasts to the scores.
+        mask: Optional boolean mask, or additive mask in ``float32`` or the type of ``q``. It broadcasts to the scores.
         scale: Optional factor for the scores.
 
     Returns:
@@ -192,7 +193,7 @@ def metal_attention(
         return None
     steps = (0, 0, 0, 0)
     if mask is not None:
-        if mask.device != q.device or mask.dtype not in (torch.bool, q.dtype) or mask.numel() == 0:
+        if mask.device != q.device or mask.dtype not in (torch.bool, torch.float32, q.dtype) or mask.numel() == 0:
             return None
         try:
             mask = mask.expand(batch, heads, count, keys)

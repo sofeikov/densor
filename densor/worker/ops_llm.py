@@ -382,7 +382,8 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                     # The kernels of PyTorch need a copy of shared keys for more than eight joined queries.
                     copies = share > 1 and _MPS_VECTOR_QUERIES < share * q.shape[-2] and q.shape[-2] <= _MPS_SHARED_QUERIES
                     if (many_keys or copies) and not is_causal:
-                        bias = mask if mask is None or mask.dtype == torch.bool else mask.to(q.dtype)
+                        # A mask in 16 bits can get infinite values, and a query without a finite score gives NaN.
+                        bias = mask if mask is None or mask.dtype in (torch.bool, q.dtype) else mask.float()
                         found = metal_attention(q, k, v, bias, scale=scale)
                         if found is not None:
                             return found
@@ -393,7 +394,11 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                 factor = None
                 if mask is not None and mask.dtype != torch.bool:
                     # The kernel stops the process if the mask has another type than the queries.
-                    additive = mask.to(q.dtype)
+                    additive = mask
+                    if mask.dtype != q.dtype:
+                        # A finite value stays finite, because a query without a finite score gives NaN.
+                        limit = torch.finfo(q.dtype).max
+                        additive = torch.where(mask.isinf(), mask, mask.clamp(-limit, limit)).to(q.dtype)
             shares = enable_gqa and queries.ndim >= 3 and queries.shape[-3] != keys.shape[-3]
             try:
                 # More joined queries would use another kernel, which is less exact in 16 bits.

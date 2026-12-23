@@ -29,6 +29,8 @@ _MAX_COPY_DIMS: int = 4
 _MAX_COPY: int = 1 << 20
 _MAX_CAT: int = 1 << 22
 _MAX_MEAN_WIDTH: int = 8192
+# Each row uses a full threadgroup, so many short rows are slow, and 2**32 threads or more give wrong values.
+_MAX_MEAN_ROWS: int = 4096
 
 _TYPES: dict[torch.dtype, tuple[str, str]] = {
     torch.bfloat16: ("ushort", "b"),
@@ -417,7 +419,7 @@ def metal_mean(x: torch.Tensor, *, keepdim: bool) -> torch.Tensor | None:
     """
     if x.device.type != Backend.MPS or x.dtype not in _TYPES or x.ndim == 0 or x.numel() == 0 or not x.is_contiguous():
         return None
-    if x.shape[-1] > _MAX_MEAN_WIDTH:
+    if x.shape[-1] > _MAX_MEAN_WIDTH or x.numel() // x.shape[-1] > _MAX_MEAN_ROWS:
         return None
     library = _mean_library(x.dtype)
     if library is None:

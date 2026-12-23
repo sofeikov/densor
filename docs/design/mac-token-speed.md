@@ -41,7 +41,7 @@ A local test repeats one step of 10 such layers (hidden size 3,584, 28 query hea
 - `metal_mean` calculates the mean of the last dimension.
 - The square `pow(x, 2)` becomes `x * x`, for which PyTorch has a Metal kernel.
 
-The normal commands and the replayed commands use them. Each function returns `None` for a tensor that it does not support, and then PyTorch does the work. Large tensors also go to PyTorch, because its graphs are faster there: more than 1 million values for a copy, more than 4 million for a join, and more than 8,192 values in a row for a mean.
+The normal commands and the replayed commands use them. Each function returns `None` for a tensor that it does not support, and then PyTorch does the work. Large tensors also go to PyTorch, because its graphs are faster there: more than 1 million values for a copy, more than 4 million for a join, and more than 8,192 values in a row or more than 4,096 rows for a mean.
 
 ### 3.2 Products of few rows
 
@@ -67,6 +67,7 @@ This helps also a step that checks several guessed tokens at the same time.
 - A tensor without values, an integer cast, a complex tensor, and a view with more than four separate dimensions go to PyTorch.
 - `beta = 0` ignores the bias, also if it has a NaN.
 - A query without any allowed key gives NaN, as in PyTorch.
+- An additive mask with another type than the queries becomes `float32`. *Example:* the smallest `float32` value would become minus infinity in `bfloat16`, and a query that has it for all keys would give NaN.
 - A NaN keeps its meaning in a cast, but not its bits.
 - A PyTorch version without `torch.mps.compile_shader`, or a GPU with another SIMD width, uses the kernels of PyTorch.
 

@@ -81,6 +81,8 @@ class MetalKernelTests(unittest.TestCase):
                 self.assertEqual((found.dtype, found.shape), (dtype, (3, 2, 1) if keepdim else (3, 2)))
                 torch.testing.assert_close(found.cpu().double().view(3, 2), exact, rtol=torch.finfo(dtype).eps, atol=1e-6)
         self.assertIsNone(metal_ops.metal_mean(torch.randn(4, 5, device="mps").t(), keepdim=True))
+        self.assertIsNone(metal_ops.metal_mean(torch.zeros(4097, 1, device="mps"), keepdim=True))
+        self.assertIsNone(metal_ops.metal_mean(torch.zeros(1, 8193, device="mps"), keepdim=True))
 
     def test_product(self) -> None:
         """Products of few rows are exact up to the rounding of the type, with each kind of bias."""
@@ -125,6 +127,7 @@ class MetalKernelTests(unittest.TestCase):
             low = torch.finfo(dtype).min
             masks = [keep, keep[0, 0], keep[:, :1], keep[:, :1, :1], torch.randn(count, keys).to(dtype)]
             masks += [torch.zeros(batch, 1, count, keys).to(dtype).masked_fill(~keep[:, :1], low)]
+            masks += [torch.randn(count, keys) + 1000, torch.full((count, keys), torch.finfo(torch.float32).min)]
             wide_k, wide_v = (t.double().repeat_interleave(heads // groups, 1) for t in (k, v))
             for mask in masks:
                 bias = mask if mask.dtype == torch.bool else mask.double()
@@ -136,7 +139,8 @@ class MetalKernelTests(unittest.TestCase):
         nothing = metal_attention(q.to("mps"), k.to("mps"), v.to("mps"), torch.zeros(keys, dtype=torch.bool, device="mps"))
         assert nothing is not None
         self.assertTrue(bool(nothing.isnan().all()))
-        self.assertIsNone(metal_attention(q.to("mps"), k.to("mps"), v.to("mps"), torch.zeros(keys, device="mps")))
+        other = torch.zeros(keys, dtype=torch.bfloat16, device="mps")
+        self.assertIsNone(metal_attention(q.to("mps"), k.to("mps"), v.to("mps"), other))
 
 
 @unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
@@ -185,6 +189,22 @@ class MetalWorkerTests(unittest.TestCase):
             torch.testing.assert_close(one, other, rtol=0.03, atol=0.03)
         for name, spy in spies.items():
             self.assertGreaterEqual(spy.call_count, 10, name)
+
+    def test_a_wide_mask_keeps_its_values(self) -> None:
+        """An additive mask in ``float32`` stays finite, also if a query may use no key."""
+        low = torch.finfo(torch.float32).min
+        with LocalCluster(num_workers=1, device="mps"):
+            for keys, dtype in itertools.product((100, 1100), _TYPES[:2]):
+                q, k = torch.randn(1, 4, 2, 32).to(dtype), torch.randn(1, 4, keys, 32).to(dtype)
+                # The kernels of PyTorch round the mask, but the Metal kernel for many keys does not.
+                bias = torch.zeros(keys) if keys < 1024 else 1000 + torch.arange(keys) / 100
+                bias[0] = -float("inf")
+                mask = torch.stack((torch.full((keys,), low), bias))
+                expected = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), k.float(), attn_mask=mask)
+                placed = [t.to("densor:0") for t in (q, k, k, mask)]
+                found = torch.nn.functional.scaled_dot_product_attention(*placed[:3], attn_mask=placed[3]).cpu()
+                with self.subTest(keys=keys, dtype=dtype):
+                    torch.testing.assert_close(found.float(), expected, rtol=0.02, atol=0.02)
 
     def test_shared_keys_with_a_mask_are_not_copied(self) -> None:
         """Several queries with a mask and shared key heads use the Metal kernel."""
