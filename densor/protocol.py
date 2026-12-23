@@ -43,6 +43,8 @@ DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "bool": torch.bool,
     "float8_e4m3fn": torch.float8_e4m3fn,
     "float8_e5m2": torch.float8_e5m2,
+    "complex64": torch.complex64,
+    "complex128": torch.complex128,
 }
 
 NAME_BY_DTYPE: dict[torch.dtype, str] = {
@@ -58,6 +60,8 @@ NAME_BY_DTYPE: dict[torch.dtype, str] = {
     torch.bool: "bool",
     torch.float8_e4m3fn: "float8_e4m3fn",
     torch.float8_e5m2: "float8_e5m2",
+    torch.complex64: "complex64",
+    torch.complex128: "complex128",
 }
 
 FP8_DTYPES: frozenset[torch.dtype] = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
@@ -144,10 +148,11 @@ def memory_order(view: Mapping[str, Any], shape: Sequence[int]) -> tuple[int, ..
         shape: Shape of the shard.
 
     Returns:
-        Order of the dimensions, or ``None`` if the view does not reach each element of the shard once.
+        Order of the dimensions, or ``None`` if the view does not reach each element of the shard once, or if
+        it has another number type than the shard.
     """
     dims, strides = view["shape"], view.get("stride")
-    if strides is None or view.get("offset"):
+    if strides is None or view.get("offset") or view.get("dtype") is not None:
         return None
     order = tuple(sorted(range(len(dims)), key=lambda d: -strides[d]))
     size = 1
@@ -157,6 +162,27 @@ def memory_order(view: Mapping[str, Any], shape: Sequence[int]) -> tuple[int, ..
                 return None
             size *= dims[d]
     return order if size == math.prod(shape) else None
+
+
+def cast_storage(base: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Read the bytes of a contiguous tensor as another number type.
+
+    The size and the strides of a view with this type then count from the start of the result. *Example:* 11
+    values of ``float32`` become 5 values of ``complex64``, and the last 4 bytes belong to no value.
+
+    Args:
+        base: Contiguous tensor.
+        dtype: Number type of the result.
+
+    Returns:
+        Tensor with one dimension that shares the data of ``base``, or ``base`` if the type is the same.
+    """
+    if base.dtype == dtype:
+        return base
+    flat = base.reshape(-1)
+    size, wanted = flat.element_size(), dtype.itemsize
+    used = flat.numel() * size // wanted * wanted // size
+    return flat[:used].view(dtype)
 
 
 def pack_tensor(tensor: torch.Tensor) -> bytes:

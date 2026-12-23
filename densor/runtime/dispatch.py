@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from ..aten_ops import numbers_to_tensors
 from ..client import capture_call_site, is_debug_enabled
 from ..enums import (
     Backend,
@@ -22,10 +23,12 @@ from ..enums import (
 )
 from ..logging_utils import ensure_logging, get_logger
 from ..protocol import (
+    cast_storage,
     dtype_to_name,
+    normalize_dtype,
 )
 from ..sync_barriers import is_data_dependent_op
-from .alignment import _AlignmentMixin
+from .alignment import _AlignmentMixin, _written_args
 from .config import (
     StrictFallbackError,
     _collect_written_pairs,
@@ -33,12 +36,85 @@ from .config import (
     _map_nested,
     _summarize_tensor_meta,
 )
-from .ops_composite import _CompositeOpsMixin
+from .ops_aten import _AtenOpsMixin
 
 logger = get_logger(__name__)
 
 
-class DensorRuntime(_AlignmentMixin, _CompositeOpsMixin):
+# These operations copy or join elements of any number type.
+_COMPLEX_READY_OPS: frozenset[str] = frozenset(
+    f"aten::{name}" for name in ("_copy_from", "copy_", "_copy_from_and_resize", "_to_copy", "_local_scalar_dense", "zero_", "cat", "index", "index_select")
+)
+
+
+def _has_special(args: Any) -> bool:
+    """Tell if a tensor in the arguments has complex numbers or the lazy minus sign of PyTorch.
+
+    Args:
+        args: Arguments of an operation.
+
+    Returns:
+        ``True`` if there is such a tensor.
+    """
+    for arg in args:
+        if isinstance(arg, torch.Tensor):
+            if arg.is_complex() or arg.is_neg():
+                return True
+        elif isinstance(arg, list | tuple) and arg and isinstance(arg[0], torch.Tensor) and _has_special(arg):
+            return True
+    return False
+
+
+def _copy_with_values(src: torch.Tensor, dst: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Resolve the lazy conjugation and the lazy minus sign of both sides of a copy.
+
+    ``x.conj()`` shares the data of ``x`` and only sets a mark, which a worker does not know. PyTorch resolves
+    the marks of all other operations with such a copy.
+
+    Args:
+        src: Source of the copy.
+        dst: Destination of the copy.
+
+    Returns:
+        Source and destination without marks. A mark of the destination moves to the source.
+    """
+    if dst.is_conj():
+        src, dst = src.conj(), dst.conj()
+    if dst.is_neg():
+        src, dst = torch._neg_view(src), torch._neg_view(dst)
+    if src.is_neg():
+        src = torch.neg(torch._neg_view(src))
+    if src.is_conj():
+        src = torch.conj_physical(src.conj())
+    return src, dst
+
+
+def _with_values(op_name: str, overload_name: str, args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Resolve the lazy marks of the input. PyTorch leaves them to the backend for matrix products.
+
+    Args:
+        op_name: Qualified ATen operator name.
+        overload_name: Overload name string.
+        args: Boxed operator arguments.
+
+    Returns:
+        Arguments without marks.
+
+    Raises:
+        NotImplementedError: If the operation writes to a tensor with a mark.
+    """
+
+    def _resolve(t: torch.Tensor) -> torch.Tensor:
+        """Return the values of one tensor."""
+        return _copy_with_values(t, t.new_empty(0))[0] if t.is_conj() or t.is_neg() else t
+
+    for idx, _is_out in _written_args(op_name, overload_name or "default"):
+        if idx < len(args) and isinstance(args[idx], torch.Tensor) and (args[idx].is_conj() or args[idx].is_neg()):
+            raise NotImplementedError(f"{op_name} cannot write to a conjugated view on densor")
+    return _map_nested(args, _resolve)
+
+
+class DensorRuntime(_AlignmentMixin, _AtenOpsMixin):
     """Distributed PrivateUse1 runtime orchestrating sharded execution across workers."""
 
     def run_registered_native_op(
@@ -195,8 +271,18 @@ class DensorRuntime(_AlignmentMixin, _CompositeOpsMixin):
             if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
                 self._flush_cluster()
                 self._note_data_dependent_op(op_name)
+            # unfold makes a view, which keeps the lazy marks and shares the data.
+            special = _has_special(args) and op_name != "aten::unfold"
+            if special and op_name in ("aten::_copy_from", "aten::_copy_from_and_resize"):
+                args = (*_copy_with_values(args[0], args[1]), *args[2:])
+            elif special:
+                args = _with_values(op_name, overload_name, args)
             aligned = self._align_operands(op_name, overload_name, args)
-            handled, res = self._dispatch_native(op_name, overload_name, aligned)
+            # The commands for one operation expect real numbers.
+            skip = special and op_name not in _COMPLEX_READY_OPS
+            handled, res = (False, None) if skip else self._dispatch_native(op_name, overload_name, aligned)
+            if not handled:
+                handled, res = self._run_by_name(op_name, overload_name, aligned, has_complex=special)
             if handled:
                 out = res
                 if profilers:
@@ -274,6 +360,10 @@ class DensorRuntime(_AlignmentMixin, _CompositeOpsMixin):
             return True, self._handle_copy_from(args[0], args[1])
         if op_name == "aten::copy_":
             return True, self._handle_copy_from(args[1], args[0])
+
+        if op_name == "aten::_efficientzerotensor":
+            # PyTorch uses this tensor without data in gradients. A copy of it to densor would call this again.
+            return True, torch.zeros(tuple(args[0]), dtype=None if args[1] is None else normalize_dtype(args[1]), device=f"{Backend.DENSOR}:0")
 
         if op_name == "aten::_copy_from_and_resize":
             src, dst = args[0], args[1]
@@ -1037,7 +1127,8 @@ class DensorRuntime(_AlignmentMixin, _CompositeOpsMixin):
             base_cpu = self._gather_base_cpu(dst_entry)
             if stats_out is not None:
                 stats_out["gather_bytes"] += base_cpu.numel() * base_cpu.element_size()
-            base_cpu.as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(cpu_val)
+            part = cast_storage(base_cpu, dst.dtype)
+            part.as_strided(tuple(dst.size()), tuple(dst.stride()), int(dst.storage_offset())).copy_(cpu_val)
             if stats_out is not None:
                 stats_out["scatter_bytes"] += base_cpu.numel() * base_cpu.element_size()
             self._scatter_base_cpu(dst_entry, base_cpu)
@@ -1092,11 +1183,12 @@ class DensorRuntime(_AlignmentMixin, _CompositeOpsMixin):
             if self._is_base_view(t, entry):
                 cpu_t = torch.ops.aten.alias(base_cpu) if was_cached else base_cpu
             else:
-                view_base = base_cpu.view(t.dtype) if dtype_to_name(t.dtype) != entry.dtype_name else base_cpu
+                view_base = cast_storage(base_cpu, t.dtype)
                 cpu_t = view_base.as_strided(tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
             tensor_cache[tid] = cpu_t
             return cpu_t
 
+        args = numbers_to_tensors(cpu_fn._schema, args)
         cpu_args = _map_nested(args, lambda t: _to_cpu(t) if _is_densor(t) else t)
 
         schema = cpu_fn._schema

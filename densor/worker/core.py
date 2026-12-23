@@ -29,6 +29,7 @@ from ..enums import (
 from ..logging_utils import get_logger
 from ..protocol import (
     FP8_DTYPES,
+    cast_storage,
     dtype_to_name,
     name_to_dtype,
     unpack_tensor,
@@ -1626,6 +1627,9 @@ class _WorkerCore:
         stride = view_spec.get("stride")
         offset = int(view_spec.get("offset", 0))
         src = base if base.is_contiguous() else base.contiguous()
+        if view_spec.get("dtype") is not None:
+            # The view reads the bytes as another number type. Its offset and strides count its own elements.
+            src = cast_storage(src, name_to_dtype(str(view_spec["dtype"])))
         if stride is None:
             if offset == 0:
                 return src.reshape(shape)
