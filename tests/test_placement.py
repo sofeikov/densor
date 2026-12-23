@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import itertools
 import random
+import statistics
 import tempfile
 import unittest
 from dataclasses import replace
@@ -36,6 +37,8 @@ from densor.placement import (
     solve_worker_costs,
 )
 from densor.replay import StepReplay, TraceMismatchError
+from densor.worker import DensorWorker
+from densor.worker.host_memory import HostMemoryError
 from densor.worker.store import ByteCountedTier
 
 _VOCAB = 53
@@ -341,6 +344,10 @@ class _PairLayer(_Layer):
             New hidden state, and ``None`` for the attention weights.
         """
         return super().forward(x, cache), None
+
+
+class _OtherLayer(_Layer):
+    """Attention layer of another class, which makes it another kind."""
 
 
 class _MixedLM(_TinyLM):
@@ -663,7 +670,8 @@ class PlacementSearchTests(unittest.TestCase):
         model.config.sliding_window = 16
         blocks = model_blocks(model)
         self.assertEqual(blocks.layer_windows, (16, None, 16))
-        costs = PlacementCosts(blocks, (WorkerCosts(0, "w", 0, 0.0, 0.0, 0.0, 0.0, layer_token_ms=1.0),), 1, cache_token_bytes=1)
+        worker = WorkerCosts(0, "w", 0, 0.0, 0.0, 0.0, 0.0, layer_token_ms=1.0)
+        costs = PlacementCosts(blocks, (worker,), blocks.layer_bytes[0], cache_token_bytes=1)
         none, long = (costs.predict([(0, 3)], max_tokens=n) for n in (0, 1000))
         self.assertEqual(long.stages[0].used_bytes - none.stages[0].used_bytes, 16 + 1000 + 16)
         # The mean time is the time at the mean length of 500 tokens.
@@ -771,24 +779,26 @@ class PlacementSearchTests(unittest.TestCase):
             [[i for i in range(40) if i % 4], list(range(0, 40, 4))],
             [[i for i in range(39) if i % 4], list(range(0, 39, 4)), [39]],
         ]
-        for count, pools in itertools.product((1, 2, 3), cases):
+        # The time of a stage grows only together with the time of the most common kind.
+        growths = (((0.001, 0.0, 0.01), 0.004), ((0.0, 0.002, 0.01), 0.0))
+        for count, pools, (growth, stage_token_ms) in itertools.product((1, 2, 3), cases, growths):
             kinds = len(pools)
-            layer_ms, token_ms = (0.5, 4.0, 9.0)[:kinds], (0.001, 0.0, 0.01)[:kinds]
+            layer_ms, token_ms = (0.5, 4.0, 9.0)[:kinds], growth[:kinds]
             samples: list[StageSample] = []
             prompts: list[PromptSample] = []
             for split in placement._probe_models(pools, [dict.fromkeys(range(count), (2, 6))] * kinds):
                 for pos, stage in enumerate(split):
-                    amounts = [len(stage.layers) - sum(stage.other_kinds), *stage.other_kinds]
+                    amounts = [len(set(stage.layers) & set(pool)) for pool in pools]
                     last = pos == len(split) - 1
                     grows = any(amounts[k] and token_ms[k] for s in split for k, _ in enumerate(amounts))
                     for tokens in (16, 1000) if grows else (16,):
-                        run_ms = 2.0 + 3.0 * last * (count > 1) + 0.004 * tokens
+                        run_ms = 2.0 + 3.0 * last * (count > 1) + stage_token_ms * tokens
                         run_ms += sum(n * (a + b * tokens) for n, a, b in zip(amounts, layer_ms, token_ms, strict=True))
-                        samples.append(StageSample(stage.worker, len(stage.layers), last, run_ms, 1.0, tokens, 0, stage.other_kinds))
+                        samples.append(StageSample(stage.worker, amounts[0], last, run_ms, 1.0, tokens, 0, tuple(amounts[1:])))
                     prompt_ms = 7.0 + 5.0 * last * (count > 1) + sum(n * 10 * a for n, a in zip(amounts, layer_ms, strict=True))
-                    prompts.append(PromptSample(stage.worker, len(stage.layers), last, prompt_ms, 1.0, other_kinds=stage.other_kinds))
+                    prompts.append(PromptSample(stage.worker, amounts[0], last, prompt_ms, 1.0, other_layers=tuple(amounts[1:])))
             for worker in range(count):
-                with self.subTest(workers=count, pools=pools, worker=worker):
+                with self.subTest(workers=count, pools=pools, worker=worker, growth=growth):
                     empty = WorkerCosts(worker, "w", 7, 0.0, 0.0, 0.0, 0.0)
                     found = solve_worker_costs(empty, [s for s in samples if s.worker == worker], 0)
                     times = (found.layer_ms, *found.other_layer_ms, found.layer_token_ms, *found.other_layer_token_ms)
@@ -797,6 +807,52 @@ class PlacementSearchTests(unittest.TestCase):
                     prompt = solve_prompt_costs([s for s in prompts if s.worker == worker])
                     for a, b in zip((prompt.layer_ms, *prompt.other_layer_ms), layer_ms, strict=True):
                         self.assertAlmostEqual(a, 10 * b, places=5)
+
+    def test_growth_of_a_rare_kind_belongs_to_its_layers(self) -> None:
+        """A stage without attention layers does not get a part of their growth."""
+        # Layers with a state, and one stage of two attention layers with a short and with a long cache.
+        shapes = [(2, 0, False, 16), (6, 0, True, 16), (6, 0, False, 16), (0, 2, False, 16), (0, 2, False, 2000)]
+        samples = [
+            StageSample(0, a, head, 1.0 + a + 4.0 * b + 0.002 * b * n + 2.0 * head, 0.0, n, 0, (b,)) for a, b, head, n in shapes
+        ]
+        found = solve_worker_costs(WorkerCosts(0, "w", 7, 0.0, 0.0, 0.0, 0.0), samples, 0)
+        self.assertAlmostEqual(found.other_layer_token_ms[0], 0.002, places=8)
+        self.assertEqual((found.stage_token_ms, found.layer_token_ms), (0.0, 0.0))
+        self.assertAlmostEqual(found.stage_ms, 1.0, places=6)
+
+    def test_layers_with_different_sizes_in_one_kind(self) -> None:
+        """The plan finds the times of layers when each time is in proportion to the bytes."""
+        rng = random.Random(1)
+        sizes = tuple(rng.randrange(500, 1500) for _ in range(32))
+        kinds = tuple(int(idx % 5 == 4) for idx in range(32))
+        for layer_kinds in ((), kinds):
+            blocks = ModelBlocks((), tuple(f"l.{i}" for i in range(32)), (), 0, sizes, 0, layer_kinds=layer_kinds)
+            each = layer_kinds or (0,) * 32
+            means = [round(statistics.fmean(s for s, k in zip(sizes, each, strict=True) if k == kind)) for kind in range(max(each) + 1)]
+            samples: list[StageSample] = []
+            for split in placement._probe_models(placement._probe_pools(blocks, 2), [{0: (2, 6), 1: (2, 6)}] * len(means)):
+                for pos, stage in enumerate(split):
+                    first, *others = placement._count_layers(blocks, means, stage.layers)
+                    for tokens in (16, 1000):
+                        run_ms = 1.0 + 2.0 * pos + sum(sizes[i] * (1 + 9 * each[i]) * (3e-3 + 1e-6 * tokens) for i in stage.layers)
+                        samples.append(StageSample(stage.worker, first, pos == 1, run_ms, 0.0, tokens, 0, tuple(others)))
+            workers = tuple(
+                solve_worker_costs(WorkerCosts(w, f"w{w}", 7, 0.0, 0.0, 0.0, 0.0), [s for s in samples if s.worker == w], 0) for w in (0, 1)
+            )
+            costs = PlacementCosts(blocks, workers, means[0], 0, other_kinds=tuple(LayerKind(size, 0) for size in means[1:]))
+            for count in (3, 16, 30):
+                with self.subTest(kinds=len(means), count=count):
+                    # The mean time from 0 to 1,000 tokens is the time at 500 tokens.
+                    expected = 2 * 1.0 + 2.0 + sum(size * (1 + 9 * kind) * 3.5e-3 for size, kind in zip(sizes, each, strict=True))
+                    self.assertAlmostEqual(costs.predict([(0, count), (1, 32 - count)], max_tokens=1000).step_ms, expected, places=4)
+
+    def test_kinds_with_different_cache_lengths(self) -> None:
+        """The memory of a step covers each sample, also when one kind has a shorter long cache."""
+        shapes = [(2, 0, 16, 40), (2, 0, 2000, 4000), (6, 0, 16, 40), (6, 0, 2000, 4000), (0, 2, 20, 900)]
+        samples = [StageSample(0, a, False, 1.0, 0.0, n, size, (b,)) for a, b, n, size in shapes]
+        found = solve_worker_costs(WorkerCosts(0, "w", 7, 0.0, 0.0, 0.0, 0.0), samples, 0)
+        for sample in samples:
+            self.assertGreaterEqual(found.step_bytes + found.step_token_bytes * sample.tokens, sample.step_bytes)
 
     def test_configuration_of_a_part(self) -> None:
         """A configuration for text and images has the type of the weights in the part for the text."""
@@ -866,6 +922,18 @@ def _no_trace(_steps: Any) -> None:
     raise TraceMismatchError("no rule fits")
 
 
+def _failing_attention(error: Exception) -> Any:
+    """Let each attention operation on the workers fail.
+
+    Args:
+        error: Error of the worker.
+
+    Returns:
+        Context manager.
+    """
+    return mock.patch.object(DensorWorker, "_handle_attention_loss_opt_cmd_locked", side_effect=error)
+
+
 class PlacementMeasurementTests(unittest.TestCase):
     """Tests with local workers."""
 
@@ -907,9 +975,9 @@ class PlacementMeasurementTests(unittest.TestCase):
             self.assertEqual((costs.cache_token_bytes, costs.other_kinds[0].cache_token_bytes), (0, 2 * 16 * 4))
             self.assertEqual(costs.other_kinds[0].layer_bytes, costs.blocks.layer_bytes[1])
             # Three test models for the layers with a state, and one for the attention layers.
-            self.assertEqual([(s.layers, s.other_kinds) for s in costs.prompt_samples[-2:]], [(1, (1,)), (1, (1,))])
+            self.assertEqual([(s.layers, s.other_layers) for s in costs.prompt_samples[-2:]], [(0, (1,)), (0, (1,))])
             self.assertEqual(len(costs.prompt_samples), 4 * 2)
-            self.assertEqual({s.tokens for s in costs.samples if sum(s.other_kinds)}, {16, 64})
+            self.assertEqual({s.tokens for s in costs.samples if sum(s.other_layers)}, {16, 64})
             for c in costs.workers:
                 assert c.prompt is not None
                 self.assertEqual([len(v) for v in (c.other_layer_ms, c.other_layer_token_ms, c.prompt.other_layer_ms)], [1, 1, 1])
@@ -917,6 +985,47 @@ class PlacementMeasurementTests(unittest.TestCase):
             placed: Any = apply_heterogeneous_dispatch(_MixedLM(layers=9, period=3), plan.device_map)
             with densor.RUNTIME.whole_tensors(1):
                 self.assertEqual(placed.decode(prompt, 6), expected)
+
+    def test_model_that_cannot_run_without_values(self) -> None:
+        """The planner finds what the layers return with a run on a worker."""
+
+        class _CheckLM(_MixedLM):
+            """Model that reads the token numbers before the layers."""
+
+            def forward(self, input_ids: torch.Tensor, cache: Any = None, use_cache: bool = True) -> Any:
+                """Compute logits.
+
+                Args:
+                    input_ids: Token IDs.
+                    cache: Cache of all layers, or ``None`` for a new one.
+                    use_cache: Unused.
+
+                Returns:
+                    Object with ``logits`` and ``cache``.
+
+                Raises:
+                    ValueError: If a token number is not valid.
+                """
+                if cache is None and int(input_ids.min()) < 0:
+                    raise ValueError("A token number is negative")
+                return super().forward(input_ids, cache, use_cache)
+
+        with LocalCluster(num_workers=2, device=Backend.CPU), self.assertLogs("densor.placement", "WARNING"):
+            costs = densor.measure_placement(_CheckLM(layers=9, period=3), max_tokens=8)
+            gc.collect()
+            self.assertEqual(len(densor.RUNTIME._storages), 0)
+        self.assertEqual(costs.blocks.layer_kinds, (0, 1, 0) * 3)
+        self.assertEqual(costs.other_kinds[0].cache_token_bytes, 2 * 16 * 4)
+
+    def test_a_window_limits_only_its_own_kind(self) -> None:
+        """Layers without a window are measured with a long cache, also when another kind has a window."""
+        model: Any = _WindowLM(["full_attention"] * 8 + ["sliding_attention"] * 4, 128)
+        for idx in range(8, 12):
+            model.model.layers[idx] = _OtherLayer(16, idx)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            costs = densor.measure_placement(model, max_tokens=512)
+        self.assertEqual({s.tokens for s in costs.samples if s.layers}, {16, 512})
+        self.assertEqual({s.tokens for s in costs.samples if sum(s.other_layers)}, {16, 80})
 
     def test_model_that_returns_no_cache(self) -> None:
         """The planner creates the cache, or tells the user what to do."""
@@ -1005,6 +1114,36 @@ class PlacementMeasurementTests(unittest.TestCase):
                 densor.measure_placement(model, max_tokens=8, prompt_tokens=1000, max_memory={0: None, 1: size + 40_000})
             with self.assertRaisesRegex(ValueError, "256 positions"):
                 densor.measure_placement(_PositionLM(positions=256), max_tokens=8, prompt_tokens=257)
+
+    def test_each_kind_limits_the_prompt(self) -> None:
+        """A kind with a cache gets a shorter prompt than a kind without one, and stays inside the free memory."""
+        limit = 3_500_000
+        used: list[tuple[int, int]] = []
+        real = placement._time_prompt
+
+        def _spy(*args: Any) -> list[PromptSample]:
+            """Remember the length of the prompt and the memory that it needs.
+
+            Args:
+                args: Arguments of the measurement.
+
+            Returns:
+                Samples.
+            """
+            found = real(*args)
+            used.append((int(args[3].shape[1]), found[0].step_bytes + args[4][0]))
+            return found
+
+        model = _MixedLM(layers=9, period=3)
+        with LocalCluster(num_workers=1, device=Backend.CPU), mock.patch.object(placement, "_time_prompt", _spy):
+            with self.assertLogs("densor.placement", "WARNING"):
+                costs = densor.measure_placement(model, max_tokens=16, prompt_tokens=1000, batch_size=4, max_memory={0: limit})
+        # Two test models of the layers with a state, and then one of the attention layers.
+        lengths = [length for length, _bytes in used]
+        self.assertEqual(lengths[:5], [17, 1002, 18, 1001, 19])
+        self.assertLess(lengths[5], 1000)
+        self.assertLess(max(size for _length, size in used), limit)
+        self.assertEqual(costs.prompt_tokens, 1000)
 
     def test_position_table_limits_the_long_cache(self) -> None:
         """The measured steps stay inside the positions of the model."""
@@ -1230,6 +1369,34 @@ class PlacementMeasurementTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "cannot measure _TinyLM: KeyError: 'full_attention'. Give a device_map"),
         ):
             densor.measure_placement(_TinyLM(layers=2), max_tokens=8)
+
+    def test_an_operation_that_always_fails_is_one_error(self) -> None:
+        """The first error of a worker reaches the caller with the advice, and no later error replaces it."""
+        library = "TypeError: BFloat16 is not supported"
+        for count in (1, 2):
+            with self.subTest(workers=count), LocalCluster(num_workers=count, device=Backend.CPU):
+                with _failing_attention(TypeError("BFloat16 is not supported")):
+                    with self.assertRaisesRegex(RuntimeError, f"cannot measure _TinyLM: .*(?s:{library}.*)Give a device_map") as caught:
+                        densor.measure_placement(_TinyLM(layers=8), max_tokens=8)
+                self.assertIsInstance(caught.exception.__cause__, densor.WorkerError)
+                # No error waits for the next operation of the caller.
+                densor.RUNTIME.synchronize()
+
+    def test_errors_of_the_memory_and_the_connection_keep_their_type(self) -> None:
+        """These errors say nothing about the model, so the planner does not change them."""
+        errors = (torch.OutOfMemoryError("CUDA out of memory"), HostMemoryError("no free RAM"), ConnectionError("reset"))
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            for error in errors:
+                with self.subTest(error=type(error).__name__), _failing_attention(error):
+                    with self.assertRaisesRegex(densor.WorkerError, type(error).__name__):
+                        densor.measure_placement(_TinyLM(layers=2), max_tokens=8)
+            for error in (ConnectionError("closed"), MemoryError(), torch.OutOfMemoryError("full")):
+                with (
+                    self.subTest(controller=type(error).__name__),
+                    mock.patch("densor.placement._time_steps", side_effect=error),
+                    self.assertRaises(type(error)),
+                ):
+                    densor.measure_placement(_TinyLM(layers=2), max_tokens=8)
 
     def test_a_model_without_replay_is_an_error_and_frees_its_memory(self) -> None:
         """The reason of the replay reaches the caller."""
