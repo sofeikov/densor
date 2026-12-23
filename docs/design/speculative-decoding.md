@@ -50,7 +50,7 @@ The controller then goes through the positions. It chooses the token as in a cal
 
 A block can start `r` tokens earlier and calculate `r` known tokens again. It then has `K - r` guesses. This solves two problems with the same trace:
 
-- **The end of the call.** The block must not go beyond the last position of the call. Then the checks for sliding windows, rotary embeddings, and learned positions stay valid. *Example:* a call has `max_length = 100`, and 98 tokens are known. With `K = 4`, a block at token 97 would go to position 101, so the block starts at token 94. If the model has fewer positions than `max_length`, its last position is the limit. From there on, the call goes on with one token in each step.
+- **The end of the call.** The block must not go beyond the last position of the call. Then the checks for sliding windows, rotary embeddings, and learned positions stay valid. *Example:* a call has `max_length = 100`, and 98 tokens are known. With `K = 4`, a block at token 97 would go to position 101, so the block starts at token 94. If the model has fewer positions than `max_length`, its last position is the limit. From there on, the call goes on with one token in each step. A chat turn can pass only its new tokens, and the older tokens are only in the cache. If a block would start before the new tokens, the call also goes on with one token in each step.
 - **The recording.** The recorder needs steps with different counters. If the last two steps cut the same number of tokens, the next step starts one token earlier. The recorder also needs different blocks. If a text repeats one token, the step changes its last guess.
 
 ## 6. Sources of guesses
@@ -94,7 +94,7 @@ The call also runs without guesses, with a warning that has the reason, in these
 - A sliding window of the draft model becomes full during the call, or the draft model has too few positions.
 - Replay does not support the steps of the draft model, or the draft model raises an error.
 
-A call with fewer than `K + 2` tokens in total runs without guesses and without a warning. If a guard fails, the call runs its tokens again, as before, and goes on without guesses.
+The call decides before its `generation_config`, so `prompt_lookup_num_tokens=0` or `None` in the call switches off the guesses that a configuration asks for. A call with fewer than `K + 2` tokens in total runs without guesses and without a warning. If a guard fails, the call runs its tokens again, as before, and goes on without guesses.
 
 ## 8. The cache after the call
 
