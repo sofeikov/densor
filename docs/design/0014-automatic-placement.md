@@ -22,6 +22,8 @@ A **block** is a part of the model that stays on one worker. *Example:* `model.l
 
 A **stage** is the group of consecutive blocks on one worker. *Example:* layers 0-23 on the RTX are one stage, and layers 24-27 with the head on the Mac are the next one.
 
+A **kind** is a group of layers that run the same operations. Two layers are of the same kind if they have the same modules, the same shapes of the weights, and the same type in the configuration. *Example:* a model with a Mamba block in the layers 0 to 6 and an attention block in layer 7 has two kinds.
+
 The **budget** of a worker is the number of bytes that it can keep in Tier-0. *Example:* the RTX worker has 16.6 GB of VRAM and a budget of 15.8 GB. A Mac shares its memory with other programs, so its budget is the free RAM.
 
 ## 4. Cost model
@@ -42,6 +44,8 @@ stage = message time + stage overhead + layers * layer time + (head time, only i
 | Mac M1 Pro | 6.2 | 7.7 | 4.1 | 5.4 |
 
 Ten layers on the Mac and then 30 layers and the head on the RTX need `(6.2 + 7.7 + 41) + (0.3 + 1.0 + 19.5 + 1.2) = 77` ms.
+
+When a model has layers of different kinds, each kind has its own layer time, its own layer token time, and its own size of the cache. The stage then has the sum over its layers in place of `layers * layer time`. *Example:* a stage has three Mamba layers of 1 ms and one attention layer of 4 ms. The layers need `3 * 1 + 1 * 4 = 7` ms.
 
 The last line matters on the Mac. *Example:* a 7B layer on the Mac needs 4.1 ms with 16 tokens and about 8 ms with 2,000 tokens. On the RTX the difference is less than 0.1 ms. The time grows evenly, so the mean time from the prompt to the longest sequence is the time at the mean length. The planner looks for the split with the shortest mean time.
 
@@ -90,9 +94,37 @@ Each worker needs a short and a long stage without the head, and one stage with 
 | 2 | Mac, 2 layers | RTX, 6 layers |
 | 3 | RTX, 6 layers | Mac, 2 layers |
 
+### Layers of different kinds
+
+A test model is a copy of the complete model in which only some layers run. The other layers stay in the list, but they have no weights. They give their input to the next layer. So each layer keeps its position, and the planner changes no value of the configuration. This is important, because a model uses the position and the configuration in many places. *Example:* Jamba calculates from the position whether a layer is a Mamba layer or an attention layer, and GPT-Neo keeps the position in `layer_id`.
+
+A layer that does not run also has an entry in the cache. After the prompt, this entry becomes the entry of the nearest layer of the same type that ran. *Example:* many models read the length of the sequence from the cache entry of layer 0, and layer 0 does not run in each test model.
+
+The planner finds the kinds from the classes of the modules, the shapes of the weights, and `layer_types` in the configuration. It has no list of model families. A sliding window alone makes no new kind, because the layer runs the same operations with fewer tokens. *Example:* Gemma 2 has full and sliding layers of the same structure, so it has one kind.
+
+Kind 0 has the most layers. The three test models above use only kind 0. Each other kind needs one more test model, in which each stage has only layers of this kind. The costs of the stage and of the head are known from the first test models, so the additional time belongs to the layers.
+
+*Example:* a model has 3 dense layers and then 58 layers with experts. Two workers need these test models:
+
+| Test model | First stage | Last stage, with the head |
+|---|---|---|
+| 1 | RTX, layers 3-4 | Mac, layers 5-10 |
+| 2 | Mac, layers 3-4 | RTX, layers 5-10 |
+| 3 | RTX, layers 3-8 | Mac, layers 9-10 |
+| 4 | RTX, layer 0 (dense) | Mac, layer 1 (dense) |
+
+The layers of a test model are in the order of the real model. If a kind has fewer layers than there are workers, each worker gets these layers in its own test model, and a second worker runs one or two other layers. *Example:* with only one dense layer at the start, the test models 4 and 5 are `RTX layer 0, Mac layers 1-2` and `Mac layer 0, RTX layers 1-2`.
+
+- A model with one kind of layer needs the same test models as before, and the same time.
+- With `K` kinds and enough layers of each kind, two workers need `K + 2` test models.
+- A model with fewer than 8 layers has shorter stages in the test. With fewer than 3 layers, two workers cannot get one time for the stage and another one for the layer. The planner then divides the time between them.
+- When each layer has another size, there would be too many kinds. With more than 6 kinds, the shapes do not count, and a layer gets a time in proportion to its bytes. If there are still more than 6 kinds, the rare ones count as kind 0, and the planner logs a warning.
+
+### Sliding windows
+
 A layer with a sliding window of `W` tokens runs other operations when the window is full ([replay for generate](replay-generate.md), section 4.2). A measurement must stay on one side of this change:
 
-- The test uses a layer without a window when the model has one of the most common size.
+- For each kind, the test uses the layers without a window, if there are at least two of them for each worker.
 - Otherwise the long cache ends before the window is full. *Example:* 32 steps follow, so a window of 512 tokens allows a cache of 464 tokens, in groups of 16.
 - A window of fewer than 97 tokens has no space for a long cache. For a window of 48 tokens or fewer, the prompt fills the window before the first step.
 
@@ -100,13 +132,15 @@ Each sample has the real number of tokens in the cache, and the bytes of the cac
 
 The windows come from the cache that the model creates in the pass on the `meta` device below. If this pass fails, they come from the configuration. A configuration with `sliding_window` and without `layer_types` has the window in all layers.
 
+### Fit
+
 A least squares fit gives the costs of each worker. The chain matters: a worker that waits for another one is slower than a worker that runs all the time, and this wait is part of the real split.
 
-A forward pass on the `meta` device finds which parts run after the layers. *Example:* OPT defines its last norm before the layers, but it runs after them, so it belongs to the last stage.
+A forward pass on the `meta` device finds which parts run after the layers. *Example:* OPT defines its last norm before the layers, but it runs after them, so it belongs to the last stage. The same pass shows whether a layer returns only the hidden states or also other values.
 
-Some buffers are not in the checkpoint, and the model calculates them. The test model calculates them in the same way. *Example:* Gemma multiplies its embeddings by a buffer. With a zero in this buffer, all hidden states are zero, and replay cannot find the source of a payload.
+Some buffers are not in the checkpoint, and the model calculates them. The test model calculates them in the same way. *Example:* Gemma multiplies its embeddings by a buffer. With a zero in this buffer, all hidden states are zero, and replay cannot find the source of a payload. The values come from `_init_weights` of the nearest module around the buffer that has this function. *Example:* the function of the text decoder in Gemma 3n uses the hidden size of the decoder, and the class around the decoder does not have this size.
 
-The layers of the test model are copies of the most common layer. A layer of another size gets a time in proportion to its bytes.
+Some models return no cache. The planner then creates a `DynamicCache` of `transformers` for the configuration of the model. *Example:* RecurrentGemma creates a cache in its forward pass, but does not return it.
 
 With `new_tokens`, each test model also runs one prompt after its decode steps. It has about the length that the caller gave, because the time does not grow evenly with the length. The first run with a new length is slower on some devices, and a real prompt also has a new length. So each test model runs the prompt one time, and each one uses another length. *Example:* for 1,000 tokens and three test models, the lengths are 1,002, 1,001, and 1,000. With the same length in all models, only the first model would have the additional time, and the fit would give a wrong time for a layer.
 
@@ -180,6 +214,7 @@ These runs are older than the [faster layers on a Mac worker](mac-layer-speed.md
 ## 7. Errors and compatibility
 
 - When no split fits into Tier-0, the planner raises an error with the bytes that the model needs and the free memory of each worker. It does not return a slow map without a warning.
+- When a step of the test model fails, or when replay does not support it, the planner raises one `RuntimeError`. The text has the class of the model and the reason, and tells the user to give a `device_map`. An error of the connection or of the memory keeps its own type.
 - `new_tokens` needs `prompt_tokens`. If `max_tokens` is smaller than both together, the planner raises an error. `PlacementCosts.plan` also raises an error for a prompt length that was not measured.
 - When a worker goes offline during the measurement, the error of the worker reaches the caller, and the temporary tensors are freed.
 - The random weights do not change the random numbers of the caller.
@@ -203,17 +238,20 @@ Mixtral and Qwen3-MoE gave an error before the choice of experts stayed on the w
 These assumptions remain:
 
 - **One list of layers.** The planner divides one list. *Example:* an encoder-decoder model has two lists, and the smaller one stays in the first stage as one block.
-- **Layers of one kind.** The test model has copies of the most common layer, and other layers get a time in proportion to their bytes. *Example:* a mixture-of-experts layer holds many experts but uses only some of them, so its time does not follow its bytes. A model that mixes such layers with dense layers needs one measurement for each kind of layer.
+- **A layer needs only the layer before it.** A layer of a test model gets the hidden states of the last layer that ran. *Example:* in Gemma 3n with `num_kv_shared_layers`, the last layers use the keys and the values of an earlier layer. If this layer does not run in the test, the planner raises the error for a model that it cannot measure.
+- **Shared weights count for each layer.** *Example:* all hybrid layers of Zamba2 can use one attention block. The planner counts its bytes for each layer, so it can find that a model does not fit although it fits.
 - **One state of a window.** The test does not measure the mask of a full window that has more than 48 tokens. *Example:* a mask can select a slower attention kernel on CUDA. The planner does not see this time.
 - **A step that replay supports.** The measurement uses replay. A model whose commands change from step to step gives an error.
-- **A cache with keys and values.** The size of the cache comes from the keys and the values of the first layer. *Example:* the state of a Mamba layer does not grow with the sequence. The planner does not count it.
+- **A cache with keys and values.** The size of the cache comes from the keys and the values of one layer of each kind. *Example:* the state of a Mamba layer does not grow with the sequence. The planner does not count it.
 - **No quantized checkpoint by name.** The planner gives an error, because it does not know the size of the weights.
 
-The next steps are a measurement without replay for models that replay does not support, and a measurement for each kind of layer. A kind is a group of layers with the same modules and shapes.
+The next step is a measurement without replay for models that replay does not support.
 
 ## 9. Verification
 
 1. Unit tests compare the search with a complete enumeration on small random problems with two to four simulated workers.
 2. A test with local workers applies the returned map and compares tokens with the CPU model.
 3. Unit tests compare the search with a prompt to the complete enumeration, and check that the prompt changes the choice when it should.
-4. The runs of section 6 on the RTX 5070 Ti and the Mac M1 Pro.
+4. Unit tests compare the search with the complete enumeration for layers of different kinds, for example one expensive attention layer after some cheap layers.
+5. Unit tests calculate the times of the test models from known costs, and check that the fit finds these costs for one to three kinds.
+6. The runs of section 6 on the RTX 5070 Ti and the Mac M1 Pro.
