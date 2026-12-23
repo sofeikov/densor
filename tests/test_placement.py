@@ -854,6 +854,33 @@ class PlacementSearchTests(unittest.TestCase):
         for sample in samples:
             self.assertGreaterEqual(found.step_bytes + found.step_token_bytes * sample.tokens, sample.step_bytes)
 
+    def test_layers_that_do_not_run_have_no_weights(self) -> None:
+        """A test model needs memory only for the layers that run, and a shared module keeps its weights."""
+        model = _TinyLM(layers=4)
+        shared = model.model.layers[1].out
+        model.model.layers[3].out = shared
+        test: Any = placement._test_model(model, "model.layers", {1}, dict.fromkeys(range(4)))
+        found = [sum(p.numel() for p in layer.parameters()) for layer in test.model.layers]
+        full = sum(p.numel() for p in model.model.layers[1].parameters())
+        self.assertEqual(found, [0, full, 0, sum(p.numel() for p in shared.parameters())])
+        self.assertEqual([len(list(layer.parameters())) for layer in model.model.layers], [4] * 4)
+        x = torch.ones(1, 2, 16)
+        self.assertIs(test.model.layers[0](x, None), x)
+
+    def test_largest_layer_of_a_kind_decides_the_size_of_the_test(self) -> None:
+        """A worker gets only as many layers as it can hold, also if they are the largest ones."""
+        blocks = ModelBlocks((), tuple(f"l.{i}" for i in range(8)), (), 0, (100, 300) * 4, 0)
+        worker = placement._Candidate(0, "w", 1000)
+        _found, lengths = placement._probe_workers([worker], blocks, (0,) * 8, prompt=False)
+        self.assertEqual(lengths, [{0: (2, 3)}])
+
+    def test_device_map_of_a_test_model(self) -> None:
+        """A layer that does not run is on the worker of the stage before it."""
+        blocks = ModelBlocks(("embed",), tuple(f"l.{i}" for i in range(7)), ("head",), 0, (1,) * 7, 0)
+        found = placement._probe_map(blocks, [placement._ProbeStage(1, (2, 3)), placement._ProbeStage(0, (5,))])
+        targets = {"embed": 1, **{f"l.{i}": int(i < 5) for i in range(7)}, "head": 0}
+        self.assertEqual(found, {name: f"densor:worker:{worker}" for name, worker in targets.items()})
+
     def test_configuration_of_a_part(self) -> None:
         """A configuration for text and images has the type of the weights in the part for the text."""
         text = SimpleNamespace(dtype=torch.float16)
@@ -985,6 +1012,31 @@ class PlacementMeasurementTests(unittest.TestCase):
             placed: Any = apply_heterogeneous_dispatch(_MixedLM(layers=9, period=3), plan.device_map)
             with densor.RUNTIME.whole_tensors(1):
                 self.assertEqual(placed.decode(prompt, 6), expected)
+
+    def test_a_layer_that_does_not_run_gives_the_length(self) -> None:
+        """A model reads the length from the first cache entry, and the first layer does not run in each test."""
+        model: Any = _PositionLM(positions=256)
+        model.config.num_hidden_layers = 9
+        model.model.layers = torch.nn.ModuleList(_OtherLayer(16, 0) if i == 0 else _Layer(16, i) for i in range(9))
+        starts: list[int] = []
+        real = placement._time_steps
+
+        def _spy(*args: Any) -> list[StageSample]:
+            """Remember the length that the model reads at the first step.
+
+            Args:
+                args: Arguments of the measurement.
+
+            Returns:
+                Samples.
+            """
+            starts.append(int(args[2].layers[0].keys.shape[2]))
+            return real(*args)
+
+        with LocalCluster(num_workers=1, device=Backend.CPU), mock.patch.object(placement, "_time_steps", _spy):
+            costs = densor.measure_placement(model, max_tokens=64)
+        self.assertEqual(costs.blocks.layer_kinds, (1, *[0] * 8))
+        self.assertEqual(starts, [16, 64] * 3)
 
     def test_model_that_cannot_run_without_values(self) -> None:
         """The planner finds what the layers return with a run on a worker."""
@@ -1144,6 +1196,31 @@ class PlacementMeasurementTests(unittest.TestCase):
         self.assertLess(lengths[5], 1000)
         self.assertLess(max(size for _length, size in used), limit)
         self.assertEqual(costs.prompt_tokens, 1000)
+
+    def test_free_memory_of_the_smallest_stage(self) -> None:
+        """The long cache fits next to the weights of each stage."""
+        model = _TinyLM()
+        blocks = model_blocks(model)
+        spare: list[int] = []
+        real = placement._time_stages
+
+        def _spy(*args: Any) -> Any:
+            """Remember the free memory for each layer.
+
+            Args:
+                args: Arguments of the measurement.
+
+            Returns:
+                Samples and sizes.
+            """
+            spare.append(args[5])
+            return real(*args)
+
+        small = max(blocks.first_bytes, blocks.last_bytes) + 5 * blocks.layer_bytes[0]
+        with LocalCluster(num_workers=2, device=Backend.CPU), mock.patch.object(placement, "_time_stages", _spy):
+            densor.measure_placement(model, max_tokens=8, max_memory={0: "1MiB", 1: small})
+        # The small worker has 4 layers in one test model, so one layer is free for 4 of them.
+        self.assertEqual(spare, [blocks.layer_bytes[0] // 4] * 3)
 
     def test_position_table_limits_the_long_cache(self) -> None:
         """The measured steps stay inside the positions of the model."""
