@@ -713,11 +713,11 @@ class _CollectivesOpsMixin(_RuntimeCore):
 
 
     def _write_view(self, src: torch.Tensor, dst: torch.Tensor, entry: StorageEntry) -> bool:
-        """Write into a view on the workers that hold it, and move only the values that they need.
+        """Write into a tensor or view on the workers that hold it, and move only the values that they need.
 
         Args:
             src: Source tensor (densor or CPU) with the shape of ``dst``.
-            dst: Densor view to write.
+            dst: Densor tensor or view to write.
             entry: Storage entry of ``dst``.
 
         Returns:
@@ -728,6 +728,13 @@ class _CollectivesOpsMixin(_RuntimeCore):
             return False
         if dst.numel() == 0:
             return True
+        # A complete shard is written in place too, with a view of all its elements.
+        dst_views = [
+            {**dv, "view": {"shape": list(dst[dv["start"] : dv["end"]].shape), "stride": list(dst.stride()), "offset": 0}}
+            if dv["view"] is None
+            else dv
+            for dv in dst_views
+        ]
         if len(dst_views) > 1 and _is_densor(src) and self._resolve_shard_views(src) is None:
             # Read a source once if each of its rows is on several workers.
             src = self._gather_cpu_tensor(src)
@@ -846,15 +853,17 @@ class _CollectivesOpsMixin(_RuntimeCore):
                 self._dispatch_rpc(items, fire_and_forget=True)
                 return dst
 
+            # One stored row can give all rows of the destination. Then only this row moves.
+            repeats_rows = src.ndim > 0 and src.shape[0] > 1 and src.stride(0) == 0
+            if (repeats_rows or not self._is_base_view(dst, dst_entry)) and self._write_view(src, dst, dst_entry):
+                return dst
+
             if (
                 src_views is not None
                 and self._is_base_view(dst, dst_entry)
                 and tuple(int(d) for d in src.shape) == dst_entry.base_shape
                 and self._p2p_reshard_copy(src, dst, src_views, dst_entry)
             ):
-                return dst
-
-            if not self._is_base_view(dst, dst_entry) and self._write_view(src, dst, dst_entry):
                 return dst
 
             src_cpu = self._gather_cpu_tensor(src)

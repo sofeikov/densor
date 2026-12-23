@@ -311,8 +311,12 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         home = self._choose_home_worker(tensors, entries, targets)
         if home is None:
             return args
-        if not targets and not any(e.pinned for e in entries) and self._result_grows(tensors, outputs):
-            # Joined rows or an outer product can be too large for one worker.
+        sources = tensors
+        if op_name in _COPY_OPS:
+            # One stored row can give each row of a copy, for example in ``x.expand(1000, 4).clone()``.
+            sources = [t[:1] if t.ndim > 0 and t.stride(0) == 0 else t for t in tensors]
+        if not targets and not any(e.pinned for e in entries) and self._result_grows(sources, outputs):
+            # Joined rows, repeated rows, or an outer product can be too large for one worker.
             if any(len(e.shards) > 1 for e in entries):
                 return args
             outputs = []
