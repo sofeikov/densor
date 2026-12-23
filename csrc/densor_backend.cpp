@@ -472,6 +472,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("view_as_real", TORCH_FN(densor_view_as_real));
   m.impl("view_as_complex", TORCH_FN(densor_view_as_complex));
   m.impl("resize_", TORCH_FN(densor_resize_));
+  // PyTorch has a kernel for all devices here, but it needs a part that only the CPU and CUDA have.
+  m.impl("conj_physical_", torch::CppFunction::makeFromBoxedFunction<&densor_boxed_fallback>());
 }
 
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {

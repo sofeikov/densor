@@ -902,6 +902,8 @@ class _RuntimeCore:
         rules.append((own, before))
         if own:
             torch._C._stash_obj_in_tls(_WHOLE_KEY, int(worker_idx))
+            # The stage of an earlier call is the worker of its last layers.
+            self._tls.stage = (-1, -1)
 
 
     def move_model_run(self, worker_idx: int) -> None:

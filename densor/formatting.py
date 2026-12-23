@@ -251,6 +251,54 @@ def _format_placement_summary(
     return f"{len(shards)} shards: {', '.join(parts)} ({size_str})"
 
 
+class _ComplexFormatter:
+    """Formatter for complex numbers with the interface of the formatter of PyTorch for real numbers."""
+
+    def __init__(self, values: torch.Tensor) -> None:
+        """Find the format of both parts.
+
+        Args:
+            values: Complex values on the CPU.
+        """
+        self.real: Any = _tensor_str_mod._Formatter(values.real)
+        self.imag: Any = _tensor_str_mod._Formatter(values.imag)
+
+    def width(self) -> int:
+        """Return the number of characters of a value.
+
+        Returns:
+            Width of both parts and the letter ``j``.
+        """
+        return int(self.real.width() + self.imag.width() + 1)
+
+    def format(self, value: complex) -> str:
+        """Write one value.
+
+        Args:
+            value: Complex number.
+
+        Returns:
+            Text such as ``1.5000-0.2500j``.
+        """
+        imag = (self.imag.format(value.imag) + "j").lstrip()
+        return self.real.format(value.real) + (imag if imag[0] in "+-" else f"+{imag}")
+
+
+def _with_marks(tensor: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """Apply the lazy conjugation and the lazy minus sign of a tensor to the values from the workers.
+
+    Args:
+        tensor: Densor tensor, which can have the marks.
+        values: Its stored values on the CPU.
+
+    Returns:
+        Values without marks.
+    """
+    if tensor.is_conj():
+        values = values.conj().resolve_conj()
+    return -values if tensor.is_neg() else values
+
+
 def format_densor_tensor(
     inp: torch.Tensor,
     *,
@@ -306,7 +354,7 @@ def format_densor_tensor(
                 suffixes.append("size=" + str(tuple(self.shape)))
             if not has_default_dtype:
                 suffixes.append("dtype=" + str(self.dtype))
-            cpu_val = RUNTIME._gather_cpu_tensor(self)
+            cpu_val = _with_marks(self, RUNTIME._gather_cpu_tensor(self))
             tensor_str = _tensor_str_mod._tensor_str(cpu_val, indent)
         else:
             suffixes.append("size=" + str(tuple(self.shape)))
@@ -319,8 +367,9 @@ def format_densor_tensor(
             if corner_cpu is None or plan.summary_only:
                 tensor_str = "..."
             else:
+                corner_cpu = _with_marks(self, corner_cpu)
                 fmt_corner = corner_cpu.float() if corner_cpu.dtype in FP8_DTYPES else corner_cpu
-                formatter = _tensor_str_mod._Formatter(fmt_corner)
+                formatter = (_ComplexFormatter if fmt_corner.is_complex() else _tensor_str_mod._Formatter)(fmt_corner)
                 tensor_str = _format_corner_tensor(
                     fmt_corner,
                     tuple(self.shape),

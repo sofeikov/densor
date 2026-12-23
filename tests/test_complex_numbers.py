@@ -56,6 +56,11 @@ _NATIVE: dict[str, _Op] = {
     "write a part": _changed(lambda t, _: torch.view_as_real(t)[..., 0].fill_(7)),
     "write from the CPU": _changed(lambda t, _: torch.view_as_real(t)[1:].copy_(torch.ones(3, 4, 2))),
     "write to a conjugate": _changed(lambda t, d: t.conj().copy_(_C.to(d) + 1)),
+    "repeat": lambda d: _C.to(d).repeat(2, 3),
+    "tile": lambda d: _C.to(d).tile(2),
+    "windows of a conjugate": lambda d: _C.to(d).conj().unfold(0, 2, 1) * 1,
+    "write through windows": _changed(lambda t, _: t.unfold(1, 2, 2).mul_(3)),
+    "conjugate in place": _changed(lambda t, _: t.conj_physical_()),
     "change a conjugate": _changed(lambda t, _: t.conj().mul_(2j)),
 }
 
@@ -86,6 +91,33 @@ class ComplexNumberTests(unittest.TestCase):
         with LocalCluster(num_workers=1, device=Backend.CPU), self.assertRaises((NotImplementedError, RuntimeError)):
             x = _C.to("densor:0")
             torch.mm(x, x, out=x.clone().conj())
+
+    def test_print_applies_the_marks(self) -> None:
+        """The text of a conjugated or negated view shows its values, also for a large tensor."""
+        large = torch.randn(40, 40, dtype=torch.complex64)
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            for x in (_C, large):
+                for view in (lambda t: t.conj(), lambda t: t.conj().imag, lambda t: t.mH):
+                    want = view(x).resolve_conj().resolve_neg()
+                    numbers = str(want).removeprefix("tensor(").split("]")[0]
+                    self.assertIn(numbers, str(view(x.to("densor:0"))))
+
+    def test_replay_of_cast_views(self) -> None:
+        """A replayed step reads and writes views with another number type as the normal run does."""
+
+        def _step(given: torch.Tensor, device: str = "densor:0") -> torch.Tensor:
+            """Turn the values, then change the bits of a new tensor through a view."""
+            x = given.to(device)
+            pairs = torch.view_as_complex(x.unflatten(-1, (2, 2)))
+            turned = torch.view_as_real(pairs * pairs.conj()).flatten(2)
+            bits = torch.empty_like(x)
+            torch.add(x.view(torch.int32), 1, out=bits.view(torch.int32))
+            return (turned + bits * 2).cpu()
+
+        with LocalCluster(num_workers=1, device=Backend.CPU), densor.StepReplay(_step, max_record=6) as step:
+            for i in range(10):
+                torch.testing.assert_close(step(_X + i), _step(_X + i, "cpu"))
+            self.assertTrue(step.replaying)
 
     def test_cast_storage(self) -> None:
         """Bytes that belong to no value are left out."""

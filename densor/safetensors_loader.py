@@ -2495,8 +2495,10 @@ def _finalize_loaded_model(
         for name, param in model.named_parameters()
         if param.device.type == Backend.META and name not in disk_set
     ]
-    if remaining_meta_params and _create_missing_parameters(model, remaining_meta_params, unexpected_keys):
-        remaining_meta_params = []
+    created: list[str] = []
+    # With modules on disk, the start values of transformers cannot be set.
+    if remaining_meta_params and not disk_set and _create_missing_parameters(model, remaining_meta_params, unexpected_keys):
+        created, remaining_meta_params = remaining_meta_params, []
     if remaining_meta_params:
         raise RuntimeError(
             "Missing checkpoint parameter(s) remained on meta device after loading and tie_weights(): "
@@ -2551,7 +2553,7 @@ def _finalize_loaded_model(
             with torch.no_grad():
                 init_fn()
         except Exception as exc:
-            if placeholders:
+            if placeholders or created:
                 logger.error("HuggingFace weight/buffer initialization failed during direct load: %s", exc)
                 raise
             logger.debug("HuggingFace initialize_weights failed during direct load: %s", exc)
@@ -2601,7 +2603,8 @@ def _finalize_loaded_model(
 
     _invoke_tie_weights(model, missing_set)
     _mark_hf_initialized(model)
-    return [k for k in missing_keys if k in missing_set]
+    missing = [k for k in missing_keys if k in missing_set]
+    return [*missing, *(k for k in created if k not in missing)]
 
 
 def _assign_state_to_model(

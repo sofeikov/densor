@@ -18,8 +18,11 @@ The new command `ATEN` carries the name of a PyTorch operation, its overload, it
 
 - **Fixed list.** `densor/aten_ops.py` has the list of allowed operations. The controller and the worker both check it. All of them only compute new tensors from their input. A request with another name is an error. So the command cannot read a file or start a program.
 - **Order of the steps.** The controller first tries the command for this operation, then `ATEN`, and then the CPU fallback.
-- **Form of the result.** The controller runs the operation on `meta` tensors, which have a shape but no data. So it knows the shape of the result and does not wait for the worker.
-- **Destinations.** `sum(x, out=y)` and `x.mul_(y)` run as the variant that returns a new tensor. The result then goes to the destination.
+- **Form of the result.** The controller runs the operation on `meta` tensors, which have a shape but no data. So it knows the shape of the result and does not wait for the worker. The request has the expected shape and number type of each result, and the worker checks them. PyTorch 2.8 gives a wrong shape for `norm` over a dimension with one element, so the controller corrects it.
+- **Destinations.** `sum(x, out=y)` and `x.mul_(y)` run as the variant that returns a new tensor. The result then goes to the destination. With several destinations, the worker first writes new tensors, and copies follow. So a destination that cannot be used changes nothing.
+- **Python numbers.** PyTorch gives the 2 of `torch.fmod(x, 2)` as a number, although the argument is a tensor. The controller makes a tensor from it, with a number type that does not change the type of the result.
+- **Default number type.** `torch.erf` of integers gives the default number type of the program. A worker does not know a changed default, so the CPU fallback then runs the operation.
+- **Mac.** A Mac GPU has no `float64`. Its worker keeps such a result in host memory.
 
 ### Where the operation runs
 
@@ -36,7 +39,9 @@ The number types `complex64` and `complex128` now exist in the backend, on the w
 
 **Views with another number type.** `torch.view_as_complex(x)` and `torch.view_as_real(z)` share the data of their input. The controller sends the number type with the view, and the worker reads the same bytes with this type. *Example:* a shard with 8 values of `float32` and a view with the type `complex64` gives 4 complex values. The same works for `x.view(torch.int32)`.
 
-**Lazy marks.** `z.conj()` does not compute. PyTorch sets a mark on the tensor and resolves it later with a copy. The backend must handle this copy itself. Without this, PyTorch asks for the copy again and again and never ends. `_copy_with_values` in `densor/runtime/dispatch.py` handles the marks of the source and of the destination. The same is true for the lazy minus sign of `z.conj().imag`.
+**Lazy marks.** `z.conj()` does not compute. PyTorch sets a mark on the tensor and resolves it later with a copy. The backend must handle this copy itself. Without this, PyTorch asks for the copy again and again and never ends. `_copy_with_values` in `densor/runtime/dispatch.py` handles the marks of the source and of the destination. The same is true for the lazy minus sign of `z.conj().imag`. `unfold` makes a view, so it runs before this step and keeps the marks. `print()` reads the stored values and applies the marks to them.
+
+**Replay.** A replayed command must read a view with another number type in the same way as the normal handler. So the compiled kernel uses the function of the normal handler for such a view, and an allocation stays a separate command when the output view has another number type than the shard.
 
 **Operations.** The older commands expect real numbers. So an operation with a complex tensor goes to `ATEN`, which has a second list for it (`COMPLEX_ATEN_OPS`). Copies, `cat`, and the selection of rows work with any number type and keep their commands.
 

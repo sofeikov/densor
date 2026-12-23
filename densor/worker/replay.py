@@ -106,7 +106,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
         view = req.get(view_key)
         if not view or view.get("shape") is None:
             return lambda load: load(req[id_key])
-        if not fixed(view_key):
+        if not fixed(view_key) or view.get("dtype") is not None:
             return lambda load: worker._materialize_view(load(req[id_key]), view)
         shape = tuple(int(d) for d in view["shape"])
         offset = int(view.get("offset", 0))
