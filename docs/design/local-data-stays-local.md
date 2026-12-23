@@ -37,6 +37,8 @@ The conditions use only the place, the layout, and the type of the tensors. Ther
 
 A source that repeats values moves once, without the repetition. *Example:* `y[:, :4] = 0.5` makes a tensor with one element. This element moves, and the worker expands it.
 
+A copy into a complete tensor uses the same way if one stored row gives all rows. *Example:* `x.expand(1000, 4).clone()`, with `x` on one worker and the result on two workers. Only the row with four elements moves to the other worker.
+
 The CPU fallback uses the same way to write its result into a view.
 
 The old way through the controller stays for these cases:
@@ -63,6 +65,8 @@ These operations no longer wait for the queue to be empty. Each worker runs its 
 
 If the table is on one worker and the index is on the same worker, the command has `index_id` and `index_view`, as for `index_select`. The worker then checks the range of the index. An index that is out of range gives an error at the next synchronization, and not at the call.
 
+An index can be empty. *Example:* `ids[0]`, with `ids` of the shape `(1, 0)`. A view of an empty tensor uses the shard of this tensor. Before, the controller gave the view a new shard ID that no worker knew, and most operations on such a view failed. A tensor now gets new shards after a resize only if it has elements.
+
 ### 3.5 Layer norm and RMS norm
 
 The weight and the bias are named by ID when they are on the worker of the input. This applies to the forward and the backward commands.
@@ -75,6 +79,8 @@ The backward pass of RMS norm used a wrong default epsilon for 16-bit inputs. Py
 
 A gradient that is not split like the input is first copied to the places of the input. *Example:* the input has 16 bits and the weight has 32 bits. The CPU fallback cannot run this backward pass, so the native way must accept it.
 
+A norm over all dimensions gives a mean and an inverse deviation with one row, although the input can have more rows. If all three are whole on one worker, the backward pass runs there and does not compare the rows. *Example:* `F.layer_norm(x, (4, 8))` with a gradient on another worker. The input with four rows and the mean with one row move to the worker of the gradient. The same is true for RMS norm.
+
 ### 3.6 Attention mask
 
 If the mask has as many dimensions as the query and more than one row, each worker gets only the rows of its sequences. In all other cases, each worker gets the full mask. In both cases, the mask is named by ID if the worker has it. A mask that repeats one row, such as `mask.expand(8, 1, 64, 64)`, is sent as one row.
@@ -82,6 +88,8 @@ If the mask has as many dimensions as the query and more than one row, each work
 ### 3.7 New destination of a copy
 
 This applies when a tensor is pinned, as in [compute follows the weights](compute-follows-weights.md). PyTorch allocates the result of `x.float()` first and then copies into it. The new tensor was split over the workers, also if `x` was whole on one worker. It is now allocated again on the worker that runs the operation, as for `out=` arguments. This applies only to a tensor that no operation has used. *Example:* the mixture-of-experts code of `transformers` counts the tokens of each expert with `expert_ids.float()`, `histc`, and `cumsum`. The result of `float()` now stays on the worker of `expert_ids`. A `histc` or `cumsum` on one worker does not wait, but on a split tensor it does.
+
+A copy that makes many rows from one stored row stays split if the result is much larger than this row, as in [compute follows the weights](compute-follows-weights.md), section 4.4. Else a small source could fill one worker. *Example:* the result of `x.expand(1000, 4).clone()` has 500 rows on each of two workers. A repetition in each row does not count, because a split divides only the rows. *Example:* attention with fewer key heads than query heads repeats each key head. The repeated keys stay on the worker of the keys, which also calculates the attention.
 
 ## 4. Compatibility
 
@@ -94,7 +102,7 @@ The commands have new optional fields: `weight_id`, `weight_view`, `bias_id`, `b
 1. For each write in section 1, the result equals the CPU result, and the controller sends and reads no tensor data.
 2. Views of one storage, expanded sources, transposed shards, a source on another worker, and split tensors give the CPU result.
 3. Layer norm, RMS norm, and attention give the CPU results and gradients, for whole and for split tensors.
-4. An index out of range gives an error.
+4. An index out of range gives an error. A view of an empty index gives an empty result.
 5. Eight model families of `transformers` give the same tokens as the CPU, in `float32` and `bfloat16`: `gemma3`, `cohere`, `deepseek_v3`, `mamba2`, `nemotron_h`, `gpt2`, `mixtral`, and `gemma4`. One case fails before and after this change: sampling with `gpt2` in `bfloat16` raises a `ReplayError`.
 
 ## 6. Results
