@@ -976,8 +976,8 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                         grad_scale=gs_t,
                         found_inf=fi_t,
                     )
-                    # This kernel does not count its writes, and a host copy must see them.
-                    torch.autograd.graph.increment_version([*ps, *ms, *vs, *mvs])
+                    # This kernel does not count its writes, and a host copy must see them. With a scale it writes the gradients too.
+                    torch.autograd.graph.increment_version([*ps, *gs, *ms, *vs, *mvs])
             self._sync_device()
             resp = {"ok": True, **stats.to_rpc_fields()}
             return resp, b""

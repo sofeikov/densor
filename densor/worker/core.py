@@ -1129,6 +1129,8 @@ class _WorkerCore:
             if n == 0:
                 return
             sub = flat[start_i : start_i + n]
+            if sub.device.type == Backend.CPU:
+                self.store.before_host_write()
             cast = chunk.detach().to(device=sub.device, dtype=sub.dtype)
             sub.copy_(cast.reshape(-1))
 
@@ -1361,9 +1363,10 @@ class _WorkerCore:
             ``True`` when a release ran.
         """
         with self.lock:
-            if self._unreleased_bytes + self.store.host_idle_bytes() < IDLE_RELEASE_MIN_BYTES:
-                return False
             if time.monotonic() - self._last_activity_mono < self.idle_release_s:
+                return False
+            freed = self._unreleased_bytes + self.store.host_idle_bytes()
+            if freed < IDLE_RELEASE_MIN_BYTES and not self.store.wants_idle_release():
                 return False
             self._release_gpu_memory_locked()
             return True
@@ -1779,6 +1782,8 @@ class _WorkerCore:
             stats = stats + promo_stats
         # A view counts the elements in the normal order. The shard itself is stored again below.
         base_out = self.shards[out_id].contiguous()
+        if base_out.device.type == Backend.CPU:
+            self.store.before_host_write()
         dst = self._materialize_view(base_out, out_view)
         if dst.dtype in FP8_DTYPES and dst.device.type == Backend.CPU and res.device.type != Backend.CPU:
             res_cast = res.detach().to(device=dst.device).to(dtype=dst.dtype)
@@ -1845,6 +1850,9 @@ class _WorkerCore:
         raw = self.shards[sid]
         if cpu_only and raw.device.type != Backend.CPU:
             raw = raw.detach().to(Backend.CPU)
+        elif cpu_only:
+            # The kernel can write in place.
+            self.store.before_host_write()
         mat = self._materialize_view(raw, view_spec)
         if not cpu_only and target_dev is not None and mat.device != target_dev:
             mat = mat.to(device=target_dev)

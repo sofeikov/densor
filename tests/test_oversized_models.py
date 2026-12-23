@@ -5,12 +5,13 @@ from __future__ import annotations
 import tempfile
 import unittest
 from collections.abc import Callable
+from typing import Any
 from unittest import mock
 
 import torch
 
 import densor
-from densor.enums import Backend
+from densor.enums import Backend, MemoryTier
 from densor.judge.cluster import LocalCluster
 from densor.worker.host_memory import HostMemoryError
 from densor.worker.residency import UseHistory, next_gap
@@ -81,6 +82,8 @@ class UseHistoryTests(unittest.TestCase):
             ((0, 10, 900, 910), 890),
             ((0, 5, 25, 900, 905), 20),
             ((0, 50, 900), 50),
+            ((0, 100, 200, 5000, 5100), 100),
+            ((0, 100, 5000, 5100, 5200), 100),
         ):
             with self.subTest(uses=uses):
                 self.assertEqual(next_gap(uses), wanted)
@@ -207,14 +210,81 @@ class HostCopyTests(unittest.TestCase):
         _use(store, 0)
         self.assertEqual(store.host_copy_bytes(), _SIZE)
         pool = mock.Mock()
-        pool.allocate.side_effect = [HostMemoryError("low"), _shard(7)]
         store._host_pool = pool
-        self.assertTrue(torch.equal(store._alloc_host_tensor((4, 8), torch.float32), _shard(7)))
-        self.assertEqual(store.host_copy_bytes(), 0)
+        # A load calls this function without the lock of the worker, so it must not touch the copies.
         pool.allocate.side_effect = HostMemoryError("low")
         with self.assertRaises(HostMemoryError):
             store._alloc_host_tensor((4, 8), torch.float32)
+        self.assertEqual(store.host_copy_bytes(), _SIZE)
+        pool.allocate.side_effect = [HostMemoryError("low"), _shard(7)]
+        self.assertTrue(torch.equal(store._alloc_tier1_tensor((4, 8), torch.float32), _shard(7)))
+        self.assertEqual(store.host_copy_bytes(), 0)
         store._host_pool = None
+
+    def test_idle_worker_gives_copies_back_only_if_ram_is_low(self) -> None:
+        """The copies stay while there is enough free RAM."""
+        store = _store(1)
+        store.put_tier0(0, _shard(0))
+        store.put_tier0(1, _shard(1))
+        _use(store, 0)
+        for low in (False, True):
+            store._host_pool = mock.Mock(**{"is_low.return_value": low, "release_idle.return_value": 0})
+            self.assertEqual(store.wants_idle_release(), low)
+            store.release_host_cache()
+            self.assertEqual(store.host_copy_bytes(), 0 if low else _SIZE)
+        store._host_pool = None
+
+    def test_cpu_write_waits_for_the_upload(self) -> None:
+        """After an eviction without a copy, a CPU write into the shard waits for the GPU once."""
+        store = _store(1)
+        store._sync_fn = mock.Mock()
+        store.put_tier0(0, _shard(0))
+        store.put_tier0(1, _shard(1))
+        _use(store, 0)
+        store._host_pool = mock.Mock()
+        store._sync_fn.reset_mock()
+        _use(store, 0)
+        store._leave_device(0, set())
+        store._sync_fn.assert_not_called()
+        store.before_host_write()
+        store.before_host_write()
+        store._sync_fn.assert_called_once()
+        store._host_pool = None
+
+    def test_no_copies_without_a_limit(self) -> None:
+        """Without a budget and without a pool, nothing would drop the copies."""
+        store = _store(1, ram=None)
+        store.put_tier0(0, _shard(0))
+        store.put_tier0(1, _shard(1))
+        _use(store, 0)
+        self.assertEqual(store.host_copy_bytes(), 0)
+
+    def test_copies_of_operands_count_for_the_budget(self) -> None:
+        """The copies of the operands of the current command are dropped too."""
+        store = _store(3, ram=2 * _SIZE)
+        store.put_tier1(0, _shard(0))
+        store.put_tier1(1, _shard(1))
+        store.put_tier0(2, _shard(2))
+        store.ensure_many_in_vram([0, 1])
+        self.assertEqual(store.host_copy_bytes(), 2 * _SIZE)
+        store.put_tier0(5, _shard(5), protect={0, 1})
+        self.assertIn(2, store.tier1)
+        self.assertLessEqual(store.tier1_bytes() + store.host_copy_bytes(), 2 * _SIZE)
+
+    def test_shard_from_a_file_moves_up(self) -> None:
+        """When Tier-1 has room again, shards from Tier-2 stay there and not in their files."""
+        with tempfile.TemporaryDirectory() as folder:
+            store = _store(2, ram=4 * _SIZE, nvme=folder)
+            for sid in range(4):
+                store.put_tier2(sid, _shard(sid))
+            for _ in range(3):
+                for sid in range(4):
+                    _use(store, sid)
+            read = store.tier2_to_tier0_bytes
+            for sid in range(4):
+                self.assertTrue(torch.equal(_use(store, sid), _shard(sid)))
+            self.assertEqual(store.tier2_to_tier0_bytes, read)
+            store.close()
 
     def test_same_size_and_learned_limit(self) -> None:
         """A victim of the same size is preferred, and an out-of-memory error lowers the limit until the worker is idle."""
@@ -234,12 +304,19 @@ class HostCopyTests(unittest.TestCase):
         store.note_oom()
         store.put_tier0(6, _shard(6))
         self.assertEqual(store.tier0_bytes(), 6 * _SIZE)
-        store._host_pool = mock.Mock()
+        self.assertTrue(store.wants_idle_release())
         store.release_host_cache()
-        store._host_pool = None
         for sid in (7, 8):
             store.put_tier0(sid, _shard(sid))
         self.assertEqual(store.tier0_bytes(), 8 * _SIZE)
+
+        store = _store(8, ram=2 * _SIZE)
+        for sid in range(4):
+            store.put_tier0(sid, _shard(sid))
+        store.note_oom()
+        for sid in range(4, 10):
+            store.put_tier0(sid, _shard(sid))
+        self.assertEqual((store.tier0_bytes(), store.tier1_bytes()), (8 * _SIZE, 2 * _SIZE))
 
     def test_freed_and_moved_shards_leave_no_copy(self) -> None:
         """A freed shard and a shard that a host tier replaced have no host copy."""
@@ -264,6 +341,40 @@ class HostCopyTests(unittest.TestCase):
 
 class WorkerTests(unittest.TestCase):
     """A worker with less Tier-0 than the model."""
+
+    def test_scaled_gradients_survive(self) -> None:
+        """The fused optimizer divides the gradients by the scale in place, and an eviction keeps that."""
+        size = 16 * 16 * 4
+        with LocalCluster(num_workers=1, device=Backend.CPU, vram_budget=6 * size, ram_budget=8 << 20) as cluster:
+            weight = torch.nn.Parameter(torch.ones(16, 16, device="densor:0"))
+            weight.grad = torch.full((16, 16), 2048.0, device="densor:0")
+            others = [torch.ones(16, 16, device="densor:0") for _ in range(5)]
+            # The gradient goes to the host, so the optimizer step promotes it and keeps a host copy.
+            for other in others:
+                other.sum().cpu()
+            optimizer: Any = torch.optim.AdamW([weight], lr=0.01, fused=True)
+            optimizer.grad_scale, optimizer.found_inf = torch.tensor(1024.0), torch.tensor(0.0)
+            optimizer.step()
+            for other in others:
+                (other + 1).sum().cpu()
+            self.assertGreater(cluster.workers[0].store.evictions, 0)
+            self.assertEqual(weight.grad.cpu().tolist(), [[2.0] * 16] * 16)
+
+    def test_parallel_loads_do_not_fill_tier1_twice(self) -> None:
+        """A load that chose Tier-1 goes to Tier-0 if another load took the room."""
+        with LocalCluster(num_workers=1, device=Backend.CPU, vram_budget=8 * _SIZE, ram_budget=2 * _SIZE) as cluster:
+            worker = cluster.workers[0]
+            with worker.lock:
+                for sid in range(900, 908):
+                    worker.store.put_tier0(sid, _shard(sid))
+                self.assertTrue(worker.store.loads_to_tier1(_SIZE))
+                worker.store.put_tier1(908, _shard(908))
+                worker.store.put_tier0(900, _shard(900)[:1].clone())
+                worker.store.ram_budget = _SIZE
+                tier, _ = worker._commit_loaded_host_locked(910, _shard(910)[:2].clone(), _SIZE // 2, MemoryTier.TIER1, {}, redirected=True)
+                self.assertEqual(tier, MemoryTier.TIER0)
+                for sid in range(900, 911):
+                    worker.store.discard(sid)
 
     def test_training_and_inference_match_the_cpu(self) -> None:
         """Weights that the fused optimizer changed survive their eviction, and inference copies nothing back."""

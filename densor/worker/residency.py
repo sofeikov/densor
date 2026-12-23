@@ -25,16 +25,14 @@ def next_gap(uses: tuple[int, ...]) -> int:
     Returns:
         Next gap of the pattern, the smallest gap if there is no pattern, or ``0`` for one use.
     """
-    gaps = [after - before for before, after in zip(uses, uses[1:], strict=False)]
-    if not gaps:
-        return 0
-    last = gaps[-1]
-    for period in range(1, _MAX_PERIOD + 1):
-        if len(gaps) > period:
-            before = gaps[-1 - period]
-            if abs(last - before) * 8 <= max(last, before):
-                return gaps[-period]
-    return min(gaps)
+    # The newest gap comes first.
+    gaps = [after - before for before, after in zip(uses, uses[1:], strict=False)][::-1]
+    for period in range(1, min(_MAX_PERIOD, len(gaps) - 1) + 1):
+        # All gaps of the last period must agree. Otherwise a pause between equal steps looks like a period of two.
+        pairs = zip(gaps[:period], gaps[period:], strict=False)
+        if all(abs(after - before) * 8 <= max(after, before) for after, before in pairs):
+            return gaps[period - 1]
+    return min(gaps, default=0)
 
 
 @dataclass

@@ -299,6 +299,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         nbytes_out: int,
         target_tier: MemoryTier,
         rec_req: dict[str, Any],
+        *,
+        redirected: bool = False,
     ) -> tuple[MemoryTier, TierMoveStats]:
         """Commit a staged CPU host tensor into Tier-0 or Tier-1 under ``self.lock``.
 
@@ -308,10 +310,15 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             nbytes_out: Output tensor byte footprint.
             target_tier: Target tier (``TIER0`` or ``TIER1``).
             rec_req: Shard metadata dictionary used for OOM fallback placement.
+            redirected: Whether ``TIER1`` was chosen only because Tier-0 was full. Then the shard goes to
+                Tier-0 if another load has filled Tier-1 since.
 
         Returns:
             Tuple of ``(actual_tier, movement_stats)``.
         """
+        ram_budget = self.store.ram_budget
+        if redirected and ram_budget is not None and self.store.tier1_bytes() + nbytes_out > ram_budget:
+            target_tier = MemoryTier.TIER0
         # A long load is one request, so each shard shows that the worker is not idle.
         self._last_activity_mono = time.monotonic()
         if target_tier == MemoryTier.TIER1:
@@ -374,7 +381,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         with self.lock:
             self._remove_shard_locked(sid)
             target_tier = self._choose_target_tier_locked(nbytes_out, desc.get("tier"))
-            if desc.get("tier") is None and target_tier == MemoryTier.TIER0 and self.store.loads_to_tier1(nbytes_out):
+            redirected = desc.get("tier") is None and target_tier == MemoryTier.TIER0 and self.store.loads_to_tier1(nbytes_out)
+            if redirected:
                 target_tier = MemoryTier.TIER1
             if target_tier == MemoryTier.TIER2:
                 self.store._check_tier2_budget(nbytes_out)
@@ -413,7 +421,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         self.store._copy_tensor_into(host, src_view)
         del src_view
         with self.lock:
-            actual_tier, stats = self._commit_loaded_host_locked(sid, host, nbytes_out, target_tier, rec_req)
+            actual_tier, stats = self._commit_loaded_host_locked(sid, host, nbytes_out, target_tier, rec_req, redirected=redirected)
             self._record_shard_meta(sid, self.store[sid], rec_req, tier=actual_tier)
         return actual_tier, stats
 
@@ -454,7 +462,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         with self.lock:
             self._remove_shard_locked(sid)
             target_tier = self._choose_target_tier_locked(nbytes_out, desc.get("tier"))
-            if desc.get("tier") is None and target_tier == MemoryTier.TIER0 and self.store.loads_to_tier1(nbytes_out):
+            redirected = desc.get("tier") is None and target_tier == MemoryTier.TIER0 and self.store.loads_to_tier1(nbytes_out)
+            if redirected:
                 target_tier = MemoryTier.TIER1
             if target_tier == MemoryTier.TIER2:
                 self.store._check_tier2_budget(nbytes_out)
@@ -547,7 +556,7 @@ class _WorkerSafetensorsMixin(_WorkerCore):
             return MemoryTier.TIER2, TierMoveStats(), received
 
         with self.lock:
-            actual_tier, stats = self._commit_loaded_host_locked(sid, dst_tensor, nbytes_out, target_tier, rec_req)
+            actual_tier, stats = self._commit_loaded_host_locked(sid, dst_tensor, nbytes_out, target_tier, rec_req, redirected=redirected)
             self._record_shard_meta(sid, self.store[sid], rec_req, tier=actual_tier)
         return actual_tier, stats, received
 
