@@ -1803,7 +1803,7 @@ class TransformersTests(unittest.TestCase):
 
     def test_guesses(self) -> None:
         """Guesses from the text and from a draft model give the tokens, the scores, and the cache of ``generate``."""
-        import transformers  # ty: ignore[unresolved-import]
+        transformers: Any = importlib.import_module("transformers")
 
         sizes: dict[str, Any] = {"vocab_size": 97, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4}
         sizes |= {"num_key_value_heads": 2, "head_dim": 8, "max_position_embeddings": 256, "sliding_window": 16}
