@@ -36,7 +36,9 @@ The number types `complex64` and `complex128` now exist in the backend, on the w
 
 **Views with another number type.** `torch.view_as_complex(x)` and `torch.view_as_real(z)` share the data of their input. The controller sends the number type with the view, and the worker reads the same bytes with this type. *Example:* a shard with 8 values of `float32` and a view with the type `complex64` gives 4 complex values. The same works for `x.view(torch.int32)`.
 
-**Lazy marks.** `z.conj()` does not compute. PyTorch sets a mark on the tensor and resolves it later with a copy. The backend must handle this copy itself. Without this, PyTorch asks for the copy again and again and never ends. `_copy_with_values` in `densor/runtime/dispatch.py` handles the marks of the source and of the destination. The same is true for the lazy minus sign of `z.conj().imag`.
+**Lazy marks.** `z.conj()` does not compute. PyTorch sets a mark on the tensor and resolves it later with a copy. The backend must handle this copy itself. Without this, PyTorch asks for the copy again and again and never ends. `_copy_with_values` in `densor/runtime/dispatch.py` handles the marks of the source and of the destination. The same is true for the lazy minus sign of `z.conj().imag`. `unfold` makes a view, so it runs before this step and keeps the marks. `print()` reads the stored values and applies the marks to them.
+
+**Replay.** A replayed command must read a view with another number type in the same way as the normal handler. So the compiled kernel uses the function of the normal handler for such a view, and an allocation stays a separate command when the output view has another number type than the shard.
 
 **Operations.** The older commands expect real numbers. So an operation with a complex tensor goes to `ATEN`, which has a second list for it (`COMPLEX_ATEN_OPS`). Copies, `cat`, and the selection of rows work with any number type and keep their commands.
 

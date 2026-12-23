@@ -269,7 +269,8 @@ class DensorRuntime(_AlignmentMixin, _AtenOpsMixin):
             if prev_depth == 0 and is_data_dependent_op(op_name, overload_name, args):
                 self._flush_cluster()
                 self._note_data_dependent_op(op_name)
-            special = _has_special(args)
+            # unfold makes a view, which keeps the lazy marks and shares the data.
+            special = _has_special(args) and op_name != "aten::unfold"
             if special and op_name in ("aten::_copy_from", "aten::_copy_from_and_resize"):
                 args = (*_copy_with_values(args[0], args[1]), *args[2:])
             elif special:
