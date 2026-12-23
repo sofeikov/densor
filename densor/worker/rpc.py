@@ -714,6 +714,7 @@ class DensorWorker(
                 t = self.store[sid]
                 if sid in self.store.tier0:
                     self.store.tier0.move_to_end(sid)
+                    self.store.note_use(sid)
                     self._sync_device()
                 raw = pack_tensor_payload(t, copy=True)
                 return {

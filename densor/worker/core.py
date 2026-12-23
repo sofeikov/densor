@@ -42,7 +42,6 @@ from .hardware import (
     _MPS_UNSUPPORTED_DTYPES,
     _is_oom_error,
 )
-from .host_memory import HostMemoryError
 from .metal_ops import metal_copy
 from .replay import ReplayTrace
 from .store import (
@@ -668,41 +667,8 @@ class _WorkerCore:
         Args:
             sid: Shard identifier to evict.
         """
-        t = self.store.tier0[sid]
-        nbytes = self._nbytes(t)
-        cpu_t: torch.Tensor | None = None
-        if self.store.tier1_enabled and self.store.fits_in_tier1(nbytes):
-            self.store._make_ram_room(nbytes, protect={sid})
-            try:
-                cpu_t, _ = self.store._to_tier1_tensor(t, protect={sid})
-            except HostMemoryError:
-                if not self.store.tier2_enabled:
-                    raise
-        if cpu_t is not None:
-            self.store.tier0.pop(sid, None)
-            self.store._discard_tier2_entry(sid)
-            self.store.tier1[sid] = cpu_t
-            self.store.tier1.move_to_end(sid)
-            self._on_shard_tier_change_locked(sid, MemoryTier.TIER1)
-            self.store.evictions += 1
-            self.store.tier0_to_tier1_bytes += nbytes
-            del t
+        if self.store._leave_device(sid, set()).freed_bytes > 0:
             self._sync_device()
-            return
-        if self.store.tier2_enabled:
-            if not self.store.fits_in_tier2(nbytes):
-                raise MemoryError(
-                    f"Tier-2 NVMe budget exceeded: tier2_used={self.store.tier2_bytes()} + need={nbytes} > "
-                    f"nvme_budget={self.store.nvme_budget}"
-                )
-            self.store.put_tier2(sid, t)
-            self.store.evictions += 1
-            self.store.tier0_to_tier2_bytes += nbytes
-            self.store.tier2_spills += 1
-            del t
-            self._sync_device()
-            return
-        self.store._check_ram_budget(nbytes)
 
 
     def _evict_for_budget_locked(self, need_bytes: int, protect: set[int]) -> TierMoveStats:
@@ -766,11 +732,11 @@ class _WorkerCore:
                     raise
                 self._sync_device()
                 self._empty_cache()
+                self.store.note_oom()
                 extra = self.store.evict_one_lru(protect=protect, sync_and_clear=True)
                 stats = stats + extra
                 if extra.evictions == 0:
                     raise
-                self.store.oom_retries += 1
 
 
     def _is_host_tier_locked(self, sid: int) -> bool:

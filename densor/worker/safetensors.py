@@ -374,6 +374,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         with self.lock:
             self._remove_shard_locked(sid)
             target_tier = self._choose_target_tier_locked(nbytes_out, desc.get("tier"))
+            if desc.get("tier") is None and target_tier == MemoryTier.TIER0 and self.store.loads_to_tier1(nbytes_out):
+                target_tier = MemoryTier.TIER1
             if target_tier == MemoryTier.TIER2:
                 self.store._check_tier2_budget(nbytes_out)
             elif target_tier == MemoryTier.TIER1:
@@ -452,6 +454,8 @@ class _WorkerSafetensorsMixin(_WorkerCore):
         with self.lock:
             self._remove_shard_locked(sid)
             target_tier = self._choose_target_tier_locked(nbytes_out, desc.get("tier"))
+            if desc.get("tier") is None and target_tier == MemoryTier.TIER0 and self.store.loads_to_tier1(nbytes_out):
+                target_tier = MemoryTier.TIER1
             if target_tier == MemoryTier.TIER2:
                 self.store._check_tier2_budget(nbytes_out)
             elif target_tier == MemoryTier.TIER1:

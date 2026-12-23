@@ -12,7 +12,7 @@ import uuid
 import warnings
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -31,6 +31,7 @@ from .hardware import (
     _is_oom_error,
 )
 from .host_memory import HostMemoryError, HostMemoryPool, default_ram_reserve
+from .residency import HostCopy, UseHistory
 
 logger = get_logger(__name__)
 
@@ -438,6 +439,16 @@ class TierMoveStats:
     promoted_bytes: int = 0
     evicted_to_tier2_bytes: int = 0
     promoted_from_tier2_bytes: int = 0
+    dropped_bytes: int = 0
+
+    @property
+    def freed_bytes(self) -> int:
+        """Return the bytes that left Tier-0, with and without a copy.
+
+        Returns:
+            Number of bytes.
+        """
+        return self.evicted_bytes + self.evicted_to_tier2_bytes + self.dropped_bytes
 
     def __add__(self, other: TierMoveStats) -> TierMoveStats:
         """Combine two :class:`TierMoveStats` deltas elementwise.
@@ -455,6 +466,7 @@ class TierMoveStats:
             promoted_bytes=self.promoted_bytes + other.promoted_bytes,
             evicted_to_tier2_bytes=self.evicted_to_tier2_bytes + other.evicted_to_tier2_bytes,
             promoted_from_tier2_bytes=self.promoted_from_tier2_bytes + other.promoted_from_tier2_bytes,
+            dropped_bytes=self.dropped_bytes + other.dropped_bytes,
         )
 
     def to_rpc_fields(self) -> dict[str, int]:
@@ -552,6 +564,15 @@ class ByteCountedTier(OrderedDict[int, _V], Generic[_V]):
         self._sizes: dict[int, int] = {}
         self._total_bytes: int = 0
         self.peak_bytes: int = 0
+
+    @property
+    def sizes(self) -> Mapping[int, int]:
+        """Return the byte size of each entry.
+
+        Returns:
+            Read-only use of the internal map. Its order is not the LRU order.
+        """
+        return self._sizes
 
     @property
     def total_bytes(self) -> int:
@@ -792,6 +813,13 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         self.tier0: ByteCountedTier[torch.Tensor] = ByteCountedTier(self.nbytes)
         self.tier1: ByteCountedTier[torch.Tensor] = ByteCountedTier(self.nbytes)
         self.tier2: ByteCountedTier[Tier2Entry] = ByteCountedTier(lambda entry: int(entry.nbytes))
+        self.uses: UseHistory = UseHistory()
+        self.tracks_uses: bool = False
+        # Copies in host RAM and in Tier-2 files of shards that are in Tier-0.
+        self._ram_copies: ByteCountedTier[HostCopy] = ByteCountedTier(lambda copy: copy.nbytes)
+        self._file_copies: ByteCountedTier[HostCopy] = ByteCountedTier(lambda copy: copy.nbytes)
+        self.dropped_bytes: int = 0
+        self._oom_limit: int | None = None
         self.evictions: int = 0
         self.promotions: int = 0
         self.tier0_to_tier1_bytes: int = 0
@@ -868,8 +896,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         """
         self.tier1.pop(sid, None)
         self._discard_tier2_entry(sid)
-        self.tier0[sid] = tensor
-        self.tier0.move_to_end(sid)
+        self._put_on_device(sid, tensor)
+        self._note_write(sid)
 
     def __delitem__(self, sid: int) -> None:
         """Delete shard ``sid`` from whichever tier currently holds it.
@@ -880,16 +908,9 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Raises:
             KeyError: If ``sid`` is absent from all tiers.
         """
-        if sid in self.tier0:
-            del self.tier0[sid]
-            return
-        if sid in self.tier1:
-            del self.tier1[sid]
-            return
-        if sid in self.tier2:
-            self._discard_tier2_entry(sid)
-            return
-        raise KeyError(sid)
+        if sid not in self:
+            raise KeyError(sid)
+        self.discard(sid)
 
     def __iter__(self) -> Iterator[int]:
         """Iterate over shard IDs across Tier-0, Tier-1, and Tier-2.
@@ -919,6 +940,200 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             ``True`` if present in Tier-0, Tier-1, or Tier-2.
         """
         return sid in self.tier0 or sid in self.tier1 or sid in self.tier2
+
+    def note_use(self, sid: int) -> None:
+        """Record that an operation uses a shard, for the choice of the next eviction.
+
+        Args:
+            sid: Shard identifier.
+        """
+        if self.tracks_uses:
+            self.uses.note(sid)
+
+    def _note_write(self, sid: int, *, new_only: bool = False) -> None:
+        """Record that a shard got its data, which is its first use.
+
+        Args:
+            sid: Shard identifier.
+            new_only: Do nothing if the shard already has a history.
+        """
+        if self.tracks_uses and not (new_only and sid in self.uses.due):
+            self.uses.clock += 1
+            self.uses.note(sid)
+
+    def _leave_for_host(self, sid: int) -> None:
+        """Remove a shard from Tier-0 and drop its host copies, because a host tier gets its data.
+
+        Args:
+            sid: Shard identifier.
+        """
+        self.tier0.pop(sid, None)
+        self._close_copies(sid)
+        self._note_write(sid, new_only=True)
+
+    def _close_copies(self, sid: int) -> None:
+        """Drop the host copies of one shard.
+
+        Args:
+            sid: Shard identifier.
+        """
+        for copies in (self._ram_copies, self._file_copies):
+            copy = copies.pop(sid, None)
+            if copy is not None:
+                copy.close()
+
+    def _put_on_device(self, sid: int, tensor: torch.Tensor) -> None:
+        """Make ``tensor`` the Tier-0 shard ``sid`` and the most recently used one.
+
+        Args:
+            sid: Shard identifier.
+            tensor: Tensor on the device.
+        """
+        for copies in (self._ram_copies, self._file_copies):
+            copy = copies.get(sid)
+            if copy is not None and not copy.matches(tensor):
+                copies.pop(sid).close()
+        self.tier0[sid] = tensor
+        self.tier0.move_to_end(sid)
+        if not self.tracks_uses and self.vram_budget is not None and self.host_tier_enabled and self.tier0.total_bytes * 2 > self.vram_budget:
+            # A small model never gets here, so it does not pay for the history.
+            self.tracks_uses = True
+            self.uses.seed(self.tier0)
+
+    def host_copy_bytes(self) -> int:
+        """Return the host RAM with copies of shards that are in Tier-0.
+
+        Returns:
+            Number of bytes. The store can give them back at any time.
+        """
+        return self._ram_copies.total_bytes
+
+    def _keep_copy(self, sid: int, shard: torch.Tensor, *, tensor: torch.Tensor | None = None, entry: Tier2Entry | None = None) -> None:
+        """Keep the source of a promoted shard, so that its eviction needs no copy.
+
+        Args:
+            sid: Shard identifier.
+            shard: New tensor in Tier-0.
+            tensor: Source in host RAM.
+            entry: Source in a Tier-2 file.
+        """
+        copies = self._ram_copies if entry is None else self._file_copies
+        copies[sid] = HostCopy.of(shard, self.nbytes(shard), tensor=tensor, entry=entry)
+
+    def _tier0_limit(self) -> int:
+        """Return the bytes that Tier-0 can hold, from the budget and from the last out-of-memory error.
+
+        Returns:
+            Limit in bytes. Needs a ``vram_budget``.
+        """
+        assert self.vram_budget is not None
+        return self.vram_budget if self._oom_limit is None else min(self.vram_budget, self._oom_limit)
+
+    def note_oom(self) -> None:
+        """Learn from an out-of-memory error that Tier-0 holds less than its budget.
+
+        Temporary tensors, other programs, and small free parts between the shards use the rest. The
+        store makes room for new shards below this limit, so the slow retry stays rare. The limit
+        ends when the worker is idle, and it is never below half of the budget, because one very large
+        operation must not empty the GPU for all later ones.
+        """
+        self.oom_retries += 1
+        if self.vram_budget is not None:
+            self._oom_limit = max(self.vram_budget // 2, min(self._tier0_limit(), self.tier0_bytes()))
+
+    def _drop_copies(self, copies: ByteCountedTier[HostCopy], need_bytes: int, protect: set[int]) -> int:
+        """Give host copies back, first those of the shards that stay in Tier-0 for the longest time.
+
+        Args:
+            copies: Copies in host RAM or in files.
+            need_bytes: Number of bytes to give back.
+            protect: Shards whose copies stay.
+
+        Returns:
+            Number of bytes given back. It is less than ``need_bytes`` when there are no more copies.
+        """
+        freed = 0
+        if need_bytes <= 0 or not copies:
+            return freed
+        for sid in sorted(copies, key=self.uses.distance):
+            if sid in protect:
+                continue
+            copy = copies.pop(sid)
+            freed += copy.nbytes
+            copy.close()
+            if freed >= need_bytes:
+                break
+        return freed
+
+    def _leave_device(self, sid: int, protect: set[int]) -> TierMoveStats:
+        """Move a shard out of Tier-0, without a copy if a host copy is still equal to it.
+
+        Args:
+            sid: Shard in Tier-0.
+            protect: Shards that must not move to Tier-2.
+
+        Returns:
+            Statistics of this move. All zeros if no host tier has room for the shard.
+
+        Raises:
+            MemoryError: If the host tiers are full.
+        """
+        shard = self.tier0[sid]
+        nbytes = self.nbytes(shard)
+        prot = protect | {sid}
+        # Normally the sum stays inside the budget, but the budget can become smaller while the worker runs.
+        ram_full = self.ram_budget is not None and self.tier1_bytes() + self.host_copy_bytes() > self.ram_budget
+        for copies in (self._ram_copies, self._file_copies):
+            copy = copies.get(sid)
+            if copy is None:
+                continue
+            del copies[sid]
+            if not copy.matches(shard) or (copy.tensor is not None and ram_full):
+                copy.close()
+                continue
+            del self.tier0[sid]
+            if copy.tensor is not None:
+                self.tier1[sid] = copy.tensor
+            else:
+                assert copy.entry is not None
+                self.tier2[sid] = copy.entry
+            if self._on_tier_change is not None:
+                self._on_tier_change(sid, MemoryTier.TIER1 if copy.tensor is not None else MemoryTier.TIER2)
+            self.evictions += 1
+            self.dropped_bytes += nbytes
+            return TierMoveStats(evictions=1, dropped_bytes=nbytes)
+        host: torch.Tensor | None = None
+        if self.tier1_enabled and self.fits_in_tier1(nbytes):
+            self._make_ram_room(nbytes, protect=prot)
+            try:
+                host, _ = self._to_tier1_tensor(shard, protect=prot)
+            except HostMemoryError:
+                # The remaining Tier-1 shards are protected, so this shard goes to Tier-2.
+                if not self.tier2_enabled:
+                    raise
+        if host is not None:
+            del self.tier0[sid]
+            self._discard_tier2_entry(sid)
+            self.tier1[sid] = host
+            self.tier1.move_to_end(sid)
+            if self._on_tier_change is not None:
+                self._on_tier_change(sid, MemoryTier.TIER1)
+            self.evictions += 1
+            self.tier0_to_tier1_bytes += nbytes
+            return TierMoveStats(evictions=1, evicted_bytes=nbytes)
+        if self.tier2_enabled:
+            if not self.fits_in_tier2(nbytes):
+                raise MemoryError(
+                    f"Tier-2 NVMe budget exceeded: tier2_used={self.tier2_bytes()} + need={nbytes} > "
+                    f"nvme_budget={self.nvme_budget}"
+                )
+            self.put_tier2(sid, shard)
+            self.evictions += 1
+            self.tier0_to_tier2_bytes += nbytes
+            self.tier2_spills += 1
+            return TierMoveStats(evictions=1, evicted_to_tier2_bytes=nbytes)
+        self._check_ram_budget(nbytes)
+        return TierMoveStats()
 
     def tier0_bytes(self) -> int:
         """Return total byte footprint of shards resident in Tier-0.
@@ -1058,7 +1273,22 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             return False
         if not self.tier2_enabled or self._host_pool is None:
             return True
-        return self._host_pool.has_room(nbytes, freeable=self.tier1_bytes())
+        return self._host_pool.has_room(nbytes, freeable=self.tier1_bytes() + self.host_copy_bytes())
+
+    def loads_to_tier1(self, nbytes: int) -> bool:
+        """Return whether a loaded shard goes to Tier-1, because Tier-0 is full and Tier-1 has room.
+
+        Args:
+            nbytes: Shard byte footprint.
+
+        Returns:
+            ``True`` if no shard must leave Tier-0 for the new one.
+        """
+        if not self.tier1_enabled or self.vram_budget is None or self.tier0_bytes() + nbytes <= self.vram_budget:
+            return False
+        if self.ram_budget is not None and self.tier1_bytes() + nbytes > self.ram_budget:
+            return False
+        return self._host_pool is None or self._host_pool.has_room(nbytes, freeable=self.host_copy_bytes())
 
     def fits_in_tier2(self, nbytes: int) -> bool:
         """Return whether a single shard of ``nbytes`` can fit inside Tier-2 alone.
@@ -1093,7 +1323,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             )
 
     def _make_ram_room(self, add_bytes: int, *, protect: set[int] | None = None) -> None:
-        """Free Tier-1 RAM by spilling LRU shards to Tier-2 until ``add_bytes`` fits.
+        """Free Tier-1 RAM until ``add_bytes`` fits: drop host copies, then spill shards to Tier-2.
 
         This checks only ``ram_budget``. :meth:`_alloc_tier1_tensor` makes room in the free RAM.
 
@@ -1108,6 +1338,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         if add_bytes <= 0:
             return
         cur = self.tier1_bytes()
+        if self.ram_budget is not None:
+            self._drop_copies(self._ram_copies, cur + self.host_copy_bytes() + add_bytes - self.ram_budget, protect or set())
         while self.ram_budget is not None and cur + add_bytes > self.ram_budget:
             if not self.tier2_enabled:
                 raise MemoryError(
@@ -1134,6 +1366,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         if add_bytes <= 0 or self.nvme_budget is None:
             return
         cur = self.tier2_bytes()
+        self._drop_copies(self._file_copies, cur + self._file_copies.total_bytes + add_bytes - self.nvme_budget, set())
         if cur + add_bytes > self.nvme_budget:
             raise MemoryError(
                 f"Tier-2 NVMe budget exceeded: tier2_used={cur} + need={add_bytes} > nvme_budget={self.nvme_budget}"
@@ -1195,6 +1428,8 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
     def _alloc_host_tensor(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         """Allocate an uninitialized host buffer with its exact size, pinned when running on CUDA.
 
+        Host copies are dropped while the free RAM is too low.
+
         Args:
             shape: Tensor shape dimensions.
             dtype: Tensor scalar dtype.
@@ -1206,8 +1441,12 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             HostMemoryError: If a CUDA host has not enough free RAM.
         """
         nbytes = self._shape_nbytes(shape, dtype)
-        if self._host_pool is not None and nbytes > 0:
-            return self._host_pool.allocate(shape, dtype, nbytes)
+        while self._host_pool is not None and nbytes > 0:
+            try:
+                return self._host_pool.allocate(shape, dtype, nbytes)
+            except HostMemoryError:
+                if self._drop_copies(self._ram_copies, nbytes, set()) <= 0:
+                    raise
         return torch.empty(shape, dtype=dtype, device=Backend.CPU)
 
     def _alloc_tier1_tensor(
@@ -1375,17 +1614,24 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         return self._host_pool.idle_bytes if self._host_pool is not None else 0
 
     def release_host_cache(self) -> int:
-        """Give idle host memory back to the system.
+        """Give idle host memory back to the system, and the host copies if the free RAM is below the reserve.
 
         Returns:
             Number of bytes given back.
         """
-        return self._host_pool.release_idle() if self._host_pool is not None else 0
+        if self._host_pool is None:
+            return 0
+        self._oom_limit = None
+        if not self._host_pool.has_room(0):
+            self._drop_copies(self._ram_copies, self.host_copy_bytes(), set())
+        return self._host_pool.release_idle()
 
     def close(self) -> None:
         """Release all stored shards and close/unlink all Tier-2 arena mappings."""
         self.tier0.clear()
         self.tier1.clear()
+        for copies in (self._ram_copies, self._file_copies):
+            self._drop_copies(copies, copies.total_bytes, set())
         for sid in list(self.tier2.keys()):
             self._discard_tier2_entry(sid, unlink=True)
         if self._tier2_pool is not None:
@@ -1431,7 +1677,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             entry.close(unlink=True)
             raise
         del tensor
-        self.tier0.pop(sid, None)
+        self._leave_for_host(sid)
         self.tier1.pop(sid, None)
         self._discard_tier2_entry(sid)
         self.tier2[sid] = entry
@@ -1461,7 +1707,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         except Exception:
             entry.close(unlink=True)
             raise
-        self.tier0.pop(sid, None)
+        self._leave_for_host(sid)
         self.tier1.pop(sid, None)
         self._discard_tier2_entry(sid)
         self.tier2[sid] = entry
@@ -1490,7 +1736,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         self._check_tier2_budget(max(0, new_bytes - old_bytes))
         entry = self._create_tier2_entry(sid, shape, dtype, fallocate=False)
         assert entry.tensor is not None
-        self.tier0.pop(sid, None)
+        self._leave_for_host(sid)
         self.tier1.pop(sid, None)
         self._discard_tier2_entry(sid)
         self.tier2[sid] = entry
@@ -1500,7 +1746,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         return entry.tensor
 
     def _spill_lru_tier1_to_tier2(self, protect: set[int]) -> int:
-        """Spill the least-recently-used Tier-1 shard to Tier-2 mmap storage.
+        """Spill the Tier-1 shard with the farthest expected use to Tier-2 mmap storage.
 
         Args:
             protect: Shard IDs pinned against spilling.
@@ -1508,11 +1754,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Returns:
             Number of Tier-1 bytes freed, or ``0`` if no victim exists.
         """
-        victim: int | None = None
-        for cand_sid, cand_t in self.tier1.items():
-            if cand_sid not in protect and self.nbytes(cand_t) > 0:
-                victim = cand_sid
-                break
+        victim = self.uses.farthest(self.tier1.sizes, self.tier1, protect)
         if victim is None:
             return 0
         victim_t = self.tier1[victim]
@@ -1567,7 +1809,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             self.tier2[sid] = entry
             raise
         entry.close(unlink=True)
-        self.tier0.pop(sid, None)
+        self._leave_for_host(sid)
         self.tier1[sid] = host
         self.tier1.move_to_end(sid)
         if self._on_tier_change is not None:
@@ -1584,12 +1826,14 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         *,
         protect: set[int] | None = None,
         sync_and_clear: bool = True,
+        size: int = 0,
     ) -> TierMoveStats:
-        """Evict the least-recently-used non-empty, unprotected Tier-0 shard to Tier-1 or Tier-2.
+        """Evict the unprotected Tier-0 shard with the farthest expected use to Tier-1 or Tier-2.
 
         Args:
             protect: Optional set of shard IDs pinned against eviction.
             sync_and_clear: Synchronize and flush allocator cache immediately when ``True``.
+            size: Byte size of the shard that needs the room. A victim with this size is preferred.
 
         Returns:
             :class:`TierMoveStats` describing the single eviction (all zeros if none possible).
@@ -1597,60 +1841,14 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         if not self.tier1_enabled and not self.tier2_enabled:
             return TierMoveStats()
         prot = protect or set()
-        victim: int | None = None
-        for cand_sid, cand_t in self.tier0.items():
-            if cand_sid not in prot and self.nbytes(cand_t) > 0:
-                victim = cand_sid
-                break
+        victim = self.uses.farthest(self.tier0.sizes, self.tier0, prot, size=size)
         if victim is None:
             return TierMoveStats()
-
-        t = self.tier0[victim]
-        victim_bytes = self.nbytes(t)
-        evicted_t1_bytes = 0
-        evicted_t2_bytes = 0
-        cpu_t: torch.Tensor | None = None
-        if self.tier1_enabled and self.fits_in_tier1(victim_bytes):
-            self._make_ram_room(victim_bytes, protect=prot | {victim})
-            try:
-                cpu_t, _ = self._to_tier1_tensor(t, protect=prot | {victim})
-            except HostMemoryError:
-                # The remaining Tier-1 shards are protected, so this shard goes to Tier-2.
-                if not self.tier2_enabled:
-                    raise
-        if cpu_t is not None:
-            self.tier0.pop(victim, None)
-            self._discard_tier2_entry(victim)
-            self.tier1[victim] = cpu_t
-            self.tier1.move_to_end(victim)
-            if self._on_tier_change is not None:
-                self._on_tier_change(victim, MemoryTier.TIER1)
-            self.evictions += 1
-            self.tier0_to_tier1_bytes += victim_bytes
-            evicted_t1_bytes = victim_bytes
-        elif self.tier2_enabled:
-            if not self.fits_in_tier2(victim_bytes):
-                raise MemoryError(
-                    f"Tier-2 NVMe budget exceeded: tier2_used={self.tier2_bytes()} + need={victim_bytes} > "
-                    f"nvme_budget={self.nvme_budget}"
-                )
-            self.put_tier2(victim, t)
-            self.evictions += 1
-            self.tier0_to_tier2_bytes += victim_bytes
-            self.tier2_spills += 1
-            evicted_t2_bytes = victim_bytes
-        else:
-            self._check_ram_budget(victim_bytes)
-            return TierMoveStats()
-        del t
-        if sync_and_clear:
+        stats = self._leave_device(victim, prot)
+        if sync_and_clear and stats.evictions > 0:
             self._sync_fn()
             self._empty_cache_fn()
-        return TierMoveStats(
-            evictions=1,
-            evicted_bytes=evicted_t1_bytes,
-            evicted_to_tier2_bytes=evicted_t2_bytes,
-        )
+        return stats
 
     def evict_for_budget(
         self,
@@ -1659,7 +1857,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         protect: set[int] | None = None,
         in_vram: bool = False,
     ) -> TierMoveStats:
-        """Evict LRU Tier-0 shards until ``need_bytes`` fits within Tier-0 headroom.
+        """Evict Tier-0 shards until ``need_bytes`` fits within Tier-0 headroom.
 
         Args:
             need_bytes: Additional Tier-0 bytes required for an incoming shard or op output.
@@ -1678,7 +1876,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
 
         try:
             while True:
-                over_budget = used + need_bytes > self.vram_budget
+                over_budget = used + need_bytes > self._tier0_limit()
                 cuda_short = (
                     not over_budget
                     and not in_vram
@@ -1688,14 +1886,14 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                 )
                 if not over_budget and not cuda_short:
                     break
-                step = self.evict_one_lru(protect=prot, sync_and_clear=False)
+                step = self.evict_one_lru(protect=prot, sync_and_clear=False, size=need_bytes)
                 if step.evictions == 0:
                     break
-                used = max(0, used - step.evicted_bytes - step.evicted_to_tier2_bytes)
+                used = max(0, used - step.freed_bytes)
                 total = total + step
         finally:
             # Also after an error, because the CPU can read the evicted shards next.
-            if total.evictions > 0:
+            if total.evicted_bytes + total.evicted_to_tier2_bytes > 0:
                 self._sync_fn()
                 self._unsynced_host_copies = False
                 self._empty_cache_fn()
@@ -1722,6 +1920,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Raises:
             KeyError: If ``sid`` is not present in any tier.
         """
+        self.note_use(sid)
         if sid in self.tier0:
             self.tier0.move_to_end(sid)
             return self.tier0[sid], TierMoveStats()
@@ -1759,17 +1958,20 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                         raise
                     self._sync_fn()
                     self._empty_cache_fn()
+                    self.note_oom()
                     extra = self.evict_one_lru(protect=prot, sync_and_clear=True)
                     stats = stats + extra
                     if extra.evictions == 0:
                         if allow_tier1_fallback:
                             return mapped, stats
                         raise
-                    self.oom_retries += 1
             del mapped
-            self._discard_tier2_entry(sid, unlink=True)
-            self.tier0[sid] = dev_t
-            self.tier0.move_to_end(sid)
+            del self.tier2[sid]
+            self._put_on_device(sid, dev_t)
+            if nbytes > 0:
+                self._keep_copy(sid, dev_t, entry=entry)
+            else:
+                entry.close(unlink=True)
             if self._on_tier_change is not None:
                 self._on_tier_change(sid, MemoryTier.TIER0)
             self.promotions += 1
@@ -1802,17 +2004,18 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                     raise
                 self._sync_fn()
                 self._empty_cache_fn()
+                self.note_oom()
                 extra = self.evict_one_lru(protect=prot, sync_and_clear=True)
                 stats = stats + extra
                 if extra.evictions == 0:
                     if allow_tier1_fallback:
                         return cpu_t, stats
                     raise
-                self.oom_retries += 1
 
         self.tier1.pop(sid, None)
-        self.tier0[sid] = dev_t
-        self.tier0.move_to_end(sid)
+        self._put_on_device(sid, dev_t)
+        if nbytes > 0 and dev_t is not cpu_t:
+            self._keep_copy(sid, dev_t, tensor=cpu_t)
         if self._on_tier_change is not None:
             self._on_tier_change(sid, MemoryTier.TIER0)
         self.promotions += 1
@@ -1886,15 +2089,15 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
                         raise
                     self._sync_fn()
                     self._empty_cache_fn()
+                    self.note_oom()
                     extra = self.evict_one_lru(protect=prot, sync_and_clear=True)
                     stats = stats + extra
                     if extra.evictions == 0:
                         raise
-                    self.oom_retries += 1
         self.tier1.pop(sid, None)
         self._discard_tier2_entry(sid)
-        self.tier0[sid] = tensor
-        self.tier0.move_to_end(sid)
+        self._put_on_device(sid, tensor)
+        self._note_write(sid)
         if self._on_tier_change is not None:
             self._on_tier_change(sid, MemoryTier.TIER0)
         return stats
@@ -1953,7 +2156,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             self.put_tier2(sid, tensor)
             return
         del tensor
-        self.tier0.pop(sid, None)
+        self._leave_for_host(sid)
         self._discard_tier2_entry(sid)
         self.tier1[sid] = cpu_t
         self.tier1.move_to_end(sid)
@@ -1990,7 +2193,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             if not self.tier2_enabled:
                 raise
             return self.alloc_tier2(sid, shape, dtype)
-        self.tier0.pop(sid, None)
+        self._leave_for_host(sid)
         self._discard_tier2_entry(sid)
         self.tier1[sid] = t
         self.tier1.move_to_end(sid)
@@ -1998,6 +2201,15 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
             self._on_tier_change(sid, MemoryTier.TIER1)
         self.direct_tier1_allocs += 1
         return t
+
+    def _forget(self, sid: int) -> None:
+        """Remove the host copies and the use history of a freed shard.
+
+        Args:
+            sid: Shard identifier.
+        """
+        self._close_copies(sid)
+        self.uses.forget(sid)
 
     def discard(self, sid: int) -> int | None:
         """Discard shard ``sid`` from any tier, immediately closing any Tier-2 mapping.
@@ -2008,6 +2220,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Returns:
             Discarded shard byte footprint, or ``None`` if absent.
         """
+        self._forget(sid)
         t = self.tier0.pop(sid, None)
         if t is not None:
             return self.nbytes(t)
@@ -2030,6 +2243,7 @@ class ShardStore(MutableMapping[int, torch.Tensor]):
         Returns:
             Removed tensor shard or ``None`` if absent.
         """
+        self._forget(sid)
         t = self.tier0.pop(sid, None)
         if t is not None:
             return t

@@ -36,7 +36,7 @@ Limits:
 ## 3. Terms
 
 - **Use:** an operation reads or writes a shard. *Example:* a matrix product uses the input, the weight, and the output.
-- **Clock:** the number of commands that the worker has run. Two uses in one command have the same time.
+- **Clock:** a counter that grows when a shard gets new data, and with each replayed command. The operands of one command have the same time.
 - **Gap:** the time between two uses of one shard. *Example:* in a step with 900 commands, a weight that is used once has the gap 900.
 - **Due time:** the expected time of the next use.
 - **Host copy:** bytes in host RAM or in a Tier-2 file that are equal to a shard on the GPU.
@@ -56,6 +56,8 @@ The due time comes from the last uses:
 4. A shard with one use is due at that use. So its distance is its age, which is the old rule. This applies to temporary results. A result with age 5 stays, and a weight with 900 commands until its next use leaves.
 
 The first write of a shard counts as a use. If several shards have the same distance, the one that was not used for the longest time leaves.
+
+A shard with the same size as the new one is preferred if its distance is at least seven eighths of the largest one. The new shard then gets exactly the memory block of the old one. *Example:* a layer has weights of 178 MB, 52 MB, and 13 MB. If three small weights leave for a large one, their blocks are not next to each other, and the GPU has enough free bytes but no block of 178 MB. Before this rule, Qwen3-14B had 2,652 out-of-memory retries in one test run. Now it has none.
 
 The history costs about one microsecond for each use. A store records it only when Tier-0 has more than half of its budget, and only when a host tier exists. So a small model does not pay for it.
 
@@ -89,6 +91,10 @@ A host copy uses RAM that the store can give back at any time.
 ### 5.3 Waiting
 
 The worker waits for the GPU and empties the allocator cache only when an eviction really copied bytes. A dropped tensor needs no wait: the allocator gives its memory to later work on the same stream, which runs after the earlier work.
+
+### 5.4 The real limit
+
+The budget is the free GPU memory at the start of the worker, minus a small reserve. Temporary tensors, other programs, and small free parts between the shards can use more than the reserve. Then an allocation fails although the shards are below the budget, and each retry is slow. So the store keeps the number of shard bytes at the last out-of-memory error as a lower limit. The limit ends when the worker is idle, and it is at least half of the budget.
 
 ## 6. Loading
 
