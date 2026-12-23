@@ -419,10 +419,10 @@ class StepReplayTests(unittest.TestCase):
         for in_place in (False, True):
             with self.subTest(in_place=in_place), LocalCluster(num_workers=2, device=Backend.CPU):
                 with densor.RUNTIME.whole_tensors(0):
-                    embed, start = table.to("densor:0"), torch.tensor([[1]]).to("densor:0")
+                    embed, start = table.to("densor:0"), torch.tensor([[3]]).to("densor:0")
                 with densor.RUNTIME.whole_tensors(1):
                     bias = (10.0 * F.one_hot(torch.tensor(tokens), 12)).to("densor:0")
-                    token = torch.tensor([[1]]).to("densor:0") if in_place else start
+                    token = torch.tensor([[3]]).to("densor:0") if in_place else start
                 calls = 0
 
                 def _step(in_place: bool = in_place, embed: torch.Tensor = embed, bias: torch.Tensor = bias) -> torch.Tensor:
@@ -437,7 +437,7 @@ class StepReplayTests(unittest.TestCase):
                     return logits.cpu()
 
                 with densor.StepReplay(_step) as step:
-                    last = 1
+                    last = 3
                     for i, now in enumerate(tokens):
                         want = table[last] * 0.01 + 10.0 * F.one_hot(torch.tensor(now), 12)
                         torch.testing.assert_close(step()[0], want)
