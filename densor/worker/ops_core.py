@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Any
 
 import torch
@@ -29,6 +30,37 @@ from .hardware import (
 from .metal_ops import join_tensors, metal_mean
 
 logger = get_logger(__name__)
+
+
+@cache
+def _layer_norm_stat_dtype(device: str, *dtypes: torch.dtype | None) -> torch.dtype:
+    """Return the type of the mean and the inverse deviation that the layer norm of a device uses.
+
+    Args:
+        device: Device type of the worker tensor.
+        *dtypes: Types of the input, the weight, and the bias. ``None`` stands for an absent operand.
+
+    Returns:
+        Type that ``native_layer_norm_backward`` expects on this device.
+    """
+    x, weight, bias = (torch.ones(1, dtype=dt, device=device) if dt is not None else None for dt in dtypes)
+    assert x is not None
+    return torch.ops.aten.native_layer_norm.default(x, [1], weight, bias, 1e-5)[1].dtype
+
+
+def _needs_wide_norm(x: torch.Tensor, *weights: torch.Tensor | None) -> bool:
+    """Return whether a layer norm must run in the type of its weights.
+
+    The CPU accepts a 16-bit input with 32-bit weights. CUDA gives an error, and MPS stops the process.
+
+    Args:
+        x: Input tensor.
+        *weights: Weight and bias. ``None`` stands for an absent operand.
+
+    Returns:
+        ``True`` on a GPU if a weight has another type than the input.
+    """
+    return x.device.type != Backend.CPU and any(w is not None and w.dtype != x.dtype for w in weights)
 
 
 class _WorkerCoreOpsMixin(_WorkerCore):
@@ -454,6 +486,10 @@ class _WorkerCoreOpsMixin(_WorkerCore):
                 dim = int(req.get("dim", 0))
                 padding_idx = int(req.get("padding_idx", -1))
                 if bool(req.get("is_embedding", False)):
+                    # The controller did not read this index. On CUDA, a wrong index stops the worker process.
+                    unchecked = idx_id is not None and idx.device.type != Backend.CPU
+                    if unchecked and bool(((idx < 0) | (idx >= x.shape[0])).any()):
+                        raise IndexError(f"index out of range: the size is {x.shape[0]}")
                     return torch.nn.functional.embedding(
                         idx,
                         x,
@@ -645,20 +681,23 @@ class _WorkerCoreOpsMixin(_WorkerCore):
         """
         if cmd == RpcCommand.LAYER_NORM_FWD:
             in_id = int(req["in_id"])
-            x, _, stats = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
-            offset = 0
-            weight, offset = self._unpack_payload_part(
-                payload, offset, int(req.get("weight_nbytes", 0)), req.get("weight_shape"), req.get("weight_dtype"), x.device
-            )
-            bias, _ = self._unpack_payload_part(
-                payload, offset, int(req.get("bias_nbytes", 0)), req.get("bias_shape"), req.get("bias_dtype"), x.device
-            )
+            inputs = {in_id} | {int(req[key]) for key in ("weight_id", "bias_id") if req.get(key) is not None}
+            stats = self._ensure_many_locked(sorted(inputs), inputs)
+            x = self._shard_for_exec(in_id, req.get("in_view"))
+            weight, offset = self._load_operand_locked("weight", req, payload, 0, x.device)
+            bias, _ = self._load_operand_locked("bias", req, payload, offset, x.device)
             norm_shape = [int(d) for d in req["normalized_shape"]]
-            out, mean, rstd = torch.ops.aten.native_layer_norm.default(x, norm_shape, weight, bias, float(req["eps"]))
+            wide = _needs_wide_norm(x, weight, bias)
+            source, weight, bias = (t.float() if wide and t is not None else t for t in (x, weight, bias))
+            assert source is not None
+            out, mean, rstd = torch.ops.aten.native_layer_norm.default(source, norm_shape, weight, bias, float(req["eps"]))
+            out = out.to(x.dtype)
+            stat_dtype = name_to_dtype(req["stat_dtype"]) if req.get("stat_dtype") else mean.dtype
+            mean, rstd = mean.to(dtype=stat_dtype), rstd.to(dtype=stat_dtype)
             out_id = int(req["out_id"])
             mean_id = int(req["mean_id"])
             rstd_id = int(req["rstd_id"])
-            protect = {in_id, out_id, mean_id, rstd_id}
+            protect = inputs | {out_id, mean_id, rstd_id}
             stats = stats + self._store_shard_locked(out_id, out, req, src_sid=in_id, protect=protect)
             stats = stats + self._store_shard_locked(mean_id, mean, req, src_sid=in_id, protect=protect)
             stats = stats + self._store_shard_locked(rstd_id, rstd, req, src_sid=in_id, protect=protect)
@@ -681,8 +720,9 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             ln_rstd_id = int(req["rstd_id"])
             grad_in_id = req.get("grad_in_id")
             protect = {ln_grad_id, in_id, mean_id, ln_rstd_id}
+            protect |= {int(req[key]) for key in ("weight_id", "bias_id") if req.get(key) is not None}
             out_protect = protect | ({int(grad_in_id)} if grad_in_id is not None else set())
-            stats = self._ensure_many_locked([ln_grad_id, in_id, mean_id, ln_rstd_id], out_protect)
+            stats = self._ensure_many_locked(sorted(protect), out_protect)
             any_host = any(self._is_host_tier_locked(sid) for sid in protect)
             norm_shape = [int(d) for d in req["normalized_shape"]]
             mask = [bool(m) for m in req["output_mask"]]
@@ -693,13 +733,19 @@ class _WorkerCoreOpsMixin(_WorkerCore):
                 grad_out = self._shard_for_exec(ln_grad_id, req.get("grad_view"), target_dev=comp_dev, cpu_only=cpu_only)
                 mean = self._shard_for_exec(mean_id, req.get("mean_view"), target_dev=comp_dev, cpu_only=cpu_only)
                 rstd = self._shard_for_exec(ln_rstd_id, req.get("rstd_view"), target_dev=comp_dev, cpu_only=cpu_only)
-                offset = 0
-                weight, offset = self._unpack_payload_part(
-                    payload, offset, int(req.get("weight_nbytes", 0)), req.get("weight_shape"), req.get("weight_dtype"), comp_dev
+                weight, offset = self._load_operand_locked("weight", req, payload, 0, comp_dev)
+                bias, _ = self._load_operand_locked("bias", req, payload, offset, comp_dev)
+                if _needs_wide_norm(x, weight, bias):
+                    types = (x.dtype, *(t.dtype if t is not None else None for t in (weight, bias)))
+                    wide_weight, wide_bias = (t.float() if t is not None else None for t in (weight, bias))
+                    grads = torch.ops.aten.native_layer_norm_backward.default(
+                        grad_out.float(), x.float(), norm_shape, mean.float(), rstd.float(), wide_weight, wide_bias, mask
+                    )
+                    return tuple(g.to(dt) if g is not None and dt is not None else g for g, dt in zip(grads, types, strict=True))
+                stat_dtype = _layer_norm_stat_dtype(
+                    comp_dev.type, x.dtype, *(t.dtype if t is not None else None for t in (weight, bias))
                 )
-                bias, _ = self._unpack_payload_part(
-                    payload, offset, int(req.get("bias_nbytes", 0)), req.get("bias_shape"), req.get("bias_dtype"), comp_dev
-                )
+                mean, rstd = mean.to(dtype=stat_dtype), rstd.to(dtype=stat_dtype)
                 return torch.ops.aten.native_layer_norm_backward.default(
                     grad_out, x, norm_shape, mean, rstd, weight, bias, mask
                 )
@@ -751,22 +797,23 @@ class _WorkerCoreOpsMixin(_WorkerCore):
 
         if cmd == RpcCommand.RMS_NORM_FWD:
             in_id = int(req["in_id"])
-            x, _, stats = self._promote_with_view_locked(in_id, req.get("in_view"), {in_id})
-            weight, _ = self._unpack_payload_part(
-                payload, 0, int(req.get("weight_nbytes", 0)), req.get("weight_shape"), req.get("weight_dtype"), x.device
-            )
+            inputs = {in_id} | ({int(req["weight_id"])} if req.get("weight_id") is not None else set())
+            stats = self._ensure_many_locked(sorted(inputs), inputs)
+            x = self._shard_for_exec(in_id, req.get("in_view"))
+            weight, _ = self._load_operand_locked("weight", req, payload, 0, x.device)
             norm_shape = [int(d) for d in req["normalized_shape"]]
             eps_val = req.get("eps")
             eps_f = float(eps_val) if eps_val is not None else None
             out = torch.nn.functional.rms_norm(x, norm_shape, weight, eps_f)
             out_id = int(req["out_id"])
             rstd_id = req.get("rstd_id")
-            protect = {in_id, out_id} | ({int(rstd_id)} if rstd_id is not None else set())
+            protect = inputs | {out_id} | ({int(rstd_id)} if rstd_id is not None else set())
             stats = stats + self._store_shard_locked(out_id, out, req, src_sid=in_id, protect=protect)
             resp = {"ok": True, "shape": list(out.shape), "dtype": dtype_to_name(out.dtype)}
             if rstd_id is not None:
                 dims = tuple(range(x.ndim - len(norm_shape), x.ndim))
-                eps_eff = eps_f if eps_f is not None else float(torch.finfo(x.dtype).eps)
+                # PyTorch calculates 16-bit inputs in float32, so the default epsilon is the one of float32.
+                eps_eff = eps_f if eps_f is not None else float(torch.finfo(torch.promote_types(x.dtype, torch.float32)).eps)
                 rstd = torch.rsqrt(x.float().pow(2).mean(dim=dims, keepdim=True) + eps_eff)
                 stats = stats + self._store_shard_locked(int(rstd_id), rstd, req, src_sid=in_id, protect=protect)
                 resp["rstd_shape"] = list(rstd.shape)
@@ -780,8 +827,9 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             rms_rstd_id = int(req["rstd_id"])
             grad_in_id = req.get("grad_in_id")
             protect = {rms_grad_id, in_id, rms_rstd_id}
+            protect |= {int(req["weight_id"])} if req.get("weight_id") is not None else set()
             out_protect = protect | ({int(grad_in_id)} if grad_in_id is not None else set())
-            stats = self._ensure_many_locked([rms_grad_id, in_id, rms_rstd_id], out_protect)
+            stats = self._ensure_many_locked(sorted(protect), out_protect)
             any_host = any(self._is_host_tier_locked(sid) for sid in protect)
             norm_shape = [int(d) for d in req["normalized_shape"]]
             need_x = bool(req.get("need_x", True))
@@ -792,9 +840,7 @@ class _WorkerCoreOpsMixin(_WorkerCore):
                 comp_dev = torch.device(Backend.CPU) if cpu_only else x.device
                 grad_out = self._shard_for_exec(rms_grad_id, req.get("grad_view"), target_dev=comp_dev, cpu_only=cpu_only)
                 rstd = self._shard_for_exec(rms_rstd_id, req.get("rstd_view"), target_dev=comp_dev, cpu_only=cpu_only)
-                weight, _ = self._unpack_payload_part(
-                    payload, 0, int(req.get("weight_nbytes", 0)), req.get("weight_shape"), req.get("weight_dtype"), comp_dev
-                )
+                weight, _ = self._load_operand_locked("weight", req, payload, 0, comp_dev)
                 dims = tuple(range(x.ndim - len(norm_shape), x.ndim))
                 x_f = x.float()
                 go_f = grad_out.float()

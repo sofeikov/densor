@@ -151,6 +151,35 @@ class _MoeDecoder(_Decoder):
         return torch.cat([rows[a:b] @ weights[i] for i, (a, b) in enumerate(zip([0, *ends], ends, strict=False))])
 
 
+class _SliceDecoder(_Decoder):
+    """Small language model that writes into slices and copies transposed tensors, like some rotary embeddings."""
+
+    def __init__(self) -> None:
+        """Create the model with fixed weights."""
+        super().__init__()
+        for layer in self.layers:
+            layer.register_forward_hook(self._rotate)
+
+    @staticmethod
+    def _rotate(_layer: Any, _args: Any, output: tuple[torch.Tensor, Any]) -> tuple[torch.Tensor, Any]:
+        """Change two halves of the hidden state in two ways.
+
+        Args:
+            _layer: Layer of the hook.
+            _args: Input of the layer.
+            output: Hidden state and cache.
+
+        Returns:
+            New output of the layer.
+        """
+        x, cache = output
+        y = torch.zeros_like(x)
+        y[..., :8].copy_(x[..., :8])
+        y[..., 8:] = x[..., 8:] * 1.5
+        y[..., 3] = 0.25
+        return y.transpose(1, 2).double().transpose(1, 2).float(), cache
+
+
 class _Greedy:
     """Step function that decodes one token."""
 
@@ -274,6 +303,21 @@ class StepReplayTests(unittest.TestCase):
                     tokens += [int(step()) for _ in range(30 - len(tokens))]
                 self.assertEqual(tokens, expected)
                 del step_fn, step
+
+    def test_writes_into_slices_replay(self) -> None:
+        """A step that writes into slices has no payload of its own, so it replays."""
+        model = _SliceDecoder()
+        reference = _Greedy(model, "cpu")
+        expected = [int(reference()) for _ in range(20)]
+        self.assertGreater(len(set(expected)), 5)
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            step_fn = _Greedy(_placed(model, 2), "densor:0")
+            with densor.StepReplay(step_fn) as step:
+                tokens = [int(step()) for _ in range(20)]
+                self.assertTrue(step.replaying, step.reason)
+            self.assertEqual(tokens, expected)
+            self.assertLess(step_fn.calls, 12)
+            del step_fn, step
 
     def test_reason_names_a_data_dependent_operation(self) -> None:
         """The reason tells which operation reads the chosen experts, and which options work."""

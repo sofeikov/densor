@@ -1807,7 +1807,8 @@ class _WorkerCore:
         if not force_tier1 and self._is_host_tier_locked(out_id) and self.store.fits_in_tier0(self._nbytes(self.shards[out_id])):
             _, promo_stats = self._ensure_in_tier0_locked(out_id, out_protect)
             stats = stats + promo_stats
-        base_out = self.shards[out_id]
+        # A view counts the elements in the normal order. The shard itself is stored again below.
+        base_out = self.shards[out_id].contiguous()
         dst = self._materialize_view(base_out, out_view)
         if dst.dtype in FP8_DTYPES and dst.device.type == Backend.CPU and res.device.type != Backend.CPU:
             res_cast = res.detach().to(device=dst.device).to(dtype=dst.dtype)
@@ -1920,6 +1921,34 @@ class _WorkerCore:
             return mat, offset
         dest_dev = torch.device(Backend.CPU) if cpu_only else target_dev
         return self._unpack_payload_part(payload, offset, nbytes, shape, dtype_name, dest_dev)
+
+
+    def _load_operand_locked(
+        self, name: str, req: dict[str, Any], payload: bytes, offset: int, device: torch.device
+    ) -> tuple[torch.Tensor | None, int]:
+        """Load an optional operand that a request gives as a shard ID or as payload bytes.
+
+        Args:
+            name: Prefix of the request fields, such as ``"weight"`` for ``weight_id``.
+            req: Request dictionary.
+            payload: Binary RPC payload buffer.
+            offset: Current byte cursor within ``payload``.
+            device: Device that needs the operand.
+
+        Returns:
+            Tuple of ``(tensor_or_none, next_payload_offset)``.
+        """
+        return self._load_tensor_or_payload_locked(
+            req.get(f"{name}_id"),
+            req.get(f"{name}_view"),
+            payload,
+            offset,
+            int(req.get(f"{name}_nbytes", 0)),
+            req.get(f"{name}_shape"),
+            req.get(f"{name}_dtype"),
+            target_dev=device,
+            cpu_only=False,
+        )
 
 
     def _load_indices_locked(

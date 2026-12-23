@@ -1008,6 +1008,9 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             if stats_out is not None:
                 stats_out["scatter_bytes"] += cpu_val.numel() * cpu_val.element_size()
             self._scatter_base_cpu(dst_entry, cpu_val)
+        elif self._write_view(cpu_val, dst, dst_entry):
+            if stats_out is not None:
+                stats_out["scatter_bytes"] += cpu_val.numel() * cpu_val.element_size()
         else:
             base_cpu = self._gather_base_cpu(dst_entry)
             if stats_out is not None:

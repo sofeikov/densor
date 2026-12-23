@@ -17,7 +17,7 @@ import pytest
 import torch
 
 import densor
-from densor.client import fold_redundant_alloc
+from densor.client import WorkerError, fold_redundant_alloc
 from densor.enums import Backend, BinaryOp, RpcCommand, UnaryOp
 from densor.judge.cluster import LocalCluster
 from densor.worker import DensorWorker
@@ -491,8 +491,9 @@ def test_index_values_match_the_cpu(workers: int) -> None:
         for wrong in (torch.tensor([8]), torch.tensor([-1])):
             with pytest.raises(IndexError, match="out of range"):
                 x.index_select(0, wrong)
-            with pytest.raises(IndexError, match="out of range"):
-                torch.nn.functional.embedding(wrong.to("densor:0"), x)
+            # A table on one worker gets the index on this worker, so the error arrives with the next read.
+            with pytest.raises((IndexError, WorkerError), match="out of range"):
+                torch.nn.functional.embedding(wrong.to("densor:0"), x).cpu()
         with pytest.raises(IndexError, match="out of range"):
             x[torch.tensor([-9])]
 

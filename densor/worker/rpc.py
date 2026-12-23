@@ -836,6 +836,14 @@ class DensorWorker(
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f"Unknown INPLACE_INIT op: {req.get('op')}") from exc
                 t, stats = self.store.ensure_in_vram(sid, protect={sid})
+                view = req.get("view")
+                if view is not None:
+                    if not t.is_contiguous():
+                        t = t.contiguous()
+                        stats = stats + self._store_shard_locked(
+                            sid, t, src_sid=sid, protect={sid}, force_tier1=self._is_host_tier_locked(sid)
+                        )
+                    t = self._materialize_view(t, view)
                 if init_op == InplaceInitOp.ZERO:
                     t.zero_()
                 elif init_op == InplaceInitOp.FILL:

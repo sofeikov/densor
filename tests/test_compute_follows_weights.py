@@ -440,7 +440,7 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
         torch.testing.assert_close(got.cpu(), table[[3, 40]][None])
 
     def test_lookup_in_a_pinned_table_stays_on_its_worker(self) -> None:
-        """Check that the rows of a table on one worker do not pass through the controller."""
+        """Check that the rows of a table on one worker, and an index on this worker, do not pass through the controller."""
         cluster = densor.RUNTIME._get_cluster()
         moved: list[int] = []
         cluster.set_rpc_observer(lambda _name, _cmd, sent, received, _resp: moved.append(sent + received))
@@ -458,9 +458,17 @@ class ComputeFollowsWeightsTests(unittest.TestCase):
                     self.assertEqual(_worker_of(got), 1)
                     self.assertEqual(got.dtype, dtype)
                     self.assertTrue(torch.equal(got.cpu().float(), table.float()[idx]))
+        with densor.RUNTIME.whole_tensors(1):
+            placed = torch.tensor([[3, 40], [7, 49]]).to("densor:0")
+            densor.synchronize()
+            moved.clear()
+            got = F.embedding(placed.t(), td)
+            densor.synchronize()
+            self.assertEqual(sum(moved), 0)
+            self.assertTrue(torch.equal(got.cpu().float(), table.float()[torch.tensor([[3, 7], [40, 49]])]))
         for bad in (50, -1):
-            with self.assertRaises(IndexError):
-                F.embedding(torch.tensor([bad]).to("densor:0"), td)
+            with self.assertRaisesRegex(WorkerError, "out of range"):
+                F.embedding(torch.tensor([bad]).to("densor:0"), td).cpu()
 
     def test_replicas_are_freed(self) -> None:
         """Check that copies go away with the source, and at the end of a stage."""

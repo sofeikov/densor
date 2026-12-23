@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import weakref
 from functools import cache
 from typing import Any
 
 import torch
 
-from ..enums import RpcCommand
 from ..protocol import dtype_to_name
 from .collectives import _CollectivesOpsMixin
 from .config import (
     ReplicaKey,
     StorageEntry,
-    _is_async_enabled,
     _is_densor,
     _map_nested,
     _num_elements,
@@ -168,14 +165,16 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             return stage
         return cheapest
 
-    def _is_fixed_out(self, out: torch.Tensor, reads: list[torch.Tensor]) -> bool:
-        """Return whether an ``out=`` tensor must stay on its worker.
+    def _is_fixed_target(self, out: torch.Tensor, is_out: bool, reads: list[torch.Tensor]) -> bool:
+        """Return whether a written tensor must stay on its worker.
 
         PyTorch sends some in-place operations as ``out=`` calls, for example ``a.add_(b)`` as
-        ``add(a, b, out=a)``. A fresh output buffer can move, but such a tensor cannot.
+        ``add(a, b, out=a)``. A fresh output buffer can move, but such a tensor cannot. PyTorch also
+        copies into a fresh buffer, for example in ``x.float()``. This buffer moves only if it is split.
 
         Args:
-            out: Tensor passed as ``out=``.
+            out: Tensor that the operation writes.
+            is_out: Whether ``out`` is an ``out=`` argument.
             reads: Tensors that the operation reads.
 
         Returns:
@@ -185,13 +184,14 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         try:
             entry = self._get_entry(out)
             return (
-                entry.pinned
+                not (is_out or (len(entry.shards) > 1 and self._is_new(entry)))
+                or entry.pinned
                 or out.numel() < _num_elements(entry.base_shape)
                 or not (self._is_new(entry) or self._is_base_view(out, entry))
                 or any(self._get_entry(t) is entry for t in reads)
             )
         except KeyError:
-            return False
+            return not is_out
 
     def _is_new(self, entry: StorageEntry) -> bool:
         """Return whether a storage was allocated after the last operation of this thread.
@@ -300,7 +300,7 @@ class _AlignmentMixin(_CollectivesOpsMixin):
                 outs = []
                 _collect_densor_tensors(args[idx], outs)
                 for t in outs:
-                    (targets if not is_out or self._is_fixed_out(t, reads) else outputs).append(t)
+                    (targets if self._is_fixed_target(t, is_out, reads) else outputs).append(t)
         tensors = reads + targets
         if not tensors:
             return args
@@ -311,8 +311,12 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         home = self._choose_home_worker(tensors, entries, targets)
         if home is None:
             return args
-        if not targets and not any(e.pinned for e in entries) and self._result_grows(tensors, outputs):
-            # Joined rows or an outer product can be too large for one worker.
+        sources = tensors
+        if op_name in _COPY_OPS:
+            # One stored row can give each row of a copy, for example in ``x.expand(1000, 4).clone()``.
+            sources = [t[:1] if t.ndim > 0 and t.stride(0) == 0 else t for t in tensors]
+        if not targets and not any(e.pinned for e in entries) and self._result_grows(sources, outputs):
+            # Joined rows, repeated rows, or an outer product can be too large for one worker.
             if any(len(e.shards) > 1 for e in entries):
                 return args
             outputs = []
@@ -389,73 +393,3 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             part = self._copy_to_worker(t.detach().as_strided(part_size, stride, offset), worker_idx)
             self._remember_replica(entry, key, part, state)
         return part if part_size == size else part.expand(size)
-
-    def _copy_to_worker(self, src: torch.Tensor, worker_idx: int) -> torch.Tensor:
-        """Copy a densor tensor or view to one worker, directly between workers if possible.
-
-        Args:
-            src: Source densor tensor or view.
-            worker_idx: Destination worker index.
-
-        Returns:
-            New contiguous tensor on ``worker_idx``.
-        """
-        shape = tuple(int(d) for d in src.shape)
-        views = self._resolve_shard_views(src)
-        if views is not None and any(v["view"] is not None for v in views):
-            # Pack the view on its own worker, so that only its elements move.
-            packed = self._handle_to_copy((src, None, None, None, None, None, None))
-            if packed is not None:
-                src, views = packed, self._resolve_shard_views(packed)
-        dst = self._wrap_shards(shape, src.dtype, self._plan_shards(shape, worker_idx=worker_idx))
-        dst_entry = self._get_entry(dst)
-        if views is not None and self._relay_copy(src, dst, views, dst_entry):
-            return dst
-        if views is None or not self._p2p_reshard_copy(src, dst, views, dst_entry):
-            self._scatter_base_cpu(dst_entry, self._gather_cpu_tensor(src).contiguous())
-        return dst
-
-    def _relay_copy(
-        self, src: torch.Tensor, dst: torch.Tensor, src_views: list[dict[str, Any]], dst_entry: StorageEntry
-    ) -> bool:
-        """Queue a copy through the controller, and do not wait for the source worker.
-
-        Args:
-            src: Source densor tensor.
-            dst: New tensor with one shard on another worker.
-            src_views: Resolved source shard views.
-            dst_entry: Storage entry of ``dst``.
-
-        Returns:
-            Whether the copy is in the queues.
-        """
-        whole = len(src_views) == len(dst_entry.shards) == 1 and src_views[0]["view"] is None
-        if not whole or src.numel() == 0 or not _is_async_enabled():
-            return False
-        source, target = src_views[0]["shard"], dst_entry.shards[0]
-        cluster = self._get_cluster()
-        pair = [int(source.worker_idx), int(target.worker_idx)]
-        if self._p2p_ready(pair) is not None and not any(cluster.workers[w].same_machine for w in pair):
-            return False
-        self._note_write(dst_entry)
-        cluster.relay(
-            (source.worker_idx, {"cmd": RpcCommand.GET, "shard_id": source.shard_id}),
-            (
-                target.worker_idx,
-                {
-                    "cmd": RpcCommand.PUT,
-                    "shard_id": target.shard_id,
-                    "shape": list(dst.shape),
-                    "dtype": dst_entry.dtype_name,
-                    "storage_id": dst_entry.storage_id,
-                    "session_id": self.session_id,
-                    "owner_pid": os.getpid(),
-                    "start": target.start,
-                    "end": target.end,
-                },
-            ),
-            dst.numel() * dst.element_size(),
-            op_name=getattr(self._tls, "current_op", None),
-            call_site=getattr(self._tls, "current_call_site", None),
-        )
-        return True

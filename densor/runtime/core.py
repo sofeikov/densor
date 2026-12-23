@@ -1860,8 +1860,10 @@ class _RuntimeCore:
         Returns:
             Updated or original :class:`StorageEntry`.
         """
+        # Without the element check, a view of an empty tensor would get shards that no worker knows.
         if (
-            int(t.storage_offset()) == 0
+            t.numel() > 0
+            and int(t.storage_offset()) == 0
             and bool(t.is_contiguous())
             and tuple(int(d) for d in t.shape) != entry.base_shape
             and (t.numel() * t.element_size() > entry.nbytes or _num_elements(entry.base_shape) == 0)
