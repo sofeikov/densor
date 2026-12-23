@@ -47,7 +47,9 @@ The Metal kernel `metal_attention` also has 32-bit scores. It runs for at most 1
 
 **Parts.** All scores of 8,000 tokens with 28 heads need 7 GB in `float32`. So `attention_with_matmul` calculates at most 2^27 scores (0.5 GB) at one time, for some of the queries. With `is_causal`, a part does not read the keys after its last query. This saves up to half of the work.
 
-One attention call on a worker, with 28 query heads and 4 key heads:
+**Masks.** Two small Metal kernels in `metal_ops.py` handle the mask. `metal_add_mask` adds a boolean or additive mask to the scores in place. For 28 x 1,500 x 3,000 scores and a `bfloat16` mask it needs 8 ms, and the addition of PyTorch needs 24 ms. `metal_allowed_rows` tells for each query if the mask allows any key. PyTorch compiles its operations again for each new number of keys. In a decode step with a growing mask, they need 3 to 4 ms for each layer when nothing else runs, and the kernel needs 0.25 ms. A mask that the kernels do not support, for example with a stride, uses PyTorch.
+
+One causal attention call on a worker, with 28 query heads and 4 key heads of width 128:
 
 | Prompt | Before | Now |
 |---|---|---|
@@ -55,15 +57,28 @@ One attention call on a worker, with 28 query heads and 4 key heads:
 | 30 tokens | 0.4 ms | 0.7 ms |
 | 100 tokens | 0.7 ms | 0.8 ms |
 | 300 tokens | 2.0 ms | 2.0 ms |
-| 1,000 tokens | 14.8 ms | 15.6 ms |
-| 3,000 tokens | 97 ms | 84 ms |
-| 6,000 tokens | 355 ms | 241 ms |
+| 1,000 tokens | 14.5 ms | 14.5 ms |
+| 3,000 tokens | 96 ms | 80 ms |
+| 6,000 tokens | 354 ms | 227 ms |
 
 So a prompt of 17 to 200 tokens needs 0.1 to 0.3 ms more for each layer, once for each prompt.
 
+The same call with a mask of shape `[1, 1, L, L]`:
+
+| Case | Before | Now |
+|---|---|---|
+| Additive mask, 300 tokens | 2.0 ms | 2.4 ms |
+| Additive mask, 1,000 tokens | 12.6 ms | 12.2 ms |
+| Additive mask, 3,000 tokens | 93 ms | 95 ms |
+| Boolean mask, 3,000 tokens | 93 ms | 93 ms |
+| Additive mask, 4 texts of 1,000 tokens, 16 heads of width 64 | 18.0 ms | 19.4 ms |
+| Additive mask, 8 texts of 300 tokens, 16 heads of width 64 | 4.6 ms | 5.7 ms |
+
+A decode step of a `float32` model with a mask needs about 2 ms more for 28 layers, because the worker looks for queries without an allowed key.
+
 ## 4. Edge cases
 
-- `float32` inputs keep the kernels of PyTorch.
+- `float32` inputs keep the kernels of PyTorch where these are fast, because their scores are exact.
 - Dropout keeps its own way. With a seed, it already has 32-bit scores.
 - A mask with one row for all queries stays whole in each part.
 - **A query without any allowed key.** `transformers` makes such rows for the padding at the start of a shorter text in a batch. PyTorch gives zeros on CPU and CUDA, but NaN on MPS. In the next layer, one NaN reaches all other tokens of the text. The worker now finds these queries in the mask and gives zeros, for each type.
@@ -91,4 +106,5 @@ The 20.8 GB model that does not fit on one device (10 layers on a Mac M1 Pro, 30
 - Random tensors give scores near zero, so the older tests did not find the error. The new test adds one large common direction to the queries and the keys. It runs each mask, both 16-bit types, shared and separate heads, 1 to 60 queries, and four head widths. With the old code, 61 of its 128 cases fail.
 - Parts of 1, 7, 19, and 20 queries give the result of one call for each kind of mask.
 - A query without an allowed key gives zeros in each kernel, and a NaN in the inputs stays.
+- The two mask kernels give the same bits as PyTorch for each type, seven shapes, and a mask that is part of a larger tensor.
 - The routing tests check which kernel runs for each shape.

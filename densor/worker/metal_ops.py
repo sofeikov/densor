@@ -158,6 +158,40 @@ kernel void mean(
 """
 
 
+# The first kernel adds a mask to scores in place. One thread handles 16 neighbours. In the second kernel, one
+# threadgroup finds out whether a row of a mask allows any key.
+_ATTENTION_MASK: str = """
+kernel void add_mask(
+    device float* scores [[buffer(0)]],
+    device const IN* mask [[buffer(1)]],
+    constant long* n [[buffer(2)]],
+    uint2 at [[thread_position_in_grid]]) {
+  long row = at.y, first = long(at.x) * 16, keys = n[2];
+  device float* out = scores + row * keys + first;
+  device const IN* in = mask + row / n[0] / n[1] * n[3] + row / n[0] % n[1] * n[4] + row % n[0] * n[5] + first;
+  if (first + 16 <= keys) {
+    device packed_vec<float, 4>* target = (device packed_vec<float, 4>*)out;
+    device const packed_vec<IN, 4>* source = (device const packed_vec<IN, 4>*)in;
+    for (uint i = 0; i < 4; i++) target[i] = ADD4(float4(target[i]), (vec<IN, 4>(source[i])));
+    return;
+  }
+  for (long i = 0; first + i < keys; i++) out[i] = ADD(out[i], in[i]);
+}
+kernel void allowed_rows(
+    device uchar* out [[buffer(0)]],
+    device const IN* mask [[buffer(1)]],
+    constant long* n [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  device const IN* in = mask + long(row) / n[0] / n[1] * n[3] + long(row) / n[0] % n[1] * n[4] + long(row) % n[0] * n[5];
+  bool any = false;
+  for (long s = lane; s < n[2] && !any; s += 32) any = ALLOWED(in[s * n[6]]);
+  any = simd_any(any);
+  if (lane == 0) out[row] = any;
+}
+"""
+
+
 def _compile(source: str, threads: int = _THREADS) -> Any | None:
     """Compile Metal source code.
 
@@ -234,6 +268,98 @@ def _mean_library(dtype: torch.dtype) -> Any | None:
     """
     kind, name = _TYPES[dtype]
     return _compile(_MEAN.replace("TYPE", kind).replace("LOAD", f"load_{name}").replace("STORE", f"store_{name}"))
+
+
+@functools.cache
+def _mask_library(dtype: torch.dtype) -> Any | None:
+    """Compile the kernels for attention masks once for a type.
+
+    Args:
+        dtype: Type of the mask.
+
+    Returns:
+        Compiled library, or ``None`` if it is not available or if it does not support the type.
+    """
+    if dtype == torch.bool:
+        rules = """
+#define ADD4(score, value) select(float4(-INFINITY), score, bool4(value))
+#define ADD(score, value) ((value) ? (score) : -INFINITY)
+#define ALLOWED(value) ((value) != 0)
+"""
+        return _compile(rules + _ATTENTION_MASK.replace("IN*", "uchar*").replace("<IN,", "<uchar,"))
+    if dtype not in _TYPES:
+        return None
+    kind, name = _TYPES[dtype]
+    rules = f"""
+#define ADD4(score, value) ((score) + load_{name}(value))
+#define ADD(score, value) ((score) + load_{name}(value))
+#define ALLOWED(value) (load_{name}(value) != -INFINITY)
+"""
+    return _compile(rules + _ATTENTION_MASK.replace("IN*", f"{kind}*").replace("<IN,", f"<{kind},"))
+
+
+def _mask_layout(mask: torch.Tensor) -> list[int]:
+    """Return the sizes and strides of a mask for the kernels.
+
+    Args:
+        mask: Mask with at most four dimensions.
+
+    Returns:
+        Queries, heads, keys, and the strides of the four dimensions.
+    """
+    missing = 4 - mask.ndim
+    sizes, steps = [1] * missing + list(mask.shape), [0] * missing + list(mask.stride())
+    return [sizes[2], sizes[1], sizes[3], *steps]
+
+
+def metal_add_mask(scores: torch.Tensor, mask: torch.Tensor) -> bool:
+    """Add an attention mask to scores in place. A key that is not allowed gets the score ``-inf``.
+
+    Args:
+        scores: Contiguous scores ``[..., L, S]`` in ``float32``.
+        mask: Boolean or additive mask that broadcasts to the scores.
+
+    Returns:
+        Whether the kernel supports these tensors. If not, the scores do not change.
+    """
+    if scores.device.type != Backend.MPS or mask.device.type != Backend.MPS or scores.dtype != torch.float32:
+        return False
+    if not 2 <= scores.ndim <= 4 or scores.numel() == 0 or not scores.is_contiguous() or mask.ndim > scores.ndim:
+        return False
+    keys = scores.shape[-1]
+    if mask.ndim == 0 or mask.shape[-1] != keys or (keys > 1 and mask.stride(-1) != 1):
+        return False
+    library = _mask_library(mask.dtype)
+    if library is None:
+        return False
+    parts = (keys + 15) // 16
+    wide = min(parts, _THREADS)
+    rows = scores.numel() // keys
+    library.add_mask(
+        scores, mask, _mask_layout(mask.expand(scores.shape)), threads=(parts, rows), group_size=(wide, min(rows, _THREADS // wide))
+    )
+    return True
+
+
+def metal_allowed_rows(mask: torch.Tensor) -> torch.Tensor | None:
+    """Tell for each query if an attention mask allows any key.
+
+    PyTorch compiles a graph for each new number of keys, and a decode step always has a new number.
+
+    Args:
+        mask: Boolean or additive mask ``[..., L, S]``.
+
+    Returns:
+        Boolean tensor ``[..., L, 1]``, or ``None`` if the kernel does not support the mask.
+    """
+    if mask.device.type != Backend.MPS or not 1 <= mask.ndim <= 4 or mask.numel() == 0:
+        return None
+    library = _mask_library(mask.dtype)
+    if library is None:
+        return None
+    out = torch.empty((*mask.shape[:-1], 1), dtype=torch.bool, device=mask.device)
+    library.allowed_rows(out, mask, _mask_layout(mask), threads=(out.numel() * 32,), group_size=(32,))
+    return out
 
 
 def metal_product(
@@ -431,4 +557,4 @@ def metal_mean(x: torch.Tensor, *, keepdim: bool) -> torch.Tensor | None:
     return out
 
 
-__all__ = ["join_tensors", "metal_cat", "metal_copy", "metal_mean", "metal_product"]
+__all__ = ["join_tensors", "metal_add_mask", "metal_allowed_rows", "metal_cat", "metal_copy", "metal_mean", "metal_product"]

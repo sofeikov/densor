@@ -25,6 +25,7 @@ from .hardware import (
 )
 from .matmul import matrix_product
 from .metal_attention import metal_attention
+from .metal_ops import metal_add_mask, metal_allowed_rows
 from .store import (
     TierMoveStats,
 )
@@ -62,8 +63,10 @@ def _zero_without_keys(rows: torch.Tensor, mask: torch.Tensor | None) -> torch.T
     """
     if mask is None:
         return rows
-    allowed = mask if mask.dtype == torch.bool else mask != float("-inf")
-    return rows.masked_fill(~allowed.any(dim=-1, keepdim=True), 0.0)
+    allowed = metal_allowed_rows(mask)
+    if allowed is None:
+        allowed = (mask if mask.dtype == torch.bool else mask != float("-inf")).any(dim=-1, keepdim=True)
+    return rows.masked_fill(~allowed, 0.0)
 
 
 def attention_with_matmul(
@@ -131,7 +134,7 @@ def attention_with_matmul(
         scores = scores.reshape(*scores.shape[:-3], heads, count, scores.shape[-1])
     if is_causal:
         mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
-    if mask is not None:
+    if mask is not None and not metal_add_mask(scores, mask):
         scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask
     weights = torch.softmax(scores, dim=-1).to(v.dtype)
     if not shared:
@@ -317,6 +320,55 @@ def attention_with_joined_heads(
     return found.reshape(*found.shape[:-3], heads, count, found.shape[-1])
 
 
+def _own_mps_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    mask: torch.Tensor | None,
+    *,
+    is_causal: bool,
+    scale: float | None,
+    enable_gqa: bool,
+) -> torch.Tensor | None:
+    """Run attention on MPS without the kernels of PyTorch where these are slower or not exact.
+
+    Args:
+        q: Query tensor.
+        k: Key tensor.
+        v: Value tensor.
+        mask: Optional additive or boolean attention mask.
+        is_causal: Whether query ``i`` uses only the keys up to ``i``.
+        scale: Optional factor for the scores.
+        enable_gqa: Whether query heads can share key heads.
+
+    Returns:
+        Attention output, or ``None`` if the kernel of PyTorch is the better way.
+    """
+    many_keys = q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS
+    share = q.shape[-3] // k.shape[-3] if enable_gqa and min(q.ndim, k.ndim) >= 3 else 1
+    # The kernels of PyTorch need a copy of shared keys for more than eight joined queries.
+    copies = share > 1 and _MPS_VECTOR_QUERIES < share * q.shape[-2] and q.shape[-2] <= _MPS_SHARED_QUERIES
+    # With 16-bit inputs, only the fast kernel of PyTorch has exact scores. It has these conditions.
+    rounds = q.dtype in (torch.float16, torch.bfloat16) and (
+        mask is not None
+        or is_causal
+        or share * q.shape[-2] > min(_MPS_VECTOR_QUERIES, k.shape[-2])
+        or q.shape[-1] not in _MPS_VECTOR_WIDTHS
+    )
+    if (many_keys or copies or rounds) and q.shape[-2] <= _MPS_SHARED_QUERIES:
+        # A large value of a mask in 32 bits can be infinite in 16 bits.
+        bias = mask if mask is None or mask.dtype in (torch.bool, q.dtype) else mask.float()
+        if is_causal:
+            bias = torch.ones(q.shape[-2], k.shape[-2], dtype=torch.bool, device=q.device).tril()
+        found = metal_attention(q, k, v, bias, scale=scale)
+        if found is not None:
+            return found
+    # The kernel of PyTorch gives a result with the width of the queries.
+    if many_keys or copies or rounds or v.shape[-1] != q.shape[-1]:
+        return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
+    return None
+
+
 class _WorkerLlmOpsMixin(_WorkerCore):
     """Attention, loss, optimizer, FP8, and convolution op executors."""
 
@@ -441,36 +493,6 @@ class _WorkerLlmOpsMixin(_WorkerCore):
             """Invoke SDPA with a ``repeat_interleave`` GQA fallback if unsupported."""
             queries, keys, values, additive, factor = q, k, v, mask, scale
             if q.device.type == Backend.MPS:
-                if mask is not None and (is_causal or not (mask.dtype == torch.bool or mask.is_floating_point())):
-                    raise ValueError("Attention needs a boolean or floating-point mask, and no mask with is_causal")
-                if enable_gqa and min(q.ndim, k.ndim) >= 3 and (k.shape[-3] == 0 or q.shape[-3] % k.shape[-3]):
-                    # The kernel of PyTorch stops the process.
-                    raise ValueError(f"{q.shape[-3]} query heads cannot share {k.shape[-3]} key heads")
-                if q.numel() == 0 or k.shape[-2] == 0:
-                    return q.new_zeros(*q.shape[:-1], v.shape[-1])
-                if dropout_p == 0.0:
-                    many_keys = q.shape[-2] <= _MPS_VECTOR_QUERIES and k.shape[-2] >= _MPS_VECTOR_KEYS
-                    share = q.shape[-3] // max(1, k.shape[-3]) if enable_gqa and min(q.ndim, k.ndim) >= 3 else 1
-                    # The kernels of PyTorch need a copy of shared keys for more than eight joined queries.
-                    copies = share > 1 and _MPS_VECTOR_QUERIES < share * q.shape[-2] and q.shape[-2] <= _MPS_SHARED_QUERIES
-                    # With 16-bit inputs, only the fast kernel of PyTorch has exact scores. It has these conditions.
-                    rounds = q.dtype in (torch.float16, torch.bfloat16) and (
-                        mask is not None
-                        or is_causal
-                        or share * q.shape[-2] > min(_MPS_VECTOR_QUERIES, k.shape[-2])
-                        or q.shape[-1] not in _MPS_VECTOR_WIDTHS
-                    )
-                    if (many_keys or copies or rounds) and q.shape[-2] <= _MPS_SHARED_QUERIES:
-                        # A large value of a mask in 32 bits can be infinite in 16 bits.
-                        bias = mask if mask is None or mask.dtype in (torch.bool, q.dtype) else mask.float()
-                        if is_causal:
-                            bias = torch.ones(q.shape[-2], k.shape[-2], dtype=torch.bool, device=q.device).tril()
-                        found = metal_attention(q, k, v, bias, scale=scale)
-                        if found is not None:
-                            return found
-                    # The kernel of PyTorch gives a result with the width of the queries.
-                    if many_keys or copies or rounds or v.shape[-1] != q.shape[-1]:
-                        return attention_with_matmul(q, k, v, mask, is_causal=is_causal, scale=scale)
                 queries, keys, values = prepare_for_mps_attention(q, k, v, scale=scale, enable_gqa=enable_gqa)
                 factor = None
                 if mask is not None and mask.dtype != torch.bool:
@@ -526,10 +548,17 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                 probs = _attention_weights(q.float(), k_all.float(), mask, is_causal=is_causal, scale=factor)
                 keep = _dropout_mask(probs.shape, dropout_p, seed, worker=self.device, target=q.device)
                 return torch.matmul(probs * (keep / (1.0 - dropout_p)), v_all.float()).to(q.dtype)
-        found = _invoke()
-        # The other ways on MPS already do this.
-        kernel = q.device.type == Backend.MPS and q.dtype not in (torch.float16, torch.bfloat16)
-        return _zero_without_keys(found, mask) if kernel else found
+        if q.device.type != Backend.MPS:
+            return _invoke()
+        if mask is not None and (is_causal or not (mask.dtype == torch.bool or mask.is_floating_point())):
+            raise ValueError("Attention needs a boolean or floating-point mask, and no mask with is_causal")
+        if enable_gqa and min(q.ndim, k.ndim) >= 3 and (k.shape[-3] == 0 or q.shape[-3] % k.shape[-3]):
+            # The kernel of PyTorch stops the process.
+            raise ValueError(f"{q.shape[-3]} query heads cannot share {k.shape[-3]} key heads")
+        if q.numel() == 0 or k.shape[-2] == 0:
+            return q.new_zeros(*q.shape[:-1], v.shape[-1])
+        found = _own_mps_attention(q, k, v, mask, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa) if dropout_p == 0.0 else None
+        return found if found is not None else _zero_without_keys(_invoke(), mask)
 
     def _handle_attention_loss_opt_cmd_locked(
         self,
