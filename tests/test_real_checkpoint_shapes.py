@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import types
 import unittest
 from collections import OrderedDict
@@ -10,12 +11,14 @@ from typing import Any
 from unittest import mock
 
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from densor.enums import Backend
 from densor.hf_placement import _collect_placement_blocks, _move_tensors_to_device
+from densor.judge.cluster import LocalCluster
 from densor.resilience import BackoffPolicy
-from densor.safetensors_loader import _create_missing_parameters
+from densor.safetensors_loader import _create_missing_parameters, load_and_assign_into_model
 
 
 class _Output(OrderedDict[str, Any]):
@@ -90,6 +93,20 @@ class PlacementBlockTests(unittest.TestCase):
         )
         self.assertEqual(sum(blocks.values()), sum(p.numel() * 4 for p in model.parameters()))
 
+    def test_part_with_layers_in_a_sequential(self) -> None:
+        """The layers of an encoder in a ``Sequential`` are blocks, but the experts of a layer are not."""
+        model = nn.Sequential(OrderedDict(first=nn.Linear(2, 2, bias=False), encoder=_Stage(), head=nn.Linear(2, 2, bias=False)))
+        names = [name for name, _ in _collect_placement_blocks(model)]
+        self.assertEqual(names, ["first", "encoder", "encoder.layers.0", "encoder.layers.1", "head"])
+        layers = nn.Sequential(_Stage(), _Stage())
+        self.assertEqual([name for name, _ in _collect_placement_blocks(layers)], ["0", "1"])
+
+    def test_tied_tensor_of_the_model_itself(self) -> None:
+        """The block of the model itself has the size of its own tensors, also if a layer shares one."""
+        model = _Model()
+        model.register_parameter("table", next(model.stem.parameters()))
+        self.assertEqual(dict(_collect_placement_blocks(model))[""], 16)
+
     def test_model_without_children(self) -> None:
         """A model that is one layer is one block."""
         self.assertEqual(_collect_placement_blocks(nn.Linear(2, 2)), [("", 24)])
@@ -147,6 +164,48 @@ class MissingParameterTests(unittest.TestCase):
         self.assertFalse(self._create([], loaded=False)[0])
 
 
+class LoadWithMissingLayerTests(unittest.TestCase):
+    """The loader reports a layer that is not in the checkpoint, and never leaves it at zero."""
+
+    class _Net(nn.Module):
+        """Model that gives start values to its head."""
+
+        def __init__(self, fail: bool = False) -> None:
+            """Create the model without data."""
+            super().__init__()
+            self.body: nn.Linear = nn.Linear(4, 4, bias=False, device="meta")
+            self.head: nn.Linear = nn.Linear(4, 4, bias=False, device="meta")
+            self.fail: bool = fail
+
+        def initialize_weights(self) -> None:
+            """Set the start values."""
+            if self.fail:
+                raise RuntimeError("no start values")
+            nn.init.ones_(self.head.weight)
+
+    def test_strict_disk_and_failed_start_values(self) -> None:
+        """Only a load that is not strict accepts the missing layer, and it names the layer."""
+        module = {"transformers.initialization": types.ModuleType("transformers.initialization")}
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.dict(sys.modules, module),
+            LocalCluster(num_workers=1, device=Backend.CPU),
+        ):
+            path = f"{folder}/model.safetensors"
+            save_file({"body.weight": torch.eye(4)}, path)
+            net = self._Net()
+            missing, _ = load_and_assign_into_model(net, path, finalize=True, strict=False)
+            self.assertEqual(missing, ["head.weight"])
+            self.assertEqual(net.head.weight.sum().item(), 16)
+            with self.assertRaisesRegex(ValueError, "head.weight"):
+                load_and_assign_into_model(self._Net(), path, finalize=True, strict=True)
+            with self.assertRaisesRegex(RuntimeError, "no start values"):
+                load_and_assign_into_model(self._Net(fail=True), path, finalize=True, strict=False)
+            with self.assertRaisesRegex(RuntimeError, "head.weight"):
+                device_map = {"body": "disk", "head": "densor:worker:0"}
+                load_and_assign_into_model(self._Net(), path, finalize=True, strict=False, device_map=device_map)
+
+
 class ReconnectDelayTests(unittest.TestCase):
     """A client that failed very often still computes a delay."""
 
@@ -154,6 +213,8 @@ class ReconnectDelayTests(unittest.TestCase):
         """The delay stays at the maximum. Before, attempt 1,026 stopped the thread that sends commands."""
         policy = BackoffPolicy(initial_s=0.5, max_s=4.0, factor=2.0, jitter=0.0)
         self.assertEqual(policy.compute_delay(5000), 4.0)
+        slow = BackoffPolicy(initial_s=0.5, max_s=30.0, factor=1.05, jitter=0.0)
+        self.assertEqual(slow.compute_delay(5000), 30.0)
 
 
 if __name__ == "__main__":

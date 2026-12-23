@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import os
 import shutil
 import tempfile
 import threading
-from collections.abc import Collection, Mapping
+import weakref
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -437,7 +439,9 @@ def _collect_placement_blocks(model: torch.nn.Module) -> list[tuple[str, int]]:
     The items of a ``ModuleList`` are blocks, at any depth. *Example:* the blocks of an encoder-decoder
     model are ``model.encoder.layers.0`` and so on. A ``Sequential`` counts as a list if one of its
     items has modules of its own, as in the stages of a convolutional network. A block does not
-    become smaller blocks, even if it has a list of its own, such as the experts of a layer.
+    become smaller blocks, even if it has a list of its own, such as the experts of a layer. One
+    exception is an item of a ``Sequential`` that is the only one of its class and has a ``ModuleList``,
+    such as the encoder in ``Sequential(embedding, encoder, head)``.
 
     Args:
         model: Meta-initialized or materialized model.
@@ -453,6 +457,15 @@ def _collect_placement_blocks(model: torch.nn.Module) -> list[tuple[str, int]]:
             return True
         return isinstance(module, torch.nn.Sequential) and any(len(item._modules) > 0 for item in module)
 
+    def _has_layers(parent: torch.nn.Module, item: torch.nn.Module) -> bool:
+        """Tell if an item of a list is not a layer, but a part with a list of layers."""
+        if not isinstance(parent, torch.nn.Sequential):
+            return False
+        if isinstance(item, torch.nn.Sequential):
+            return _is_list(item)
+        alone = sum(type(other) is type(item) for other in parent) == 1
+        return alone and any(isinstance(part, torch.nn.ModuleList) for part in item.modules())
+
     def _visit(module: torch.nn.Module, name: str) -> None:
         """Add the blocks of a module."""
         if name and not any(_is_list(part) for part in module.modules()):
@@ -464,14 +477,15 @@ def _collect_placement_blocks(model: torch.nn.Module) -> list[tuple[str, int]]:
             blocks.append((name, sum(int(t.numel()) * int(t.element_size()) for t in own)))
         for child_name, child in module.named_children():
             path = f"{name}.{child_name}" if name else child_name
-            if _is_list(module):
+            if _is_list(module) and not _has_layers(module, child):
                 blocks.append((path, _estimate_module_bytes(child)))
             else:
                 _visit(child, path)
 
     _visit(model, "")
-    if not blocks or any(True for _ in model.parameters(recurse=False)) or any(True for _ in model.buffers(recurse=False)):
-        blocks.append(("", _estimate_module_bytes(model) - sum(size for _, size in blocks)))
+    own_tensors = [*model.parameters(recurse=False), *model.buffers(recurse=False)]
+    if not blocks or own_tensors:
+        blocks.append(("", sum(int(t.numel()) * int(t.element_size()) for t in own_tensors)))
     return blocks
 
 
@@ -840,7 +854,8 @@ def _move_tensors_to_device(obj: Any, device: torch.device, *, skip_keys: Collec
         skip_keys: Optional dict keys left untouched.
 
     Returns:
-        Structure with tensor leaves residing on ``device``.
+        Structure with tensor leaves residing on ``device``. A list or a dict without a moved tensor is the
+        same object, because some models write into a list that they get, for example a counter.
     """
     if isinstance(obj, torch.Tensor):
         if obj.device == device:
@@ -854,12 +869,15 @@ def _move_tensors_to_device(obj: Any, device: torch.device, *, skip_keys: Collec
             return type(obj)(*moved)
         return tuple(moved)
     if isinstance(obj, list):
-        return [_move_tensors_to_device(x, device, skip_keys=skip_keys) for x in obj]
+        moved = [_move_tensors_to_device(x, device, skip_keys=skip_keys) for x in obj]
+        return obj if all(new is old for new, old in zip(moved, obj, strict=True)) else moved
     if isinstance(obj, dict):
         moved_items = {
             k: (v if k in skip_keys else _move_tensors_to_device(v, device, skip_keys=skip_keys))
             for k, v in obj.items()
         }
+        if all(v is obj[k] for k, v in moved_items.items()):
+            return obj
         if type(obj) is dict:
             return moved_items
         # The output class of a model is a dict that also has attributes and integer indices.
@@ -1070,39 +1088,78 @@ class _StageInputHook:
             RUNTIME._enter_stage(args[0], self.worker_idx)
 
 
-class _ModelRunHook:
-    """Keep the new tensors of a pinned model whole on its workers while the model runs.
+class _ModelRun:
+    """Forward function of a pinned model that keeps its new tensors whole on its workers.
 
     *Example:* a model on worker 1 makes a table of 2,048 positions. Without the rule, each worker gets a
     part of the table, and the parts must cross the network before the model can use them.
+
+    A hook after the call is not enough for the end of the rule, because PyTorch does not run it when the
+    user stops the call with Ctrl-C. The model is a weak reference, so the workers free its memory as soon
+    as the user deletes it.
     """
 
-    def __init__(self, worker_idx: int) -> None:
-        """Create the hook.
+    def __init__(self, model: torch.nn.Module, worker_idx: int) -> None:
+        """Replace the forward function of a model.
 
         Args:
+            model: Pinned model.
             worker_idx: Worker of the first layers.
         """
+        self.model: weakref.ref[torch.nn.Module] = weakref.ref(model)
         self.worker_idx: int = worker_idx
+        self.before: Callable[..., Any] | None = model.__dict__.get("forward")
+        # transformers reads the names of the arguments.
+        self.__signature__: inspect.Signature = inspect.signature(model.forward)
+        model.__dict__["forward"] = self
 
-    def before(self, _module: torch.nn.Module, _args: tuple[Any, ...]) -> None:
-        """Start the rule.
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state for a copy. It names the model, so the copy of a model calls the copy.
+
+        Returns:
+            Attributes with the model itself.
+        """
+        return {**self.__dict__, "model": self.model()}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Set the state of a copy.
 
         Args:
-            _module: Model that runs next.
-            _args: Positional arguments of the model.
+            state: Result of :meth:`__getstate__`.
         """
+        self.__dict__.update(state)
+        self.model = weakref.ref(state["model"])
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the model with the rule.
+
+        Args:
+            *args: Positional arguments of the model.
+            **kwargs: Keyword arguments of the model.
+
+        Returns:
+            Output of the model.
+
+        Raises:
+            ReferenceError: If the model does not exist any more.
+        """
+        model = self.model()
+        if model is None:
+            raise ReferenceError("The model of this forward function was deleted")
         RUNTIME.start_model_run(self.worker_idx)
+        try:
+            return type(model).forward(model, *args, **kwargs) if self.before is None else self.before(*args, **kwargs)
+        finally:
+            RUNTIME.end_model_run()
 
-    def after(self, _module: torch.nn.Module, _args: tuple[Any, ...], _output: Any) -> None:
-        """End the rule, also after an error of the model.
-
-        Args:
-            _module: Model that ran.
-            _args: Positional arguments of the model.
-            _output: Result of the model.
-        """
-        RUNTIME.end_model_run()
+    def remove(self) -> None:
+        """Give the model its own function back, unless other code replaced it since. Hook handles have this method too."""
+        model = self.model()
+        if model is None or model.__dict__.get("forward") is not self:
+            return
+        del model.__dict__["forward"]
+        if self.before is not None:
+            model.__dict__["forward"] = self.before
 
 
 def _clone_cross_device_tied_weights(
@@ -1198,7 +1255,8 @@ def apply_heterogeneous_dispatch(
         offload_store: Optional pre-populated :class:`DensorDiskOffloadStore`.
         offload_dir: Optional directory path for offloading tensors when ``offload_store`` is ``None``.
         offload_buffers: Offload and lazily load buffers on disk-assigned modules when ``True``.
-        skip_keys: Optional dict key or collection of keys skipped during input movement.
+        skip_keys: Optional dict key or collection of keys skipped during input movement. ``None`` uses the
+            keys that the model names itself.
 
     Returns:
         The dispatched ``model`` with ``model.hf_device_map`` set.
@@ -1211,7 +1269,9 @@ def apply_heterogeneous_dispatch(
     exec_device = _select_main_device(normalized, main_device)
     skip_list: list[str]
     if skip_keys is None:
-        skip_list = []
+        # A model names the arguments that its layers change in place, such as a cache.
+        named = [getattr(model, name, None) or () for name in ("_skip_keys", "_skip_keys_device_placement")]
+        skip_list = [key for keys in named for key in ([keys] if isinstance(keys, str) else keys)]
     elif isinstance(skip_keys, str):
         skip_list = [skip_keys]
     else:
@@ -1369,12 +1429,8 @@ def apply_heterogeneous_dispatch(
         targets = [parse_device_target(target) for target in normalized.values()]
         workers = [resolve_worker_index(t.worker_spec, cluster) for t in targets if t.worker_spec is not None]
         if len(workers) == len(targets):
-            run_hook = _ModelRunHook(workers[0])
-            handles = [
-                model.register_forward_pre_hook(run_hook.before, prepend=True),
-                model.register_forward_hook(run_hook.after, always_call=True),
-            ]
-            setattr(model, _HOOK_HANDLES_ATTR, [*getattr(model, _HOOK_HANDLES_ATTR, []), *handles])
+            handle = _ModelRun(model, workers[0])
+            setattr(model, _HOOK_HANDLES_ATTR, [*getattr(model, _HOOK_HANDLES_ATTR, []), handle])
 
     setattr(model, "hf_device_map", dict(normalized))  # noqa: B010
     if active_store is not None:
