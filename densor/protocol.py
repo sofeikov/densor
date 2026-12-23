@@ -148,10 +148,11 @@ def memory_order(view: Mapping[str, Any], shape: Sequence[int]) -> tuple[int, ..
         shape: Shape of the shard.
 
     Returns:
-        Order of the dimensions, or ``None`` if the view does not reach each element of the shard once.
+        Order of the dimensions, or ``None`` if the view does not reach each element of the shard once, or if
+        it has another number type than the shard.
     """
     dims, strides = view["shape"], view.get("stride")
-    if strides is None or view.get("offset"):
+    if strides is None or view.get("offset") or view.get("dtype") is not None:
         return None
     order = tuple(sorted(range(len(dims)), key=lambda d: -strides[d]))
     size = 1
