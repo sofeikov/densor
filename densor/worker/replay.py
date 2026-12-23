@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from ..enums import Backend, BinaryOp, MatmulOp, RpcCommand, UnaryOp
-from ..protocol import ChangedGuardError, name_to_dtype
+from ..protocol import ChangedGuardError, memory_order, name_to_dtype
 from .hardware import _is_oom_error
 from .matmul import matrix_product
 from .metal_ops import join_tensors
@@ -69,10 +69,39 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
         handler must run the command.
     """
     cmd = req.get("cmd")
-    if cmd not in _OUTPUT_KEYS or req.get("inplace") or req.get("out_view") is not None or req.get("tier") is not None:
+    if cmd not in _OUTPUT_KEYS or req.get("inplace") or req.get("tier") is not None:
         return None
+    order: tuple[int, ...] | None = None
+    if req.get("out_view") is not None:
+        # fold_step merges such an allocation only into an elementwise command.
+        if req.get("alloc_shape") is None or not fixed("out_view"):
+            return None
+        order = memory_order(req["out_view"], req["alloc_shape"])
+        if order is None:
+            return None
+
+    def _in_memory_order(kernel: Kernel) -> Kernel:
+        """Give the bytes of the output the shape of the shard, because a later command can read it without a view."""
+        if order is None:
+            return kernel
+        out_shape = tuple(int(d) for d in req["alloc_shape"])
+        return lambda load: kernel(load).contiguous().view(out_shape)
 
     def _operand(id_key: str, view_key: str) -> Kernel:
+        """Build the lookup of one operand with its view, in the memory order of the output."""
+        operand = _viewed(id_key, view_key)
+        if order is None:
+            return operand
+        dims = order
+
+        def _permuted(load: Load) -> torch.Tensor:
+            """Reorder the dimensions. A 0-D operand has none, and the kernel for ``BINARY`` treats it specially."""
+            x = operand(load)
+            return x[(None,) * (len(dims) - x.ndim)].permute(dims) if x.ndim else x
+
+        return _permuted
+
+    def _viewed(id_key: str, view_key: str) -> Kernel:
         """Build the lookup of one operand and its view."""
         view = req.get(view_key)
         if not view or view.get("shape") is None:
@@ -98,7 +127,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
     if cmd == RpcCommand.UNARY:
         x = _operand("in_id", "in_view")
         unary_op = UnaryOp(req["op"])
-        return lambda load: worker._exec_unary_op(unary_op, x(load), req)
+        return _in_memory_order(lambda load: worker._exec_unary_op(unary_op, x(load), req))
     if cmd == RpcCommand.REDUCE_TO_SHARD:
         x = _operand("in_id", "in_view")
         return lambda load: worker._run_reduce_op(x(load), req)
@@ -130,7 +159,7 @@ def compile_kernel(worker: DensorWorker, req: dict[str, Any], fixed: Callable[[s
                 rhs = rhs.clone() if rhs.ndim == 0 else rhs
             return worker._exec_binary_op(binary_op, lhs, rhs, req)
 
-        return _binary
+        return _in_memory_order(_binary)
     if cmd == RpcCommand.MM:
         mm_op = MatmulOp(req.get("op", MatmulOp.MM))
         if req.get("b_id") is None or mm_op not in (MatmulOp.MM, MatmulOp.ADDMM):
@@ -179,6 +208,8 @@ class ReplayCommand:
     """One stored command with its step sizes and data links.
 
     ``fixed`` is a payload that is the same in each step, and ``guard`` is the only allowed response.
+    An integer in ``changes`` grows by a constant, and an integer in ``counted`` by the sum of each
+    rate times the advance of its counter.
     """
 
     req: dict[str, Any]
@@ -190,6 +221,7 @@ class ReplayCommand:
     guard: bytes | None = None
     kernel: Kernel | None = None
     temporary: bool = False
+    counted: list[tuple[Any, Any, tuple[int, ...]]] = field(default_factory=list)
 
 
 @dataclass
@@ -229,14 +261,18 @@ class ReplayTrace:
             for rec in records:
                 req: dict[str, Any] = rec["req"]
                 changes: list[tuple[Any, Any, int]] = []
-                for path, delta in rec["changes"]:
+                counted: list[tuple[Any, Any, tuple[int, ...]]] = []
+                for path, rate in rec["changes"]:
                     owner: Any = req
                     for part in path[:-1]:
                         owner = owner[part]
-                    changes.append((owner, path[-1], int(delta)))
+                    if isinstance(rate, list):
+                        counted.append((owner, path[-1], tuple(int(r) for r in rate)))
+                    else:
+                        changes.append((owner, path[-1], int(rate)))
                 source, guard = rec.get("source"), rec.get("guard")
                 fixed = source is not None and source[0] == "fixed"
-                moving = {str(path[0]) for path, _delta in rec["changes"]}
+                moving = {str(path[0]) for path, _rate in rec["changes"]}
                 plain = source is None and rec.get("keep") is None
                 out_key = _OUTPUT_KEYS.get(req["cmd"])
                 commands.append(
@@ -246,6 +282,7 @@ class ReplayTrace:
                         temporary=out_key in moving and req[out_key] in freed,
                         req=req,
                         changes=changes,
+                        counted=counted,
                         source=(str(source[0]), int(source[1])) if source is not None and not fixed else None,
                         fixed=base64.b64decode(source[1]) if fixed else b"",
                         guard=base64.b64decode(guard) if guard is not None else None,
@@ -257,7 +294,14 @@ class ReplayTrace:
         return cls(worker, segments, session_id)
 
     def run(
-        self, segment_id: int, step: int, sizes: list[int], payload: bytes, *, track_memory: bool = False
+        self,
+        segment_id: int,
+        step: int,
+        sizes: list[int],
+        payload: bytes,
+        *,
+        advance: tuple[int, ...] = (),
+        track_memory: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         """Run one segment for one step.
 
@@ -269,6 +313,7 @@ class ReplayTrace:
             step: Step number. It must be the next step of the segment.
             sizes: Byte size of each input in ``payload``.
             payload: Joined inputs from the controller.
+            advance: Growth of each counter since the last step.
             track_memory: Whether the response has the largest number of bytes that the segment
                 used in addition to the bytes at its start.
 
@@ -297,6 +342,7 @@ class ReplayTrace:
         outputs: list[bytes] = []
         # Results that are freed in this segment stay out of the shard store.
         temporary: dict[int, torch.Tensor] = {}
+        growth: dict[tuple[int, ...], int] = {}
         worker = self.worker
         tier0 = worker.store.tier0
         start_bytes = peak_bytes = tier0.total_bytes
@@ -320,6 +366,10 @@ class ReplayTrace:
         for command in segment.commands:
             for owner, key, delta in command.changes:
                 owner[key] += delta
+            for owner, key, rates in command.counted:
+                if rates not in growth:
+                    growth[rates] = sum(r * a for r, a in zip(rates, advance, strict=True))
+                owner[key] += growth[rates]
             req = command.req
             if command.kernel is not None:
                 try:
@@ -350,6 +400,8 @@ class ReplayTrace:
                     moved = temporary.pop(sid, None)
                     if moved is not None:
                         worker._store_shard_locked(sid, moved, {"session_id": self.session_id}, protect={sid})
+            if req.get("out_view") is not None and "alloc_shape" in req:
+                worker._alloc_folded_output(req)
             data = command.fixed
             if command.source is not None:
                 kind, slot = command.source

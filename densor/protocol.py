@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import socket
 import struct
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
@@ -129,6 +131,32 @@ def name_to_dtype(name: str) -> torch.dtype:
     if key not in DTYPE_BY_NAME:
         raise ValueError(f"Unsupported densor dtype name: {name}")
     return DTYPE_BY_NAME[key]
+
+
+def memory_order(view: Mapping[str, Any], shape: Sequence[int]) -> tuple[int, ...] | None:
+    """Return the dimensions of a view from the largest to the smallest stride, if it covers a whole shard.
+
+    For example, a shard ``[1, 4, 8, 16]`` written through a view of shape ``[1, 8, 4, 16]`` and
+    strides ``[512, 16, 128, 1]`` has the order ``(0, 2, 1, 3)``.
+
+    Args:
+        view: View descriptor with ``shape``, ``stride``, and ``offset``.
+        shape: Shape of the shard.
+
+    Returns:
+        Order of the dimensions, or ``None`` if the view does not reach each element of the shard once.
+    """
+    dims, strides = view["shape"], view.get("stride")
+    if strides is None or view.get("offset"):
+        return None
+    order = tuple(sorted(range(len(dims)), key=lambda d: -strides[d]))
+    size = 1
+    for d in reversed(order):
+        if dims[d] != 1:
+            if strides[d] != size:
+                return None
+            size *= dims[d]
+    return order if size == math.prod(shape) else None
 
 
 def pack_tensor(tensor: torch.Tensor) -> bytes:
