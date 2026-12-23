@@ -33,14 +33,12 @@ from .config import (
     _map_nested,
     _summarize_tensor_meta,
 )
-from .ops_llm import _LlmOpsMixin
-from .ops_matmul_conv import _MatmulConvOpsMixin
-from .ops_qwen4 import _Qwen4OpsMixin
+from .ops_composite import _CompositeOpsMixin
 
 logger = get_logger(__name__)
 
 
-class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOpsMixin):
+class DensorRuntime(_AlignmentMixin, _CompositeOpsMixin):
     """Distributed PrivateUse1 runtime orchestrating sharded execution across workers."""
 
     def run_registered_native_op(
@@ -352,6 +350,12 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             "aten::silu": (UnaryOp.SILU, False),
             "aten::silu_": (UnaryOp.SILU, True),
             "aten::isneginf": (UnaryOp.ISNEGINF, False),
+            "aten::floor": (UnaryOp.FLOOR, False),
+            "aten::ceil": (UnaryOp.CEIL, False),
+            "aten::round": (UnaryOp.ROUND, False),
+            "aten::trunc": (UnaryOp.TRUNC, False),
+            "aten::expm1": (UnaryOp.EXPM1, False),
+            "aten::reciprocal": (UnaryOp.RECIPROCAL, False),
             "aten::sign": (UnaryOp.SIGN, False),
             "aten::sign_": (UnaryOp.SIGN, True),
             "aten::bitwise_not": (UnaryOp.BITWISE_NOT, False),
@@ -366,6 +370,13 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
         elif op_name == "aten::gelu" and overload_name in ("", "default", "out"):
             out_arg = args[2] if overload_name == "out" else None
             res = self._handle_unary(args[0], UnaryOp.GELU, inplace=False, out=out_arg, approximate=args[1])
+            if res is not None:
+                return True, res
+        elif op_name in ("aten::leaky_relu", "aten::leaky_relu_") and overload_name in ("", "default", "out"):
+            out_arg = args[2] if overload_name == "out" else None
+            res = self._handle_unary(
+                args[0], UnaryOp.LEAKY_RELU, inplace=op_name.endswith("_"), out=out_arg, negative_slope=args[1]
+            )
             if res is not None:
                 return True, res
         elif op_name == "aten::softplus" and overload_name in ("", "default", "out"):
@@ -463,6 +474,11 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             res = self._handle_unary(args[0], UnaryOp.POW_SCALAR, inplace=False, out=out_arg, scalar=args[1])
             if res is not None:
                 return True, res
+        elif op_name == "aten::pow" and overload_name in ("Tensor_Tensor", "Tensor_Tensor_out", "Scalar", "Scalar_out"):
+            out_arg = args[2] if overload_name.endswith("_out") else None
+            res = self._handle_binary(args[0], args[1], BinaryOp.POW, out=out_arg)
+            if res is not None:
+                return True, res
         elif op_name in ("aten::clamp", "aten::clamp_") and overload_name in ("", "default", "out"):
             out_arg = args[3] if overload_name == "out" else None
             res = self._handle_unary(
@@ -543,6 +559,12 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
                     rounding_mode=args[2],
                     out=out_arg,
                 )
+            if res is not None:
+                return True, res
+        elif op_name in ("aten::maximum", "aten::minimum") and overload_name in ("", "default", "out"):
+            out_arg = args[2] if overload_name == "out" else None
+            extreme_op = BinaryOp.MAXIMUM if op_name == "aten::maximum" else BinaryOp.MINIMUM
+            res = self._handle_binary(args[0], args[1], extreme_op, out=out_arg)
             if res is not None:
                 return True, res
         elif op_name in ("aten::floor_divide", "aten::floor_divide_") and overload_name in ("", "default", "out", "Tensor"):
@@ -978,7 +1000,7 @@ class DensorRuntime(_AlignmentMixin, _Qwen4OpsMixin, _LlmOpsMixin, _MatmulConvOp
             if self._handle_fused_adamw_(args, tensor_lr=(overload_name == "tensor_lr")):
                 return True, None
 
-        return False, None
+        return self._dispatch_composite(op_name, overload_name, args)
 
 
     def _write_back_cpu(

@@ -44,8 +44,17 @@ _FLOAT_ONLY_UNARY_OPS: frozenset[UnaryOp] = frozenset(
         UnaryOp.SILU,
         UnaryOp.SOFTPLUS,
         UnaryOp.DIV_SCALAR,
+        UnaryOp.EXPM1,
+        UnaryOp.RECIPROCAL,
+        UnaryOp.LEAKY_RELU,
     }
 )
+
+
+_NO_INTEGER_UNARY_OPS: frozenset[UnaryOp] = frozenset(
+    {UnaryOp.GELU, UnaryOp.SILU, UnaryOp.SOFTPLUS, UnaryOp.LEAKY_RELU}
+)
+"""PyTorch raises an error for an integer input of these operations."""
 
 
 _SCALAR_UNARY_OPS: frozenset[UnaryOp] = frozenset(
@@ -113,6 +122,9 @@ _BINARY_DTYPE_ALIGN_OPS: frozenset[BinaryOp] = frozenset(
         BinaryOp.LERP_SCALAR,
         BinaryOp.FLOOR_DIVIDE,
         BinaryOp.REMAINDER,
+        BinaryOp.MAXIMUM,
+        BinaryOp.MINIMUM,
+        BinaryOp.POW,
     }
 )
 

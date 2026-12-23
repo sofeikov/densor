@@ -80,6 +80,20 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             return x.rsqrt_() if inplace else torch.rsqrt(x)
         if op == UnaryOp.ISNEGINF:
             return torch.isneginf(x)
+        if op == UnaryOp.FLOOR:
+            return x.floor_() if inplace else torch.floor(x)
+        if op == UnaryOp.CEIL:
+            return x.ceil_() if inplace else torch.ceil(x)
+        if op == UnaryOp.ROUND:
+            return x.round_() if inplace else torch.round(x)
+        if op == UnaryOp.TRUNC:
+            return x.trunc_() if inplace else torch.trunc(x)
+        if op == UnaryOp.EXPM1:
+            return x.expm1_() if inplace else torch.expm1(x)
+        if op == UnaryOp.RECIPROCAL:
+            return x.reciprocal_() if inplace else torch.reciprocal(x)
+        if op == UnaryOp.LEAKY_RELU:
+            return torch.nn.functional.leaky_relu(x, float(req.get("negative_slope", 0.01)), inplace)
         if op == UnaryOp.TRIL:
             return torch.tril(x, diagonal=int(req.get("diagonal", 0)))
         if op == UnaryOp.TRIU:
@@ -197,6 +211,12 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             return torch.ops.aten.sigmoid_backward.default(a, b)
         if op == BinaryOp.TANH_BACKWARD:
             return torch.ops.aten.tanh_backward.default(a, b)
+        if op == BinaryOp.MAXIMUM:
+            return torch.maximum(a, b)
+        if op == BinaryOp.MINIMUM:
+            return torch.minimum(a, b)
+        if op == BinaryOp.POW:
+            return a.pow_(b) if inplace else torch.pow(a, b)
         if op == BinaryOp.EQ:
             return torch.eq(a, b)
         if op == BinaryOp.NE:
