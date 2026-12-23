@@ -105,7 +105,7 @@ _16: torch.dtype = torch.bfloat16
 CASES: dict[str, Case] = {
     "qwen3-14b": Case("Qwen/Qwen3-14B", Task.TEXT, "AutoModelForCausalLM", _16, True),
     "hy-mt3-7b": Case("tencent/Hy-MT3-7B", Task.TEXT, "AutoModelForCausalLM", _16, True),
-    "gpt-oss-20b": Case("openai/gpt-oss-20b", Task.TEXT, "AutoModelForCausalLM", _16, True, config={"num_hidden_layers": 4}),
+    "gpt-oss-20b": Case("openai/gpt-oss-20b", Task.TEXT, "AutoModelForCausalLM", _16, True, config={"num_hidden_layers": 4, "experts_implementation": "grouped_mm"}),
     "qwen3.5-9b": Case("Qwen/Qwen3.5-9B", Task.IMAGE_TEXT, "AutoModelForImageTextToText", _16, True),
     "gemma-4-12b": Case("google/gemma-4-12B-it", Task.IMAGE_TEXT, "AutoModelForImageTextToText", _16, True),
     "gemma-4-e2b": Case("google/gemma-4-E2B-it", Task.IMAGE_TEXT, "AutoModelForImageTextToText", _16, True),

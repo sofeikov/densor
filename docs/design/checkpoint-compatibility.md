@@ -52,7 +52,16 @@ The tool also counts the operations that fall back to the CPU of the controller.
 
 Inputs come from files that are already on the machine: two photos of scikit-learn, and a sentence that the speech program of macOS reads.
 
-## 6. Limits
+## 6. Errors that the tests found
+
+The errors of the general command and of pinned models are in [operations by name](operations-by-name.md) and [direct calls of pinned models](pinned-model-calls.md). The tests of large checkpoints and of generation found four more:
+
+- **Quantized formats.** densor has its own layers for some formats, such as FP8 and GPTQ. `gpt-oss-20b` uses `mxfp4` and did not load. `transformers` has steps that make plain weights from such a format, in the same table as the renames. So densor asks the quantizer of `transformers` for these steps and runs them during the load, one tensor at a time. *Example:* a tensor with blocks of 4 bits and a tensor with scales become one weight in `bfloat16`. densor has no rule for `mxfp4`: each format with a `dequantize` step works. The model then needs as much memory as without quantization.
+- **Files that the model does not use.** Some repositories have a second copy of the weights for another program. If only the needed files are in the cache, the Hub library calls the cache incomplete, and the load failed. Now the main file or the index of the model is enough. `transformers` does the same.
+- **Inputs of `densor.generate`.** The controller chooses the tokens, so the token IDs and their mask go to the CPU. Before, each input with the ending `_ids` or `_mask` went there, also the positions of the parts of an image. Now only an input with the shape of the token IDs goes to the CPU. If the model has no token IDs as input, as in speech recognition, all inputs stay on the workers.
+- **Lookup in a part of a table.** `F.embedding(places, table[0])` read the table to the controller. Now it runs on the worker by its name, as `masked_scatter` and `nan_to_num` do.
+
+## 7. Limits
 
 - One input for each checkpoint does not show that all inputs work.
 - The tool needs `transformers`, a GPU, and large files, so it does not run in CI. Each error that it finds gets a small test in `tests/` that runs in CI.
