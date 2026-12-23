@@ -41,6 +41,8 @@ Only commands without other effects can disappear: `ALLOC_EMPTY`, `PUT`, `COPY_V
 
 A `PUT` that disappears needs no source for its data. So a value that nothing uses cannot stop a replay any more.
 
+The recorder still looks at these uploads for one check. An argument of the step function that changes must be uploaded as it is, because otherwise Python can use its value. An upload that nothing reads also counts.
+
 ## 4. Edge cases
 
 - **The recorded steps still run all commands.** Only the replayed steps are shorter.
@@ -61,6 +63,7 @@ The wire format does not change. Without replay, the only change is the kernel f
 3. A cache that is cut by a changing number gives the attention of plain torch.
 4. A chain of unused results disappears. A result that is read or alive after the step stays.
 5. Steps with an argument that is copied three times and read once replay with the right results and send it once.
+6. An argument that is only copied to a worker can change. A number that Python reads from an argument still stops the replay.
 
 ## 7. Results
 

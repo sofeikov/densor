@@ -817,6 +817,28 @@ class FoldStepTests(unittest.TestCase):
                 kinds = [c.req["cmd"] for c in step._trace.commands]
         self.assertEqual(kinds.count(RpcCommand.PUT), 2)
 
+    def test_an_argument_that_nothing_reads_can_change(self) -> None:
+        """An argument that is only copied to a worker does not stop the replay. A number that Python reads does."""
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            weight = torch.arange(6.0).to("densor:0")
+
+            def _copied(x: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
+                """Copy the position and do not use it."""
+                position.to("densor:0")
+                return (x.to("densor:0") * weight).cpu()
+
+            def _read(x: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
+                """Use only the sign of the position, which changes later."""
+                return (x.to("densor:0") * (weight if int(position) < 40 else -weight)).cpu()
+
+            for step_fn in (_copied, _read):
+                with self.subTest(step=step_fn.__name__), densor.StepReplay(step_fn) as step:
+                    for i in range(8):
+                        x, position = torch.randn(6), torch.tensor([i * i])
+                        sign = -1.0 if step_fn is _read and i * i >= 40 else 1.0
+                        torch.testing.assert_close(step(x, position), x * torch.arange(6.0) * sign)
+                    self.assertEqual(step.replaying, step_fn is _copied, step.reason)
+
     def test_fold_accepts_only_views_of_the_whole_shard(self) -> None:
         """An elementwise command that fills the shard in another memory order replaces the allocation."""
         alloc = RecordedCommand(0, {"cmd": RpcCommand.ALLOC_EMPTY, "shard_id": 1, "shape": [1, 3, 2, 4], "dtype": "float32"})

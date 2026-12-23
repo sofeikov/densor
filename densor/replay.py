@@ -802,6 +802,35 @@ def _find_source(
     raise TraceMismatchError(f"the payload of command {limit} has no known source")
 
 
+def _unused_uploads(steps: list[RecordedStep]) -> list[DataSource]:
+    """Find the arguments in the uploads that :func:`fold_step` removed.
+
+    Nothing reads these uploads, but they show that the step function uses the argument as data.
+
+    Args:
+        steps: Recorded steps.
+
+    Returns:
+        Source of each removed upload that has a part of an argument.
+    """
+    removed: list[list[RecordedCommand]] = []
+    for step in steps:
+        kept = {(c.worker, c.req["shard_id"]) for c in step.folded if c.req["cmd"] == RpcCommand.PUT}
+        puts = (c for c in step.commands if c.req["cmd"] == RpcCommand.PUT and c.payload)
+        removed.append([c for c in puts if (c.worker, c.req["shard_id"]) not in kept])
+    if len({len(puts) for puts in removed}) != 1:
+        return []
+    found: list[DataSource] = []
+    for puts in zip(*removed, strict=True):
+        try:
+            source = _find_argument([s.arguments for s in steps], [c.payload for c in puts], _payload_dtype(puts[-1].req))
+        except TraceMismatchError:
+            continue
+        if source is not None:
+            found.append(source)
+    return found
+
+
 def _guard_arguments(arguments: list[list[StepArgument]], sources: Iterable[DataSource]) -> list[tuple[int, int, bytes]]:
     """Find the parts of the arguments that no payload carries to a worker.
 
@@ -810,7 +839,7 @@ def _guard_arguments(arguments: list[list[StepArgument]], sources: Iterable[Data
 
     Args:
         arguments: Arguments of each recorded step.
-        sources: Sources of all payloads.
+        sources: Sources of all payloads, also of unused uploads.
 
     Returns:
         Tuples of argument number, start, and expected bytes.
@@ -955,7 +984,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         StepTrace(
             segments=[],
             result=result,
-            argument_guards=_guard_arguments(arguments, sources.values()),
+            argument_guards=_guard_arguments(arguments, [*sources.values(), *_unused_uploads(steps)]),
             last_responses={},
             shards_per_step=stride,
             first_shard_id=steps[-1].first_shard_id,
