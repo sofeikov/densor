@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -19,7 +20,7 @@ from densor.enums import Backend, BinaryOp, RpcCommand, UnaryOp
 from densor.hf_placement import apply_heterogeneous_dispatch
 from densor.judge.cluster import LocalCluster
 from densor.protocol import pack_tensor
-from densor.replay import RecordedCommand, fold_step
+from densor.replay import DataSource, RecordedCommand, _find_unused, fold_step
 from densor.worker.rpc import _poll_until_readable
 
 _VOCAB = 97
@@ -753,91 +754,16 @@ class FoldStepTests(unittest.TestCase):
                 _cmd(RpcCommand.UNARY, in_id=9, out_id=1),
                 _cmd(RpcCommand.UNARY, in_id=9, out_id=2, out_view=view),
                 _cmd(RpcCommand.FREE, shard_ids=[3]),
-                _cmd(RpcCommand.GET, shard_id=1),
                 _cmd(RpcCommand.FREE, shard_ids=[1]),
                 _cmd(RpcCommand.GET, shard_id=2),
                 _cmd(RpcCommand.FREE, shard_ids=[2]),
             ]
         )
         kinds = [c.req["cmd"] for c in out]
-        get, unary = RpcCommand.GET, RpcCommand.UNARY
-        self.assertEqual(kinds, [unary, RpcCommand.ALLOC_EMPTY, unary, get, get, RpcCommand.FREE])
+        self.assertEqual(kinds, [RpcCommand.UNARY, RpcCommand.ALLOC_EMPTY, RpcCommand.UNARY, RpcCommand.GET, RpcCommand.FREE])
         self.assertEqual(out[0].req["alloc_shape"], [2])
         self.assertEqual(out[1].req["shard_id"], 2)
         self.assertEqual(out[-1].req["shard_ids"], [1, 2])
-
-    def test_results_that_nothing_reads_disappear(self) -> None:
-        """A chain of unused results goes away. A result stays if it is read, sent, or alive after the step."""
-
-        def _cmd(cmd: RpcCommand, response: bytes = b"", **fields: Any) -> RecordedCommand:
-            """Build a command for worker 0."""
-            return RecordedCommand(0, {"cmd": cmd, **fields}, response=response)
-
-        def _new(sid: int, source: int) -> RecordedCommand:
-            """Build an operation that makes a shard."""
-            return _cmd(RpcCommand.UNARY, in_id=source, out_id=sid, alloc_shape=[2], alloc_dtype="float32")
-
-        out = fold_step(
-            [
-                _cmd(RpcCommand.ALLOC_EMPTY, shard_id=1, shape=[2], dtype="int64"),
-                _cmd(RpcCommand.PUT, shard_id=1),
-                _new(2, 1),  # 1 and 2 are not used
-                _new(3, 90),
-                _new(4, 3),  # 3 is used by 4, and 4 stays alive
-                _new(5, 90),
-                _cmd(RpcCommand.CUMSUM, in_id=5, out_id=6),  # not a command that can disappear
-                _cmd(RpcCommand.UNARY, in_id=90, out_id=80),  # writes to a shard of an earlier step
-                _cmd(RpcCommand.FREE, shard_ids=[1, 2, 3, 5, 6, 80]),
-            ]
-        )
-        made = [c.req.get("out_id") for c in out[:-1]]
-        self.assertEqual(made, [3, 4, 5, 6])
-        self.assertEqual(out[-1].req["shard_ids"], [3, 5, 6, 80])
-
-    def test_unused_argument_values_are_not_sent(self) -> None:
-        """Steps replay with the right results if a layer copies a changing argument and does not read it."""
-        with LocalCluster(num_workers=1, device=Backend.CPU):
-            weight = torch.arange(6.0).to("densor:0")
-
-            def _step(x: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
-                """Move the position to the worker for each layer, but use it only once."""
-                y = x.to("densor:0")
-                for layer in range(3):
-                    place = position.to("densor:0")
-                    y = y * weight + (place if layer == 0 else 1.0)
-                return y.cpu()
-
-            with densor.StepReplay(_step) as step:
-                for i in range(9):
-                    x, position = torch.randn(6), torch.tensor([i * i + 7.0])
-                    want = ((x * torch.arange(6.0) + position) * torch.arange(6.0) + 1.0) * torch.arange(6.0) + 1.0
-                    torch.testing.assert_close(step(x, position), want)
-                self.assertTrue(step.replaying, step.reason)
-                assert step._trace is not None
-                kinds = [c.req["cmd"] for c in step._trace.commands]
-        self.assertEqual(kinds.count(RpcCommand.PUT), 2)
-
-    def test_an_argument_that_nothing_reads_can_change(self) -> None:
-        """An argument that is only copied to a worker does not stop the replay. A number that Python reads does."""
-        with LocalCluster(num_workers=1, device=Backend.CPU):
-            weight = torch.arange(6.0).to("densor:0")
-
-            def _copied(x: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
-                """Copy the position and do not use it."""
-                position.to("densor:0")
-                return (x.to("densor:0") * weight).cpu()
-
-            def _read(x: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
-                """Use only the sign of the position, which changes later."""
-                return (x.to("densor:0") * (weight if int(position) < 40 else -weight)).cpu()
-
-            for step_fn in (_copied, _read):
-                with self.subTest(step=step_fn.__name__), densor.StepReplay(step_fn) as step:
-                    for i in range(8):
-                        x, position = torch.randn(6), torch.tensor([i * i])
-                        sign = -1.0 if step_fn is _read and i * i >= 40 else 1.0
-                        torch.testing.assert_close(step(x, position), x * torch.arange(6.0) * sign)
-                    self.assertEqual(step.replaying, step_fn is _copied, step.reason)
 
     def test_fold_accepts_only_views_of_the_whole_shard(self) -> None:
         """An elementwise command that fills the shard in another memory order replaces the allocation."""
@@ -858,6 +784,113 @@ class FoldStepTests(unittest.TestCase):
         for req in others:
             with self.subTest(req=req):
                 self.assertEqual(len(fold_step([alloc, RecordedCommand(0, req)])), 2)
+
+
+
+def _sent_commands(step: densor.StepReplay) -> list[RpcCommand]:
+    """Return the commands that the workers run in each step.
+
+    Args:
+        step: Replay with a trace.
+
+    Returns:
+        Kinds of the commands.
+    """
+    assert step._trace is not None
+    return [record["req"]["cmd"] for plan in step._trace.segments for record in plan.records]
+
+
+class UnusedResultTests(unittest.TestCase):
+    """The workers do not run commands that the result of a step does not need."""
+
+    def test_commands_that_nothing_needs(self) -> None:
+        """A chain of unused results goes away. A result stays if it is read, sent, or alive after the step."""
+
+        def _cmd(cmd: RpcCommand, response: bytes = b"", **fields: Any) -> RecordedCommand:
+            """Build a command for worker 0."""
+            return RecordedCommand(0, {"cmd": cmd, **fields}, response=response)
+
+        commands = [
+            _cmd(RpcCommand.ALLOC_EMPTY, shard_id=1),  # 0: only read by an unused result
+            _cmd(RpcCommand.PUT, shard_id=1),
+            _cmd(RpcCommand.UNARY, in_id=1, out_id=2),
+            _cmd(RpcCommand.UNARY, in_id=90, out_id=3),  # 3: read by the next one, which stays alive
+            _cmd(RpcCommand.UNARY, in_id=3, out_id=4),
+            _cmd(RpcCommand.UNARY, in_id=90, out_id=5),  # 5: a cumulative sum cannot disappear
+            _cmd(RpcCommand.CUMSUM, in_id=5, out_id=6),
+            _cmd(RpcCommand.UNARY, in_id=90, out_id=80),  # 7: an unused write to a shard of an earlier step
+            _cmd(RpcCommand.UNARY, in_id=90, out_id=7),
+            _cmd(RpcCommand.GET, b"x", shard_id=7),  # 9: only an unused result gets this value
+            _cmd(RpcCommand.BINARY, a_id=90, out_id=8),
+            _cmd(RpcCommand.GET, b"y", shard_id=90),  # 11: Python reads it
+            _cmd(RpcCommand.GET, b"z", shard_id=90),  # 12: the next step needs it
+            _cmd(RpcCommand.GET, b"r", shard_id=4),
+            _cmd(RpcCommand.FREE, shard_ids=[1, 2, 3, 5, 6, 7, 8, 80]),
+        ]
+        sources = {10: DataSource(command=9), 0: DataSource(command=12, previous_step=True)}
+        trace: Any = SimpleNamespace(commands=commands, result=13, guards={11: b"y"}, sources=sources)
+        self.assertEqual(_find_unused(trace), {0, 1, 2, 7, 8, 9, 10})
+
+    def test_unused_values_keep_the_checks(self) -> None:
+        """Steps with unused uploads and lookups replay, and Python values that change are still found."""
+        weight = torch.arange(6.0) + 1.0
+        def _layers(x: torch.Tensor, extra: torch.Tensor) -> torch.Tensor:
+            """Copy an argument for each layer, but read only the first copy."""
+            y = x.to("densor:0")
+            for layer in range(3):
+                place = extra.to("densor:0")
+                y = y * remote + (place if layer == 0 else 1.0)
+            return y.cpu()
+
+        def _copied(x: torch.Tensor, extra: torch.Tensor) -> torch.Tensor:
+            """Copy an argument and do not read the copy."""
+            extra.to("densor:0")
+            return (x.to("densor:0") * remote).cpu()
+
+        def _looked_up(x: torch.Tensor, extra: torch.Tensor) -> torch.Tensor:
+            """Look up rows and do not read them."""
+            torch.nn.functional.embedding(extra, table)
+            return (x.to("densor:0") * remote).cpu()
+
+        def _read_back(x: torch.Tensor, extra: torch.Tensor) -> torch.Tensor:
+            """Send a result back to the worker and do not read it there."""
+            y = x.to("densor:0") * remote
+            extra.to("densor:0")
+            (y * 2.0).cpu().to("densor:0")
+            return y.cpu()
+
+        def _scaled(x: torch.Tensor, extra: torch.Tensor) -> torch.Tensor:
+            """Use an argument in Python that also has an unused copy."""
+            extra.to("densor:0")
+            return (x.to("densor:0") * remote * float(extra)).cpu()
+
+        with LocalCluster(num_workers=1, device=Backend.CPU):
+            remote = weight.to("densor:0")
+            table = torch.randn(6, 4).to("densor:0")
+            for step_fn, puts in ((_layers, 2), (_copied, 1), (_looked_up, 1), (_read_back, 1)):
+                with self.subTest(step=step_fn.__name__), densor.StepReplay(step_fn) as step:
+                    for i in range(8):
+                        x, extra = torch.randn(6), torch.randint(6, (3,)) if step_fn is _looked_up else torch.tensor([i * i % 6.0])
+                        want = (((x * weight + extra) * weight + 1.0) * weight + 1.0) if step_fn is _layers else x * weight
+                        torch.testing.assert_close(step(x, extra), want)
+                    self.assertTrue(step.replaying, step.reason)
+                    kinds = _sent_commands(step)
+                    self.assertEqual((kinds.count(RpcCommand.PUT), kinds.count(RpcCommand.GET)), (puts, 1))
+                    self.assertNotIn(RpcCommand.INDEX_SELECT, kinds)
+            with densor.StepReplay(_scaled) as step:
+                for scale in (2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0):
+                    x = torch.randn(6)
+                    if scale == 3.0 and step.replaying:
+                        with self.assertRaises(densor.ReplayGuardError):
+                            step(x, torch.tensor([scale]))
+                    else:
+                        torch.testing.assert_close(step(x, torch.tensor([scale])), x * weight * scale)
+            with densor.StepReplay(_scaled) as step:
+                # A value that grows by a constant must not continue without a look at the argument.
+                for scale in (1, 2, 3, 4, 5, 6, 2):
+                    x = torch.randn(6)
+                    torch.testing.assert_close(step(x, torch.tensor([scale])), x * weight * scale)
+                self.assertFalse(step.replaying)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,8 @@ _MPS_VECTOR_QUERIES: int = 8
 _MPS_VECTOR_KEYS: int = 1024
 # With shared keys, the kernel of densor is faster than a copy of the keys for at most this number of queries.
 _MPS_SHARED_QUERIES: int = 16
+# With 32-bit numbers, the general kernel of CUDA with shared keys is faster than a copy of the keys for few queries.
+_CUDA_SHARED_QUERIES: int = 64
 # Random numbers for dropout that are in memory at one time.
 _DROPOUT_PART: int = 1 << 22
 
@@ -207,6 +209,28 @@ def prepare_for_mps_attention(
     if not math.isclose(factor, 1.0, rel_tol=1e-6):
         q = (q.float() * factor).to(q.dtype)
     return q, k, v
+
+
+def _copies_are_faster(q: torch.Tensor, mask: torch.Tensor | None) -> bool:
+    """Tell if PyTorch attention is faster with a copy of each shared key head.
+
+    The fast kernels of PyTorch do not support shared heads in all cases, and its general kernel can cost
+    more than the copies.
+
+    Args:
+        q: Query tensor.
+        mask: Optional attention mask.
+
+    Returns:
+        Whether the worker must repeat the key and value heads.
+    """
+    if q.device.type == Backend.CPU:
+        return q.dtype == torch.float32
+    if q.device.type != Backend.CUDA:
+        return False
+    if q.dtype in (torch.float16, torch.bfloat16):
+        return mask is not None
+    return q.shape[-2] > _CUDA_SHARED_QUERIES
 
 
 def attention_with_joined_heads(
@@ -400,8 +424,7 @@ class _WorkerLlmOpsMixin(_WorkerCore):
                         limit = torch.finfo(q.dtype).max
                         additive = torch.where(mask.isinf(), mask, mask.clamp(-limit, limit)).to(q.dtype)
             shares = enable_gqa and queries.ndim >= 3 and queries.shape[-3] != keys.shape[-3]
-            # On CUDA, shared heads with a mask use the slow general kernel of PyTorch. Copies use a fast one.
-            copy_heads = shares and additive is not None and q.device.type == Backend.CUDA
+            copy_heads = shares and _copies_are_faster(queries, additive)
             try:
                 # More joined queries would use another kernel, which is less exact in 16 bits.
                 if q.device.type == Backend.MPS and shares and dropout_p == 0.0:

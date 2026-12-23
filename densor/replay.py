@@ -21,7 +21,7 @@ import torch
 from .client import ClusterClient, PendingPayload, WorkerError, fold_redundant_alloc
 from .enums import RpcCommand
 from .logging_utils import get_logger
-from .protocol import ChangedGuardError, dtype_to_name, memory_order, pack_tensor
+from .protocol import ChangedGuardError, dtype_to_name, pack_tensor
 from .runtime import RUNTIME
 
 logger = get_logger(__name__)
@@ -406,7 +406,7 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     elementwise command that fills the shard in a transposed memory order. ``FREE`` commands are
     collected into groups. A group ends after a fixed number of shards or of other commands, so the
     memory that waits does not grow with the length of the step. Attention reads shared key heads
-    directly (:func:`_share_key_heads`), and results that nothing reads disappear (:func:`_drop_unused`).
+    directly (:func:`_share_key_heads`).
 
     Args:
         commands: Recorded commands in order.
@@ -457,7 +457,7 @@ def fold_step(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     out.extend(allocs.values())
     for worker in list(frees):
         _flush_frees(worker)
-    return _drop_unused(_share_key_heads(out))
+    return _share_key_heads(out)
 
 
 def _shared_heads(copy: dict[str, Any], view: dict[str, Any] | None, dtypes: dict[int, str]) -> tuple[int, dict[str, Any]] | None:
@@ -486,13 +486,25 @@ def _shared_heads(copy: dict[str, Any], view: dict[str, Any] | None, dtypes: dic
     # The type of the source is known only if this step made it.
     if dtype is None or dtype != copy.get("dtype") or dtypes.get(int(copy["src_id"])) != dtype or copy.get("alloc_shape") != shape:
         return None
-    joined = [*shape[:-4], shape[-4] * shape[-3], *shape[-2:]]
-    if list(view["shape"]) != joined or memory_order(view, shape) is None:
+    groups, times, count, width = shape[-4:]
+    seen, steps = list(view["shape"]), list(view["stride"])
+    if [*seen[:-2], seen[-1]] != [*shape[:-4], groups * times, width]:
         return None
-    order = [s for n, s in zip(view["shape"], view["stride"], strict=True) if n > 1]
-    if order != sorted(order, reverse=True):
+    # The attention can use a part of the positions, but it must read the heads in the order of the copy.
+    first, rest = divmod(int(view.get("offset") or 0), width)
+    if rest or first + seen[-2] > count:
         return None
-    heads = {**source, "shape": [*shape[:-3], *shape[-2:]], "stride": [*stride[:-3], *stride[-2:]]}
+    wanted = [1] * len(seen)
+    for d, size in zip(range(len(seen) - 2, -1, -1), (width, count, groups * times, *reversed(shape[1:-4])), strict=False):
+        wanted[d] = wanted[d + 1] * size
+    if any(n > 1 and a != b for n, a, b in zip(seen, steps, wanted, strict=True)):
+        return None
+    heads = {
+        **source,
+        "shape": [*shape[:-3], seen[-2], width],
+        "stride": [*stride[:-3], *stride[-2:]],
+        "offset": int(source.get("offset") or 0) + first * stride[-2],
+    }
     return shape[-3], heads
 
 
@@ -500,7 +512,7 @@ def _share_key_heads(commands: list[RecordedCommand]) -> list[RecordedCommand]:
     """Let attention read key and value heads from the source of a copy that repeats them.
 
     Some models repeat each key head for all of its query heads before they call attention. The worker
-    can share the heads itself. Usually nothing else reads the copy, and :func:`_drop_unused` removes it.
+    can share the heads itself. Usually nothing else reads the copy, and :func:`_find_unused` finds it.
 
     Args:
         commands: Commands of a step.
@@ -547,51 +559,6 @@ def _share_key_heads(commands: list[RecordedCommand]) -> list[RecordedCommand]:
         made_id = req.get("out_id", req.get("dst_id"))
         if made_id is not None:
             dtypes.setdefault(c.worker, {})[int(made_id)] = str(req.get("alloc_dtype"))
-    return out
-
-
-def _drop_unused(commands: list[RecordedCommand]) -> list[RecordedCommand]:
-    """Remove commands that fill a shard which the step frees before anything reads it.
-
-    *Example:* ``accelerate`` copies the position numbers to the device of each layer, but most layers
-    use only the rotary embedding that the model made from them.
-
-    Args:
-        commands: Commands of a step.
-
-    Returns:
-        New command list without the unused results.
-    """
-    # From the end to the start, a shard is unused between its FREE and its last reader.
-    unused: set[int] = set()
-    kept: list[RecordedCommand] = []
-    needed: set[int] = set()
-    made: set[int] = set()
-    for c in reversed(commands):
-        req = c.req
-        if req["cmd"] == RpcCommand.FREE:
-            unused.update(int(sid) for sid in req.get("shard_ids", ()))
-            kept.append(c)
-            continue
-        target = _FILL_KEYS.get(req["cmd"])
-        if target is not None and req.get(target) in unused and not c.response:
-            if req["cmd"] == RpcCommand.ALLOC_EMPTY or "alloc_shape" in req:
-                made.add(int(req[target]))
-            continue
-        refs = {ref for _, ref in _shard_refs(req)}
-        unused -= refs
-        needed |= refs
-        kept.append(c)
-    gone = made - needed
-    out: list[RecordedCommand] = []
-    for c in reversed(kept):
-        ids = c.req.get("shard_ids")
-        if c.req["cmd"] == RpcCommand.FREE and ids and not gone.isdisjoint(ids):
-            ids = [sid for sid in ids if sid not in gone]
-            if not ids and not c.req.get("empty_cache"):
-                continue
-            c = replace(c, req={**c.req, "shard_ids": ids})
-        out.append(c)
     return out
 
 
@@ -802,35 +769,6 @@ def _find_source(
     raise TraceMismatchError(f"the payload of command {limit} has no known source")
 
 
-def _unused_uploads(steps: list[RecordedStep]) -> list[DataSource]:
-    """Find the arguments in the uploads that :func:`fold_step` removed.
-
-    Nothing reads these uploads, but they show that the step function uses the argument as data.
-
-    Args:
-        steps: Recorded steps.
-
-    Returns:
-        Source of each removed upload that has a part of an argument.
-    """
-    removed: list[list[RecordedCommand]] = []
-    for step in steps:
-        kept = {(c.worker, c.req["shard_id"]) for c in step.folded if c.req["cmd"] == RpcCommand.PUT}
-        puts = (c for c in step.commands if c.req["cmd"] == RpcCommand.PUT and c.payload)
-        removed.append([c for c in puts if (c.worker, c.req["shard_id"]) not in kept])
-    if len({len(puts) for puts in removed}) != 1:
-        return []
-    found: list[DataSource] = []
-    for puts in zip(*removed, strict=True):
-        try:
-            source = _find_argument([s.arguments for s in steps], [c.payload for c in puts], _payload_dtype(puts[-1].req))
-        except TraceMismatchError:
-            continue
-        if source is not None:
-            found.append(source)
-    return found
-
-
 def _guard_arguments(arguments: list[list[StepArgument]], sources: Iterable[DataSource]) -> list[tuple[int, int, bytes]]:
     """Find the parts of the arguments that no payload carries to a worker.
 
@@ -839,7 +777,7 @@ def _guard_arguments(arguments: list[list[StepArgument]], sources: Iterable[Data
 
     Args:
         arguments: Arguments of each recorded step.
-        sources: Sources of all payloads, also of unused uploads.
+        sources: Sources of all payloads.
 
     Returns:
         Tuples of argument number, start, and expected bytes.
@@ -984,7 +922,7 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
         StepTrace(
             segments=[],
             result=result,
-            argument_guards=_guard_arguments(arguments, [*sources.values(), *_unused_uploads(steps)]),
+            argument_guards=_guard_arguments(arguments, sources.values()),
             last_responses={},
             shards_per_step=stride,
             first_shard_id=steps[-1].first_shard_id,
@@ -1002,8 +940,43 @@ def build_trace(steps: list[RecordedStep]) -> StepTrace:
     )
 
 
+def _find_unused(trace: StepTrace) -> set[int]:
+    """Find the commands that the result of a step does not need.
+
+    Such a command fills a shard that the step frees before anything reads it, or it only sends data for
+    such a command. *Example:* ``accelerate`` copies the position numbers to the device of each layer, but
+    most layers use only the rotary embedding that the model made from them.
+
+    Args:
+        trace: Trace without segments. All checks of the recorded steps are done.
+
+    Returns:
+        Positions of the unused commands. A ``FREE`` always stays, and a free of a missing shard does nothing.
+    """
+    unused: set[int] = set()
+    # From the end to the start, a shard is unused between its FREE and its last reader.
+    freed: set[int] = set()
+    # The next step needs these responses, and Python read the values with a guard.
+    sent = {trace.result, *trace.guards, *(s.command for s in trace.sources.values() if s.previous_step)}
+    for pos in range(len(trace.commands) - 1, -1, -1):
+        c = trace.commands[pos]
+        if c.req["cmd"] == RpcCommand.FREE:
+            freed.update(int(sid) for sid in c.req.get("shard_ids", ()))
+            continue
+        target = _FILL_KEYS.get(c.req["cmd"])
+        fills = target is not None and not c.response and c.req.get(target) in freed
+        if fills or (c.req["cmd"] == RpcCommand.GET and pos not in sent):
+            unused.add(pos)
+            continue
+        freed -= {ref for _, ref in _shard_refs(c.req)}
+        source = trace.sources.get(pos)
+        if source is not None and source.command is not None:
+            sent.add(source.command)
+    return unused
+
+
 def _assemble(trace: StepTrace) -> StepTrace:
-    """Divide the commands of a trace into segments.
+    """Divide the commands of a trace into segments, without the commands that nothing needs.
 
     Args:
         trace: Trace without segments. Its commands have the responses of step ``0``.
@@ -1011,10 +984,12 @@ def _assemble(trace: StepTrace) -> StepTrace:
     Returns:
         The same trace with its segments and with the responses that a later step can need.
     """
-    last, sources = trace.commands, trace.sources
+    last, unused = trace.commands, _find_unused(trace)
+    needed = [(pos, c) for pos, c in enumerate(last) if pos not in unused]
+    sources = {pos: src for pos, src in trace.sources.items() if pos not in unused}
     levels: dict[int, int] = {}
     current: dict[int, int] = {}
-    for pos, c in enumerate(last):
+    for pos, c in needed:
         level = current.get(c.worker, 0)
         src = sources.get(pos)
         if src is not None and src.command is not None and not src.previous_step:
@@ -1025,7 +1000,7 @@ def _assemble(trace: StepTrace) -> StepTrace:
         if src.command is not None and (src.previous_step or last[src.command].worker != last[pos].worker):
             sent.add(src.command)
     plans: dict[tuple[int, int], SegmentPlan] = {}
-    for pos, c in enumerate(last):
+    for pos, c in needed:
         key = (levels[pos], c.worker)
         plan = plans.setdefault(key, SegmentPlan(worker=c.worker, level=key[0]))
         record: dict[str, Any] = {"req": c.req, "changes": trace.changes[pos]}
