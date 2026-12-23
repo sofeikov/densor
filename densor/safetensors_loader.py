@@ -719,10 +719,13 @@ def _resolve_safetensors_entries(
                 main_file = None
                 if variant is None:
                     options = {"cache_dir": cache, "revision": revision}
-                    main_file = huggingface_hub.try_to_load_from_cache(raw, f"{prefix}model.safetensors", **options)
+                    for name in (f"{prefix}model.safetensors.index.json", f"{prefix}model.safetensors"):
+                        main_file = huggingface_hub.try_to_load_from_cache(raw, name, **options)
+                        if isinstance(main_file, str):
+                            break
                 if not isinstance(main_file, str):
                     raise
-                found = main_file.removesuffix(f"/{prefix}model.safetensors")
+                found = main_file.removesuffix(f"/{name}")
             cached_snap = Path(found)
             cached_files = _resolve_directory_safetensors(cached_snap, subfolder=subfolder, variant=variant)
             entries: list[_ResolvedSafetensorsFile] = []
