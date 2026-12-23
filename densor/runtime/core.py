@@ -59,6 +59,9 @@ from .config import (
 
 logger = get_logger(__name__)
 
+# Name of the rule of ``whole_tensors`` in the thread state of PyTorch.
+_WHOLE_KEY: str = "densor.whole_on"
+
 
 class _RuntimeCore:
     """Core state and lifecycle helpers for ``DensorRuntime``."""
@@ -781,7 +784,7 @@ class _RuntimeCore:
         """
         cluster = self._get_cluster()
         n_workers = len(cluster.workers)
-        if worker_idx is None and (whole := getattr(self._tls, "whole_on", None)) is not None:
+        if worker_idx is None and (whole := self._whole_worker()) is not None:
             stage = self._stage_worker()
             worker_idx = whole if stage is None else stage
             if cluster.workers[worker_idx].is_degraded():
@@ -852,7 +855,7 @@ class _RuntimeCore:
 
     @contextmanager
     def whole_tensors(self, worker_idx: int) -> Generator[None]:
-        """Keep each new tensor of this thread on one worker.
+        """Keep each new tensor of this thread, and of a backward pass that it starts, on one worker.
 
         Use this while a model with pinned layers runs and all new tensors are its results. For
         example, a hidden state with two rows is then not split over two workers.
@@ -863,12 +866,24 @@ class _RuntimeCore:
         Yields:
             ``None`` while the rule is active.
         """
-        before = getattr(self._tls, "whole_on", None)
-        self._tls.whole_on = int(worker_idx)
+        before = self._whole_worker()
+        torch._C._stash_obj_in_tls(_WHOLE_KEY, int(worker_idx))
         try:
             yield
         finally:
-            self._tls.whole_on = before
+            torch._C._stash_obj_in_tls(_WHOLE_KEY, before)
+
+
+    def _whole_worker(self) -> int | None:
+        """Return the worker that :meth:`whole_tensors` set for this thread.
+
+        Autograd runs a backward pass in its own thread. It copies the thread state of PyTorch from the thread
+        that starts the pass, but not a ``threading.local``. So the rule is in the state of PyTorch.
+
+        Returns:
+            Worker index, or ``None`` when no rule is active.
+        """
+        return torch._C._get_obj_in_tls(_WHOLE_KEY) if torch._C._is_key_in_tls(_WHOLE_KEY) else None
 
 
     def _stage_worker(self) -> int | None:
