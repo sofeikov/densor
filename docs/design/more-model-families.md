@@ -123,7 +123,7 @@ The check has no model names. In the first step after the prompt, `densor.genera
 3. `densor.judge` has cases for the new operations.
 4. Small models with random weights from `transformers` 5.27.1 give the CPU tokens on two CPU workers, with greedy decoding, with sampling, with prompts of other lengths, and with a batch of two.
 
-Results of check 4, with 16 or 24 new tokens in each call. In all of these calls the tokens are equal to the plain CPU model. The first two rows also ran with `bfloat16` weights, except Falcon-Mamba, Bamba, LFM2-MoE, OLMo hybrid, and Falcon with ALiBi.
+Results of check 4, with 16 or 24 new tokens in each call. In all of these calls the tokens are equal to the plain CPU model. The first three rows also ran with `bfloat16` weights.
 
 | Families | Replay before | Replay now |
 |---|---|---|
