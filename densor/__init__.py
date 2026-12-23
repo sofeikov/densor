@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from . import _C, collectives, device_module
+from .autocast import register_autocast_rules
 from .autograd_cotenant import install_cotenant_autograd_hook
 from .client import WorkerError
+from .composite_ops import register_composite_ops
 from .diagnostics import DoctorCheck, DoctorReport, doctor
 from .enums import (
     Backend,
@@ -104,6 +106,9 @@ def _register_backend() -> None:
     _C.set_callbacks(RUNTIME.on_alloc, RUNTIME.on_fallback)
     install_cotenant_autograd_hook(_C)
     register_native_llm_ops(RUNTIME)
+    register_composite_ops()
+    register_autocast_rules()
+    device_module.install_deepcopy_hook()
     install_tensor_str_hook()
 
     def _cleanup() -> None:
