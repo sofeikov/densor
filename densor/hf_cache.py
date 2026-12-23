@@ -78,6 +78,20 @@ def _calls_before_full(cache: Any, length: int) -> int | None:
     return min((count - length for count in _kept_tokens(cache) if count is not None and count > length), default=None)
 
 
+def _can_go_back(cache: Any) -> bool:
+    """Return whether the last tokens can be cut from a cache after its next steps.
+
+    Args:
+        cache: Cache with layers.
+
+    Returns:
+        ``False`` for other layers than plain ones, and for a sliding window that always drops old tokens.
+    """
+    layers = getattr(cache, "layers", None) or ()
+    windows = (layer for layer in layers if type(layer).__name__ == "DynamicSlidingWindowLayer")
+    return bool(layers) and _layer_names(cache) <= _PLAIN_LAYERS and all(hasattr(layer, "activate_past_recording") for layer in windows)
+
+
 def _kept_tokens(cache: Any) -> list[int | None]:
     """Return the largest number of tokens that each layer of a cache keeps.
 
@@ -91,6 +105,18 @@ def _kept_tokens(cache: Any) -> list[int | None]:
     return [None if window is None else int(window) - 1 for window in windows]
 
 
+def _text_config(config: Any) -> Any:
+    """Return the part of a configuration that describes the text model.
+
+    Args:
+        config: Model configuration.
+
+    Returns:
+        Configuration of the text model, or the same object if there are no parts.
+    """
+    return config.get_text_config() if hasattr(config, "get_text_config") else config
+
+
 def _rope_border(config: Any, length: int, max_length: int | None) -> int | None:
     """Find a sequence length at which the rotary embedding changes during the call.
 
@@ -102,7 +128,7 @@ def _rope_border(config: Any, length: int, max_length: int | None) -> int | None
     Returns:
         Longest sequence with the first form of the embedding, or ``None`` if the form does not change.
     """
-    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    text = _text_config(config)
     found = getattr(text, "rope_parameters", None) or getattr(text, "rope_scaling", None)
     if not isinstance(found, dict):
         return None

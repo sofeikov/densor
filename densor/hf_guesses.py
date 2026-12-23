@@ -9,7 +9,7 @@ from typing import Any, Protocol
 import torch
 
 from .enums import Backend
-from .hf_cache import _PLAIN_LAYERS, _kept_tokens, _layer_names, _rope_border, whole_batches
+from .hf_cache import _can_go_back, _kept_tokens, _rope_border, _text_config, whole_batches
 from .logging_utils import get_logger
 from .replay import StepReplay, TraceCache
 
@@ -25,6 +25,18 @@ _MAX_RECORDED_STEPS: int = 8
 _MAX_STEPS: int = 1 << 20
 # Traces of the draft steps of earlier calls, for each model, number of guesses, and full windows.
 _DRAFT_TRACES: weakref.WeakKeyDictionary[Any, dict[tuple[int, tuple[bool, ...]], TraceCache]] = weakref.WeakKeyDictionary()
+
+
+def _new_cache(config: Any) -> Any:
+    """Create an empty cache.
+
+    Args:
+        config: Configuration of the text model.
+
+    Returns:
+        Cache with the layers that the model needs.
+    """
+    return importlib.import_module("transformers").DynamicCache(config=config)
 
 
 class Guesser(Protocol):
@@ -220,10 +232,10 @@ class DraftModel:
         """
         if getattr(self.model.config, "is_encoder_decoder", False):
             return "the draft model has an encoder and a decoder"
-        config = self.model.config.get_text_config()
-        self.cache = importlib.import_module("transformers").DynamicCache(config=config)
-        if not self.cache.layers or not _layer_names(self.cache) <= _PLAIN_LAYERS:
-            return "the cache of the draft model has layers that are not plain growing or sliding layers"
+        config = _text_config(self.model.config)
+        self.cache = _new_cache(config)
+        if not _can_go_back(self.cache):
+            return "the cache of the draft model has layers with a state that cannot go back to an earlier token"
         if any(count is not None and length <= count and (max_length is None or max_length > count) for count in _kept_tokens(self.cache)):
             return "a sliding window of the draft model becomes full during the call"
         positions = getattr(config, "max_position_embeddings", None)

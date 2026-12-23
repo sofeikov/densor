@@ -18,10 +18,12 @@ from .hf_cache import (
     _KNOWN_LAYERS,
     _PLAIN_LAYERS,
     _calls_before_full,
+    _can_go_back,
     _copy_layers,
     _kept_tokens,
     _layer_names,
     _rope_border,
+    _text_config,
     whole_batches,
 )
 from .hf_guesses import DEFAULT_GUESSES, DraftModel, Guesser, PromptLookup
@@ -180,7 +182,7 @@ def _why_not_replay(
     if getattr(cache, "_is_user_defined", False) or cache.get_seq_length() > 0:
         if not names <= _PLAIN_LAYERS:
             return "the caller passed a cache with other layers than growing or sliding layers"
-        text = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+        text = _text_config(model.config)
         window = getattr(text, "sliding_window", None)
         if window is not None and all(count is None for count in _kept_tokens(cache)) and (max_length is None or max_length > window):
             return "the caller passed a cache without the sliding window of the model. Create it with DynamicCache(config=model.config)"
@@ -677,7 +679,7 @@ class _GuessDecoder(_Decoder):
         assert step is not None and guesser is not None
         if self.max_length is not None and self.max_length < guesser.count + 2:
             return ""
-        if not self.plain:
+        if not self.plain or not _can_go_back(self.cache):
             return "the cache has layers with a state that cannot go back to an earlier token"
         if step.kwargs.get("attention_mask") is not None:
             return "the batch has padding"
@@ -685,7 +687,7 @@ class _GuessDecoder(_Decoder):
             return "the modules of the model keep a state that is not in the cache"
         length = input_ids.shape[1] - 1 + self.earlier
         last = None if self.max_length is None else self.max_length + self.earlier - 1
-        positions = getattr(self.model.config.get_text_config(), "max_position_embeddings", None)
+        positions = getattr(_text_config(self.model.config), "max_position_embeddings", None)
         self.full = [count is not None and length >= count for count in _kept_tokens(self.cache)]
         self.border = last if last is not None else positions
         if any(self.full):
