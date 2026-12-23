@@ -51,7 +51,7 @@ The controller then goes through the positions. It chooses the token as in a cal
 A block can start `r` tokens earlier and calculate `r` known tokens again. It then has `K - r` guesses. This solves two problems with the same trace:
 
 - **The end of the call.** The block must not go beyond the last position of the call. Then the checks for sliding windows, rotary embeddings, and learned positions stay valid. *Example:* a call has `max_length = 100`, and 98 tokens are known. With `K = 4`, a block at token 97 would go to position 101, so the block starts at token 94.
-- **The recording.** The recorder needs steps with different counters. If the last two steps cut the same number of tokens, the next step starts one token earlier.
+- **The recording.** The recorder needs steps with different counters. If the last two steps cut the same number of tokens, the next step starts one token earlier. The recorder also needs different blocks. If a text repeats one token, the step changes its last guess.
 
 ## 6. Sources of guesses
 
@@ -79,7 +79,9 @@ The token numbers of the two models must have the same meaning. densor does not 
 
 A step with guesses is slower than a step with one token. *Example:* 89 ms and 67 ms for `K = 4`. If the model accepts almost nothing, the call gets slower.
 
-The loop counts the accepted guesses of the last 32 steps. If they are fewer than one tenth of all guesses, it stops guessing. It gives the cache back to Python, cuts it to the correct tokens, and goes on as a call without guesses. This costs one recorded step.
+The loop counts the accepted guesses of the last 32 steps. It stops guessing if they are fewer than one tenth of all guesses, or fewer than 0.3 for each step. The second limit is for a large `K`: a step with `K = 8` costs only 1.5 times a step with one token, so few right guesses are enough. The loop then gives the cache back to Python, cuts it to the correct tokens, and goes on as a call without guesses. This costs one recorded step.
+
+Prompt lookup costs almost nothing, so a stopped call keeps testing it. The controller makes the guesses, does not send them, and compares them with the next tokens. If the last 8 tests had 8 right guesses or more, and more than 32 tokens are left, the call guesses again. *Example:* a model first writes an explanation and then repeats a file with one change. The call uses guesses only for the file.
 
 The call also runs without guesses, with a warning that has the reason, in these cases:
 
