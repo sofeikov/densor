@@ -87,6 +87,16 @@ The data of a conversion goes through the controller.
 A merge on the worker would need less network traffic, but the operations of transformers are Python code on whole tensors.
 This change does not add such a path.
 
+The optional `DENSOR_WIRE_DTYPE` setting casts the floating-point data that the controller sends.
+The cast loses precision, and the worker keeps the result.
+It thus changes merged and split weights, in the same way as each other tensor that the controller uploads.
+Weights that a worker reads from its own file do not change.
+
+> Example: with `DENSOR_WIRE_DTYPE=bf16`, the merged experts of a float32 Mixtral differ from the file by up to 2.4e-4. Its attention weights are equal.
+
+Do not set `DENSOR_WIRE_DTYPE` during the load if the weights must be exact.
+`DENSOR_WIRE_COMPRESS=lz4` does not change data.
+
 ### Quantized checkpoints
 
 The quantization step looks for names such as `q_proj.weight_scale_inv` next to `q_proj.weight`.
@@ -104,6 +114,29 @@ transformers keeps the used entries in `model._weight_conversions`.
 `save_pretrained` uses them to write the original names.
 The loader sets the same attribute.
 
+The loader leaves out an entry if it quantized a result of this entry during the load.
+Quantized tensors have their own scales, so transformers cannot join them again.
+They keep their new names in the saved files, and densor can load these files.
+
+> Example: the Nomic-BERT checkpoint has one tensor `Wqkv`. After a load with `load_in_8bit=True`, `save_pretrained` writes `q_proj`, `k_proj`, and `v_proj`, each with its own `SCB` scale.
+
+### LoRA adapters
+
+An adapter for an old checkpoint has the old module names.
+transformers renames them with the same table, and so does densor.
+
+The table has patterns for tensor names of the base model.
+Thus densor adds `.weight` to the module name, applies the renames, and removes `.weight` again.
+If the model does not have the new module name, densor tries the name in the adapter.
+
+> Example: the adapter has `vit.encoder.layer.0.attention.attention.query.lora_A.weight`. The table renames `vit.encoder.layer.0.attention.attention.query.weight`, and the factor goes to the module `vit.layers.0.attention.q_proj`.
+
+The patterns in `rank_pattern` and `alpha_pattern` are compared with the module name in the adapter.
+
+densor cannot convert the factors of a base weight that is merged or split, such as `Wqkv`.
+These tensors, and all other adapter tensors that the model cannot use, are in a warning and in `unexpected_keys`.
+If the model can use no tensor of the adapter, the load gives an error.
+
 ## Errors
 
 | Case | Error |
@@ -111,6 +144,7 @@ The loader sets the same attribute.
 | An operation of transformers fails, for example because an expert is missing | `ValueError` with the target, the operations, and the number and names of the parts for each source pattern |
 | The result has a different shape than the model | `ValueError` with both shapes and the parts. With `ignore_mismatched_sizes=True`, the target goes into `mismatched_keys` |
 | The parts are quantized | `ValueError` with the names of the parts |
+| The model can use no tensor of a LoRA adapter | `ValueError` with the names of the adapter tensors |
 | No entry fits, and a parameter gets no data | `RuntimeError` with the names of the parameters and of the unused checkpoint tensors |
 
 After an error, the loader frees all shards that it made, as before.
@@ -126,7 +160,8 @@ After an error, the loader frees all shards that it made, as before.
 
 ## Compatibility
 
-No public function changes its arguments.
+`load_lora_adapter` has two new optional arguments, `key_mapping` and `unused_keys`. No other public function changes its arguments.
+An adapter that matches no module now gives an error. Before, the model stayed the base model without a message.
 A model that sets `_checkpoint_conversion_mapping` or `_weight_conversions` still gives an error if the table of transformers is not available.
 
 ## Verification
@@ -135,6 +170,8 @@ A model that sets `_checkpoint_conversion_mapping` or `_weight_conversions` stil
 - One test uses real transformers and skips when it is not installed.
 - Tiny random models are saved with `save_pretrained` and loaded with one worker, and with two workers and pinned layers. The outputs must be equal to the CPU model.
 - The peak controller memory of a merge is measured with a larger random tensor.
+- LoRA adapters with old and new names must give the same outputs.
+- A model that was quantized during the load is saved and loaded again. The outputs must be equal.
 
 ### Results
 
@@ -151,6 +188,10 @@ They include the seven models from the problem above, and also OLMoE, DeepSeek-V
 | Two workers, `dtype=torch.float16` | equal | not compared |
 
 `save_pretrained` after the load wrote the original tensor names for all models.
+
+LLaVA and ViT gave the same outputs for an adapter with old names and an adapter with new names.
+Nomic-BERT, Mixtral, and ViT were loaded with 8-bit, 4-bit, and FP8 quantization, saved, and loaded again.
+The outputs before and after the second load were equal.
 
 The peak memory of the controller was measured with a Mixtral checkpoint of random numbers.
 Each layer has 16 experts, and its largest target has 256 MiB.
