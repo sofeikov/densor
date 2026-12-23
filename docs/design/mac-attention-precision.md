@@ -24,12 +24,15 @@ The table shows the relative error of the attention output, with the real querie
 | `float16`, 300 keys | 0.7% | less than 0.2% |
 | `float16`, 1,500 keys | 6.8% | less than 0.2% |
 
-CUDA has an error of 0.13% in the first case. A decode step without a mask was exact, because it uses the fast kernel or the Metal kernel of densor. So the error was in the prompt, in steps with several tokens, and in batches with a mask.
+CUDA has an error of 0.13% in the first case. A decode step without a mask was exact for this model, because it uses the fast kernel or the Metal kernel of densor. So the error was in the prompt, in steps with several tokens, and in batches with a mask.
+
+The fast kernel exists only for heads with 64, 96, or 128 numbers. *Example:* with 256 numbers for each head, as in Gemma, also each decode step had an error of 5% to 13%.
 
 ## 2. Goals
 
 - The attention of a Mac worker is as exact as the attention on CUDA, for each model, mask, and number of tokens.
-- No step gets slower, and a long prompt does not need more memory.
+- A step does not get slower, except for a small and known cost, and a long prompt does not need more memory.
+- A query without any allowed key gives zeros, as on CPU and CUDA.
 
 ## 3. Design
 
@@ -37,24 +40,34 @@ CUDA has an error of 0.13% in the first case. A decode step without a mask was e
 
 - a mask, or
 - `is_causal`, or
-- more than 8 queries, after query heads that share a key head are joined.
+- more than 8 queries, or more queries than keys, after query heads that share a key head are joined, or
+- a head width other than 64, 96, or 128.
 
-The Metal kernel `metal_attention` also has 32-bit scores, and it is faster for small steps. It runs for one query, and for at most 16 queries if the queries times the keys are at most 4,096. *Example:* a step with 9 tokens and 1,000 keys takes 0.53 ms with matrix products and 0.86 ms with the Metal kernel. With 100 keys, the times are 0.40 and 0.15 ms.
+The Metal kernel `metal_attention` also has 32-bit scores. It runs for at most 16 queries and at most 16,384 scores of one head. MPS compiles the matrix products for each new number of keys, and a decode step always has a new number. This costs about 5 ms for each step, and the Metal kernel does not have this cost. *Example:* ten layers with 5 tokens and 900 keys take 7 to 8 ms with the Metal kernel and 13 ms with matrix products.
 
 **Parts.** All scores of 8,000 tokens with 28 heads need 7 GB in `float32`. So `attention_with_matmul` calculates at most 2^27 scores (0.5 GB) at one time, for some of the queries. With `is_causal`, a part does not read the keys after its last query. This saves up to half of the work.
 
+One attention call on a worker, with 28 query heads and 4 key heads:
+
 | Prompt | Before | Now |
 |---|---|---|
-| 300 tokens | 1.7 ms | 1.6 ms |
-| 1,000 tokens | 11.5 ms | 11.4 ms |
-| 3,000 tokens | 87 ms | 71 ms |
-| 6,000 tokens | 338 ms | 214 ms |
+| 10 tokens | 0.4 ms | 0.3 ms |
+| 30 tokens | 0.4 ms | 0.7 ms |
+| 100 tokens | 0.7 ms | 0.8 ms |
+| 300 tokens | 2.0 ms | 2.0 ms |
+| 1,000 tokens | 14.8 ms | 15.6 ms |
+| 3,000 tokens | 97 ms | 84 ms |
+| 6,000 tokens | 355 ms | 241 ms |
+
+So a prompt of 17 to 200 tokens needs 0.1 to 0.3 ms more for each layer, once for each prompt.
 
 ## 4. Edge cases
 
 - `float32` inputs keep the kernels of PyTorch.
 - Dropout keeps its own way. With a seed, it already has 32-bit scores.
 - A mask with one row for all queries stays whole in each part.
+- **A query without any allowed key.** `transformers` makes such rows for the padding at the start of a shorter text in a batch. PyTorch gives zeros on CPU and CUDA, but NaN on MPS. In the next layer, one NaN reaches all other tokens of the text. The worker now finds these queries in the mask and gives zeros, for each type.
+- A number of key heads that does not divide the number of query heads raises an error. Before, PyTorch stopped the worker process if there were more key heads than query heads.
 
 ## 5. Options that were not used
 
@@ -75,6 +88,7 @@ The 20.8 GB model that does not fit on one device (10 layers on a Mac M1 Pro, 30
 
 ## 7. Tests
 
-- Random tensors give scores near zero, so the older tests did not find the error. The new test adds one large common direction to the queries and the keys. It runs each mask, both 16-bit types, shared and separate heads, and 1 to 60 queries. With the old code, 50 of its 96 cases fail.
+- Random tensors give scores near zero, so the older tests did not find the error. The new test adds one large common direction to the queries and the keys. It runs each mask, both 16-bit types, shared and separate heads, 1 to 60 queries, and four head widths. With the old code, 61 of its 128 cases fail.
 - Parts of 1, 7, 19, and 20 queries give the result of one call for each kind of mask.
+- A query without an allowed key gives zeros in each kernel, and a NaN in the inputs stays.
 - The routing tests check which kernel runs for each shape.
