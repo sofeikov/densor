@@ -73,7 +73,11 @@ with torch.no_grad(), densor.whole_batches(model):
     logits = model(input_ids.to("densor:0")).logits     # 8 rows stay together in each layer
 ```
 
-The context does nothing if a weight is not on one worker. It also works for a training step. *Limit:* the results of all rows use the memory of one worker.
+The context does nothing if a weight is not on one worker.
+
+It also works for a training step, if `backward()` starts in the context. Autograd runs the backward pass in its own thread. It copies the thread state of PyTorch into this thread, but not a Python `threading.local`. So the rule is in the state of PyTorch. *Example:* one training step of a small Llama model with four rows on two workers. The backward pass needs 71 synchronous messages without the context and 35 with it. A backward pass that starts outside the context does not have the rule.
+
+*Limit:* the results of all rows use the memory of one worker.
 
 ### 4.2 Sliding windows
 
@@ -108,10 +112,21 @@ A mask with four dimensions, `[B, 1, 1, S]`, is already in the form of the atten
 Not each model accepts this mask. *Example:* a model with ALiBi positions computes them from the 2D mask. There is no attribute that tells this for all models. So `densor.generate` compares:
 
 1. The prompt runs with the 2D mask, as in `transformers`.
-2. One step runs on a copy of the cache with the 2D mask, and one step with the 4D mask. The copy shares the tensors, because a growing layer makes new tensors in each step.
-3. If the logits are equal, the call uses the 4D mask. If not, or if the model raises an error, each token runs from Python with the 2D mask, and a warning tells the reason.
+2. A test mask hides the padding and also the first half of the tokens of each row. *Example:* for the mask `[[1, 1, 1, 1], [0, 0, 1, 1]]`, the test mask is `[[0, 0, 1, 1], [0, 0, 0, 1]]`.
+3. One step runs on a copy of the cache with the test mask in the 2D form, and one step with it in the 4D form. The copy shares the tensors, because a growing layer makes new tensors in each step.
+4. If the logits are equal, one more step runs with a 4D mask that hides nothing. The logits must now change by more than ten times the tolerance. Only then the test has a clear answer.
+5. If the model passes, the call uses the 4D mask. If not, each token runs from Python with the 2D mask, and a warning tells the reason.
 
-The 4D mask is first `True` and `False`, the form for `scaled_dot_product_attention`. If this form fails, the mask is `0` and the smallest number, the form for `attn_implementation="eager"`. The result of the comparison stays for the model, so later calls do not repeat it.
+The 4D mask is first `True` and `False`, the form for `scaled_dot_product_attention`. If this form fails, the mask is `0` and the smallest number, the form for `attn_implementation="eager"`.
+
+The padding of the batch alone cannot decide. *Example:* a prompt for GPT-2 with `eager` attention has 3,500 tokens and one padding token. With only this token hidden, the wrong form (`True` and `False`) changes the logits by a factor of 0.00005. That is below the tolerance of 0.0001, so the wrong form looks right. Later batches with more padding would give wrong tokens.
+
+A clear answer stays for the model, so later calls do not repeat the test. These cases give no answer, so only the current call runs from Python, and the next call tests again:
+
+- The mask has almost no effect on the logits of this prompt.
+- A worker or its connection fails during the test. *Example:* a worker has no free memory. The warning contains this error.
+
+The test runs before the first step that the call needs, and not directly after the prompt. *Example:* a prompt of 512 tokens fills the position table of a GPT-2 model with 512 positions. With `max_new_tokens=1`, there is no position for another step, and the test does not run.
 
 A full sliding window needs another mask in each step. A batch with padding and a full window uses the normal loop.
 
@@ -160,7 +175,7 @@ These caches use the normal loop:
 The normal loop of `transformers` runs, with one warning that tells the reason, in these cases:
 
 - beam search, an encoder-decoder model, `use_cache=False`, or `synced_gpus`;
-- a batch with padding, if the model does not accept a 4D mask, or if a sliding window is full (section 4.3);
+- a batch with padding, if the model does not accept a 4D mask, if the test of the mask has no answer, or if a sliding window is full (section 4.3);
 - a sliding window that becomes full during the call (section 4.2);
 - a `longrope` or `dynamic` rotary embedding that changes its form during the call. *Example:* the border is 4,096 tokens, the prompt has 4,000 tokens, and the call can make 200 new tokens;
 - a cache with other layers than the growing layers and the sliding-window layers of `transformers`, such as a static cache. Section 4.5 has the rules for a cache that the caller passed;
@@ -175,7 +190,7 @@ Another example is a mixture-of-experts model with `experts_implementation="eage
 ## 6. Limits
 
 - With `return_dict_in_generate=True`, the `cache` of the result is `None` if a layer has other tensors than keys and values.
-- The first batch with padding for a model runs two or three more steps from Python, to compare the masks.
+- The first batch with padding for a model runs three or four more steps from Python, to test the mask.
 - The first call for a model records four steps or more. For a short answer, most steps are then recorded, and replay gives little. Later calls record one step. A new batch size, another mode such as sampling after greedy decoding, or another kind of cache is a new kind of step. The last four kinds stay.
 - A call for a model with a forward hook of the user always records four steps or more, because the hook can start later.
 - The prompt of a call with a full sliding window leaves another view of the cache than a step does. Such a call records one step more.
@@ -190,11 +205,10 @@ Another example is a mixture-of-experts model with `experts_implementation="eage
 4. A real `transformers` model with random weights gives the same results as `model.generate()`. This test runs when `transformers` is installed.
 5. A later call with a longer or shorter prompt runs the model from Python for one step only. A new batch size, sampling mode, window, or weight gives the tokens of the CPU model. If one number, text, or payload byte of a recorded step changes, the step does not fit the trace.
 6. Real models on the RTX and the Mac, with a model that is larger than the RTX memory: ms per token and tokens, with and without replay, and CPU offload.
-
-7. A batch with padding gives the tokens of the CPU model with replay. A model that rejects a 4D mask, and a model that ignores it, give the same tokens without replay.
-8. A model that reads a value in Python gives the same tokens and the same next random number when this value changes one time or many times.
+7. A batch with padding gives the tokens of the CPU model with replay. A model that rejects a 4D mask, and a model that ignores it, give the same tokens without replay. A long first prompt with one padding token does not choose a wrong mask. A prompt that fills the position table works with one new token. A worker error during the test does not stop replay in later calls.
+8. A model that reads a value in Python gives the same tokens and the same next random number when this value changes one time or many times, also in a later chat turn. A worker error raises `ReplayError` and does not start the call again.
 9. Three chat turns with one cache give the tokens and the cache of the CPU model, with the whole sequence or only the new tokens as input. After a worker error, the cache has the state from before the call.
-10. A forward and a backward step in `whole_batches` give the values of the CPU model.
+10. A forward and a backward step in `whole_batches` give the values of the CPU model, and no new tensor of the two passes is split.
 
 ## 8. Results
 
