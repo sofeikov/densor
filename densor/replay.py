@@ -312,7 +312,8 @@ class _Counters:
             TraceMismatchError: If more than one solution is possible.
         """
         self._advances: list[tuple[int, ...]] = [tuple(b - a for a, b in zip(steps[0], s, strict=True)) for s in steps[1:]]
-        matrix = torch.tensor(self._advances, dtype=torch.float64)
+        # The default device can be densor. A command to a worker here would use shard IDs between two steps.
+        matrix = torch.tensor(self._advances, dtype=torch.float64, device="cpu")
         if int(torch.linalg.matrix_rank(matrix)) < len(steps[0]):
             raise TraceMismatchError(f"the counters of the recorded steps do not vary enough: {steps}")
         self._inverse: list[list[float]] = torch.linalg.pinv(matrix).tolist()

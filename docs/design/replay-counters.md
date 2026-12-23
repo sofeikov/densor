@@ -85,6 +85,8 @@ For counters, the recorder needs `max(4, n + 2)` neighbouring steps, where `n` i
 1. The differences of the counters must have the rank `n`. If they do not, more than one answer is possible, and recording continues. *Example:* if `length` and `physical` both grow by 1 in each step, the recorder cannot tell them apart. A counter that never changes also gives no answer.
 2. The recorder solves the linear equations for the rates of each integer, rounds them to whole numbers, and checks the result exactly in all steps. If an integer does not fit, the steps do not fit a trace. *Example:* the values 0, 1, 4, 9 for `length` 0, 1, 2, 3 have no whole rate.
 
+The recorder solves the equations on the CPU, also if the default device of PyTorch is densor. A command to a worker would use shard IDs between two steps, and the steps would not fit.
+
 There is always at least one more step than the equations need, so at least one step checks the rates.
 
 The same rule applies to `int64` payloads, for example uploaded positions. A constant value has no rates.
@@ -136,14 +138,15 @@ A step with one token has no such view, so its commands do not change.
 
 ## 9. Verification
 
-`tests/test_replay_counters.py` and `tests/test_step_replay.py` need only `torch` and CPU workers. They check points 1 to 4.
+`tests/test_replay_counters.py` and `tests/test_step_replay.py` need only `torch` and CPU workers. They check points 1 to 5.
 
 1. A small decoder with two layers, a rotary embedding, and a cache that grows and is cut runs on two CPU workers. The number of accepted tokens is random, with a batch of 1 and of 2. The logits of each step are equal to plain CPU torch within the rounding of `float32`. Each step after the recording sends one message for each segment.
 2. A number with a wrong rate, counters that do not vary enough, a counter that never changes, and a number that is not linear do not start a replay with wrong values.
 3. A second call with a `TraceCache` and another prompt length records one step. A step whose numbers do not fit its counters is rejected.
-4. A transposed elementwise result has the same values as before, also if a later operation reads the shard in its base shape, and also through the normal handler.
-5. The replay messages and the direct kernels of a step with one token are the same as before the change. This was compared for small Qwen2, Llama, Gemma 2, and Mistral models with random weights, with a batch of 1 and of 2.
-6. The same four models give the greedy tokens of `transformers` on the CPU in an experimental loop with three guesses, on two CPU workers. This includes full sliding windows, a batch of three, sampling, and a stop token.
+4. Replay with counters also starts inside `densor.default()`.
+5. A transposed elementwise result has the same values as before, also if a later operation reads the shard in its base shape, and also through the normal handler.
+6. The replay messages and the direct kernels of a step with one token are the same as before the change. This was compared for small Qwen2, Llama, Gemma 2, and Mistral models with random weights, with a batch of 1 and of 2.
+7. The same four models give the greedy tokens of `transformers` on the CPU in an experimental loop with three guesses, on two CPU workers. This includes full sliding windows, a batch of three, sampling, and a stop token.
 
 *Example:* a 4-layer Qwen2 model on one CPU worker gets 5 tokens in each step, without counters. The change moves 24 operations to direct kernels and removes 24 allocations:
 

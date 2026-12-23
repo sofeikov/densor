@@ -330,6 +330,16 @@ class CounterReplayTests(unittest.TestCase):
                         self.assertEqual([step(counters=(n,)).tolist() for n in values], want)
                         self.assertEqual(step.replaying, fn is _linear)
 
+    def test_default_device_is_densor(self) -> None:
+        """The check of the counters sends no commands if new tensors go to densor by default."""
+        with LocalCluster(num_workers=1, device=Backend.CPU), densor.default():
+            data = torch.arange(40.0, device="cpu").to("densor:0")
+            with densor.StepReplay(lambda n: (data[n : n + 1] * 2).cpu()) as step:
+                for n in (1, 3, 4, 8):
+                    self.assertEqual(step(counters=(n,)).tolist(), [2.0 * n])
+                self.assertTrue(step.replaying, step.reason)
+                self.assertEqual(step(counters=(6,)).tolist(), [12.0])
+
     def test_number_of_counters_is_fixed(self) -> None:
         """Another number of counters is an error before the step runs, and the replay goes on."""
         with LocalCluster(num_workers=1, device=Backend.CPU):
