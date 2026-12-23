@@ -370,6 +370,26 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         return grad_t
 
 
+    def _stats_match_input(self, x_views: list[dict[str, Any]], *stats: list[dict[str, Any]]) -> bool:
+        """Return whether each worker has the statistics of a norm for its part of the input.
+
+        A norm over all dimensions gives statistics with one row, but the input can have more rows.
+        On one worker, the ranges of the rows can therefore be different.
+
+        Args:
+            x_views: Resolved shard views of the input.
+            *stats: Resolved shard views of the mean or of the inverse deviation.
+
+        Returns:
+            ``True`` if the backward pass can run on the workers of the input.
+        """
+        return all(
+            self._views_match_split(x_views, views)
+            or (len(x_views) == len(views) == 1 and int(x_views[0]["shard"].worker_idx) == int(views[0]["shard"].worker_idx))
+            for views in stats
+        )
+
+
     def _handle_native_layer_norm(
         self,
         input_t: torch.Tensor,
@@ -478,7 +498,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         r_views = self._resolve_shard_views(rstd)
         if x_views is None or m_views is None or r_views is None:
             return None
-        if not (self._views_match_split(x_views, m_views) and self._views_match_split(x_views, r_views)):
+        if not self._stats_match_input(x_views, m_views, r_views):
             return None
         if g_views is None or not self._views_match_split(x_views, g_views):
             shards = self._make_shards_from_views(x_views)
@@ -649,7 +669,7 @@ class _LlmOpsMixin(_ElementwiseOpsMixin):
         r_views = self._resolve_shard_views(rstd)
         if g_views is None or x_views is None or r_views is None:
             return False, (None, None)
-        if not (self._views_match_split(x_views, g_views) and self._views_match_split(x_views, r_views)):
+        if not (self._views_match_split(x_views, g_views) and self._stats_match_input(x_views, r_views)):
             return False, (None, None)
 
         weights = self._worker_operands("weight", weight, x_views)
