@@ -138,8 +138,10 @@ def _rope_border(config: Any, length: int, max_length: int | None) -> int | None
             continue
         limits = (rope.get("original_max_position_embeddings"), getattr(text, "max_position_embeddings", None))
         for limit in limits:
+            # A dynamic embedding changes again with each longest text, and the modules keep the new form.
             # The model does not get the last token of the result.
-            if limit is not None and length <= limit and (max_length is None or max_length - 1 > limit):
+            changes = limit is not None and (length <= limit or "dynamic" in kind)
+            if changes and (max_length is None or max_length - 1 > limit):
                 return int(limit)
     return None
 

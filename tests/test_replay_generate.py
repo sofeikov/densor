@@ -1194,6 +1194,26 @@ class _KnownText:
         self.closed += 1
 
 
+def _ends_first_row(length: int, call: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+    """Make criteria that also end the first row at one length.
+
+    Args:
+        length: Number of tokens at which the row ends.
+        call: Method that combines the other criteria.
+
+    Returns:
+        New method.
+    """
+
+    def _call(self: _Criteria, ids: torch.Tensor, scores: Any) -> torch.Tensor:
+        """Combine the criteria."""
+        done = call(self, ids, scores)
+        done[0] |= ids.shape[1] >= length and len(self) == 0
+        return done
+
+    return _call
+
+
 class SpeculativeTests(unittest.TestCase):
     """The model checks several guessed tokens in one step, and the result does not change."""
 
@@ -1345,6 +1365,51 @@ class SpeculativeTests(unittest.TestCase):
                             torch.testing.assert_close(a.keys.cpu(), b.keys)
                             torch.testing.assert_close(a.values.cpu(), b.values)
                             self.assertFalse(getattr(a, "record_past", False))
+
+    def test_rows_that_ended(self) -> None:
+        """Rows end at different steps. With an end token they get padding, and else they go on with their own tokens."""
+        new, start = 40, self.ids.shape[1]
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            text = _reference(self.model, self.ids, new)
+            for eos in (None, next(t for t in text[0, start + 4 :].tolist() if t not in text[1])):
+                want = _reference(self.model, self.ids, new, eos=eos)
+                self.assertEqual(want.shape[1], start + new)
+                # The guesses for the row that ends first are always wrong.
+                source = _KnownText(torch.stack([(text[0] + 1) % _VOCAB, want[1]]), 3)
+                cache, wanted = _Cache(2), _Cache(2)
+                with self.subTest(eos=eos), mock.patch.object(_Criteria, "__call__", _ends_first_row(start + 9, _Criteria.__call__)):
+                    out = _run(placed, self.ids, new, guesser=source, eos=eos, cache=cache)
+                    self.assertEqual(out.tolist(), want.tolist())
+                    with torch.no_grad():
+                        self.model(want[:, :-1], None, wanted)
+                    for a, b in zip(cache.layers, wanted.layers, strict=True):
+                        torch.testing.assert_close(a.keys.cpu(), b.keys)
+
+    def test_source_that_fails(self) -> None:
+        """An error of the source costs only the guesses, and a token that the large model does not have is no error."""
+        want = _reference(self.model, self.ids, 30).tolist()
+        with LocalCluster(num_workers=2, device=Backend.CPU):
+            placed = _placed(self.model, 2)
+            for call in (0, 1, 6):
+                source = _KnownText(torch.tensor(want), 3)
+                steps = iter(range(1, 100))
+
+                def _guess(ids: torch.Tensor, steps: Any = steps, call: int = call, source: _KnownText = source) -> torch.Tensor:
+                    """Fail at one call."""
+                    if next(steps) == call:
+                        raise RuntimeError("no memory\nstack")
+                    return source.text[:, ids.shape[1] : ids.shape[1] + 3]
+
+                failing = mock.Mock(count=3, free=True, side_effect=_guess)
+                failing.start.side_effect = RuntimeError("no memory\nstack") if call == 0 else None
+                failing.start.return_value = None
+                with self.subTest(call=call), self.assertLogs("densor.hf_generate", "WARNING") as logs:
+                    self.assertEqual(_run(placed, self.ids, 30, guesser=failing).tolist(), want)
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertTrue(logs.output[0].endswith("RuntimeError: no memory"))
+            source = _KnownText(torch.full((2, 60), _VOCAB + 5), 3)
+            self.assertEqual(_run(placed, self.ids, 30, guesser=source).tolist(), want)
 
     def test_changed_value_in_python(self) -> None:
         """A failed guard in a step with guesses starts the call again without guesses."""
@@ -1829,6 +1894,53 @@ class TransformersTests(unittest.TestCase):
                             torch.testing.assert_close(torch.stack(out.scores), torch.stack(want.scores), atol=1e-3, rtol=1e-3)
                             for a, b in zip(out.cache.layers, want.cache.layers, strict=True):
                                 torch.testing.assert_close(a.keys.cpu(), b.keys, atol=1e-3, rtol=1e-3)
+
+    def test_guesses_at_the_limits_of_a_model(self) -> None:
+        """Borders of positions and rotary embeddings, short prompts, and a model without a cache give the right tokens."""
+        transformers: Any = importlib.import_module("transformers")
+        sizes: dict[str, Any] = {"vocab_size": 97, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4}
+        sizes |= {"num_key_value_heads": 2, "bos_token_id": 1, "eos_token_id": None, "pad_token_id": 0}
+        long = {"rope_type": "longrope", "short_factor": [1.0] * 4, "long_factor": [2.0] * 4, "original_max_position_embeddings": 40}
+        text = torch.randint(3, 97, (1, 80), generator=torch.Generator().manual_seed(1))
+        lookup, draft = {"prompt_lookup_num_tokens": 4}, {"assistant_model": None}
+        cases: list[tuple[str, dict[str, Any], dict[str, Any], tuple[tuple[int, int], ...]]] = [
+            ("Phi3", {"rope_parameters": {"rope_theta": 1e4, **long}, "max_position_embeddings": 200}, lookup, ((41, 4), (43, 20), (50, 60))),
+            ("Llama", {"rope_parameters": {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1e4}, "max_position_embeddings": 32}, lookup, ((40, 20), (57, 30), (10, 15))),
+            ("GPT2LMHead", {"n_positions": 64, "n_embd": 32, "n_layer": 2, "n_head": 4}, lookup, ((50, 14), (30, 34))),
+            ("OpenAIGPTLMHead", {"n_positions": 64, "n_embd": 32, "n_layer": 2, "n_head": 4}, lookup, ((24, 20),)),
+            ("Gemma3", {"head_dim": 8, "sliding_window": 128}, draft, ((1, 20), (7, 20), (20, 20))),
+        ]
+        for name, options, source, calls in cases:
+            torch.manual_seed(0)
+            kind = name.removesuffix("LMHead")
+            config = getattr(transformers, f"{kind}{'Text' if kind == 'Gemma3' else ''}Config")(**{**sizes, **options})
+            model = getattr(transformers, f"{name}Model" if name != kind else f"{name}ForCausalLM")(config).eval()
+            with LocalCluster(num_workers=1, device=Backend.CPU):
+                placed = apply_heterogeneous_dispatch(copy.deepcopy(model), {"": "densor:worker:0"})
+                small = apply_heterogeneous_dispatch(copy.deepcopy(model), {"": "densor:worker:0"})
+                for prompt, new in calls:
+                    with self.subTest(name, prompt=prompt, new=new):
+                        ids = text[:, :prompt]
+                        want = model.generate(ids, max_new_tokens=new, do_sample=False)
+                        given = {"assistant_model": small} if source is draft else source
+                        self.assertEqual(densor.generate(placed, ids, max_new_tokens=new, do_sample=False, **given).tolist(), want.tolist())
+
+    def test_number_of_guesses(self) -> None:
+        """The number comes from the call, from its configuration, or from the draft model. A prompt needs one row of logits."""
+        transformers: Any = importlib.import_module("transformers")
+        config = transformers.Qwen2Config(
+            vocab_size=97, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2
+        )
+        small = transformers.Qwen2ForCausalLM(config).eval()
+        given = transformers.GenerationConfig(num_assistant_tokens=2)
+        with mock.patch.object(small, "generate") as called:
+            for options, own, count in (({}, None, 4), ({}, 7, 7), ({"generation_config": given}, 7, 2), ({"generation_config": given, "num_assistant_tokens": 3}, 7, 3)):
+                small.generation_config.num_assistant_tokens = own
+                densor.generate(small, torch.ones(1, 3, dtype=torch.long), assistant_model=small, **options)
+                self.assertEqual(called.call_args.kwargs["custom_generate"].keywords["guesser"].count, count)
+        hook = small.register_forward_hook(lambda _module, _args, out: self.assertEqual(out.logits.shape[1], 1))
+        self.addCleanup(hook.remove)
+        self.assertIsNone(DraftModel(small, 3).start(torch.randint(3, 97, (2, 30)), None))
 
 
 

@@ -105,22 +105,22 @@ class PromptLookup:
             ``None``. This source works for each text.
         """
         self._rows, self._tables = [[] for _ in ids], [{} for _ in ids]
-        self._read(ids.tolist())
+        self._read(ids)
         return None
 
-    def _read(self, rows: list[list[int]]) -> None:
-        """Add the new tokens to the tables.
+    def _read(self, ids: torch.Tensor) -> None:
+        """Add the new tokens to the rows and to the tables.
 
         Args:
-            rows: All tokens of each row.
+            ids: All token IDs so far ``[B, S]`` on the CPU.
         """
-        for number, row in enumerate(rows):
-            table = self._tables[number]
+        known = len(self._rows[0])
+        for row, table, new in zip(self._rows, self._tables, ids[:, known:].tolist(), strict=True):
+            row.extend(new)
             # The group at the end of the text is added later, so it never finds itself.
-            for end in range(max(1, len(self._rows[number])), len(row)):
+            for end in range(max(1, known), len(row)):
                 for size in range(1, min(self.max_ngram, end) + 1):
                     table[tuple(row[end - size : end])] = end
-        self._rows = rows
 
     def __call__(self, ids: torch.Tensor) -> torch.Tensor:
         """Copy the tokens that followed the longest match.
@@ -131,16 +131,17 @@ class PromptLookup:
         Returns:
             Guesses ``[B, count]``. A row without a match repeats its last token.
         """
-        self._read(ids.tolist())
+        self._read(ids)
         guesses: list[list[int]] = []
         for row, table in zip(self._rows, self._tables, strict=True):
             sizes = range(min(self.max_ngram, len(row)), 0, -1)
             start = next((table[key] for size in sizes if (key := tuple(row[-size:])) in table), None)
-            text = list(row)
+            # A match near the end goes on with its own guesses, so the row has them for a moment.
+            known = len(row)
             for step in range(self.count):
-                # A match near the end goes on with its own guesses.
-                text.append(row[-1] if start is None else text[start + step])
-            guesses.append(text[len(row) :])
+                row.append(row[known - 1 if start is None else start + step])
+            guesses.append(row[known:])
+            del row[known:]
         return torch.tensor(guesses, dtype=torch.long)
 
     def close(self) -> None:
@@ -166,6 +167,9 @@ class DraftModel:
         self.free: bool = False
         self.device: torch.device = next(model.parameters()).device
         self.vocab_size: int = int(model.get_input_embeddings().weight.shape[0])
+        # Without this, a long prompt needs the logits of all its tokens.
+        keeps = getattr(model, "_supports_logits_to_keep", None)
+        self.arguments: dict[str, int] = {"logits_to_keep": 1} if keeps is not None and keeps() else {}
         self.cache: Any = None
         self.replay: StepReplay | None = None
         self.physical: int = 0
@@ -195,6 +199,8 @@ class DraftModel:
         if at:
             with whole_batches(self.model):
                 self._forward(ids[:, :at])
+            if self.cache.get_seq_length() != at:
+                return "the draft model does not use the cache"
         for layer in self.cache.layers:
             if hasattr(layer, "activate_past_recording"):
                 layer.activate_past_recording()
@@ -256,7 +262,7 @@ class DraftModel:
         """
         if self.device.type != Backend.DENSOR:
             tokens = tokens.to(self.device)
-        logits = self.model(input_ids=tokens, cache=self.cache, use_cache=True, return_dict=True).logits
+        logits = self.model(input_ids=tokens, cache=self.cache, use_cache=True, return_dict=True, **self.arguments).logits
         return logits[:, -1].argmax(dim=-1)
 
     def _run(self, tokens: torch.Tensor, length: int, physical: int) -> torch.Tensor:
@@ -270,7 +276,9 @@ class DraftModel:
         Returns:
             Guesses ``[B, count]`` on the CPU.
         """
-        self.cache.crop(length - physical)
+        if physical:
+            # The sliding layers of an empty cache have no tensors to cut.
+            self.cache.crop(length - physical)
         guesses = [self._forward(tokens)]
         while len(guesses) < self.count:
             guesses.append(self._forward(guesses[-1][:, None]))

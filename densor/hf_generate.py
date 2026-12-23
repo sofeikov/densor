@@ -485,6 +485,8 @@ class _Decoder:
         self.prepared: bool = False
         # Guess for each position of the last result except the last one.
         self.guesses: torch.Tensor | None = None
+        # Rows that ended, and the token that they get from now on.
+        self.ended: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def start(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Run all tokens from Python.
@@ -507,7 +509,12 @@ class _Decoder:
             kwargs["attention_mask"] = kwargs["attention_mask"].cpu()
         self.step = step = _ModelStep(self.model, input_ids, kwargs, self.worker_argmax)
         self.replay, self.prepared, self.guesses = None, False, None
-        return step.prefill(config)[:, None]
+        result = step.prefill(config)[:, None]
+        # Phi-3 makes another cache for a prompt behind the border of its rotary embedding.
+        if (cache := step.kwargs.get("cache")) is not None and cache is not self.cache:
+            self.cache = cache
+            self.plain = self.plain and _layer_names(cache) <= _PLAIN_LAYERS
+        return result
 
     def _add_tokens(self, kwargs: dict[str, Any], count: int) -> dict[str, Any]:
         """Add new tokens to the model arguments.
@@ -624,13 +631,26 @@ class _Decoder:
         return self.cache
 
     def restore(self) -> None:
-        """Give the cache the layers that it had before the call."""
+        """Give the cache of the caller the layers that it had before the call."""
+        self.cache = self.kwargs["cache"]
         self.cache.layers = [copy.copy(layer) for layer in self.first_layers] if self.plain else copy.deepcopy(self.first_layers)
 
     def close(self) -> None:
         """Free the results of the replayed steps on the workers."""
         if self.replay is not None:
             self.replay.close()
+
+
+def _first_line(error: Exception) -> str:
+    """Return the first line of an error message, without the stack of a worker.
+
+    Args:
+        error: Error.
+
+    Returns:
+        Type and first line.
+    """
+    return f"{type(error).__name__}: {str(error).partition(chr(10))[0]}"
 
 
 class _GuessDecoder(_Decoder):
@@ -689,13 +709,23 @@ class _GuessDecoder(_Decoder):
         last = None if self.max_length is None else self.max_length + self.earlier - 1
         positions = getattr(_text_config(self.model.config), "max_position_embeddings", None)
         self.full = [count is not None and length >= count for count in _kept_tokens(self.cache)]
-        self.border = last if last is not None else positions
+        if self.cache.get_seq_length() != length:
+            return "the model does not use the cache"
+        if _rope_border(self.model.config, length - guesser.count, length + 1) is not None:
+            return "a step could start before the token at which the rotary embedding changes"
+        self.border = min((count for count in (last, positions) if count is not None), default=None)
         if any(self.full):
             # A full window keeps only the tokens of the last block, so a block cannot start earlier.
             self.border, longest = None, None if last is None else last + guesser.count + 1
             if (positions is not None and (longest is None or longest > positions)) or _rope_border(self.model.config, length, longest) is not None:
                 return "a sliding window is full, and the model has no positions for guesses after the end of the call"
-        if (reason := guesser.start(input_ids[:, :-1], self.max_length)) is not None:
+        elif self.border is not None and length >= self.border:
+            return "the text already has all positions of the model"
+        try:
+            reason = guesser.start(input_ids[:, :-1], self.max_length)
+        except Exception as exc:
+            reason = f"their source failed: {_first_line(exc)}"
+        if reason is not None:
             return reason
         for layer in self.cache.layers:
             if hasattr(layer, "activate_past_recording"):
@@ -711,11 +741,12 @@ class _GuessDecoder(_Decoder):
         self.prepared = True
         return None
 
-    def _without_guesses(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def _without_guesses(self, input_ids: torch.Tensor, *, resume: bool = False) -> torch.Tensor:
         """Go on with one token in each step.
 
         Args:
             input_ids: All token IDs on the CPU.
+            resume: Whether the call can guess again later, if the source costs almost nothing.
 
         Returns:
             Same as :meth:`start`.
@@ -723,7 +754,7 @@ class _GuessDecoder(_Decoder):
         assert self.guesser is not None
         if self.block_step is not None:
             self._change_steps(input_ids)
-            self.idle = self.guesser if self.guesser.free else None
+            self.idle = self.guesser if resume and self.guesser.free else None
         self.guesser.close()
         self.guesser = self.guesses = None
         return super().__call__(input_ids)
@@ -793,12 +824,15 @@ class _GuessDecoder(_Decoder):
                 if reason:
                     logger.warning("The call uses no guesses, because %s", reason)
                 return self._without_guesses(input_ids)
+        elif self.border is not None and input_ids.shape[1] + self.earlier > self.border:
+            # A stopping criterion can still end the call before the model needs a position that it does not have.
+            return self._without_guesses(input_ids)
         else:
             self.accepted.append(input_ids.shape[1] - self.known - 1)
             limit = min(_MIN_ACCEPTED[0] * count, _MIN_ACCEPTED[1]) * _CHECKED_STEPS
             if len(self.accepted) == _CHECKED_STEPS and sum(self.accepted) < limit:
                 logger.info("The call goes on without guesses, because the model accepted only %d of the last %d", sum(self.accepted), count * _CHECKED_STEPS)
-                return self._without_guesses(input_ids)
+                return self._without_guesses(input_ids, resume=True)
         assert self.replay is not None
         self.known = input_ids.shape[1]
         length = self.known - 1 + self.earlier
@@ -807,8 +841,18 @@ class _GuessDecoder(_Decoder):
         again = int(not self.replay.replaying and self.cuts[-2:] == [cut, cut] and len(self.cuts) < _MAX_RECORD)
         if self.border is not None:
             again = max(again, length + count + 1 - self.border)
+        try:
+            guesses = self.guesser(input_ids)[:, : count - again]
+        except Exception as exc:
+            logger.warning("The call goes on without guesses, because their source failed: %s", _first_line(exc))
+            return self._without_guesses(input_ids)
         self.cuts.append(cut + again)
-        self.guesses = self.guesser(input_ids)[:, : count - again]
+        vocab_size = self.model.get_input_embeddings().weight.shape[0]
+        # A draft model can have more tokens than the large model.
+        guesses = guesses.clamp(max=vocab_size - 1)
+        if self.ended is not None:
+            guesses = torch.where(self.ended[0][:, None], self.ended[1], guesses)
+        self.guesses = guesses
         block = torch.cat([input_ids[:, self.known - 1 - again :], self.guesses], dim=-1)
         replayed = self.replay.replaying
         if not replayed:
@@ -816,7 +860,7 @@ class _GuessDecoder(_Decoder):
                 # A text can repeat one token. The recorder needs different blocks, so change the last guess.
                 # The new value must not be a linear function of the counters.
                 block = block.clone()
-                block[:, -1] = len(self.cuts) ** 2 % self.model.get_input_embeddings().weight.shape[0]
+                block[:, -1] = len(self.cuts) ** 2 % vocab_size
                 self.guesses = block[:, again + 1 :]
             else:
                 self.block = block
@@ -952,13 +996,15 @@ def replay_generate(
                 if has_eos and pad is not None:
                     tokens = tokens * unfinished + pad * (1 - unfinished)
                 right = decoder.guesses is not None and position < decoder.guesses.shape[1]
-                right = right and bool(((tokens == decoder.guesses[:, position]) | (unfinished == 0)).all())
+                right = right and torch.equal(tokens, decoder.guesses[:, position])
                 ids = torch.cat([ids, tokens[:, None]], dim=-1)
                 if streamer is not None:
                     streamer.put(tokens)
                 unfinished = unfinished & ~stopping_criteria(ids, scores)
                 if int(unfinished.max()) == 0:
                     break
+                if has_eos and pad is not None:
+                    decoder.ended = (unfinished == 0, pad)
                 if right:
                     # The model already ran with this token, so the next position is valid too.
                     position += 1
@@ -1001,8 +1047,13 @@ def generate(model: Any, inputs: torch.Tensor | None = None, *, streamer: Any = 
     if "custom_generate" in kwargs:
         raise ValueError("densor.generate sets custom_generate itself")
     guesser: Guesser | None = None
-    if (small := kwargs.pop("assistant_model", None)) is not None and not kwargs.get("prompt_lookup_num_tokens"):
-        guesser = DraftModel(small, int(kwargs.get("num_assistant_tokens") or DEFAULT_GUESSES))
+    small = kwargs.pop("assistant_model", None)
+    if count := kwargs.pop("prompt_lookup_num_tokens", None):
+        guesser = PromptLookup(int(count), kwargs.pop("max_matching_ngram_size", None))
+    elif small is not None:
+        configs = (kwargs.get("generation_config"), getattr(small, "generation_config", None))
+        counts = (kwargs.get("num_assistant_tokens"), *(getattr(config, "num_assistant_tokens", None) for config in configs))
+        guesser = DraftModel(small, int(next((count for count in counts if count), DEFAULT_GUESSES)))
     device = next(model.parameters()).device
 
     def _move(name: str, value: Any) -> Any:

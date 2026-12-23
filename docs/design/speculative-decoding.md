@@ -30,7 +30,7 @@ densor.generate(model, ids, max_new_tokens=200, prompt_lookup_num_tokens=4)
 densor.generate(model, ids, max_new_tokens=200, assistant_model=small, num_assistant_tokens=4)
 ```
 
-`max_matching_ngram_size` works as in `transformers`, with the default 3. `num_assistant_tokens` has the default 4. The default of `transformers` is 20, which is too many for a fixed number of guesses.
+`max_matching_ngram_size` works as in `transformers`, with the default 3. `num_assistant_tokens` has the default 4. The default of `transformers` is 20, which is too many for a fixed number of guesses. The number comes from the first of these places that has one: the call, the `generation_config` of the call, and the `generation_config` of the draft model.
 
 ## 4. One step
 
@@ -44,13 +44,13 @@ The step has two counters: `length` is the number of correct tokens in the cache
 
 The controller then goes through the positions. It chooses the token as in a call without guesses: logits processors, one random number for each token, stopping criteria, streamer. It goes on to the next position only if the chosen token is equal to the guess. So sampling uses the same random numbers as a call without guesses.
 
-**Batch.** All rows have the same cache length. The loop goes on only if the guess is right in each unfinished row. *Example:* two rows with 3 and 1 right guesses both get 2 tokens.
+**Batch.** All rows have the same cache length. The loop goes on only if the guess is right in each row. *Example:* two rows with 3 and 1 right guesses both get 2 tokens. A row that ended gets padding tokens from the loop, so its guesses are padding tokens too. Without an end token, a stopping criterion can also end a row. Such a row goes on with its own tokens until the last row ends, as in `transformers`.
 
 ## 5. Blocks that start earlier
 
 A block can start `r` tokens earlier and calculate `r` known tokens again. It then has `K - r` guesses. This solves two problems with the same trace:
 
-- **The end of the call.** The block must not go beyond the last position of the call. Then the checks for sliding windows, rotary embeddings, and learned positions stay valid. *Example:* a call has `max_length = 100`, and 98 tokens are known. With `K = 4`, a block at token 97 would go to position 101, so the block starts at token 94.
+- **The end of the call.** The block must not go beyond the last position of the call. Then the checks for sliding windows, rotary embeddings, and learned positions stay valid. *Example:* a call has `max_length = 100`, and 98 tokens are known. With `K = 4`, a block at token 97 would go to position 101, so the block starts at token 94. If the model has fewer positions than `max_length`, its last position is the limit. From there on, the call goes on with one token in each step.
 - **The recording.** The recorder needs steps with different counters. If the last two steps cut the same number of tokens, the next step starts one token earlier. The recorder also needs different blocks. If a text repeats one token, the step changes its last guess.
 
 ## 6. Sources of guesses
@@ -61,7 +61,7 @@ A source has the method `start(ids)`, which gives a reason if it cannot work, an
 
 The source keeps a table of each group of 1 to 3 tokens with its last position. It looks for the last 3 tokens of the text, then for the last 2, then for the last one, and copies the tokens that followed. *Example:* in `a b c d ... a b`, the guess is `c d`. If the match is near the end, the source continues with its own guesses, so a repeated pattern such as `x y x y` goes on.
 
-This costs less than 0.1 ms for each step.
+The source reads only the new tokens in each step, so its time does not depend on the length of the text. It is about 0.01 ms, also for a text of 120,000 tokens.
 
 ### 6.2 A small model
 
@@ -75,11 +75,13 @@ The draft model does not have to be on densor. A model on the CPU or on a local 
 
 The token numbers of the two models must have the same meaning. densor does not check this. With another tokenizer, the guesses are wrong and the result is still right. A number that is too large for one of the models becomes its largest number.
 
+The draft model needs only the scores of the last token of the prompt, so a long prompt does not need the memory for all scores. If the draft model fails, for example because its worker has too little memory, the call gives a warning and goes on without guesses.
+
 ## 7. When the guesses are bad
 
 A step with guesses is slower than a step with one token. *Example:* 89 ms and 67 ms for `K = 4`. If the model accepts almost nothing, the call gets slower.
 
-The loop counts the accepted guesses of the last 32 steps. It stops guessing if they are fewer than one tenth of all guesses, or fewer than 0.3 for each step. The second limit is for a large `K`: a step with `K = 8` costs only 1.5 times a step with one token, so few right guesses are enough. The loop then gives the cache back to Python, cuts it to the correct tokens, and goes on as a call without guesses. This costs one recorded step.
+The loop counts the accepted guesses of the last 32 steps. It stops guessing if they are fewer than one tenth of all guesses and also fewer than 0.3 for each step. The second limit is for a large `K`: a step with `K = 8` costs only 1.5 times a step with one token, so few right guesses are enough. The loop then gives the cache back to Python, cuts it to the correct tokens, and goes on as a call without guesses. This costs one recorded step.
 
 Prompt lookup costs almost nothing, so a stopped call keeps testing it. The controller makes the guesses, does not send them, and compares them with the next tokens. If the last 8 tests had 8 right guesses or more, and more than 32 tokens are left, the call guesses again. *Example:* a model first writes an explanation and then repeats a file with one change. The call uses guesses only for the file.
 
@@ -87,9 +89,10 @@ The call also runs without guesses, with a warning that has the reason, in these
 
 - The batch has padding.
 - The cache has layers with a state that cannot go back, for example Mamba.
-- The modules of the model keep a state that is not in the cache.
+- The modules of the model keep a state that is not in the cache, or the model does not use the cache.
+- The prompt is at most `K` tokens longer than the border of a `longrope` embedding. A block that starts earlier would be on the other side of the border.
 - A sliding window of the draft model becomes full during the call, or the draft model has too few positions.
-- Replay does not support the steps of the draft model.
+- Replay does not support the steps of the draft model, or the draft model raises an error.
 
 A call with fewer than `K + 2` tokens in total runs without guesses and without a warning. If a guard fails, the call runs its tokens again, as before, and goes on without guesses.
 
