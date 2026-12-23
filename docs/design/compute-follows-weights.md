@@ -50,11 +50,12 @@ The first rule that applies is used:
 
 1. The operation writes into a tensor on one worker: that worker. The write must reach the original tensor. PyTorch sends `a.add_(b)` as `add(a, b, out=a)`, so an `out=` tensor counts as written in place when it is pinned, is a partial view, shares storage with an operand, or is a view with another layout of a buffer that has values. A new output buffer does not count. If an operand is split and larger than the target, there is no home worker: each worker reduces its part, and only the results move.
 2. An operand is pinned: the worker of the largest pinned operand.
-3. All operands are on one worker: that worker. Nothing moves.
-4. An operand is split, and nothing is pinned: a worker that holds an operand at least as large as each split one. The stage worker is preferred, then the worker of the largest such operand. If there is none, there is no home worker, and the handler runs as before. This keeps a large split table, such as an embedding, split.
-5. Each operand is on one worker, but not on the same one: the worker that needs the fewest bytes moved. The stage worker is preferred when it holds an operand and needs at most 64 KiB, or at most 4 times the bytes of the best worker.
+3. All operands together have at most 64 KiB, and the new result has more on one worker: the stage worker. The small operands move, and not the large result. *Example:* a layer of an image model on the Mac selects a scale for each token with `torch.where(mask, scale, zero)`. The operands on the RTX have 17 KB, and the result has 17 MB. Without this rule, four such results crossed the link in each layer.
+4. All operands are on one worker: that worker. Nothing moves.
+5. An operand is split, and nothing is pinned: a worker that holds an operand at least as large as each split one. The stage worker is preferred, then the worker of the largest such operand. If there is none, there is no home worker, and the handler runs as before. This keeps a large split table, such as an embedding, split.
+6. Each operand is on one worker, but not on the same one: the worker that needs the fewest bytes moved. The stage worker is preferred when it holds an operand and needs at most 64 KiB, or at most 4 times the bytes of the best worker.
 
-*Example:* `mm(hidden, weight)` has `hidden` on worker 0 and the pinned `weight` on worker 1. Rule 2 selects worker 1. `hidden` moves, and the stage worker becomes 1. The later `add(residual, mlp_out)` has no pinned operand. Rule 5 selects worker 1, and only `residual` moves. If a user keeps a 1 MB key-value cache on worker 0, attention runs there, and only the small query moves.
+*Example:* `mm(hidden, weight)` has `hidden` on worker 0 and the pinned `weight` on worker 1. Rule 2 selects worker 1. `hidden` moves, and the stage worker becomes 1. The later `add(residual, mlp_out)` has no pinned operand. Rule 6 selects worker 1, and only `residual` moves. If a user keeps a 1 MB key-value cache on worker 0, attention runs there, and only the small query moves.
 
 ### 4.2 Moving an operand
 

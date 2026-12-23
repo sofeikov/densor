@@ -55,6 +55,23 @@ def _written_args(op_name: str, overload_name: str) -> tuple[tuple[int, bool], .
     )
 
 
+@cache
+def _is_pointwise(op_name: str, overload_name: str) -> bool:
+    """Return whether an operator works on each element, so its result has the broadcast shape.
+
+    Args:
+        op_name: Qualified ATen operator name.
+        overload_name: Overload name string.
+
+    Returns:
+        ``True`` for an operator such as ``where`` or ``mul``.
+    """
+    try:
+        return torch.Tag.pointwise in _resolve_cpu_op(op_name, overload_name).tags
+    except (AttributeError, RuntimeError):
+        return False
+
+
 def _collect_densor_tensors(obj: Any, out: list[torch.Tensor]) -> None:
     """Append every non-empty densor tensor in nested arguments to ``out``.
 
@@ -111,6 +128,8 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         tensors: list[torch.Tensor],
         entries: list[StorageEntry],
         targets: list[torch.Tensor],
+        *,
+        expands: bool,
     ) -> int | None:
         """Choose the worker that runs an operation and update the stage worker.
 
@@ -118,6 +137,7 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             tensors: Densor operands that are read or written in place.
             entries: Storage entry of each tensor in ``tensors``.
             targets: Tensors that the operation writes in place.
+            expands: Whether small operands give a large result on one worker.
 
         Returns:
             Worker index, or ``None`` to run the handler with the current layout.
@@ -138,6 +158,9 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             return stage
         sizes = [min(t.numel() * t.element_size(), e.nbytes) for t, e in zip(tensors, entries, strict=True)]
         homes = [int(e.shards[0].worker_idx) if len(e.shards) == 1 else None for e in entries]
+        if stage is not None and expands:
+            # The small operands cross the link, and not the large result.
+            return stage
         if all(e is entries[0] for e in entries):
             whole = tensors[0].numel() == _num_elements(entries[0].base_shape)
             if whole and homes[0] is not None and stage is not None and entries[0].next_stage == stage:
@@ -164,6 +187,39 @@ class _AlignmentMixin(_CollectivesOpsMixin):
         if stage in cost and cost[stage] <= max(_SMALL_MOVE_BYTES, _STAGE_PREFERENCE * cost[cheapest]):
             return stage
         return cheapest
+
+    def _expands(
+        self, op_name: str, overload_name: str, tensors: list[torch.Tensor], outputs: list[torch.Tensor]
+    ) -> bool:
+        """Return whether small operands give a large result on one worker.
+
+        *Example:* ``torch.where(mask, scale, 0)`` gives 17 MB from a mask with 1,047 tokens and a row
+        with 4,096 numbers.
+
+        Args:
+            op_name: Qualified ATen operator name.
+            overload_name: Overload name string.
+            tensors: Operands of the operation.
+            outputs: New output buffers. An operator without ``out=`` has none.
+
+        Returns:
+            ``True`` when all operands together are a small move, and the result is not. A result that is
+            split over the workers does not count, because it stays split.
+        """
+        if sum(t.numel() * t.element_size() for t in tensors) > _SMALL_MOVE_BYTES:
+            return False
+        if outputs:
+            return any(
+                t.numel() * t.element_size() > _SMALL_MOVE_BYTES and len(self._get_entry(t).shards) == 1 for t in outputs
+            )
+        if len(tensors) < 2 or not _is_pointwise(op_name, overload_name):
+            return False
+        try:
+            shape = tuple(torch.broadcast_shapes(*(t.shape for t in tensors)))
+        except RuntimeError:
+            return False
+        size = _num_elements(shape) * max(t.element_size() for t in tensors)
+        return size > _SMALL_MOVE_BYTES and len(self._plan_shards(shape)) == 1
 
     def _is_fixed_target(self, out: torch.Tensor, is_out: bool, reads: list[torch.Tensor]) -> bool:
         """Return whether a written tensor must stay on its worker.
@@ -308,7 +364,8 @@ class _AlignmentMixin(_CollectivesOpsMixin):
             entries = [self._get_entry(t) for t in tensors]
         except KeyError:
             return args
-        home = self._choose_home_worker(tensors, entries, targets)
+        expands = not targets and self._expands(op_name, overload_name or "default", tensors, outputs)
+        home = self._choose_home_worker(tensors, entries, targets, expands=expands)
         if home is None:
             return args
         sources = tensors
