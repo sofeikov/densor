@@ -26,6 +26,7 @@ from .core import _WorkerCore
 from .hardware import (
     _is_oom_error,
 )
+from .metal_ops import join_tensors, metal_mean
 
 logger = get_logger(__name__)
 
@@ -99,6 +100,9 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             if rounding_mode is not None:
                 return x.div_(req["scalar"], rounding_mode=rounding_mode) if inplace else torch.div(x, req["scalar"], rounding_mode=rounding_mode)
             return x.div_(req["scalar"]) if inplace else x / req["scalar"]
+        if op == UnaryOp.POW_SCALAR and req["scalar"] == 2 and x.device.type == Backend.MPS:
+            # The power runs as a graph, which is slower for a small tensor.
+            return x * x
         if op == UnaryOp.POW_SCALAR:
             return torch.pow(x, req["scalar"])
         if op == UnaryOp.CLAMP:
@@ -237,6 +241,10 @@ class _WorkerCoreOpsMixin(_WorkerCore):
             return torch.sum(x_op, dtype=out_dtype) if dim is None else torch.sum(x_op, dim=dim, keepdim=keepdim, dtype=out_dtype)
         if op == ReduceOp.MEAN:
             x_op = x.detach().to(Backend.CPU) if (x.device.type == Backend.MPS and out_dtype == torch.float64) else x
+            if dim in (-1, x_op.ndim - 1, [-1], [x_op.ndim - 1]) and out_dtype in (None, x_op.dtype):
+                found = metal_mean(x_op, keepdim=keepdim)
+                if found is not None:
+                    return found
             return torch.mean(x_op, dtype=out_dtype) if dim is None else torch.mean(x_op, dim=dim, keepdim=keepdim, dtype=out_dtype)
         if op == ReduceOp.AMAX:
             return torch.amax(x, dim=dim, keepdim=keepdim) if dim is not None else torch.amax(x)
@@ -366,7 +374,7 @@ class _WorkerCoreOpsMixin(_WorkerCore):
                     self._shard_for_exec(sid, v_spec, target_dev=ref_dev)
                     for sid, v_spec in zip(in_ids, in_views, strict=True)
                 ]
-                return torch.cat(cur_parts, dim=dim).contiguous()
+                return join_tensors(cur_parts, dim)
 
             try:
                 out, oom_stats = self._run_with_oom_retry_locked(_run_cat, protect=protect | {out_id})

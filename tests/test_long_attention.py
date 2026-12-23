@@ -59,7 +59,7 @@ class LongAttentionTests(unittest.TestCase):
             for queries, keys, dtype, masked, calls in (
                 (1, 1024, torch.bfloat16, False, (1, 0)),
                 (8, 1500, torch.float16, False, (1, 0)),
-                (1, 1024, torch.bfloat16, True, (0, 1)),
+                (1, 1024, torch.bfloat16, True, (1, 0)),
                 (1, 1024, torch.float32, False, (1, 1)),
                 (1, 1023, torch.bfloat16, False, (0, 0)),
                 (9, 1024, torch.bfloat16, False, (0, 0)),
@@ -82,7 +82,7 @@ class LongAttentionTests(unittest.TestCase):
         """The Metal kernel gives the exact values for shared heads, views, odd sizes, and special numbers."""
         torch.manual_seed(0)
         for dtype in (torch.bfloat16, torch.float16):
-            self.assertIsNotNone(metal_attention._library(dtype))
+            self.assertIsNotNone(metal_attention._library(dtype, None))
             for batch, groups, share, queries, dim, width, keys in (
                 (1, 4, 7, 1, 128, 128, 1100),
                 (2, 2, 3, 2, 64, 64, 1025),

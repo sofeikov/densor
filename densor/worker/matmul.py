@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from ..enums import Backend
+from .metal_ops import metal_product
 
 # A bfloat16 product on MPS with at least this number of rows is faster in float32 blocks. The first
 # number is for a weight with contiguous outputs, as in ``Linear``, and the second for other weights.
@@ -87,7 +88,8 @@ def matrix_product(
     """Calculate ``a @ b``, or ``beta * bias + alpha * (a @ b)`` if there is a bias.
 
     Large ``bfloat16`` products on MPS run in ``float32`` blocks, because a chip without ``bfloat16``
-    arithmetic is faster that way. All other products use the kernel of PyTorch.
+    arithmetic is faster that way. Products of few rows with 16 bits on MPS use a kernel of densor. All
+    other products use the kernel of PyTorch.
 
     Args:
         a: Left matrix.
@@ -99,6 +101,9 @@ def matrix_product(
     Returns:
         The matrix product.
     """
+    few = metal_product(a, b, bias, beta=beta, alpha=alpha)
+    if few is not None:
+        return few
     if bias is None:
         return _product_in_blocks(a, b, None, beta=1, alpha=1) if _uses_float32_blocks(a, b) else torch.mm(a, b)
     if _uses_float32_blocks(a, b) and bias.device == a.device and bias.dtype == a.dtype:

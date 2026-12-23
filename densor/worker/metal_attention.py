@@ -57,6 +57,7 @@ kernel void attention(
     device const ushort* v [[buffer(3)]],
     constant long* n [[buffer(4)]],
     constant float& scale [[buffer(5)]],
+    device const MASK* mask [[buffer(6)]],
     uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint group [[simdgroup_index_in_threadgroup]],
@@ -74,6 +75,7 @@ kernel void attention(
   q += long(batch) * n[6] + long(head) * n[7] + long(query) * n[8] + d0;
   k += long(batch) * n[9] + long(head / shared) * n[10] + d0;
   v += long(batch) * n[12] + long(head / shared) * n[13] + w0;
+  mask += long(batch) * n[15] + long(head) * n[16] + long(query) * n[17];
 
   float ask[MAX_PART], sum_of[MAX_PART];
   for (uint i = 0; i < dims; i++) ask[i] = load(q[i]) * scale;
@@ -87,7 +89,7 @@ kernel void attention(
     float score = 0;
     if (four) score = dot(ask4, load4(ushort4(*(device const packed_ushort4*)key)));
     else for (uint i = 0; i < dims; i++) score += ask[i] * load(key[i]);
-    score = simd_sum(score);
+    score = simd_sum(score) + BIAS(mask[long(s) * n[18]]);
     if (score == -INFINITY) continue;
     float next = max(top, score), before = exp(top - next), now = exp(score - next);
     top = next;
@@ -116,12 +118,21 @@ kernel void attention(
 """
 
 
+_MASKS: dict[torch.dtype | None, str] = {
+    None: "#define MASK ushort\n#define BIAS(value) 0\n",
+    torch.bool: "#define MASK uchar\n#define BIAS(value) ((value) ? 0.0f : -INFINITY)\n",
+    torch.bfloat16: "#define MASK ushort\n#define BIAS(value) load(value)\n",
+    torch.float16: "#define MASK ushort\n#define BIAS(value) load(value)\n",
+}
+
+
 @functools.cache
-def _library(dtype: torch.dtype) -> Any | None:
-    """Compile the kernel for one type.
+def _library(dtype: torch.dtype, mask: torch.dtype | None) -> Any | None:
+    """Compile the kernel for one type of values and one type of mask.
 
     Args:
         dtype: ``bfloat16`` or ``float16``.
+        mask: ``bool`` or ``dtype``, or ``None`` for attention without a mask.
 
     Returns:
         Compiled Metal library, or ``None`` if this PyTorch or this device cannot run the kernel.
@@ -130,7 +141,7 @@ def _library(dtype: torch.dtype) -> Any | None:
     if compile_shader is None:
         return None
     try:
-        library = compile_shader(_SOURCE.replace("LOAD_AND_STORE", _LOAD_AND_STORE[dtype]))
+        library = compile_shader(_SOURCE.replace("LOAD_AND_STORE", _LOAD_AND_STORE[dtype] + _MASKS[mask]))
         kernel = library.attention
         if kernel.thread_execution_width != 32 or kernel.max_threads_per_threadgroup < _THREADS:
             return None
@@ -141,9 +152,9 @@ def _library(dtype: torch.dtype) -> Any | None:
 
 
 def metal_attention(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, scale: float | None = None
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None = None, *, scale: float | None = None
 ) -> torch.Tensor | None:
-    """Calculate attention without a mask for few queries.
+    """Calculate attention for few queries.
 
     The matrix products of MPS compile a new graph for each new number of keys, and a cache has a new
     number in each step. This kernel is compiled only once.
@@ -152,6 +163,7 @@ def metal_attention(
         q: Query tensor ``[B, H, L, D]`` or ``[H, L, D]``.
         k: Key tensor with ``G`` heads. ``G`` divides ``H``.
         v: Value tensor with the heads of ``k``.
+        mask: Optional boolean mask, or additive mask with the type of ``q``. It broadcasts to the scores.
         scale: Optional factor for the scores.
 
     Returns:
@@ -160,7 +172,9 @@ def metal_attention(
     if not (q.ndim == k.ndim == v.ndim) or q.ndim not in (3, 4) or q.dtype not in _LOAD_AND_STORE:
         return None
     if q.ndim == 3:
-        found = metal_attention(q[None], k[None], v[None], scale=scale)
+        if mask is not None and mask.ndim > 3:
+            return None
+        found = metal_attention(q[None], k[None], v[None], mask, scale=scale)
         return None if found is None else found[0]
     batch, heads, count, dim = q.shape
     groups, keys, width = k.shape[1], k.shape[2], v.shape[3]
@@ -174,11 +188,22 @@ def metal_attention(
         and keys <= _MAX_KEYS
         and count * keys <= _MAX_SCORES
     )
-    library = _library(q.dtype) if fits else None
+    if not fits:
+        return None
+    steps = (0, 0, 0, 0)
+    if mask is not None:
+        if mask.device != q.device or mask.dtype not in (torch.bool, q.dtype) or mask.numel() == 0:
+            return None
+        try:
+            mask = mask.expand(batch, heads, count, keys)
+        except RuntimeError:
+            return None
+        steps = mask.stride()
+    library = _library(q.dtype, mask.dtype if mask is not None else None)
     if library is None:
         return None
     out = torch.empty(batch, heads, count, width, dtype=q.dtype, device=q.device)
-    sizes = [heads, count, heads // groups, keys, dim, width, *q.stride()[:3], *k.stride()[:3], *v.stride()[:3]]
+    sizes = [heads, count, heads // groups, keys, dim, width, *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *steps]
     library.attention(
         out,
         q,
@@ -186,6 +211,7 @@ def metal_attention(
         v,
         sizes,
         scale if scale is not None else 1.0 / math.sqrt(dim),
+        mask if mask is not None else q,
         threads=(batch * heads * count * _THREADS,),
         group_size=(_THREADS,),
     )
