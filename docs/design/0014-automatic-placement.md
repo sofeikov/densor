@@ -104,6 +104,8 @@ The planner finds the kinds from the classes of the modules, the shapes of the w
 
 Kind 0 has the most layers. The three test models above use only kind 0. Each other kind needs one more test model, in which each stage has only layers of this kind. The costs of the stage and of the head are known from the first test models, so the additional time belongs to the layers.
 
+The growth with the cache can need a rule. If all long caches of a worker are in stages with the same number of layers, the samples cannot divide the growth between the stage and its layers. All of it then belongs to the layers. *Example:* a model has 30 Mamba layers and 2 attention layers. Only the attention layers have a growing cache, and each worker runs one of them. A stage without attention layers then gets no growth.
+
 *Example:* a model has 3 dense layers and then 58 layers with experts. Two workers need these test models:
 
 | Test model | First stage | Last stage, with the head |
@@ -119,13 +121,14 @@ The layers of a test model are in the order of the real model. If a kind has few
 - With `K` kinds and enough layers of each kind, two workers need `K + 2` test models.
 - A model with fewer than 8 layers has shorter stages in the test. With fewer than 3 layers, two workers cannot get one time for the stage and another one for the layer. The planner then divides the time between them.
 - When each layer has another size, there would be too many kinds. With more than 6 kinds, the shapes do not count, and a layer gets a time in proportion to its bytes. If there are still more than 6 kinds, the rare ones count as kind 0, and the planner logs a warning.
+- The fit and the plan count a layer as its bytes divided by the mean size of its kind. *Example:* the mean is 100 MB. A layer of 150 MB counts as 1.5 layers, in the test and in the plan. The growth with the cache uses the same count.
 
 ### Sliding windows
 
 A layer with a sliding window of `W` tokens runs other operations when the window is full ([replay for generate](replay-generate.md), section 4.2). A measurement must stay on one side of this change:
 
 - For each kind, the test uses the layers without a window, if there are at least two of them for each worker.
-- Otherwise the long cache ends before the window is full. *Example:* 32 steps follow, so a window of 512 tokens allows a cache of 464 tokens, in groups of 16.
+- Otherwise the long cache of the test models with this kind ends before the window is full. The other test models keep their long cache. *Example:* 32 steps follow, so a window of 512 tokens allows a cache of 464 tokens, in groups of 16.
 - A window of fewer than 97 tokens has no space for a long cache. For a window of 48 tokens or fewer, the prompt fills the window before the first step.
 
 Each sample has the real number of tokens in the cache, and the bytes of the cache are divided by this number.
@@ -136,7 +139,9 @@ The windows come from the cache that the model creates in the pass on the `meta`
 
 A least squares fit gives the costs of each worker. The chain matters: a worker that waits for another one is slower than a worker that runs all the time, and this wait is part of the real split.
 
-A forward pass on the `meta` device finds which parts run after the layers. *Example:* OPT defines its last norm before the layers, but it runs after them, so it belongs to the last stage. The same pass shows whether a layer returns only the hidden states or also other values.
+A forward pass on the `meta` device finds which parts run after the layers. *Example:* OPT defines its last norm before the layers, but it runs after them, so it belongs to the last stage. The same pass shows whether a layer returns only the hidden states or also other values. A layer that does not run must return the same form.
+
+Some models cannot run on the `meta` device. *Example:* a model reads the smallest token number in Python. The planner then uses the order in which the model defines its parts, and logs a warning. To find what the layers return, it runs one short prompt on a worker, with only the first layer of each class and kind. The other layers come after these layers, so their form is known when the prompt gets there. This run is not measured.
 
 Some buffers are not in the checkpoint, and the model calculates them. The test model calculates them in the same way. *Example:* Gemma multiplies its embeddings by a buffer. With a zero in this buffer, all hidden states are zero, and replay cannot find the source of a payload. The values come from `_init_weights` of the nearest module around the buffer that has this function. *Example:* the function of the text decoder in Gemma 3n uses the hidden size of the decoder, and the class around the decoder does not have this size.
 
@@ -146,7 +151,7 @@ With `new_tokens`, each test model also runs one prompt after its decode steps. 
 
 A hook waits for the work of the last worker at the start of each stage, and moves the input of the stage between two reads of the clock. This gives the message time and the run time of each stage. The time of an empty `SYNC` is subtracted. Other workers in the cluster have no effect.
 
-For a prompt of more than 64 tokens, a prompt of 17 to 19 tokens runs first. Its memory shows how long the measured prompt can be, and the long stages keep the space of one layer free. If the wanted prompt is too long for the test, the planner measures a shorter one and logs a warning. The result is then on a line through the short and the long measurement, because a part of the time does not grow with the prompt. If a worker has no space for a prompt of 64 tokens, the planner raises an error with the name of the worker.
+For a prompt of more than 64 tokens, a prompt of 17 to 19 tokens runs first. Its memory shows how long the measured prompt can be, and the long stages keep the space of one layer free. The planner makes this check in the first test model, and again for each other kind of layer. *Example:* a Mamba layer keeps no tokens, so its prompt can have 2,000 tokens. The attention layers of the same model have a cache, and the memory has space for only 700 tokens of them. If the wanted prompt is too long for the test, the planner measures a shorter one and logs a warning. The result is then on a line through the short and the long measurement, because a part of the time does not grow with the prompt. If a worker has no space for a prompt of 64 tokens, the planner raises an error with the name of the worker.
 
 The fit for the prompt gives no negative costs. A worker with an older version does not report its memory use. The plan then counts only the weights, the cache, and the temporary tensors of a decode step.
 
@@ -214,7 +219,8 @@ These runs are older than the [faster layers on a Mac worker](mac-layer-speed.md
 ## 7. Errors and compatibility
 
 - When no split fits into Tier-0, the planner raises an error with the bytes that the model needs and the free memory of each worker. It does not return a slow map without a warning.
-- When a step of the test model fails, or when replay does not support it, the planner raises one `RuntimeError`. The text has the class of the model and the reason, and tells the user to give a `device_map`. An error of the connection or of the memory keeps its own type.
+- When a step of the test model fails, or when replay does not support it, the planner raises one `RuntimeError`. The text has the class of the model and the reason, and tells the user to give a `device_map`. The workers run the commands later, so an operation that fails usually fails many times. The caller gets the first error, and the planner drops the later ones.
+- An error of the connection or of the memory says nothing about the model, so it keeps its own type. *Example:* when a worker has no free memory, the caller gets a `WorkerError` with `OutOfMemoryError` in its text.
 - `new_tokens` needs `prompt_tokens`. If `max_tokens` is smaller than both together, the planner raises an error. `PlacementCosts.plan` also raises an error for a prompt length that was not measured.
 - When a worker goes offline during the measurement, the error of the worker reaches the caller, and the temporary tensors are freed.
 - The random weights do not change the random numbers of the caller.
@@ -266,5 +272,7 @@ The next step is a measurement without replay for models that replay does not su
 2. A test with local workers applies the returned map and compares tokens with the CPU model.
 3. Unit tests compare the search with a prompt to the complete enumeration, and check that the prompt changes the choice when it should.
 4. Unit tests compare the search with the complete enumeration for layers of different kinds, for example one expensive attention layer after some cheap layers.
-5. Unit tests calculate the times of the test models from known costs, and check that the fit finds these costs for one to three kinds.
-6. The runs of section 6 on the RTX 5070 Ti and the Mac M1 Pro.
+5. Unit tests calculate the times of the test models from known costs, and check that the fit finds these costs for one to three kinds. One case has layers of 32 different sizes, and one case has a cache that grows only in a rare kind.
+6. A test lets an operation fail on each call on a worker, and checks that the caller gets the first error with the advice.
+7. Unit tests check that layers that do not run have no weights, and that the prompt of each kind stays inside the free memory.
+8. The runs of section 6 on the RTX 5070 Ti and the Mac M1 Pro.
